@@ -436,20 +436,31 @@ class AgyAdapter(AgentAdapter):
         s5 = deepcopy(effective_state["session_5h"])
         w7 = deepcopy(effective_state["weekly_7d"])
         quota_group = "shared"
+        has_multi_bucket = any(
+            k in tiers for k in ("gemini-5h", "gemini-weekly", "3p-5h", "3p-weekly")
+        )
 
         # Multi-provider buckets hosted inside Antigravity (e.g. Claude / GPT-OSS vs Gemini)
         if any(t in ("claude", "gpt", "opus", "sonnet", "haiku", "oss") for t in tokens):
             quota_group = "3p"
             if "3p-5h" in tiers:
                 s5 = deepcopy(tiers["3p-5h"])
+            elif has_multi_bucket:
+                s5 = {"used_pct": None, "reset_at": None}
             if "3p-weekly" in tiers:
                 w7 = deepcopy(tiers["3p-weekly"])
+            elif has_multi_bucket:
+                w7 = {"used_pct": None, "reset_at": None}
         elif any(t in ("gemini", "flash", "flash_lite", "pro", "argon", "carbon", "hydrogen") for t in tokens):
             quota_group = "gemini"
             if "gemini-5h" in tiers:
                 s5 = deepcopy(tiers["gemini-5h"])
+            elif has_multi_bucket and ("3p-5h" in tiers or "3p-weekly" in tiers) and "gemini-weekly" not in tiers:
+                s5 = {"used_pct": None, "reset_at": None}
             if "gemini-weekly" in tiers:
                 w7 = deepcopy(tiers["gemini-weekly"])
+            elif has_multi_bucket and ("3p-5h" in tiers or "3p-weekly" in tiers) and "gemini-5h" not in tiers:
+                w7 = {"used_pct": None, "reset_at": None}
 
         # Specific model or family overrides (e.g. argon, opus, sonnet, pro, flash)
         specific_keys = [lower_id]

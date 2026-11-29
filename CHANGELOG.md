@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- Keep Antigravity routes available when a quota window has not started yet (`100%` remaining
+  with `1970-01-01T00:00:00Z`), normalizing unstarted buckets across `/usage` JSON commands,
+  `/usage` tabular `response` text, `statusLine` `quota` payloads, and persisted stores to
+  `used_pct = 0.0`, `reset_at = null`, and `status = "not_started"` (judged fresh by observation
+  time until first use sets a real `reset_at`, while marking epoch resets below `100%` remaining
+  as `"invalid"`). Isolate unparseable, stale, or expired quota buckets to candidates whose
+  `resolve_quota_group` / `resolve_quota_pools` consume that `quota_group`—recording the
+  per-bucket reason in `excluded` without raising an agent-wide probe failure or infrastructure
+  incident when another bucket on the provider is fresh—while keeping agent-wide exclusions for
+  authentication failures, command failures, missing evidence, and global rate limits (#141).
 - Ship a short, trigger-only root `AGENTS.snippet.md` to paste into a consumer `AGENTS.md` or
   `CLAUDE.md`, replacing the numbered list of `agr` and `howhard` commands. Commands and flags
   stay in the `agroute` skill, so consumer instructions no longer need editing when they change.

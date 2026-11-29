@@ -25,6 +25,7 @@ from .usage import (
     _usage_locked,
     active_reserved_credit_by_pool,
     apply_usage_patch,
+    candidate_freshness_reason,
     clear_usage,
     effective_agent_state,
     ensure_fresh_usage,
@@ -552,7 +553,9 @@ class Router:
             if cal_summary:
                 credit_calibration_out[name] = cal_summary
             ok_agent, reason_agent = evaluate_agent_quota(name, cfg, eff, is_host=is_host)
-            freshness = routing_freshness_reason(store["agents"][name], cfg, now_dt, is_host=is_host)
+            freshness = routing_freshness_reason(
+                store["agents"][name], cfg, now_dt, agent_name=name, is_host=is_host
+            )
             if cfg["enabled"] and freshness and name not in refresh_failures:
                 refresh_failures[name] = (f"{name} quota refresh infrastructure incident at admission: {freshness}; "
                                           f"retry with agr usage probe --agent {name}")
@@ -603,14 +606,21 @@ class Router:
                     calibration_store=cal_store,
                     reserved_credit_by_pool=reserved_by_pool,
                 )
-                if not mq["eligible"]:
+                bucket_freshness = (
+                    candidate_freshness_reason(
+                        name, store["agents"][name], cfg, cand, now_dt, is_host=is_host
+                    )
+                    if mq["eligible"]
+                    else None
+                )
+                if not mq["eligible"] or bucket_freshness is not None:
                     excluded.append(
                         {
                             "agent": name,
                             "surface": surface_name,
                             "model": cand["model"],
                             "effort": cand["effort"],
-                            "reason": mq["exclusion_reason"],
+                            "reason": mq["exclusion_reason"] if not mq["eligible"] else bucket_freshness,
                         }
                     )
                     continue

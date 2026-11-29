@@ -59,7 +59,10 @@ The emitted list is the full eligible inventory with no model-count or cell-coun
 Efforts appear in canonical order (`low`, `medium`, `high`, `xhigh`, `max`), followed by
 additional efforts in their declared order. Missing effort catalogs retain the declared
 default effort (or `medium`). Use `--include-agents` to restrict agents by policy.
-Quota exclusions remain visible in `excluded` with their reasons. Without `--json`,
+Quota and per-bucket freshness or parse exclusions remain visible in `excluded` with their
+reasons (whole-agent exclusions carry `model = null` and `effort = null`; per-candidate and
+per-bucket exclusions name the candidate `model`, `effort`, and `quota_group '<group>'
+(<window>): <reason>` when a specific quota bucket is stale, expired, or unparseable). Without `--json`,
 `agr candidates` writes the plain JSON candidate array directly to stdout (matching
 `--output`) for `howhard --candidates` compatibility; with `--json`, it emits the full
 `agroute-candidates-v1` envelope (`candidates`, `excluded`, `price_request`,
@@ -494,19 +497,35 @@ candidate cells with the fields supported by the current `howhard` candidate con
 - `session_5h`: 5-hour rolling session window (`used_pct` in `0.0..100.0`, `reset_at` ISO-8601 UTC).
 - `weekly_7d`: 7-day rolling weekly window (`used_pct` in `0.0..100.0`, `reset_at` ISO-8601 UTC).
 - `tiers`: optional per-model or per-tier windows (such as `opus`, `sonnet`, `pro`, `flash`,
-  `flash_lite`, `argon`, `3p-5h`, `3p-weekly`) with `used_pct` and `reset_at`.
+  `flash_lite`, `argon`, `gemini-5h`, `gemini-weekly`, `3p-5h`, `3p-weekly`) with `used_pct`,
+  `reset_at`, and optional `status` (`"reported"`, `"not_started"`, `"allowed"`, `"rejected"`,
+  or `"invalid"`) and `error`.
 - `models`: resolved per-model quota windows and eligibility (`session_5h`, `weekly_7d`,
   `quota_group`, `eligible`, `exclusion_reason`) for every available native and CLI model.
 - `rate_limited` and `cooldown_until`: active rate-limit state and expiry timestamp.
 
 An agent adapter can resolve more than one consumed quota pool for a model, such as
-a Claude model-specific pool and a shared pool. Eligibility checks exclusions,
-rejections and session/weekly limits across every consumed pool. Remaining credit
-is capped by the tightest calculated balance across those pools and windows; a
-healthy model-specific pool cannot override an exhausted shared pool.
+a Claude model-specific pool and a shared pool, or independent multi-provider pools such as
+Antigravity's `gemini` (`gemini-5h`, `gemini-weekly`) and `3p` (`3p-5h`, `3p-weekly`) buckets.
+Eligibility checks exclusions, rejections, parse validity, and session/weekly limits across
+every consumed pool. Remaining credit is capped by the tightest calculated balance across those
+pools and windows; a healthy model-specific pool cannot override an exhausted shared pool, and
+in multi-bucket Antigravity state an absent or expired `3p` tier never falls back to Gemini's
+`session_5h` or `weekly_7d` counters.
 
 Window evaluation is time-aware: any window or cooldown with `now >= reset_at` expires
-automatically at evaluation time. Unknown windows remain `null` and are never treated as `0.0`.
+automatically at evaluation time. When Antigravity reports a window with `100%` remaining
+(`used_pct == 0.0`) and the Unix epoch `1970-01-01T00:00:00Z`—indicating that the rolling reset
+clock has not started yet—`agroute` normalizes it to `used_pct = 0.0`, `reset_at = null`, and
+`status = "not_started"` (across structured `/usage` `command.data.groups`, tabular `/usage`
+`response` text, `statusLine` `quota` payloads, and legacy persisted stores). A `"not_started"`
+window is fully available and its freshness is judged by `observed_at` / `measured_at`, never by
+the epoch timestamp; once consumption begins and a real future `reset_at` appears, ordinary
+`"reported"` expiry rules apply. An epoch `reset_at` paired with less than `100%` remaining
+(`used_pct > 0.0` or missing) is contradictory and never guessed as available: `agroute` stores
+that bucket as `used_pct = null`, `reset_at = null`, `status = "invalid"` with a descriptive
+`error`, blocking only routes that consume that quota group. Unknown unreported windows remain
+`null` and are never treated as `0.0`.
 Post-execution token and cost accounting belongs to `howhard` (`howhard usage collect` and
 `howhard usage attach`).
 
@@ -532,21 +551,31 @@ whole-provider quota block remains a quota exclusion even when another scope is 
 expired. Existing legacy evidence without scope timestamps uses its genuine stored
 evidence timestamp, including when another scope later receives a partial report.
 A complete Antigravity `/usage` report (`status: "SUCCESS"` in which every group and bucket
-carries quota evidence) replaces the agent's stored quota-window set, dropping tiers from an
+carries valid quota evidence) replaces the agent's stored quota-window set, dropping tiers from an
 older plan (such as `argon`, `argon-weekly`, and `gemini-argon-wtu-weekly`) when the new plan
 reports only `"Gemini Models"` and `"Claude and GPT models"`. Without a separate Argon bucket,
-Argon models resolve against the combined Gemini quota (`gemini-weekly` / `gemini-5h`). A
+Argon models resolve against the combined Gemini quota (`gemini-weekly` / `gemini-5h`).
+Individual malformed buckets or rows are isolated as `status = "invalid"` with `probe.warnings`
+while sibling buckets in the same report still apply. A
 partial or failed report keeps existing valid tiers. `agr usage clear` (with `--agent X`
 or across all agents) also removes the cleared agent entries from the shared live usage cache
 (`$XDG_DATA_HOME/agroute/live_usage_cache.json`).
 
-A refresh has at most two attempts, each bounded to 15 seconds for a command or RPC. If
-refresh cannot establish current evidence for known nonexpired stale scopes, the provider is excluded
-as infrastructure unavailable, with an actionable reason to retry; other independently fresh
-providers remain eligible. If none remain, routing fails with structured exclusions. Probe
-failure metadata is persisted without advancing quota evidence time. Command success without
-recognized current quota or availability evidence is not a successful probe; old cached
-evidence cannot become a fresh probe result. `usage show` and
+A refresh has at most two attempts, each bounded to 15 seconds for a command or RPC.
+Bucket-scoped failures do not disable an entire multi-pool provider: when at least one quota
+group on the agent has valid, fresh evidence (and no agent-wide failure is active), a sibling
+tier or bucket that failed to parse (`status = "invalid"`), remained stale, or reported an
+expired `reset_at` excludes only the candidates whose `resolve_quota_group` /
+`resolve_quota_pools` consume that quota group, recording `quota_group '<group>' (<window>):
+<reason>` in `excluded` without recording an agent-wide probe failure or infrastructure
+incident. Agent-wide failures—authentication failures, failed probe commands, complete absence
+of valid current quota or availability evidence across every bucket, and global rate-limit or
+availability blocks—still exclude the whole provider (as infrastructure unavailable with an
+actionable retry reason when refresh cannot establish any valid fresh bucket); other
+independently fresh providers remain eligible. If none remain, routing fails with structured
+exclusions. Probe failure metadata is persisted without advancing quota evidence time. Command
+success without recognized current quota or availability evidence is not a successful probe; old
+cached evidence cannot become a fresh probe result. `usage show` and
 history remain inspectable without starting a probe. Reads reconcile timestamped Codex session
 windows and Codex or Antigravity shared-cache windows individually with local evidence,
 retaining newer local measurements and the local probe record. Expiry and supersession of individual
