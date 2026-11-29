@@ -20,15 +20,22 @@ agr usage show --agent claude --json
 ```
 
 Windows whose `reset_at` (or `cooldown_until`) timestamp has passed (`now >= reset_at`) clear
-automatically during evaluation. `candidates`, `inventory`, and `plan` refresh missing,
+automatically during evaluation. Unstarted Antigravity windows (`100%` remaining with
+`1970-01-01T00:00:00Z`) are stored with `reset_at = null` and `status = "not_started"` and
+judged fresh by observation time until first use assigns a real reset timestamp (an epoch reset
+with `< 100%` remaining is marked `"invalid"`). `candidates`, `inventory`, and `plan` refresh missing,
 stale, or expired known evidence before routing (tightening staleness automatically to 60s
 when a usable window has less than 20% headroom before its cutoff), and `plan` records
 in-flight credit reservations across consumed quota pools until a newer probe or measured
 observation supersedes them. Fresh reports cover only their reported scopes. A recognized current report can retire already expired scopes, leaving them null;
 omitted nonexpired stale scopes still need current evidence (explicit unexpired tier
-rejections remain authoritative until `reset_at` or probe recovery). A failed refresh after two
-bounded attempts excludes that provider with a retry
-reason, while independently fresh providers remain available. Unknown unreported windows
+rejections remain authoritative until `reset_at` or probe recovery). On multi-bucket agents
+(such as Antigravity's `gemini` and `3p` quota groups), an unparseable, stale, or expired bucket
+excludes only candidates in that `quota_group` with a per-bucket reason in `excluded`, without
+recording an agent-wide incident when another bucket on that provider is fresh. Agent-wide
+failures (authentication errors, failed probe commands, no valid evidence across any bucket, or
+global rate limits) exclude that provider as a whole after bounded attempts while independently
+fresh providers remain available. Unknown unreported windows
 remain null. `usage show` inspects state without probing.
 
 ## Ingest native command or event-stream output

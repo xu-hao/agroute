@@ -40,6 +40,7 @@ PROBE_TIMEOUT_SECONDS = 15
 REFRESH_ATTEMPTS = 2
 # Patch marker: the report covers every quota window the agent currently has.
 COMPLETE_REPORT = "complete_report"
+EPOCH_TIMESTAMP = "1970-01-01T00:00:00Z"
 
 
 def _empty_window():
@@ -82,7 +83,12 @@ def _now_utc(now=None):
 
 def _validate_window(win, where):
     table(win, where)
-    keys(win, ["used_pct", "reset_at"], ["status", "observed_at", "measured_at", "event_id", "superseded_events"], where=where)
+    keys(
+        win,
+        ["used_pct", "reset_at"],
+        ["status", "error", "observed_at", "measured_at", "event_id", "superseded_events"],
+        where=where,
+    )
     used = win["used_pct"]
     if used is not None:
         used = percentage(used, f"{where}.used_pct")
@@ -91,9 +97,19 @@ def _validate_window(win, where):
         reset_at = format_timestamp(parse_timestamp(reset_at, f"{where}.reset_at"))
     result = {"used_pct": used, "reset_at": reset_at}
     if "status" in win:
-        if win["status"] not in ("rejected", "allowed", "reported"):
+        if win["status"] not in ("rejected", "allowed", "reported", "not_started", "invalid"):
             raise AgRouteError(f"{where}.status: unsupported availability status")
+        if win["status"] == "not_started":
+            if reset_at is not None:
+                raise AgRouteError(f"{where}.reset_at: must be null when status is 'not_started'")
+            if used != 0.0:
+                raise AgRouteError(f"{where}.used_pct: must be 0.0 when status is 'not_started'")
+        elif win["status"] == "invalid":
+            if used is not None or reset_at is not None:
+                raise AgRouteError(f"{where}: invalid window must leave used_pct and reset_at null")
         result["status"] = win["status"]
+    if win.get("error") is not None:
+        result["error"] = text(win["error"], f"{where}.error", max_length=1024)
     for key in ("observed_at", "measured_at"):
         if win.get(key) is not None:
             result[key] = format_timestamp(parse_timestamp(win[key], f"{where}.{key}"))
@@ -204,7 +220,41 @@ def _validate_store_payload(payload):
         }
         if name == "claude" and "availability" not in raw and "probe" not in raw:
             _migrate_legacy_claude_state(normalized["agents"][name])
+        if name == "agy":
+            _migrate_legacy_agy_epoch_windows(normalized["agents"][name])
     return normalized
+
+
+def _migrate_legacy_agy_epoch_windows(state):
+    """Normalize pre-fix persisted Antigravity epoch sentinels on load."""
+    for key, win in list(_patch_windows(state)):
+        if win.get("reset_at") != EPOCH_TIMESTAMP:
+            continue
+        if win.get("used_pct") is not None and abs(float(win["used_pct"])) <= 1e-9 and win.get("status") in (
+            None,
+            "reported",
+            "not_started",
+        ):
+            updated = dict(win)
+            updated["used_pct"] = 0.0
+            updated["reset_at"] = None
+            updated["status"] = "not_started"
+            _put_window(state, key, updated)
+        else:
+            rem_desc = (
+                f"{100.0 - float(win['used_pct']):.1f}% remaining"
+                if win.get("used_pct") is not None
+                else "unknown remaining"
+            )
+            updated = {
+                "used_pct": None,
+                "reset_at": None,
+                "status": "invalid",
+                "error": f"{key}: epoch reset_at {EPOCH_TIMESTAMP} with {rem_desc} (<100% remaining) is invalid",
+            }
+            if win.get("observed_at"):
+                updated["observed_at"] = win["observed_at"]
+            _put_window(state, key, updated)
 
 
 def _migrate_legacy_claude_state(state):
@@ -693,6 +743,16 @@ def _merge_window(previous, incoming):
         for key in ("observed_at", "measured_at"):
             if incoming.get(key) is not None:
                 result[key] = incoming[key]
+        if result.get("status") == "invalid" and (
+            incoming.get("used_pct") is not None or incoming.get("reset_at") is not None
+        ):
+            result.pop("error", None)
+            result["status"] = "reported"
+        elif result.get("status") == "not_started" and (
+            incoming.get("reset_at") is not None
+            or (incoming.get("used_pct") is not None and float(incoming["used_pct"]) > 0.0)
+        ):
+            result["status"] = "reported"
     superseded = list(dict.fromkeys(ignored + incoming.get("superseded_events", [])))
     if previous.get("event_id") and previous.get("event_id") != incoming.get("event_id"):
         superseded.append(previous["event_id"])
@@ -788,7 +848,7 @@ def _current_probe_evidence(patch, cfg, now_dt):
     """Operation success alone cannot refresh a cached or empty report."""
     reference = patch.get("updated_at") or format_timestamp(now_dt)
     for _, win in _patch_windows(patch):
-        if not _window_has_evidence(win):
+        if not _window_has_evidence(win) or win.get("status") == "invalid":
             continue
         if win.get("reset_at") and now_dt >= parse_timestamp(win["reset_at"]):
             continue
@@ -825,71 +885,223 @@ def effective_stale_after_seconds(key, win, cfg, *, is_host=False):
     return base
 
 
-def _freshness_reason(state, cfg, now_dt, *, is_host=False):
-    """Check each known scope; a recent sibling never renews its clock."""
-    auth_reason = _auth_failure_reason("agent", state)
+def _window_freshness_issue(key, win, state, cfg, now_dt, *, is_host=False, include_invalid=True):
+    """Return a freshness or parse issue for one scope, or None if current and valid."""
+    if not _window_has_evidence(win):
+        return None
+    if win.get("status") == "invalid":
+        if include_invalid:
+            return win.get("error") or f"{key} failed to parse"
+        observed = win.get("observed_at") or state.get("updated_at")
+        if observed is None or not 0 <= (now_dt - parse_timestamp(observed)).total_seconds() <= cfg["usage_stale_after_seconds"]:
+            return f"{key} evidence stale since {observed or 'unknown'}"
+        return None
+    if win.get("reset_at") and now_dt >= parse_timestamp(win["reset_at"]):
+        return f"{key} evidence expired at {win['reset_at']}"
+    if (
+        (key.startswith("tiers.") or key.startswith("scope_availability."))
+        and win.get("status") == "rejected"
+        and win.get("reset_at") is not None
+        and now_dt < parse_timestamp(win["reset_at"])
+    ):
+        # An explicit, unexpired tier/scoped refusal remains authoritative until reset or probe recovery.
+        return None
+    observed = win.get("measured_at") if win.get("used_pct") is not None else None
+    observed = observed or win.get("observed_at") or state.get("updated_at")
+    max_age = effective_stale_after_seconds(key, win, cfg, is_host=is_host)
+    if observed is None or not 0 <= (now_dt - parse_timestamp(observed)).total_seconds() <= max_age:
+        return f"{key} evidence stale since {observed or 'unknown'}"
+    return None
+
+
+def _agent_wide_freshness_reason(agent_name, state, cfg, now_dt, *, is_host=False):
+    """Return an agent-wide failure reason (auth, probe failure, global block, or zero valid evidence)."""
+    auth_reason = _auth_failure_reason(agent_name, state)
     if auth_reason:
         return auth_reason
     probe = state.get("probe", {})
     failed, succeeded = probe.get("failed_at"), probe.get("succeeded_at")
     if failed and (not succeeded or parse_timestamp(failed) >= parse_timestamp(succeeded)):
         return f"last probe failed at {failed}: {probe.get('error', 'unknown error')}"
-    found = False
-    for key, win in _patch_windows(state):
-        if not _window_has_evidence(win):
-            continue
-        found = True
-        if win.get("reset_at") and now_dt >= parse_timestamp(win["reset_at"]):
-            return f"{key} evidence expired at {win['reset_at']}"
-        if (
-            (key.startswith("tiers.") or key.startswith("scope_availability."))
-            and win.get("status") == "rejected"
-            and win.get("reset_at") is not None
-            and now_dt < parse_timestamp(win["reset_at"])
-        ):
-            # An explicit, unexpired tier/scoped refusal remains authoritative until reset or probe recovery.
-            continue
-        observed = win.get("measured_at") if win.get("used_pct") is not None else None
-        observed = observed or win.get("observed_at") or state.get("updated_at")
-        max_age = effective_stale_after_seconds(key, win, cfg, is_host=is_host)
-        if observed is None or not 0 <= (now_dt - parse_timestamp(observed)).total_seconds() <= max_age:
-            return f"{key} evidence stale since {observed or 'unknown'}"
-    # Explicit global availability/cooldown evidence has the snapshot's clock.
-    if state.get("rate_limited") or state.get("cooldown_until") or not found:
+    avail = state.get("availability", {})
+    avail_issue = _window_freshness_issue("availability", avail, state, cfg, now_dt, is_host=is_host)
+    if avail_issue:
+        return avail_issue
+    found_valid = any(
+        _window_has_evidence(win) and win.get("status") != "invalid"
+        for _, win in _patch_windows(state)
+    )
+    if state.get("rate_limited") or state.get("cooldown_until") or not found_valid:
         observed = state.get("updated_at")
         if state.get("cooldown_until") and now_dt >= parse_timestamp(state["cooldown_until"]):
             return "rate-limit evidence expired"
         if observed is None or not 0 <= (now_dt - parse_timestamp(observed)).total_seconds() <= cfg["usage_stale_after_seconds"]:
             return f"quota evidence stale since {observed or 'unknown'}"
+        if not found_valid:
+            for key, win in _patch_windows(state):
+                if win.get("status") == "invalid":
+                    return win.get("error") or f"{key} failed to parse"
     return None
 
 
-def _fresh_global_block(state, cfg, now_dt):
+def _freshness_reason(state, cfg, now_dt, *, is_host=False, include_invalid=False):
+    """Check each known scope for refresh triggers; a recent sibling never renews its clock."""
+    wide = _agent_wide_freshness_reason("agent", state, cfg, now_dt, is_host=is_host)
+    if wide is not None:
+        return wide
+    for key, win in _patch_windows(state):
+        issue = _window_freshness_issue(
+            key, win, state, cfg, now_dt, is_host=is_host, include_invalid=include_invalid
+        )
+        if issue is not None:
+            return issue
+    return None
+
+
+def candidate_freshness_reason(agent_name, raw_state, cfg, candidate, now_dt, *, is_host=False):
+    """Return a per-bucket freshness or parse exclusion reason for `candidate`, or None if fresh."""
+    from .adapters import get_adapter
+
+    model_id = str(candidate["model"])
+    adapter = get_adapter(agent_name)
+    quota_pools = adapter.resolve_quota_pools(model_id, candidate, raw_state)
+    primary_group = quota_pools[0][0]
+
+    for grp, p_s5, p_w7 in quota_pools:
+        s5_key = "session_5h" if grp == "shared" else f"tiers.{grp}-5h"
+        w7_key = "weekly_7d" if grp == "shared" else f"tiers.{grp}-weekly"
+        s5_label = "session_5h" if grp == "shared" else f"{grp}-5h"
+        w7_label = "weekly_7d" if grp == "shared" else f"{grp}-weekly"
+        for win_key, win_label, win in ((s5_key, s5_label, p_s5), (w7_key, w7_label, p_w7)):
+            issue = _window_freshness_issue(win_key, win, raw_state, cfg, now_dt, is_host=is_host)
+            if issue is not None:
+                return f"quota_group '{grp}' ({win_label}): {issue}"
+
+    keys_to_check = [model_id]
+    if "tier" in candidate and candidate["tier"] not in keys_to_check:
+        keys_to_check.append(candidate["tier"])
+    for tok in re.split(r"[-_./:]+", model_id.lower()):
+        if (
+            len(tok) >= 3
+            and tok not in ("gemini", "claude", "gpt", "low", "medium", "high", "xhigh", "max", "standard")
+            and tok not in keys_to_check
+        ):
+            keys_to_check.append(tok)
+    tiers = raw_state.get("tiers") or {}
+    for key in keys_to_check:
+        for tier_key in (key, f"{key}-5h", f"{key}-weekly"):
+            tier_win = tiers.get(tier_key)
+            if tier_win is None:
+                continue
+            issue = _window_freshness_issue(
+                f"tiers.{tier_key}", tier_win, raw_state, cfg, now_dt, is_host=is_host
+            )
+            if issue is not None:
+                return f"quota_group '{primary_group}' ({tier_key}): {issue}"
+
+    if agent_name == "claude":
+        lower_model = model_id.lower()
+        tokens = [
+            token for token in re.split(r"[-_./:]+", lower_model)
+            if len(token) >= 3 and token not in ("claude", "code")
+        ]
+        scope_keys = [lower_model, str(candidate.get("tier", "")).lower(), *tokens]
+        for scope, win in (raw_state.get("scope_availability") or {}).items():
+            if any(k and (scope == k or scope.startswith(k + "-")) for k in scope_keys):
+                issue = _window_freshness_issue(
+                    f"scope_availability.{scope}", win, raw_state, cfg, now_dt, is_host=is_host
+                )
+                if issue is not None:
+                    return f"quota_group '{primary_group}' ({scope}): {issue}"
+
+    return None
+
+
+def _has_any_fresh_bucket(agent_name, state, cfg, now_dt, *, is_host=False):
+    """True when at least one quota group on `agent_name` has valid, fresh evidence across its windows."""
+    has_any_win = any(_window_has_evidence(win) for _, win in _patch_windows(state))
+    if not has_any_win:
+        observed = state.get("updated_at")
+        return bool(
+            observed is not None
+            and 0 <= (now_dt - parse_timestamp(observed)).total_seconds() <= cfg["usage_stale_after_seconds"]
+        )
+
+    from .adapters import get_adapter
+    from .discovery import discover_agent_candidates
+
+    surface = "native" if is_host else "cli"
+    configured = cfg["native_candidates"] if is_host else cfg["cli_candidates"]
+    try:
+        cands = list(configured) if configured else list(discover_agent_candidates(agent_name, surface))
+    except Exception:
+        cands = []
+
+    if agent_name == "agy":
+        tiers = state.get("tiers") or {}
+        if "gemini-5h" in tiers or "gemini-weekly" in tiers:
+            cands.append({"model": "gemini-4-carbon-high", "effort": "high"})
+        if "3p-5h" in tiers or "3p-weekly" in tiers:
+            cands.append({"model": "claude-opus-5-5-medium", "effort": "medium"})
+    elif not cands:
+        cands.append({"model": "default", "effort": "medium"})
+
+    adapter = get_adapter(agent_name)
+    for cand in cands:
+        if candidate_freshness_reason(agent_name, state, cfg, cand, now_dt, is_host=is_host) is not None:
+            continue
+        pools = adapter.resolve_quota_pools(str(cand["model"]), cand, state)
+        if any(
+            (_window_has_evidence(p_s5) and p_s5.get("status") != "invalid")
+            or (_window_has_evidence(p_w7) and p_w7.get("status") != "invalid")
+            for _, p_s5, p_w7 in pools
+        ):
+            return True
+    return False
+
+
+def _fresh_global_block(state, cfg, now_dt, *, agent_name=None):
     """Current whole-provider denial needs no claim about remaining scopes."""
-    if _auth_failure_reason("agent", state):
+    if _auth_failure_reason(agent_name or "agent", state):
         return False
+    tiers = state.get("tiers") or {}
+    agy_multi_bucket = agent_name == "agy" and (
+        ("3p-5h" in tiers or "3p-weekly" in tiers)
+        and ("gemini-5h" in tiers or "gemini-weekly" in tiers)
+    )
     for key in ("session_5h", "weekly_7d", "availability"):
         win = state.get(key, {})
         if win.get("reset_at") and now_dt >= parse_timestamp(win["reset_at"]):
             continue
         observed = win.get("observed_at") or state.get("updated_at")
         if win.get("status") == "rejected" and observed and 0 <= (now_dt - parse_timestamp(observed)).total_seconds() <= cfg["usage_stale_after_seconds"]:
+            if key != "availability" and agy_multi_bucket:
+                continue
             return True
+        if key != "availability" and agy_multi_bucket:
+            continue
         measured = win.get("measured_at") or win.get("observed_at") or state.get("updated_at")
         if win.get("used_pct") is not None and measured and 0 <= (now_dt - parse_timestamp(measured)).total_seconds() <= cfg["usage_stale_after_seconds"]:
             threshold = cfg.get("max_session_used_pct" if key == "session_5h" else "max_weekly_used_pct")
-            if key != "availability" and win["used_pct"] >= threshold:
+            if win["used_pct"] >= threshold:
                 return True
     return False
 
 
-def routing_freshness_reason(state, cfg, now_dt, *, is_host=False):
-    """Availability requires current scopes; current denial can safely block."""
-    return None if _fresh_global_block(state, cfg, now_dt) else _freshness_reason(state, cfg, now_dt, is_host=is_host)
+def routing_freshness_reason(state, cfg, now_dt, *, agent_name="agent", is_host=False):
+    """Return an agent-wide routing freshness failure, or None when at least one bucket is fresh."""
+    if _fresh_global_block(state, cfg, now_dt, agent_name=agent_name):
+        return None
+    wide = _agent_wide_freshness_reason(agent_name, state, cfg, now_dt, is_host=is_host)
+    if wide is not None:
+        return wide
+    if agent_name in AGENTS and _has_any_fresh_bucket(agent_name, state, cfg, now_dt, is_host=is_host):
+        return None
+    return _freshness_reason(state, cfg, now_dt, is_host=is_host, include_invalid=True)
 
 
 def ensure_fresh_usage(config, targets, *, host=None, now=None):
-    """Refresh routing inputs with one retry, isolating infrastructure failures."""
+    """Refresh routing inputs with one retry, isolating per-bucket and infrastructure failures."""
     store = read_store(config)
     names = list(dict.fromkeys(targets))
     attempts = dict.fromkeys(names, 0)
@@ -900,14 +1112,25 @@ def ensure_fresh_usage(config, targets, *, host=None, now=None):
         for name in names:
             cfg, state = config.agents[name], store["agents"][name]
             is_host = name == host
-            if not cfg["enabled"] or _fresh_global_block(state, cfg, now_dt) or _freshness_reason(state, cfg, now_dt, is_host=is_host) is None:
+            if not cfg["enabled"] or _fresh_global_block(state, cfg, now_dt, agent_name=name):
+                failures.pop(name, None)
+                continue
+            if attempts[name] == 0:
+                needs_probe = _freshness_reason(state, cfg, now_dt, is_host=is_host, include_invalid=False) is not None
+            else:
+                needs_probe = routing_freshness_reason(state, cfg, now_dt, agent_name=name, is_host=is_host) is not None
+            if not needs_probe:
                 failures.pop(name, None)
             else:
                 pending.append(name)
         if not any(attempts[name] < REFRESH_ATTEMPTS for name in pending):
             for name in pending:
                 if name not in failures:
-                    reason = _freshness_reason(store["agents"][name], config.agents[name], now_dt, is_host=(name == host))
+                    reason = routing_freshness_reason(
+                        store["agents"][name], config.agents[name], now_dt, agent_name=name, is_host=(name == host)
+                    )
+                    if reason is None:
+                        continue
                     exc = AgRouteError(f"usage probe: refresh budget exhausted with {reason}")
                     _record_probe_failure(config, name, exc, now)
                     failures[name] = (f"{name} quota refresh infrastructure incident after {REFRESH_ATTEMPTS} attempts: "
@@ -923,7 +1146,7 @@ def ensure_fresh_usage(config, targets, *, host=None, now=None):
                 store = read_store(config)
                 now_dt = _now_utc(now)
                 state = store["agents"][name]
-                reason = None if _fresh_global_block(state, cfg, now_dt) else _freshness_reason(state, cfg, now_dt, is_host=(name == host))
+                reason = routing_freshness_reason(state, cfg, now_dt, agent_name=name, is_host=(name == host))
                 if reason is not None:
                     raise AgRouteError(f"usage probe: {reason} after partial report")
             except AgRouteAuthError as exc:
@@ -996,18 +1219,24 @@ def evaluate_agent_quota(agent_name, agent_cfg, effective_state, *, is_host=Fals
     max_session = max(0.0, agent_cfg["max_session_used_pct"] - reserve)
     max_weekly = max(0.0, agent_cfg["max_weekly_used_pct"] - reserve)
 
-    s_used = effective_state["session_5h"]["used_pct"]
-    if s_used is not None and s_used >= max_session:
-        return (
-            False,
-            f"session_5h used_pct ({s_used:.1f}%) >= effective limit ({max_session:.1f}%)",
-        )
-    w_used = effective_state["weekly_7d"]["used_pct"]
-    if w_used is not None and w_used >= max_weekly:
-        return (
-            False,
-            f"weekly_7d used_pct ({w_used:.1f}%) >= effective limit ({max_weekly:.1f}%)",
-        )
+    tiers = effective_state.get("tiers") or {}
+    agy_multi_bucket = agent_name == "agy" and (
+        ("3p-5h" in tiers or "3p-weekly" in tiers)
+        and ("gemini-5h" in tiers or "gemini-weekly" in tiers)
+    )
+    if not agy_multi_bucket:
+        s_used = effective_state["session_5h"]["used_pct"]
+        if s_used is not None and s_used >= max_session:
+            return (
+                False,
+                f"session_5h used_pct ({s_used:.1f}%) >= effective limit ({max_session:.1f}%)",
+            )
+        w_used = effective_state["weekly_7d"]["used_pct"]
+        if w_used is not None and w_used >= max_weekly:
+            return (
+                False,
+                f"weekly_7d used_pct ({w_used:.1f}%) >= effective limit ({max_weekly:.1f}%)",
+            )
     return True, None
 
 
@@ -1032,6 +1261,8 @@ def evaluate_candidate_tier(agent_cfg, effective_state, candidate):
             tier_win = tiers.get(tier_key)
             if tier_win is None:
                 continue
+            if tier_win.get("status") == "invalid":
+                return False, f"tier '{tier_key}' unusable: {tier_win.get('error') or 'bucket failed to parse'}"
             if tier_win.get("status") == "rejected":
                 until = f" until {tier_win['reset_at']}" if tier_win.get("reset_at") else ""
                 return False, f"tier '{tier_key}' limit rejected{until}"
@@ -1497,6 +1728,14 @@ def resolve_model_quota(
     max_session = max(0.0, agent_cfg["max_session_used_pct"] - reserve)
     max_weekly = max(0.0, agent_cfg["max_weekly_used_pct"] - reserve)
 
+    for idx, (grp, p_s5, p_w7) in enumerate(quota_pools):
+        if p_s5.get("status") == "invalid":
+            win_label = "session_5h" if grp == "shared" else f"{grp}-5h"
+            return _result(False, f"quota_group '{grp}' ({win_label}): {p_s5.get('error') or 'bucket failed to parse'}")
+        if p_w7.get("status") == "invalid":
+            win_label = "weekly_7d" if grp == "shared" else f"{grp}-weekly"
+            return _result(False, f"quota_group '{grp}' ({win_label}): {p_w7.get('error') or 'bucket failed to parse'}")
+
     ok_tier, reason_tier = evaluate_candidate_tier(agent_cfg, effective_state, candidate)
     if not ok_tier:
         return _result(False, reason_tier)
@@ -1587,19 +1826,101 @@ def _apply_rate_limits_dict(rl_obj, patch, where="rate_limits"):
     return changed
 
 
+_WINDOW_RAW_KEYS = (
+    "used_pct",
+    "used_percent",
+    "usedPercent",
+    "percent",
+    "remaining_pct",
+    "remaining_percent",
+    "remaining_fraction",
+    "utilization",
+    "reset_at",
+    "resets_at",
+    "resetsAt",
+    "reset_time",
+)
+
+
+def _normalize_agy_window(win: dict, where: str) -> dict:
+    """Translate Antigravity's epoch+100% sentinel to `status='not_started'`, refusing epoch+<100%."""
+    if win.get("reset_at") == EPOCH_TIMESTAMP:
+        if win.get("used_pct") is not None and abs(float(win["used_pct"])) <= 1e-9:
+            out = {"used_pct": 0.0, "reset_at": None, "status": "not_started"}
+            for key in ("observed_at", "measured_at"):
+                if key in win:
+                    out[key] = win[key]
+            return out
+        rem_desc = (
+            f"{100.0 - float(win['used_pct']):.1f}% remaining"
+            if win.get("used_pct") is not None
+            else "unknown remaining"
+        )
+        raise AgRouteError(
+            f"{where}: epoch reset_at {EPOCH_TIMESTAMP} with {rem_desc} (<100% remaining) is invalid"
+        )
+    return win
+
+
+def _put_agy_group_window(patch: dict, grp_name: str, bid: str, window: str, win: dict) -> None:
+    """Write a normalized or invalid Antigravity bucket window into its matching tier slots."""
+    tiers = patch.setdefault("tiers", {})
+    is_invalid = win.get("status") == "invalid"
+    if bid:
+        tiers[bid] = win
+    is_3p = bid.startswith("3p-") or "claude" in grp_name or "gpt" in grp_name
+    is_argon = "argon" in bid or "argon" in grp_name
+    win_slots = (
+        ("5h",)
+        if window in ("5h", "session_5h", "five_hour", "five hour")
+        else ("weekly",)
+        if window in ("weekly", "7d", "weekly_7d", "7-day")
+        else ("5h", "weekly")
+    )
+    if is_3p:
+        for slot in win_slots:
+            tiers[f"3p-{slot}"] = win
+    elif is_argon:
+        tiers["argon"] = win
+        for slot in win_slots:
+            tiers[f"argon-{slot}"] = win
+    elif "gemini" in grp_name or bid.startswith("gemini-"):
+        for slot in win_slots:
+            if slot == "5h":
+                if not is_invalid:
+                    patch["session_5h"] = win
+                tiers["gemini-5h"] = win
+            else:
+                if not is_invalid:
+                    patch["weekly_7d"] = win
+                tiers["gemini-weekly"] = win
+    else:
+        # Generic dynamic group token extraction for any future model groups
+        for tok in re.split(r"[-_.\s]+", grp_name):
+            if len(tok) >= 3 and tok not in ("models", "model", "limit", "weekly", "hour", "five", "and"):
+                for slot in win_slots:
+                    if slot == "5h":
+                        tiers[f"{tok}-5h"] = win
+                    else:
+                        tiers[f"{tok}-weekly"] = win
+                        tiers[tok] = win
+
+
 def _apply_agy_usage_command(cmd_data: dict, patch: dict, *, successful: bool = False) -> bool:
     """Normalize an Antigravity `/usage` report.
 
-    A successful report in which every group and bucket carries quota evidence
+    A successful report in which every group and bucket carries valid quota evidence
     describes the plan's whole quota-window set; it is marked complete so that
-    applying it replaces, rather than merges into, the stored windows.
+    applying it replaces, rather than merges into, the stored windows. Individual
+    malformed buckets are recorded as `status = "invalid"` without aborting sibling buckets.
     """
     groups = cmd_data.get("groups")
     if not isinstance(groups, list):
         return False
     changed = False
+    saw_valid = False
     complete = successful and bool(groups)
-    tiers = patch.setdefault("tiers", {})
+    patch.setdefault("tiers", {})
     for grp in groups:
         if not isinstance(grp, dict):
             complete = False
@@ -1612,46 +1933,119 @@ def _apply_agy_usage_command(cmd_data: dict, patch: dict, *, successful: bool = 
         for bkt in buckets:
             if not isinstance(bkt, dict):
                 complete = False
+                err = f"agy.command.data.{grp_name or 'group'}: malformed bucket entry"
+                _warn(patch, f"agy bucket skipped: {err}")
+                _put_agy_group_window(
+                    patch, grp_name, "", "", {"used_pct": None, "reset_at": None, "status": "invalid", "error": err}
+                )
+                changed = True
                 continue
             bid = str(bkt.get("id") or "").strip().lower()
             window = str(bkt.get("window") or "").strip().lower()
-            win = _extract_window_dict(bkt, f"agy.command.data.{bid or 'bucket'}")
-            if win["used_pct"] is None and win["reset_at"] is None:
+            if all(bkt.get(k) is None for k in _WINDOW_RAW_KEYS):
+                complete = False
+                continue
+            where = f"agy.command.data.{bid or grp_name or 'bucket'}"
+            try:
+                win = _normalize_agy_window(_extract_window_dict(bkt, where), where)
+            except (AgRouteError, TypeError, ValueError) as exc:
+                complete = False
+                _warn(patch, f"agy bucket {bid or grp_name or 'unknown'} skipped: {exc}")
+                _put_agy_group_window(
+                    patch,
+                    grp_name,
+                    bid,
+                    window,
+                    {"used_pct": None, "reset_at": None, "status": "invalid", "error": str(exc)},
+                )
+                changed = True
+                continue
+            if win["used_pct"] is None and win["reset_at"] is None and win.get("status") != "not_started":
                 complete = False
                 continue
             changed = True
-            if bid:
-                tiers[bid] = win
-            is_3p = bid.startswith("3p-") or "claude" in grp_name or "gpt" in grp_name
-            is_argon = "argon" in bid or "argon" in grp_name
-            if is_3p:
-                if window in ("5h", "session_5h", "five_hour"):
-                    tiers["3p-5h"] = win
-                elif window in ("weekly", "7d", "weekly_7d"):
-                    tiers["3p-weekly"] = win
-            elif is_argon:
-                tiers["argon"] = win
-                if window in ("5h", "session_5h", "five_hour"):
-                    tiers["argon-5h"] = win
-                else:
-                    tiers["argon-weekly"] = win
-            elif "gemini" in grp_name or bid.startswith("gemini-"):
-                if window in ("5h", "session_5h", "five_hour"):
-                    patch["session_5h"] = win
-                    tiers["gemini-5h"] = win
-                elif window in ("weekly", "7d", "weekly_7d"):
-                    patch["weekly_7d"] = win
-                    tiers["gemini-weekly"] = win
-            else:
-                # Generic dynamic group token extraction for any future model groups
-                for tok in re.split(r"[-_.\s]+", grp_name):
-                    if len(tok) >= 3 and tok not in ("models", "model", "limit", "weekly", "hour", "five", "and"):
-                        if window in ("5h", "session_5h", "five_hour"):
-                            tiers[f"{tok}-5h"] = win
-                        else:
-                            tiers[f"{tok}-weekly"] = win
-                            tiers[tok] = win
-    if changed:
+            saw_valid = True
+            _put_agy_group_window(patch, grp_name, bid, window, win)
+    if saw_valid:
+        patch.setdefault("rate_limited", False)
+        if complete:
+            patch[COMPLETE_REPORT] = True
+    return changed
+
+
+_AGY_LIMIT_HEADER_RE = re.compile(
+    r"\b(?:Weekly|Five\s+Hour|5h|5-hour|7d|7-day)\s+Limit\s+(?:Remaining|Used)\b",
+    re.IGNORECASE,
+)
+_AGY_USAGE_ROW_RE = re.compile(
+    r"^\s*(?P<group>.+?)\s+(?P<window>Weekly|Five\s+Hour|5h|5-hour|7d|7-day)\s+Limit\s+"
+    r"(?P<dir>Remaining|Used)\s+(?P<pct>\S+?)\s+(?P<reset>\S+)\s*$",
+    re.IGNORECASE,
+)
+
+
+def _apply_agy_usage_response(raw_text: str, patch: dict, *, successful: bool = False) -> bool:
+    """Normalize tabular Antigravity `/usage` `response` text with per-row error isolation."""
+    if not isinstance(raw_text, str) or not _AGY_LIMIT_HEADER_RE.search(raw_text):
+        return False
+    lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
+    if not lines:
+        return False
+    changed = False
+    saw_valid = False
+    complete = successful
+    patch.setdefault("tiers", {})
+    for line in lines:
+        m = _AGY_USAGE_ROW_RE.match(line)
+        if not m:
+            complete = False
+            lower = line.lower()
+            win_tok = (
+                "5h"
+                if ("five hour" in lower or "5h" in lower or "5-hour" in lower)
+                else "weekly"
+                if ("weekly" in lower or "7d" in lower or "7-day" in lower)
+                else ""
+            )
+            parts = re.split(r"\s{2,}", lower, maxsplit=1)
+            grp_name = parts[0].strip() if parts else lower
+            err = f"agy usage row failed to parse: {line}"
+            _warn(patch, err)
+            _put_agy_group_window(
+                patch, grp_name, "", win_tok, {"used_pct": None, "reset_at": None, "status": "invalid", "error": err}
+            )
+            changed = True
+            continue
+        grp_name = m.group("group").strip().lower()
+        win_raw = re.sub(r"\s+", " ", m.group("window").strip().lower())
+        window = "5h" if win_raw in ("five hour", "5h", "5-hour") else "weekly"
+        direction = m.group("dir").strip().lower()
+        pct_raw = m.group("pct").strip()
+        reset_raw = m.group("reset").strip()
+        where = f"agy.response.{grp_name}.{window}"
+        try:
+            if not pct_raw.endswith("%"):
+                raise AgRouteError(f"{where}: expected percentage token ending with '%', got {pct_raw!r}")
+            pct_val = percentage(float(pct_raw[:-1]), f"{where}.percentage")
+            used_pct = round(100.0 - pct_val, 6) if direction == "remaining" else pct_val
+            reset_iso = format_timestamp(parse_timestamp(reset_raw, f"{where}.reset_at"))
+            win = _normalize_agy_window({"used_pct": used_pct, "reset_at": reset_iso}, where)
+        except (AgRouteError, TypeError, ValueError) as exc:
+            complete = False
+            _warn(patch, f"agy usage row skipped: {exc}")
+            _put_agy_group_window(
+                patch,
+                grp_name,
+                "",
+                window,
+                {"used_pct": None, "reset_at": None, "status": "invalid", "error": str(exc)},
+            )
+            changed = True
+            continue
+        changed = True
+        saw_valid = True
+        _put_agy_group_window(patch, grp_name, "", window, win)
+    if saw_valid:
         patch.setdefault("rate_limited", False)
         if complete:
             patch[COMPLETE_REPORT] = True
@@ -1796,36 +2190,53 @@ def _apply_agy_status_line(obj: dict, patch: dict) -> bool:
     if not isinstance(quota_obj, dict) or not quota_obj:
         return False
     changed = False
+    saw_valid = False
     complete = True
     tiers = patch.setdefault("tiers", {})
     for raw_bid, bkt in quota_obj.items():
-        if not isinstance(bkt, dict):
-            complete = False
-            continue
         bid = str(raw_bid or "").strip().lower()
         if not bid:
             complete = False
             continue
-        if "remaining_fraction" in bkt and bkt["remaining_fraction"] is not None:
-            frac = float(bkt["remaining_fraction"])
-            percentage(frac * 100.0, f"agy.quota.{bid}.remaining_fraction")
-            used_pct = round((1.0 - frac) * 100.0, 6)
-            reset_raw = bkt.get("reset_at", bkt.get("resets_at", bkt.get("resetsAt", bkt.get("reset_time"))))
-            reset_at = (
-                format_timestamp(parse_timestamp(reset_raw, f"agy.quota.{bid}.reset_time"))
-                if reset_raw is not None
-                else None
-            )
-            win = {"used_pct": used_pct, "reset_at": reset_at}
-            for key in ("observed_at", "measured_at"):
-                if bkt.get(key) is not None:
-                    win[key] = format_timestamp(parse_timestamp(bkt[key], f"agy.quota.{bid}.{key}"))
-        else:
-            win = _extract_window_dict(bkt, f"agy.quota.{bid}")
-        if win["used_pct"] is None and win["reset_at"] is None:
+        if not isinstance(bkt, dict):
+            complete = False
+            err = f"agy.quota.{bid}: malformed bucket entry"
+            _warn(patch, f"agy statusLine bucket {bid} skipped: {err}")
+            tiers[bid] = {"used_pct": None, "reset_at": None, "status": "invalid", "error": err}
+            changed = True
+            continue
+        if all(bkt.get(k) is None for k in _WINDOW_RAW_KEYS):
+            complete = False
+            continue
+        try:
+            if "remaining_fraction" in bkt and bkt["remaining_fraction"] is not None:
+                frac = float(bkt["remaining_fraction"])
+                percentage(frac * 100.0, f"agy.quota.{bid}.remaining_fraction")
+                used_pct = round((1.0 - frac) * 100.0, 6)
+                reset_raw = bkt.get("reset_at", bkt.get("resets_at", bkt.get("resetsAt", bkt.get("reset_time"))))
+                reset_at = (
+                    format_timestamp(parse_timestamp(reset_raw, f"agy.quota.{bid}.reset_time"))
+                    if reset_raw is not None
+                    else None
+                )
+                win = {"used_pct": used_pct, "reset_at": reset_at}
+                for key in ("observed_at", "measured_at"):
+                    if bkt.get(key) is not None:
+                        win[key] = format_timestamp(parse_timestamp(bkt[key], f"agy.quota.{bid}.{key}"))
+            else:
+                win = _extract_window_dict(bkt, f"agy.quota.{bid}")
+            win = _normalize_agy_window(win, f"agy.quota.{bid}")
+        except (AgRouteError, TypeError, ValueError) as exc:
+            complete = False
+            _warn(patch, f"agy statusLine bucket {bid} skipped: {exc}")
+            tiers[bid] = {"used_pct": None, "reset_at": None, "status": "invalid", "error": str(exc)}
+            changed = True
+            continue
+        if win["used_pct"] is None and win["reset_at"] is None and win.get("status") != "not_started":
             complete = False
             continue
         changed = True
+        saw_valid = True
         tiers[bid] = win
         if bid == "gemini-5h":
             patch["session_5h"] = win
@@ -1837,7 +2248,7 @@ def _apply_agy_status_line(obj: dict, patch: dict) -> bool:
                 tiers["argon-5h"] = win
             else:
                 tiers["argon-weekly"] = win
-    if changed:
+    if saw_valid:
         patch.setdefault("rate_limited", False)
         if complete:
             patch[COMPLETE_REPORT] = True
@@ -2140,8 +2551,13 @@ def _parse_json_object(obj, patch, *, now_dt=None):
                         tiers[slug] = sub_patch["weekly_7d"]
                     changed = True
     cmd_obj = obj.get("command")
+    handled_agy_cmd = False
     if isinstance(cmd_obj, dict) and cmd_obj.get("name") == "usage" and isinstance(cmd_obj.get("data"), dict):
         if _apply_agy_usage_command(cmd_obj["data"], patch, successful=obj.get("status") == "SUCCESS"):
+            changed = True
+            handled_agy_cmd = True
+    if not handled_agy_cmd and isinstance(obj.get("response"), str) and obj["response"].strip():
+        if _apply_agy_usage_response(obj["response"], patch, successful=obj.get("status") == "SUCCESS"):
             changed = True
     if _apply_agy_status_line(obj, patch):
         changed = True
@@ -2208,7 +2624,9 @@ _TIER_LINE_RE = re.compile(
 )
 
 
-def _parse_text_usage(raw_text, patch):
+def _parse_text_usage(raw_text, patch, *, agent=None):
+    if _apply_agy_usage_response(raw_text, patch, successful=False):
+        return True
     changed = False
     claude_match = _CLAUDE_LIMIT_RE.search(raw_text)
     if claude_match:
@@ -2218,6 +2636,17 @@ def _parse_text_usage(raw_text, patch):
         patch["cooldown_until"] = iso
         changed = True
 
+    expired_err = (
+        "Claude login expired; run 'claude auth login' to sign in again"
+        if agent in (None, "claude")
+        else f"{agent} login expired; authenticate and retry"
+    )
+    logged_out_err = (
+        "Claude is not logged in; run 'claude auth login' to authenticate"
+        if agent in (None, "claude")
+        else f"{agent} is not logged in; authenticate and retry"
+    )
+
     for raw_line in raw_text.splitlines():
         line = raw_line.strip()
         if not line:
@@ -2226,7 +2655,7 @@ def _parse_text_usage(raw_text, patch):
         if any(phrase in lower for phrase in _TEXT_EXPIRED_PHRASES):
             patch["auth"] = {
                 "status": "expired",
-                "error": "Claude login expired; run 'claude auth login' to sign in again",
+                "error": expired_err,
             }
             changed = True
             continue
@@ -2234,14 +2663,14 @@ def _parse_text_usage(raw_text, patch):
             if any(tok in lower for tok in ("expired", "time limit", "again")):
                 patch["auth"] = {
                     "status": "expired",
-                    "error": "Claude login expired; run 'claude auth login' to sign in again",
+                    "error": expired_err,
                 }
             else:
                 patch.setdefault(
                     "auth",
                     {
                         "status": "logged_out",
-                        "error": "Claude is not logged in; run 'claude auth login' to authenticate",
+                        "error": logged_out_err,
                     },
                 )
             changed = True
@@ -2323,7 +2752,7 @@ def parse_native_usage(agent, raw_text, *, tier=None, now=None):
     patch = {}
     recognized = _parse_json_events(raw_text, patch, now_dt=now_dt)
     if not recognized:
-        recognized = _parse_text_usage(raw_text, patch)
+        recognized = _parse_text_usage(raw_text, patch, agent=agent)
     if not recognized:
         raise AgRouteError(f"usage ingest: no recognizable native usage or rate-limit data found for '{agent}'")
     if tier is not None and not patch.get("auth"):

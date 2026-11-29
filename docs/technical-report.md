@@ -104,9 +104,18 @@ make an older retained scope fresh merely by advancing a provider-level timestam
 Unknown percentages remain unknown, rather than becoming zero consumption.
 
 Routing refreshes missing evidence and known stale or expired scopes with bounded
-attempts. A command exiting successfully is insufficient if it yields no recognized
-current quota or availability evidence. Failed refresh excludes the affected
-provider as unavailable; independently fresh providers can remain eligible.
+attempts. Unstarted Antigravity windows reported with `100%` remaining and the epoch
+sentinel (`1970-01-01T00:00:00Z`) are normalized to `status = "not_started"` with
+`reset_at = null` so their freshness follows observation time until first use assigns
+a real reset deadline, whereas an epoch sentinel paired with `< 100%` remaining is
+marked `status = "invalid"`. A command exiting successfully is insufficient if it
+yields no recognized current quota or availability evidence. When a provider exposes
+independent quota buckets (such as Antigravity's `gemini` and `3p` pools), a parse
+error, staleness, or past reset on one bucket excludes only routes consuming that
+quota group while sibling buckets with fresh evidence remain eligible; agent-wide
+failures (authentication errors, failed commands, complete lack of valid evidence,
+and global rate-limit blocks) exclude the affected provider as a whole while
+independently fresh providers can remain eligible.
 Quota expiry alone cannot establish a successful refresh.
 
 This makes quota time part of the routing input. The same candidate inventory

@@ -1,0 +1,458 @@
+"""Behavioral tests for unstarted Antigravity quota windows and per-bucket failure isolation (#141)."""
+
+from __future__ import annotations
+
+import json
+from pathlib import Path
+import sys
+
+import pytest
+
+from agroute import AgRouteError, Router
+from agroute.cli import main as cli_main
+
+NOW = "2026-11-29T10:06:49Z"
+LATER_FRESH = "2026-11-29T10:15:00Z"
+AFTER_3P_USE = "2026-11-29T10:20:00Z"
+REAL_3P_5H_RESET = "2026-11-29T15:20:00Z"
+REAL_3P_WEEK_RESET = "2026-12-06T10:20:00Z"
+AFTER_REAL_3P_5H_RESET = "2026-11-29T15:25:00Z"
+PAST_REAL_RESET = "2026-11-29T09:00:00Z"
+
+AGY_USAGE_RESPONSE = """\
+Gemini Models          Weekly Limit Remaining     45%   2026-12-03T08:19:22Z
+Gemini Models          Five Hour Limit Remaining  98%   2026-11-29T14:26:14Z
+Claude and GPT models  Weekly Limit Remaining    100%   1970-01-01T00:00:00Z
+Claude and GPT models  Five Hour Limit Remaining 100%   1970-01-01T00:00:00Z
+"""
+
+
+def _agy_command_envelope(
+    *,
+    response_text: str = AGY_USAGE_RESPONSE,
+    gemini_weekly: dict | None = None,
+    gemini_5h: dict | None = None,
+    third_party_weekly: object = None,
+    third_party_5h: object = None,
+    include_command: bool = True,
+) -> str:
+    payload: dict = {
+        "conversation_id": "",
+        "status": "SUCCESS",
+        "response": response_text,
+    }
+    if include_command:
+        g_weekly = gemini_weekly or {
+            "id": "gemini-weekly",
+            "name": "Weekly Limit Remaining",
+            "window": "weekly",
+            "remaining_fraction": 0.45,
+            "reset_time": "2026-12-03T08:19:22Z",
+        }
+        g_5h = gemini_5h or {
+            "id": "gemini-5h",
+            "name": "Five Hour Limit Remaining",
+            "window": "5h",
+            "remaining_fraction": 0.98,
+            "reset_time": "2026-11-29T14:26:14Z",
+        }
+        tp_weekly = (
+            {
+                "id": "3p-weekly",
+                "name": "Weekly Limit Remaining",
+                "window": "weekly",
+                "remaining_fraction": 1.0,
+                "reset_time": "1970-01-01T00:00:00Z",
+            }
+            if third_party_weekly is None
+            else third_party_weekly
+        )
+        tp_5h = (
+            {
+                "id": "3p-5h",
+                "name": "Five Hour Limit Remaining",
+                "window": "5h",
+                "remaining_fraction": 1.0,
+                "reset_time": "1970-01-01T00:00:00Z",
+            }
+            if third_party_5h is None
+            else third_party_5h
+        )
+        payload["command"] = {
+            "name": "usage",
+            "data": {
+                "description": "plan quotas",
+                "groups": [
+                    {"name": "Gemini Models", "buckets": [g_weekly, g_5h]},
+                    {"name": "Claude and GPT models", "buckets": [tp_weekly, tp_5h]},
+                ],
+            },
+        }
+    return json.dumps(payload)
+
+
+def _setup_agy_probe_fixture(tmp_path: Path, initial_output: str, *, exit_code: int = 0):
+    output_file = tmp_path / "agy-probe-output.txt"
+    exit_file = tmp_path / "agy-probe-exit.txt"
+    calls_file = tmp_path / "agy-probe-calls.txt"
+    output_file.write_text(initial_output, encoding="utf-8")
+    exit_file.write_text(str(exit_code), encoding="utf-8")
+    calls_file.write_text("0", encoding="utf-8")
+
+    probe_script = tmp_path / "fake_agy_probe.py"
+    probe_script.write_text(
+        "from pathlib import Path\n"
+        "import sys\n"
+        f"calls = Path({str(calls_file)!r})\n"
+        "calls.write_text(str(int(calls.read_text()) + 1), encoding='utf-8')\n"
+        f"out = Path({str(output_file)!r}).read_text(encoding='utf-8')\n"
+        "if out:\n"
+        "    sys.stdout.write(out)\n"
+        f"sys.exit(int(Path({str(exit_file)!r}).read_text(encoding='utf-8')))\n",
+        encoding="utf-8",
+    )
+
+    state_dir = tmp_path / "state"
+    cfg = tmp_path / "agroute.toml"
+    cfg.write_text(
+        "[agents.agy]\n"
+        f"usage_probe_cmd = {json.dumps([sys.executable, str(probe_script)])}\n"
+        "native_candidates = [\n"
+        '  { model = "gemini-4-carbon-high", effort = "high" },\n'
+        '  { model = "gemini-3.8-flash-low", effort = "low" },\n'
+        '  { model = "claude-opus-5-5-medium", effort = "medium" },\n'
+        '  { model = "gpt-oss-120b-medium", effort = "medium" },\n'
+        "]\n"
+        "cli_candidates = [\n"
+        '  { model = "gemini-4-carbon-high", effort = "high" },\n'
+        '  { model = "gemini-3.8-flash-low", effort = "low" },\n'
+        '  { model = "claude-opus-5-5-medium", effort = "medium" },\n'
+        '  { model = "gpt-oss-120b-medium", effort = "medium" },\n'
+        "]\n",
+        encoding="utf-8",
+    )
+    router = Router(cfg, project=tmp_path, state_directory=state_dir, include_user_config=False)
+    return router, cfg, state_dir, output_file, exit_file, calls_file
+
+
+@pytest.mark.parametrize("include_command", [True, False], ids=["json-command-and-response", "json-response-text-only"])
+def test_unstarted_epoch_tiers_keep_gemini_and_3p_routes_eligible_without_incident(
+    tmp_path: Path, capsys, include_command: bool
+):
+    fixture_payload = _agy_command_envelope(include_command=include_command)
+    router, cfg, state_dir, output_file, _, calls_file = _setup_agy_probe_fixture(tmp_path, fixture_payload)
+
+    rc = cli_main(
+        [
+            "candidates",
+            "--host",
+            "agy",
+            "--include-agents",
+            "agy",
+            "--config",
+            str(cfg),
+            "--state-dir",
+            str(state_dir),
+            "--no-user-config",
+            "--now",
+            NOW,
+            "--json",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    envelope = json.loads(out)
+    admitted = {c["model"] for c in envelope["candidates"]}
+    assert admitted == {
+        "agy/gemini-4-carbon-high",
+        "agy/gemini-3.8-flash-low",
+        "agy/claude-opus-5-5-medium",
+        "agy/gpt-oss-120b-medium",
+    }
+    assert envelope["excluded"] == []
+    assert not any("incident" in w or "failed" in w for w in envelope["warnings"])
+    assert int(calls_file.read_text(encoding="utf-8")) == 1
+
+    shown = router.usage_show("agy", now=LATER_FRESH)["agents"]["agy"]
+    assert shown["probe"].get("succeeded_at") == NOW
+    assert shown["probe"].get("failed_at") is None
+    assert shown["tiers"]["gemini-weekly"]["used_pct"] == pytest.approx(55.0)
+    assert shown["tiers"]["gemini-5h"]["used_pct"] == pytest.approx(2.0)
+
+    for tier_key in ("3p-5h", "3p-weekly"):
+        tier_win = shown["tiers"][tier_key]
+        assert tier_win["used_pct"] == pytest.approx(0.0)
+        assert tier_win["reset_at"] is None
+        assert tier_win["status"] == "not_started"
+        assert tier_win["observed_at"] == NOW
+
+    # Still fresh at LATER_FRESH (+8m < 1800s): judged by observation time, so no re-probe needed.
+    res_cached = router.candidates("agy", include_agents=["agy"], now=LATER_FRESH)
+    assert len(res_cached["candidates"]) == 4
+    assert int(calls_file.read_text(encoding="utf-8")) == 1
+
+    # Once first use starts the 3p window with a real reset_at, ordinary reporting & expiry apply.
+    started_response = (
+        "Gemini Models          Weekly Limit Remaining     45%   2026-12-03T08:19:22Z\n"
+        "Gemini Models          Five Hour Limit Remaining  98%   2026-11-29T14:26:14Z\n"
+        f"Claude and GPT models  Weekly Limit Remaining     95%   {REAL_3P_WEEK_RESET}\n"
+        f"Claude and GPT models  Five Hour Limit Remaining   2%   {REAL_3P_5H_RESET}\n"
+    )
+    output_file.write_text(
+        _agy_command_envelope(
+            response_text=started_response,
+            third_party_weekly={
+                "id": "3p-weekly",
+                "window": "weekly",
+                "remaining_fraction": 0.95,
+                "reset_time": REAL_3P_WEEK_RESET,
+            },
+            third_party_5h={
+                "id": "3p-5h",
+                "window": "5h",
+                "remaining_fraction": 0.02,
+                "reset_time": REAL_3P_5H_RESET,
+            },
+            include_command=include_command,
+        ),
+        encoding="utf-8",
+    )
+    router.usage_probe("agy", now=AFTER_3P_USE)
+    after_use = router.usage_show("agy", now=AFTER_3P_USE)["agents"]["agy"]
+    assert after_use["tiers"]["3p-5h"]["status"] == "reported"
+    assert after_use["tiers"]["3p-5h"]["reset_at"] == REAL_3P_5H_RESET
+    assert after_use["tiers"]["3p-5h"]["used_pct"] == pytest.approx(98.0)
+
+    cands_blocked_3p = router.candidates("agy", include_agents=["agy"], now=AFTER_3P_USE)
+    assert {c["model"] for c in cands_blocked_3p["candidates"]} == {
+        "agy/gemini-4-carbon-high",
+        "agy/gemini-3.8-flash-low",
+    }
+
+    # At/after REAL_3P_5H_RESET, usage_show expires 3p-5h automatically via ordinary expiry rules.
+    expired_view = router.usage_show("agy", now=AFTER_REAL_3P_5H_RESET)["agents"]["agy"]
+    assert "3p-5h" not in expired_view["tiers"]
+
+
+@pytest.mark.parametrize(
+    "scenario",
+    ["malformed-response-rows", "malformed-command-buckets", "epoch-below-100-remaining"],
+)
+def test_unusable_3p_bucket_excludes_only_3p_routes_without_agent_incident(
+    tmp_path: Path, capsys, scenario: str
+):
+    if scenario == "malformed-response-rows":
+        bad_response = (
+            "Gemini Models          Weekly Limit Remaining     45%   2026-12-03T08:19:22Z\n"
+            "Gemini Models          Five Hour Limit Remaining  98%   2026-11-29T14:26:14Z\n"
+            "Claude and GPT models  Weekly Limit Remaining    ???   not-a-timestamp\n"
+            "Claude and GPT models  Five Hour Limit Remaining CORRUPT_ROW\n"
+        )
+        payload = _agy_command_envelope(response_text=bad_response, include_command=False)
+    elif scenario == "malformed-command-buckets":
+        payload = _agy_command_envelope(
+            third_party_weekly={
+                "id": "3p-weekly",
+                "window": "weekly",
+                "remaining_fraction": "not-a-float",
+                "reset_time": "not-a-timestamp",
+            },
+            third_party_5h={
+                "id": "3p-5h",
+                "window": "5h",
+                "remaining_fraction": 2.5,
+                "reset_time": "1970-01-01T00:00:00Z",
+            },
+            include_command=True,
+        )
+    else:
+        inconsistent_response = (
+            "Gemini Models          Weekly Limit Remaining     45%   2026-12-03T08:19:22Z\n"
+            "Gemini Models          Five Hour Limit Remaining  98%   2026-11-29T14:26:14Z\n"
+            "Claude and GPT models  Weekly Limit Remaining     80%   1970-01-01T00:00:00Z\n"
+            "Claude and GPT models  Five Hour Limit Remaining  80%   1970-01-01T00:00:00Z\n"
+        )
+        payload = _agy_command_envelope(
+            response_text=inconsistent_response,
+            third_party_weekly={
+                "id": "3p-weekly",
+                "window": "weekly",
+                "remaining_fraction": 0.80,
+                "reset_time": "1970-01-01T00:00:00Z",
+            },
+            third_party_5h={
+                "id": "3p-5h",
+                "window": "5h",
+                "remaining_fraction": 0.80,
+                "reset_time": "1970-01-01T00:00:00Z",
+            },
+            include_command=True,
+        )
+
+    router, cfg, state_dir, _, _, calls_file = _setup_agy_probe_fixture(tmp_path, payload)
+
+    rc = cli_main(
+        [
+            "candidates",
+            "--host",
+            "agy",
+            "--include-agents",
+            "agy",
+            "--config",
+            str(cfg),
+            "--state-dir",
+            str(state_dir),
+            "--no-user-config",
+            "--now",
+            NOW,
+            "--json",
+        ]
+    )
+    out = capsys.readouterr().out
+    assert rc == 0, out
+    envelope = json.loads(out)
+
+    admitted = {c["model"] for c in envelope["candidates"]}
+    assert admitted == {
+        "agy/gemini-4-carbon-high",
+        "agy/gemini-3.8-flash-low",
+    }
+
+    excluded_by_model = {e["model"]: e["reason"] for e in envelope["excluded"]}
+    assert set(excluded_by_model) == {"claude-opus-5-5-medium", "gpt-oss-120b-medium"}
+    for reason in excluded_by_model.values():
+        assert "3p" in reason
+        assert "incident" not in reason
+
+    assert not any("infrastructure incident" in w for w in envelope["warnings"])
+    assert int(calls_file.read_text(encoding="utf-8")) == 1
+
+    shown = router.usage_show("agy", now=NOW)["agents"]["agy"]
+    assert shown["probe"].get("succeeded_at") == NOW
+    assert shown["probe"].get("failed_at") is None
+    assert shown["eligible_as_target"] is True
+    assert shown["models"]["gemini-4-carbon-high"]["eligible"] is True
+    assert shown["models"]["claude-opus-5-5-medium"]["eligible"] is False
+    assert "3p" in (shown["models"]["claude-opus-5-5-medium"]["exclusion_reason"] or "")
+
+
+def test_real_past_reset_expires_only_its_bucket_while_auth_and_command_failures_exclude_whole_agent(
+    tmp_path: Path, monkeypatch
+):
+    # 1. A real (non-epoch) past reset_at on 3p—even with 100% remaining—is NOT "not_started":
+    #    it expires its own 3p bucket while keeping fresh Gemini routes eligible.
+    past_3p_response = (
+        "Gemini Models          Weekly Limit Remaining     45%   2026-12-03T08:19:22Z\n"
+        "Gemini Models          Five Hour Limit Remaining  98%   2026-11-29T14:26:14Z\n"
+        f"Claude and GPT models  Weekly Limit Remaining    100%   {PAST_REAL_RESET}\n"
+        f"Claude and GPT models  Five Hour Limit Remaining 100%   {PAST_REAL_RESET}\n"
+    )
+    past_3p_payload = _agy_command_envelope(
+        response_text=past_3p_response,
+        third_party_weekly={
+            "id": "3p-weekly",
+            "window": "weekly",
+            "remaining_fraction": 1.0,
+            "reset_time": PAST_REAL_RESET,
+        },
+        third_party_5h={
+            "id": "3p-5h",
+            "window": "5h",
+            "remaining_fraction": 1.0,
+            "reset_time": PAST_REAL_RESET,
+        },
+    )
+    router, _, _, output_file, exit_file, _ = _setup_agy_probe_fixture(tmp_path, past_3p_payload)
+
+    res_past_3p = router.candidates("agy", include_agents=["agy"], now=NOW)
+    assert {c["model"] for c in res_past_3p["candidates"]} == {
+        "agy/gemini-4-carbon-high",
+        "agy/gemini-3.8-flash-low",
+    }
+    excluded_past = {e["model"]: e["reason"] for e in res_past_3p["excluded"]}
+    assert set(excluded_past) == {"claude-opus-5-5-medium", "gpt-oss-120b-medium"}
+    for reason in excluded_past.values():
+        assert "3p" in reason and "expired" in reason and PAST_REAL_RESET in reason
+    assert not any("infrastructure incident" in w for w in res_past_3p["warnings"])
+
+    # 2. A stale 3p bucket (omitted by a later partial report after staleness window) blocks only 3p.
+    router.usage_clear("agy")
+    router.usage_set(
+        "agy",
+        tier="3p-5h",
+        tier_used_pct=10.0,
+        tier_reset_at="2026-11-29T14:00:00Z",
+        now="2026-11-29T09:00:00Z",
+    )
+    router.usage_set(
+        "agy",
+        tier="3p-weekly",
+        tier_used_pct=10.0,
+        tier_reset_at="2026-12-03T08:19:22Z",
+        now="2026-11-29T09:00:00Z",
+    )
+    partial_gemini_only = json.dumps(
+        {
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {
+                                    "id": "gemini-weekly",
+                                    "window": "weekly",
+                                    "remaining_fraction": 0.45,
+                                    "reset_time": "2026-12-03T08:19:22Z",
+                                },
+                                {
+                                    "id": "gemini-5h",
+                                    "window": "5h",
+                                    "remaining_fraction": 0.98,
+                                    "reset_time": "2026-11-29T14:26:14Z",
+                                },
+                            ],
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [{"id": "3p-weekly", "window": "weekly"}],
+                        },
+                    ]
+                },
+            },
+        }
+    )
+    output_file.write_text(partial_gemini_only, encoding="utf-8")
+    res_stale_3p = router.candidates("agy", include_agents=["agy"], now=NOW)
+    assert {c["model"] for c in res_stale_3p["candidates"]} == {
+        "agy/gemini-4-carbon-high",
+        "agy/gemini-3.8-flash-low",
+    }
+    excluded_stale = {e["model"]: e["reason"] for e in res_stale_3p["excluded"]}
+    assert set(excluded_stale) == {"claude-opus-5-5-medium", "gpt-oss-120b-medium"}
+    for reason in excluded_stale.values():
+        assert "3p" in reason and "stale" in reason
+
+    # 3. Command failure (non-zero exit with no output) excludes the whole agent.
+    router.usage_clear("agy")
+    output_file.write_text("", encoding="utf-8")
+    exit_file.write_text("1", encoding="utf-8")
+    with pytest.raises(AgRouteError) as exc_cmd:
+        router.candidates("agy", include_agents=["agy"], now=NOW)
+    assert exc_cmd.value.details["candidates"] == []
+    assert exc_cmd.value.details["excluded"][0]["agent"] == "agy"
+    assert exc_cmd.value.details["excluded"][0]["model"] is None
+    assert "exited with status 1" in exc_cmd.value.details["excluded"][0]["reason"]
+
+    # 4. Authentication failure excludes the whole agent in a single attempt.
+    router.usage_clear("agy")
+    output_file.write_text("Not logged in. Please run /login", encoding="utf-8")
+    exit_file.write_text("0", encoding="utf-8")
+    with pytest.raises(AgRouteError) as exc_auth:
+        router.candidates("agy", include_agents=["agy"], now=NOW)
+    assert exc_auth.value.details["candidates"] == []
+    assert exc_auth.value.details["excluded"][0]["agent"] == "agy"
+    assert exc_auth.value.details["excluded"][0]["model"] is None
+    assert "authentication unavailable" in exc_auth.value.details["excluded"][0]["reason"]
