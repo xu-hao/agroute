@@ -3,12 +3,14 @@
 from copy import deepcopy
 import json
 import math
+import os
 import re
 
 from .adapters import get_adapter
 from .calibration import build_agent_calibration_summary, read_calibration_store
 from .config import load_config, resolve_effective_plan_credit, resolve_plan_monthly_cost, set_agent_plan_in_config
 from .discovery import discover_agent_candidates
+from .liveness import capture_process_identity, discover_owner_process
 from .price_store import (
     PENDING_FORMAT,
     build_price_request,
@@ -19,7 +21,17 @@ from .price_store import (
     snapshot_path,
 )
 from .pricing import cell_price, needs_price_resolution
-from .routes import build_snapshot, close_plan_route, find_route, mint_route_id, record_plan_route, register_repository
+from .routes import (
+    ROUTE_CLOSE_FORMAT,
+    attach_plan_route,
+    build_snapshot,
+    close_plan_route,
+    find_route,
+    mint_route_id,
+    record_plan_route,
+    register_repository,
+    resolve_open_plan_route,
+)
 from .usage import (
     _now_utc,
     _usage_locked,
@@ -34,6 +46,7 @@ from .usage import (
     parse_native_usage,
     probe_usage,
     read_store,
+    reconcile_reservation_on_close_locked,
     record_credit_reservation_locked,
     resolve_model_quota,
     routing_freshness_reason,
@@ -509,7 +522,7 @@ class Router:
         cleared = clear_usage(self.config, agent)
         return {"cleared": cleared}
 
-    def _collect_eligible(self, host, *, include_agents=None, now=None, priced=True):
+    def _collect_eligible(self, host, *, include_agents=None, now=None, priced=True, exclude_route_ids=()):
         host = agent_id(host or self.config.default_host, "host")
         now_dt = _now_utc(now)
         sep = self.config.namespace_separator
@@ -540,7 +553,9 @@ class Router:
             adapter = get_adapter(name)
             warnings.extend(usage_warnings(name, store["agents"][name], cfg, now_dt))
             eff = visible_agent_state(name, store["agents"][name], cfg, now_dt)
-            reserved_by_pool = active_reserved_credit_by_pool(self.config, name, eff, now_dt)
+            reserved_by_pool = active_reserved_credit_by_pool(
+                self.config, name, eff, now_dt, exclude_route_ids=exclude_route_ids
+            )
             is_host = name == host
             cal_summary = build_agent_calibration_summary(
                 name,
@@ -897,10 +912,32 @@ class Router:
         subagent_type=None,
         workspace="inherit",
         include_agents=None,
+        pid=None,
+        caller_pid=None,
+        replaces=None,
         now=None,
     ):
+        replaced_route_id: str | None = None
+        if replaces is not None:
+            old_rec = resolve_open_plan_route(self.config.state_root, replaces, action="plan --replaces")
+            replaced_route_id = old_rec["route_id"]
+
+        if pid is not None:
+            if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+                raise AgRouteError("plan: pid must be a positive integer")
+            owner_process = capture_process_identity(pid)
+            if owner_process is None:
+                raise AgRouteError(f"plan: pid {pid} is not a running process")
+        else:
+            owner_process = discover_owner_process(os.getpid() if caller_pid is None else caller_pid)
+
+        excluded_route_ids = (replaced_route_id,) if replaced_route_id is not None else ()
         host, now_dt, _, admitted_meta, excluded, warnings, _, _ = self._collect_eligible(
-            host, include_agents=include_agents, now=now, priced=False
+            host,
+            include_agents=include_agents,
+            now=now,
+            priced=False,
+            exclude_route_ids=excluded_route_ids,
         )
         table(decision, "decision")
         decision_id = text(decision.get("decision_id"), "decision.decision_id", max_length=128)
@@ -1221,64 +1258,91 @@ class Router:
             result["monthly_cost_usd"] = meta["monthly_cost_usd"]
         if meta.get("weekly_cost_usd") is not None:
             result["weekly_cost_usd"] = meta["weekly_cost_usd"]
+        if owner_process is not None:
+            result["owner_process"] = deepcopy(owner_process)
+        if replaced_route_id is not None:
+            result["switched_from"] = replaced_route_id
         # Reserve the average forecast; the 80% point stands in only when there is no average.
         reserved_credit = needed_credit if needed_credit is not None else credit_p80
-        if reserved_credit is not None and reserved_credit > 0.0 and reservation_pools:
-            # Re-verify against live reservations and record atomically under the usage lock.
+        needs_reservation = bool(reserved_credit is not None and reserved_credit > 0.0 and reservation_pools)
+        if needs_reservation or replaced_route_id is not None:
+            # Re-verify against live reservations (and replaced route status) atomically under the usage lock.
             with _usage_locked(self.config):
-                live_store = read_store(self.config)
-                live_eff = visible_agent_state(
-                    target_agent, live_store["agents"][target_agent], self.config.agents[target_agent], now_dt
-                )
-                live_reserved = active_reserved_credit_by_pool(self.config, target_agent, live_eff, now_dt)
-                live_cal_store = read_calibration_store(self.config)
-                live_mq = resolve_model_quota(
-                    target_agent,
-                    self.config.agents[target_agent],
-                    live_eff,
-                    meta["candidate"],
-                    is_host=(target_agent == host),
-                    surface=meta["surface"],
-                    calibration_store=live_cal_store,
-                    reserved_credit_by_pool=live_reserved,
-                )
-                if not live_mq["eligible"]:
-                    raise AgRouteError(
-                        f"plan: chosen cell ({qualified_target_model!r}, {target_effort!r}) is not an eligible route "
-                        f"for host '{host}' ({live_mq['exclusion_reason']})"
+                close_record: dict | None = None
+                if replaced_route_id is not None:
+                    resolve_open_plan_route(self.config.state_root, replaced_route_id, action="plan --replaces")
+                    close_record = {
+                        "format": ROUTE_CLOSE_FORMAT,
+                        "route_id": replaced_route_id,
+                        "closed_at": evaluated_iso,
+                        "close_status": "switched",
+                        "superseded_by": planned_route_id,
+                    }
+                live_mq = None
+                if needs_reservation:
+                    live_store = read_store(self.config)
+                    live_eff = visible_agent_state(
+                        target_agent, live_store["agents"][target_agent], self.config.agents[target_agent], now_dt
                     )
-                locked_budget = live_mq.get("credit_budget")
-                locked_reserves = {
-                    window: live_mq["credit_calibration"][window]["reserve_credit_usd"]
-                    for window in ("session_5h", "weekly_7d")
-                    if f"{window}_remaining_credit_usd" in (locked_budget or {})
-                }
-                locked_reserved = {
-                    window: live_mq["credit_calibration"][window].get("reserved_credit_usd", 0.0)
-                    for window in ("session_5h", "weekly_7d")
-                    if f"{window}_remaining_credit_usd" in (locked_budget or {})
-                }
-                _check_credit_fit(locked_budget, locked_reserves, locked_reserved)
-                if locked_budget is not None:
-                    result["credit_budget"] = deepcopy(locked_budget)
+                    live_reserved = active_reserved_credit_by_pool(
+                        self.config, target_agent, live_eff, now_dt, exclude_route_ids=excluded_route_ids
+                    )
+                    live_cal_store = read_calibration_store(self.config)
+                    live_mq = resolve_model_quota(
+                        target_agent,
+                        self.config.agents[target_agent],
+                        live_eff,
+                        meta["candidate"],
+                        is_host=(target_agent == host),
+                        surface=meta["surface"],
+                        calibration_store=live_cal_store,
+                        reserved_credit_by_pool=live_reserved,
+                    )
+                    if not live_mq["eligible"]:
+                        raise AgRouteError(
+                            f"plan: chosen cell ({qualified_target_model!r}, {target_effort!r}) is not an eligible route "
+                            f"for host '{host}' ({live_mq['exclusion_reason']})"
+                        )
+                    locked_budget = live_mq.get("credit_budget")
+                    locked_reserves = {
+                        window: live_mq["credit_calibration"][window]["reserve_credit_usd"]
+                        for window in ("session_5h", "weekly_7d")
+                        if f"{window}_remaining_credit_usd" in (locked_budget or {})
+                    }
+                    locked_reserved = {
+                        window: live_mq["credit_calibration"][window].get("reserved_credit_usd", 0.0)
+                        for window in ("session_5h", "weekly_7d")
+                        if f"{window}_remaining_credit_usd" in (locked_budget or {})
+                    }
+                    _check_credit_fit(locked_budget, locked_reserves, locked_reserved)
+                    if locked_budget is not None:
+                        result["credit_budget"] = deepcopy(locked_budget)
                 route_id = record_plan_route(
                     self.config,
                     result,
                     locked=True,
                     route_id=planned_route_id,
                     task_text=prompt,
+                    owner_process=owner_process,
+                    switched_from=replaced_route_id,
+                    close_record=close_record,
                 )
-                record_credit_reservation_locked(
-                    self.config,
-                    route_id=route_id,
-                    decision_id=decision_id,
-                    agent=target_agent,
-                    model=target_model,
-                    pools=live_mq.get("reservation_pools") or reservation_pools,
-                    reserved_credit_usd=reserved_credit,
-                    created_at=result["evaluated_at"],
-                    now_dt=now_dt,
-                )
+                if replaced_route_id is not None:
+                    reconcile_reservation_on_close_locked(
+                        self.config, replaced_route_id, close_status="cancelled"
+                    )
+                if needs_reservation:
+                    record_credit_reservation_locked(
+                        self.config,
+                        route_id=route_id,
+                        decision_id=decision_id,
+                        agent=target_agent,
+                        model=target_model,
+                        pools=(live_mq.get("reservation_pools") if live_mq is not None else None) or reservation_pools,
+                        reserved_credit_usd=reserved_credit,
+                        created_at=result["evaluated_at"],
+                        now_dt=now_dt,
+                    )
                 result["route_id"] = route_id
         else:
             result["route_id"] = record_plan_route(
@@ -1286,8 +1350,12 @@ class Router:
                 result,
                 route_id=planned_route_id,
                 task_text=prompt,
+                owner_process=owner_process,
             )
         return result
+
+    def attach_route(self, identifier, pid, *, now=None):
+        return attach_plan_route(self.config, identifier, pid, now=now)
 
     def close_route(
         self,

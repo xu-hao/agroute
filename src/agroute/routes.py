@@ -11,6 +11,7 @@ import os
 from pathlib import Path
 
 from .files import atomic_write
+from .liveness import capture_process_identity, discover_owner_process, is_process_alive
 from .price_store import planned_cell_price
 from .route_store import (
     append_route_records,
@@ -26,6 +27,7 @@ from .validation import AGENTS, AgRouteError, format_timestamp, number, text
 SNAPSHOT_FORMAT = "agroute-snapshot-v1"
 REPOS_FORMAT = "agroute-repositories-v1"
 ROUTE_CLOSE_FORMAT = "agroute-route-close-v1"
+ROUTE_ATTACH_FORMAT = "agroute-route-attach-v1"
 OBSERVED_STATUSES = frozenset({"clean", "loud", "silent", "interrupted"})
 CLOSE_STATUSES = ("done", "switched", "cancelled")
 TERMINAL_ROUTE_STATUSES = frozenset(CLOSE_STATUSES)
@@ -240,8 +242,11 @@ def record_plan_route(
     locked: bool = False,
     route_id: str | None = None,
     task_text: str | None = None,
+    owner_process: dict | None = None,
+    switched_from: str | None = None,
+    close_record: dict | None = None,
 ) -> str:
-    """Persist an agr plan execution record and return its route_id."""
+    """Persist an agr plan execution record (plus optional atomic close record) and return its route_id."""
     if route_id is None:
         route_id = mint_route_id(
             plan["evaluated_at"],
@@ -275,6 +280,12 @@ def record_plan_route(
         "invocation": deepcopy(plan["invocation"]),
         "feedback": deepcopy(plan["feedback"]),
     }
+    effective_owner = owner_process if owner_process is not None else plan.get("owner_process")
+    if isinstance(effective_owner, dict):
+        record["owner_process"] = deepcopy(effective_owner)
+    effective_from = switched_from if switched_from is not None else plan.get("switched_from")
+    if isinstance(effective_from, str) and effective_from:
+        record["switched_from"] = effective_from
     if isinstance(task_text, str) and task_text.strip():
         record["task_text"] = task_text[:4000]
     if "credit_budget" in plan and plan["credit_budget"] is not None:
@@ -287,15 +298,16 @@ def record_plan_route(
     for key in ("rate_card", "usd_per_mtok"):
         if plan.get(key) is not None:
             record[key] = deepcopy(plan[key])
+    batch = [close_record, record] if close_record is not None else [record]
     if locked:
         claim(config)
         record["repository_id"] = config.project_identity or config.capture_root.name
-        append_route_records(config.state_root, [record])
+        append_route_records(config.state_root, batch)
     else:
         with _usage_locked(config):
             claim(config)
             record["repository_id"] = config.project_identity or config.capture_root.name
-            append_route_records(config.state_root, [record])
+            append_route_records(config.state_root, batch)
     register_repository(config)
     return route_id
 
@@ -449,6 +461,73 @@ def _resolve_howhard_root(capture_root: Path, state_root: Path) -> Path | None:
     return None
 
 
+def _index_route_events(state_root: Path) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict]]:
+    plan_by_id: dict[str, dict] = {}
+    close_by_id: dict[str, dict] = {}
+    attach_by_id: dict[str, dict] = {}
+    for rec in read_route_records(state_root):
+        fmt = rec.get("format")
+        rid = rec.get("route_id")
+        if fmt == ROUTE_CLOSE_FORMAT:
+            if isinstance(rid, str) and rid and rec.get("close_status") in CLOSE_STATUSES:
+                close_by_id[rid] = rec
+            continue
+        if fmt == ROUTE_ATTACH_FORMAT:
+            op = rec.get("owner_process")
+            if isinstance(rid, str) and rid and isinstance(op, dict):
+                attach_by_id[rid] = op
+            continue
+        if isinstance(rid, str) and rid:
+            plan_by_id[rid] = rec
+    return plan_by_id, close_by_id, attach_by_id
+
+
+def resolve_open_plan_route(state_root: Path, identifier: str, *, action: str) -> dict:
+    """Resolve an existing unclosed planned route by exact ID or unique prefix."""
+    needle = text(identifier, "route_id", max_length=128).strip()
+    routes_path = state_root / "routes.sqlite3"
+    plan_by_id, close_by_id, _ = _index_route_events(state_root)
+    if needle in plan_by_id:
+        target_rec = plan_by_id[needle]
+    else:
+        matches = [r for rid, r in plan_by_id.items() if rid.startswith(needle)]
+        if len(matches) == 1:
+            target_rec = matches[0]
+        elif len(matches) > 1:
+            raise AgRouteError(f"{action}: route prefix '{needle}' is ambiguous ({len(matches)} matches)")
+        else:
+            raise AgRouteError(f"{action}: unknown planned route '{needle}' in {routes_path}")
+    resolved_id = target_rec["route_id"]
+    existing_close = close_by_id.get(resolved_id)
+    if existing_close is not None:
+        raise AgRouteError(
+            f"{action}: route '{resolved_id}' is already closed ({existing_close['close_status']})"
+        )
+    return target_rec
+
+
+def attach_plan_route(config, identifier: str, pid: int, *, now=None) -> dict:
+    """Bind a live OS process identity onto an active planned route in `routes.sqlite3`."""
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        raise AgRouteError("attach: pid must be a positive integer")
+    identity = capture_process_identity(pid)
+    if identity is None:
+        raise AgRouteError(f"attach: pid {pid} is not a running process")
+    attached_iso = format_timestamp(_now_utc(now))
+    with _usage_locked(config):
+        claim(config)
+        target_rec = resolve_open_plan_route(config.state_root, identifier, action="attach")
+        attach_record = {
+            "format": ROUTE_ATTACH_FORMAT,
+            "route_id": target_rec["route_id"],
+            "attached_at": attached_iso,
+            "owner_process": identity,
+        }
+        append_route_records(config.state_root, [attach_record])
+    register_repository(config)
+    return deepcopy(attach_record)
+
+
 def close_plan_route(
     config,
     identifier: str,
@@ -493,14 +572,7 @@ def close_plan_route(
     now_dt = _now_utc(now)
     closed_iso = format_timestamp(now_dt)
     routes_path = config.state_root / "routes.sqlite3"
-    raw_records = read_route_records(config.state_root)
-    plan_by_id: dict[str, dict] = {}
-    for rec in raw_records:
-        if rec.get("format") == ROUTE_CLOSE_FORMAT:
-            continue
-        rid = rec.get("route_id")
-        if isinstance(rid, str) and rid:
-            plan_by_id[rid] = rec
+    plan_by_id, _, attach_by_id = _index_route_events(config.state_root)
 
     if needle in plan_by_id:
         target_rec = plan_by_id[needle]
@@ -606,6 +678,14 @@ def close_plan_route(
         }
         if isinstance(target_rec.get("task_text"), str):
             continuation_record["task_text"] = target_rec["task_text"]
+        prior_owner = attach_by_id.get(resolved_route_id, target_rec.get("owner_process"))
+        cont_owner = (
+            deepcopy(prior_owner)
+            if isinstance(prior_owner, dict) and is_process_alive(prior_owner)
+            else discover_owner_process()
+        )
+        if isinstance(cont_owner, dict):
+            continuation_record["owner_process"] = cont_owner
 
     close_record: dict = {
         "format": ROUTE_CLOSE_FORMAT,
@@ -657,11 +737,18 @@ def load_repository_routes(capture_root: Path, state_root: Path, repository_id: 
     raw_route_records = read_route_records(state_root)
     plan_records: list[dict] = []
     close_by_route: dict[str, dict] = {}
+    attach_by_route: dict[str, dict] = {}
     for item in raw_route_records:
-        if item.get("format") == ROUTE_CLOSE_FORMAT:
+        fmt = item.get("format")
+        if fmt == ROUTE_CLOSE_FORMAT:
             rid = item.get("route_id")
             if isinstance(rid, str) and rid and item.get("close_status") in CLOSE_STATUSES:
                 close_by_route[rid] = item
+        elif fmt == ROUTE_ATTACH_FORMAT:
+            rid = item.get("route_id")
+            op = item.get("owner_process")
+            if isinstance(rid, str) and rid and isinstance(op, dict):
+                attach_by_route[rid] = op
         else:
             plan_records.append(item)
 
@@ -710,11 +797,17 @@ def load_repository_routes(capture_root: Path, state_root: Path, repository_id: 
         needs_review = bool(rec.get("needs_review", False))
         cap_met = rec.get("cap_met")
 
+        owner_proc = attach_by_route.get(route_id, rec.get("owner_process"))
+        owner_proc = deepcopy(owner_proc) if isinstance(owner_proc, dict) else None
+        owner_alive = is_process_alive(owner_proc) if owner_proc is not None else None
+
         hh_outcome = obs.get("outcome") if isinstance(obs, dict) and obs.get("outcome") in OBSERVED_STATUSES else None
         if close_rec is not None:
             route_status = str(close_rec["close_status"])
         elif hh_outcome:
             route_status = "done"
+        elif owner_alive is False:
+            route_status = "stale"
         elif needs_review or cap_met is False:
             route_status = "review"
         else:
@@ -817,6 +910,8 @@ def load_repository_routes(capture_root: Path, state_root: Path, repository_id: 
             "forecasts": _extract_forecasts(dec_doc),
             "note": combined_note,
             "task_text": task_text[:4000] if isinstance(task_text, str) else None,
+            "owner_process": owner_proc,
+            "owner_alive": owner_alive,
         }
         if isinstance(close_rec, dict) and type(close_rec.get("credit_usd")) in (int, float):
             route_entry["credit_usd"] = float(close_rec["credit_usd"])
@@ -856,15 +951,8 @@ def load_repository_routes(capture_root: Path, state_root: Path, repository_id: 
         outcome = obs.get("outcome") if isinstance(obs, dict) and obs.get("outcome") in OBSERVED_STATUSES else None
         needs_review = bool(_decision_selection_flag(dec_doc, "needs_review", False))
         cap_met = _decision_selection_flag(dec_doc, "cap_met")
-        if outcome:
-            route_status = "done"
-            status = str(outcome)
-        elif needs_review or cap_met is False:
-            route_status = "review"
-            status = "review"
-        else:
-            route_status = "routed"
-            status = "routed"
+        route_status = None
+        status = str(outcome) if outcome else "unrouted"
 
         task_text = None
         if isinstance(dec_doc, dict):
@@ -889,7 +977,7 @@ def load_repository_routes(capture_root: Path, state_root: Path, repository_id: 
             "decision_id": dec_id,
             "status": status,
             "route_status": route_status,
-            "execution_mode": "native",
+            "execution_mode": "direct",
             "repository": str(capture_root),
             "repository_id": repository_id,
             "host_agent": target_agent,

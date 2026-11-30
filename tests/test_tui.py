@@ -512,8 +512,8 @@ def test_dynamic_discovery_and_howhard_correlation(tmp_path):
         now="2026-11-08T18:00:05Z",
     )
     snap = router.snapshot(now="2026-11-08T20:00:00Z")
-    assert snap["routed_count"] == 1
-    assert snap["observed_count"] == 1
+    assert snap["routed_count"] == 0
+    assert snap["observed_count"] == 2
     assert len(snap["routes"]) == 2
 
     r_dec1 = router.show_route(plan["route_id"], now="2026-11-08T20:00:00Z")
@@ -522,7 +522,8 @@ def test_dynamic_discovery_and_howhard_correlation(tmp_path):
     assert r_dec1["tokens"] == 12000
 
     r_dec2 = router.show_route(dec_2[:10], now="2026-11-08T20:00:00Z")
-    assert r_dec2["status"] == "routed"
+    assert r_dec2["route_status"] is None
+    assert r_dec2["status"] == "unrouted"
     assert r_dec2["target_agent"] == "codex"
     assert r_dec2["label"] == "#102 Land feature X"
 

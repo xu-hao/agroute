@@ -1533,9 +1533,21 @@ def _state_window_for_pool(agent_name: str, effective_state: dict, pool_group: s
     return _empty_window()
 
 
-def active_reserved_credit_by_pool(config, agent_name: str, effective_state: dict, now_dt) -> dict[tuple[str, str], float]:
+def active_reserved_credit_by_pool(
+    config,
+    agent_name: str,
+    effective_state: dict,
+    now_dt,
+    *,
+    exclude_route_ids=(),
+) -> dict[tuple[str, str], float]:
     """Sum active in-flight credit reservations per `(pool_group, window)` for `agent_name`."""
-    entries = [e for e in read_reservations(config) if e["agent"] == agent_name]
+    excluded_ids = set(exclude_route_ids) if exclude_route_ids else set()
+    entries = [
+        e
+        for e in read_reservations(config)
+        if e["agent"] == agent_name and e.get("route_id") not in excluded_ids
+    ]
     if not entries:
         return {}
     from .calibration import _load_hh_observations

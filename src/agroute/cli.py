@@ -2,6 +2,7 @@
 
 import argparse
 import json
+import os
 from pathlib import Path
 import sys
 
@@ -189,8 +190,22 @@ def _build_parser():
     p_plan.add_argument("--subagent-type", default=None, help="Host-specific subagent type override")
     p_plan.add_argument("--workspace", default="inherit", help="Antigravity subagent workspace mode")
     p_plan.add_argument("--include-agents", default=None, help="Comma-separated subset of agents to consider")
+    p_plan.add_argument("--pid", type=int, default=None, help="Owning coordinator or worker OS PID override")
+    p_plan.add_argument(
+        "--replaces",
+        default=None,
+        help="Active route ID (or unique prefix) superseded atomically by this plan",
+    )
     p_plan.add_argument("--output", default=None, help="Write resolved execution plan JSON to this file")
     _add_common_flags(p_plan)
+
+    # attach
+    p_attach = subparsers.add_parser(
+        "attach", help="Bind a live worker or runner OS PID onto an active planned route"
+    )
+    p_attach.add_argument("route_id", help="Planned route ID (or unique prefix)")
+    p_attach.add_argument("--pid", type=int, required=True, help="Live OS process ID to bind")
+    _add_common_flags(p_attach)
 
     # models
     p_models = subparsers.add_parser(
@@ -206,7 +221,7 @@ def _build_parser():
     p_list.add_argument(
         "--state",
         default=None,
-        help="Filter by route lifecycle (routed|review|done|switched|cancelled) or howhard outcome (clean|loud|silent|interrupted|unscored)",
+        help="Filter by route lifecycle (routed|review|stale|done|switched|cancelled) or howhard outcome (clean|loud|silent|interrupted|unscored)",
     )
     p_list.add_argument("--limit", type=int, default=50, help="Maximum routes to display (default: 50)")
     p_list.add_argument("--current-repo", action="store_true", help="Inspect only the current repository")
@@ -442,11 +457,25 @@ def main(argv=None):
                 subagent_type=args.subagent_type,
                 workspace=args.workspace,
                 include_agents=include,
+                pid=args.pid,
+                caller_pid=os.getppid(),
+                replaces=args.replaces,
                 now=args.now,
             )
             if args.output:
                 atomic_write(args.output, json.dumps(plan_obj, indent=2) + "\n")
             _emit(plan_obj, as_json=True)
+            return 0
+
+        if args.command == "attach":
+            attached = router.attach_route(args.route_id, args.pid, now=args.now)
+            if args.json:
+                _emit(attached, as_json=True)
+            else:
+                _emit(
+                    f"attached pid {attached['owner_process']['pid']} to {attached['route_id']}",
+                    as_json=False,
+                )
             return 0
 
         if args.command == "models":
