@@ -468,6 +468,7 @@ def _load_routes_file(routes_path: Path) -> list[dict]:
     raw_rows = read_route_records(routes_path.parent)
     plan_rows: list[dict] = []
     close_by_route: dict[str, dict] = {}
+    attach_by_route: dict[str, dict] = {}
     for rec in raw_rows:
         if rec.get("format") == "agroute-route-close-v1":
             rid = rec.get("route_id")
@@ -491,6 +492,12 @@ def _load_routes_file(routes_path: Path) -> list[dict]:
                     ),
                 }
             continue
+        if rec.get("format") == "agroute-route-attach-v1":
+            rid = rec.get("route_id")
+            op = rec.get("owner_process")
+            if isinstance(rid, str) and rid and isinstance(op, dict):
+                attach_by_route[rid] = op
+            continue
         plan_rows.append(rec)
 
     parsed: list[dict] = []
@@ -508,6 +515,7 @@ def _load_routes_file(routes_path: Path) -> list[dict]:
         model = str(resolved.get("model") or "")
         if target_agent not in AGENTS or not model:
             continue
+        owner_proc = attach_by_route.get(route_id, rec.get("owner_process"))
         entry = {
             "route_id": route_id,
             "decision_id": rec.get("decision_id") if isinstance(rec.get("decision_id"), str) else None,
@@ -515,6 +523,7 @@ def _load_routes_file(routes_path: Path) -> list[dict]:
             "model": model,
             "effort": str(resolved.get("effort") or "standard"),
             "created_dt": created_dt,
+            "owner_process": owner_proc if isinstance(owner_proc, dict) else None,
         }
         if route_id in close_by_route:
             entry.update(close_by_route[route_id])
@@ -971,10 +980,14 @@ def _record_usage_calibration_snapshot_unlocked(
                     continue
                 end_dt = route["closed_dt"]
             else:
-                if (t_curr - r_created).total_seconds() <= UNOBSERVED_ROUTE_TTL_SECONDS:
+                from .liveness import is_process_alive
+
+                owner_proc = route.get("owner_process")
+                owner_alive = is_process_alive(owner_proc) if isinstance(owner_proc, dict) else True
+                if owner_alive and (t_curr - r_created).total_seconds() <= UNOBSERVED_ROUTE_TTL_SECONDS:
                     hold_anchor = True
                     break
-                # Expired and never observed: contaminate only the interval its TTL overlapped,
+                # Exited or expired and never observed: contaminate only the interval it overlapped,
                 # so an abandoned route never deadlocks later intervals.
                 if (t_prev - r_created).total_seconds() < UNOBSERVED_ROUTE_TTL_SECONDS:
                     contaminated = True

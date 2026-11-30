@@ -223,7 +223,7 @@ def test_direct_howhard_decisions_in_payloads_sqlite_surface_without_events_json
     row = rows[0]
     assert row["route_id"] == f"hh-{dec_id[:12]}"
     assert row["decision_id"] == dec_id
-    assert row["route_status"] == "review"
+    assert row["route_status"] is None
     assert row["needs_review"] is True
     assert row["cap_met"] is False
     assert row["session_cost_usd"] == pytest.approx(0.42)
@@ -251,7 +251,7 @@ def test_direct_howhard_decisions_in_payloads_sqlite_surface_without_events_json
         encoding="utf-8",
     )
     updated = router.show_route(dec_id, all_repos=False)
-    assert updated["route_status"] == "done"
+    assert updated["route_status"] is None
     assert updated["outcome"] == "clean"
     assert updated["execution_id"] == "exec-hh4-1"
 

@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Keep `N routed` in `agr tui` and `agr list` accurate without imposing a wall-clock TTL on
+  long-running agents (#147):
+  - Unplanned `howhard` decision receipts without an `agr plan` record (`hh-*`) now carry
+    `route_status = null` (`ROUTE = —`, `execution_mode = "direct"`) and no longer increment
+    `routed_count`; observed standalone `howhard` runs remain visible in history.
+  - `agr plan` automatically captures kernel-verified `{pid, start_token, boot_id}` metadata
+    (`owner_process`) for the owning coordinator or session process (walking past transient
+    shell/launcher wrappers, checking `/proc/<pid>/stat` start-time ticks + `boot_id` on Linux
+    with `ps` fallback on POSIX, and treating zombie processes as exited). `--pid <PID>` overrides
+    capture at plan time, and `agr attach <route_id> --pid <PID> [--json]` (`Router.attach_route`)
+    rebinds an active route to a dedicated worker or runner PID. Unclosed, unobserved routes stay
+    `routed` / `review` indefinitely while `owner_process` is alive and transition to `ROUTE =
+    stale` at read time once it exits (still upgrading to `done` if observed or closed later).
+  - `agr plan --replaces <route_id>` (`Router.plan(..., replaces=...)`) hands off the replaced
+    route's in-flight credit reservation during replacement checks and atomically closes the old
+    route as `switched` (`superseded_by = <new_route_id>`) when the replacement plan succeeds.
+
 - Keep Antigravity routes available when a quota window has not started yet (`100%` remaining
   with `1970-01-01T00:00:00Z`), normalizing unstarted buckets across `/usage` JSON commands,
   `/usage` tabular `response` text, `statusLine` `quota` payloads, and persisted stores to

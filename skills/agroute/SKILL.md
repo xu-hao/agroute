@@ -53,7 +53,9 @@ while `howhard` owns model/effort selection, execution accounting, and writable 
      independent stateless context only when non-null, without needing `--llm off`) or
      `howhard pick ... --host HOST`,
      saving the decision JSON to `/tmp/TASK-decision.json`.
-   - Run `agr plan --host HOST --decision /tmp/TASK-decision.json --json` to resolve the
+   - Run `agr plan --host HOST --decision /tmp/TASK-decision.json --json` (adding
+     `--replaces OLD_ROUTE_ID` when re-planning an aborted or 429-refused route inside the same
+     session, or `--pid PID` to override automatic coordinator PID capture) to resolve the
      decision into an `agroute-execution-plan-v1` payload (which also verifies that live
      `credit_budget.available_credit_usd` covers the larger of `needed_credit_usd` and
      `credit_p80_usd` when present, including for a host-affinity override). In a
@@ -80,7 +82,8 @@ while `howhard` owns model/effort selection, execution accounting, and writable 
        (`howhard observe ... --native`) without attaching the unexecuted receipt.
    - When `execution_mode == "cli"` (`target_agent != host_agent`), run the non-interactive
      CLI command in `invocation.argv` (`codex exec --json`, `claude -p --verbose --output-format stream-json`,
-     or `agy -p --output-format stream-json`), capturing its output in a task-owned temporary file.
+     or `agy -p --output-format stream-json`), capturing its output in a task-owned temporary file
+     (optionally binding a dedicated runner/worker PID with `agr attach ROUTE_ID --pid PID`).
 5. After actual execution, record feedback in `howhard` following `feedback` in the resolved plan:
    - When `feedback.mode == "matched_receipt"`, record `howhard observe DECISION_ID OUTCOME --id EXECUTION_ID --json`.
      Record usage-limit, provider/host error, or cancellation aborts as `interrupted --cause usage_limit`
@@ -103,11 +106,14 @@ while `howhard` owns model/effort selection, execution accounting, and writable 
      Calibration counts the execution once: close credit fills a missing or zero `howhard`
      credit, and a positive `howhard` measurement wins.
 
-6. Keep route lifecycle separate from howhard outcome: `ROUTE` is `routed` / `review`, then
-   `done` / `switched` / `cancelled`; `done*` retains a plan review warning. After an in-place
+6. Keep route lifecycle separate from howhard outcome: `ROUTE` is `routed` / `review` while the
+   owning process is alive (turning `stale` with no wall-clock TTL if that process exits before
+   completion), then `done` / `switched` / `cancelled`; `done*` retains a plan review warning, and
+   unplanned `howhard` receipts display `—`. After an in-place
    model switch, score only the first model's interruption (`--cause usage_limit`), use
    `agr close ROUTE_ID --switched-to AGENT/MODEL --effort EFFORT` to create a continuation,
    and close its returned `continuation_route_id` with measured `--tokens`, `--seconds`,
    and `--credit-usd` after completion. The continuation remains howhard-unscored
-   (`OUTCOME=unscored` on `done`). Use `--from` / `--superseded-by` to link separately
-   planned routes, or `--status cancelled` to abandon a plan and release its reservation.
+   (`OUTCOME=unscored` on `done`). Use `agr plan --replaces ROUTE_ID` (or `agr close` with
+   `--from` / `--superseded-by`) when superseding a route, or `--status cancelled` to abandon a
+   plan and release its reservation.

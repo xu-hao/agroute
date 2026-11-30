@@ -1,0 +1,274 @@
+"""Zero-TTL OS process identity and ancestor-session liveness checks."""
+
+from __future__ import annotations
+
+import os
+from pathlib import Path
+import subprocess
+
+_HOST_AGENT_BINARIES = frozenset({"agy", "claude", "codex"})
+_SUPERVISOR_BOUNDARIES = frozenset(
+    {
+        "systemd",
+        "init",
+        "launchd",
+        "sshd",
+        "tmux",
+        "tmux: server",
+        "screen",
+        "gnome-terminal-server",
+        "kitty",
+        "alacritty",
+        "wezterm-gui",
+    }
+)
+_TRANSIENT_WRAPPERS = frozenset(
+    {
+        "agr",
+        "codex-code-mode",
+        "env",
+        "nice",
+        "nohup",
+        "npx",
+        "pipx",
+        "setsid",
+        "stdbuf",
+        "sudo",
+        "timeout",
+        "uv",
+    }
+)
+_SHELL_NAMES = frozenset({"sh", "bash", "dash", "zsh", "ksh", "fish"})
+
+
+def _read_boot_id(proc: Path) -> str | None:
+    try:
+        val = (proc / "sys" / "kernel" / "random" / "boot_id").read_text(encoding="utf-8").strip()
+        return val or None
+    except OSError:
+        return None
+
+
+def _parse_proc_entry(proc: Path, pid: int, boot_id: str | None) -> dict | None:
+    pdir = proc / str(pid)
+    try:
+        raw_stat = (pdir / "stat").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+    close_paren = raw_stat.rfind(")")
+    open_paren = raw_stat.find("(")
+    if open_paren < 0 or close_paren <= open_paren:
+        return None
+    comm = raw_stat[open_paren + 1 : close_paren]
+    try:
+        comm_file = (pdir / "comm").read_text(encoding="utf-8", errors="replace").strip()
+        if comm_file:
+            comm = comm_file
+    except OSError:
+        pass
+    fields = raw_stat[close_paren + 1 :].split()
+    if len(fields) < 20:
+        return None
+    state = fields[0]
+    if state in ("Z", "X"):
+        return None
+    try:
+        ppid = int(fields[1])
+        int(fields[19])
+    except ValueError:
+        return None
+    start_token = fields[19]
+    argv: list[str] = []
+    try:
+        raw_cmd = (pdir / "cmdline").read_bytes()
+        if raw_cmd:
+            argv = [part.decode("utf-8", "replace") for part in raw_cmd.rstrip(b"\x00").split(b"\x00") if part]
+    except OSError:
+        argv = []
+    return {
+        "pid": pid,
+        "ppid": ppid,
+        "state": state,
+        "start_token": start_token,
+        "boot_id": boot_id,
+        "comm": comm,
+        "argv": argv,
+    }
+
+
+def _parse_ps_entry(pid: int) -> dict | None:
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return None
+    except PermissionError:
+        pass
+    except OSError:
+        return None
+    try:
+        res = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "ppid=,stat=,lstart=,comm="],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {"pid": pid, "ppid": 0, "state": "S", "start_token": None, "boot_id": None, "comm": "", "argv": []}
+    line = res.stdout.strip()
+    if res.returncode != 0 or not line:
+        return None
+    parts = line.split()
+    # `lstart` is 5 tokens (e.g. `Mon Nov 30 22:00:00 2026`), preceded by `ppid` and `stat`.
+    if len(parts) < 7:
+        return None
+    try:
+        ppid = int(parts[0])
+    except ValueError:
+        ppid = 0
+    state = parts[1]
+    if state.startswith(("Z", "X")):
+        return None
+    start_token = " ".join(parts[2:7])
+    comm = " ".join(parts[7:]) if len(parts) > 7 else ""
+    argv: list[str] = []
+    try:
+        args_res = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "args="],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+        if args_res.returncode == 0 and args_res.stdout.strip():
+            argv = args_res.stdout.strip().split()
+    except (OSError, subprocess.SubprocessError):
+        argv = []
+    return {
+        "pid": pid,
+        "ppid": ppid,
+        "state": state,
+        "start_token": start_token,
+        "boot_id": None,
+        "comm": comm,
+        "argv": argv,
+    }
+
+
+def _inspect_pid(pid: int, *, proc_root: Path | None = None) -> dict | None:
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return None
+    proc = proc_root if proc_root is not None else Path("/proc")
+    if proc_root is not None or proc.is_dir():
+        boot_id = _read_boot_id(proc)
+        return _parse_proc_entry(proc, pid, boot_id)
+    return _parse_ps_entry(pid)
+
+
+def _to_identity(entry: dict) -> dict:
+    return {
+        "pid": int(entry["pid"]),
+        "start_token": entry.get("start_token"),
+        "boot_id": entry.get("boot_id"),
+    }
+
+
+def capture_process_identity(pid: int, *, proc_root: Path | None = None) -> dict | None:
+    """Capture `{pid, start_token, boot_id}` for a live non-zombie process, or return `None`."""
+    entry = _inspect_pid(pid, proc_root=proc_root)
+    return _to_identity(entry) if entry is not None else None
+
+
+def is_process_alive(owner_process: dict | None, *, proc_root: Path | None = None) -> bool:
+    """Return `True` when `owner_process` is absent (legacy record) or still matches a live process."""
+    if owner_process is None or not isinstance(owner_process, dict):
+        return True
+    pid = owner_process.get("pid")
+    if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
+        return False
+    live = capture_process_identity(pid, proc_root=proc_root)
+    if live is None:
+        return False
+    rec_boot = owner_process.get("boot_id")
+    if isinstance(rec_boot, str) and rec_boot and live.get("boot_id") and rec_boot != live["boot_id"]:
+        return False
+    rec_start = owner_process.get("start_token")
+    if isinstance(rec_start, str) and rec_start and live.get("start_token") and rec_start != live["start_token"]:
+        return False
+    return True
+
+
+def _binary_base(entry: dict) -> str:
+    comm = str(entry.get("comm") or "").strip()
+    if " (" in comm:
+        comm = comm.split(" (", 1)[0].strip()
+    argv = entry.get("argv") or []
+    first = Path(argv[0]).name.lstrip("-") if argv else ""
+    if first in _HOST_AGENT_BINARIES or first in _SHELL_NAMES or first in _TRANSIENT_WRAPPERS:
+        return first
+    return comm.lstrip("-") or first
+
+
+def _is_supervisor_boundary(entry: dict) -> bool:
+    comm = str(entry.get("comm") or "").strip().lower()
+    argv = entry.get("argv") or []
+    arg0 = Path(argv[0]).name.lower() if argv else ""
+    return comm in _SUPERVISOR_BOUNDARIES or arg0 in _SUPERVISOR_BOUNDARIES
+
+
+def _is_daemon_agent(entry: dict) -> bool:
+    argv = entry.get("argv") or []
+    joined = " ".join(argv)
+    return (
+        "--managed-daemon" in argv
+        or "app-server" in argv
+        or ("remote-control" in argv and "serve" in argv)
+        or "codex-code-mode" in joined
+    )
+
+
+def _is_transient_wrapper(entry: dict) -> bool:
+    base = _binary_base(entry)
+    if base in _TRANSIENT_WRAPPERS:
+        return True
+    if base in _SHELL_NAMES:
+        argv = entry.get("argv") or []
+        # Non-interactive command wrapper (`bash -c ...` or `sh script.sh`), vs interactive `-bash` / `zsh`.
+        if "-c" in argv[1:]:
+            return True
+        if len(argv) >= 2 and not argv[1].startswith("-"):
+            return True
+    return False
+
+
+def discover_owner_process(start_pid: int | None = None, *, proc_root: Path | None = None) -> dict | None:
+    """Walk parent PIDs from `start_pid` to select the owning agent or session process."""
+    cur = os.getpid() if start_pid is None else start_pid
+    chain: list[dict] = []
+    visited: set[int] = set()
+    while isinstance(cur, int) and cur > 1 and cur not in visited and len(visited) < 64:
+        visited.add(cur)
+        entry = _inspect_pid(cur, proc_root=proc_root)
+        if entry is None:
+            break
+        if _is_supervisor_boundary(entry):
+            break
+        chain.append(entry)
+        cur = int(entry.get("ppid") or 0)
+
+    if not chain:
+        return capture_process_identity(os.getpid() if start_pid is None else start_pid, proc_root=proc_root)
+
+    for entry in chain:
+        if _binary_base(entry) in _HOST_AGENT_BINARIES and not _is_daemon_agent(entry):
+            return _to_identity(entry)
+
+    for entry in chain:
+        if not _is_transient_wrapper(entry) and not _is_daemon_agent(entry):
+            return _to_identity(entry)
+
+    for entry in chain:
+        if not _is_transient_wrapper(entry):
+            return _to_identity(entry)
+
+    return _to_identity(chain[0])

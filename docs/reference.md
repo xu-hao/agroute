@@ -850,15 +850,18 @@ correlates these records with `.git/howhard/` (`payloads.sqlite3`, `decision-eve
 `outcomes.jsonl`, and `pending.jsonl`, including `amends` chains). Automatic receipt linking
 uses only `decision_id`; keep howhard's `--id` as a human-readable execution ID.
 
-The `ROUTE` column belongs to agroute: `routed` and `review` are active; `done`, `switched`,
-and `cancelled` are terminal. Compact displays mark completed plans with `needs_review`
-or `cap_met == false` as `done*`, preserving the review warning after completion.
-Standalone raw observations have no route lifecycle (`—`). The separate `OUTCOME` column
-belongs to howhard: `clean`, `loud`, `silent`, or `interrupted`; `—` means no observation.
-A route closed as `done` without an observation displays `unscored`, an agroute marker
-that does not create a howhard capability observation. JSON exposes `route_status`,
-`outcome`, and `outcome_source`; linked receipts use `matched_receipt` and explicitly
-linked raw observations use `linked_raw`.
+The `ROUTE` column belongs to agroute: `routed` and `review` are active; `stale` marks an
+unobserved, unclosed route whose recorded owning OS process (`owner_process`) has exited;
+`done`, `switched`, and `cancelled` are terminal. Compact displays mark completed plans
+with `needs_review` or `cap_met == false` as `done*`, preserving the review warning after
+completion. Direct `howhard` decision receipts without an `agr plan` record (`hh-*`) and
+standalone raw observations (`obs-*`) have no active agroute route lifecycle (`—`) and do
+not count toward `routed_count` (`N routed`). The separate `OUTCOME` column belongs to
+howhard: `clean`, `loud`, `silent`, or `interrupted`; `—` means no observation. A route
+closed as `done` without an observation displays `unscored`, an agroute marker that does
+not create a howhard capability observation. JSON exposes `route_status`, `outcome`,
+`outcome_source`, `owner_process`, and `owner_alive`; linked receipts use `matched_receipt`
+and explicitly linked raw observations use `linked_raw`.
 
 - `agr tui [--repo NAME] [--agent AGENT] [--current-repo] [--limit N | --all] [--refresh-interval SEC] [--no-probe]`:
   interactive Textual terminal dashboard with two full-height `DataTable` views toggled with `u`
@@ -866,7 +869,8 @@ linked raw observations use `linked_raw`.
   - **`ROUTES` view (default)**: full-height `#routes` `DataTable` of active and historical model
     routes with `#route-detail` summary pane, `Enter` route detail modal, and concise per-agent
     target status (`codex OK|BLOCKED|LOGIN|OFF · claude ... · agy ...`) in `#route-status`. `h` hides
-    terminal routes and observed raw rows. Filter pickers select repository (`p`), target agent
+    non-active rows (`stale`, terminal `done`/`switched`/`cancelled`, unplanned `hh-*` receipts, and
+    standalone raw rows). Filter pickers select repository (`p`), target agent
     (`a`), model (`m`), and route lifecycle or outcome (`s`); `?` explains keybindings and both
     status columns.
   - **`QUOTAS` view (`u` / `Tab`)**: full-height, cursor-navigable `#quotas` Textual `DataTable`
@@ -901,9 +905,39 @@ linked raw observations use `linked_raw`.
   The display refreshes after a probe finishes. `--no-probe` disables these probes.
 - `agr list [--all] [--repo NAME] [--agent AGENT] [--model MODEL] [--state STATE] [--limit N] [--json]`:
   scriptable tabular or JSON view of the same route records. `--state` accepts route
-  lifecycle or outcome values, including `unscored`.
-- `agr show <id> [--json]`: full route record, invocation details, and decision metadata
+  lifecycle (`routed`, `review`, `stale`, `done`, `switched`, `cancelled`) or outcome values,
+  including `unscored`.
+- `agr show <id> [--json]`: full route record, invocation details, owner PID state, and decision metadata
   for a route ID, decision ID, or execution ID.
+
+### Zero-TTL process liveness, `agr attach`, and `agr plan --replaces`
+
+`agroute` never imposes a wall-clock TTL on active route status, so long-running agent
+workflows stay `routed` / `review` for hours or days as long as their owning OS process
+remains alive:
+
+- **Automatic `owner_process` capture**: `agr plan` walks parent PIDs past transient
+  shell/launcher wrappers (`sh -c`, `bash -c`, `uv`, etc.) to record `{pid, start_token,
+  boot_id}` for the owning coordinator or session process (using `/proc/<pid>/stat`
+  start-time ticks and `/proc/sys/kernel/random/boot_id` on Linux, with `ps` start-time
+  fallback on POSIX and zombie `Z`/`X` states treated as exited). Pass `--pid <PID>` on
+  `agr plan` to bind a specific live PID directly.
+- **Explicit worker/runner PID binding (`agr attach`)**: `agr attach <route_id> --pid <PID>
+  [--json]` (`Router.attach_route`) appends an `agroute-route-attach-v1` event to
+  `<state_root>/routes.sqlite3`, rebinding an unclosed planned route to a live worker or
+  runner PID (for example, `agr attach ROUTE_ID --pid $$ && exec codex exec ...`).
+- **Read-time `stale` transition**: when an unclosed, unobserved route's recorded
+  `owner_process` is no longer running (or its `start_token` / `boot_id` no longer matches),
+  `route_status` becomes `"stale"` at read time without mutating storage. If a late
+  `howhard` observation or `agr close` arrives afterward, the route still transitions to
+  `done` / `switched` / `cancelled`.
+- **Atomic supersession (`agr plan --replaces <route_id>`)**: when re-planning inside a
+  running session after a launch failure or HTTP 429, `--replaces <route_id>`
+  (`Router.plan(..., replaces=...)`) excludes the superseded route's in-flight reservation
+  during replacement credit checks and atomically closes the old route as `switched`
+  (`superseded_by = <new_route_id>`, `switched_from = <old_route_id>`) while releasing its
+  reservation once the new plan succeeds. If the replacement plan is refused, the original
+  route and its reservation remain unchanged.
 
 ### Route storage, migration, and display bounds
 

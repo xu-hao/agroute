@@ -332,11 +332,15 @@ required application dependency.
 | `usage.json` | Native usage, reset and availability evidence |
 | `prices.json` | Validated local price resolutions and expiry |
 | `credit_calibration.json` | Pool snapshots and calibration statistics (in the user spool unless state is explicitly selected) |
-| `routes.sqlite3` | Complete route/closure history and lightweight decision-summary cache (legacy JSONL migrates automatically) |
+| `routes.sqlite3` | Complete route, PID-attachment, and closure history plus lightweight decision-summary cache |
 | howhard's own store | Decisions, execution outcomes, accounting and semantic memory |
 
 `agr list`, `agr show` and `agr tui` combine route and howhard evidence
-for inspection. A planned or pending record is not proof of completed execution.
+for inspection. Active route counts include only admitted `agr plan` routes (and
+switched continuations) whose recorded owning OS process remains alive; unplanned
+`howhard` receipts carry no active route status, and unclosed routes whose owning
+process has exited render as `stale` without imposing a wall-clock TTL on long
+runs. A planned or pending record is not proof of completed execution.
 The {ref}`state contract <worktree-state-contract>` and
 {ref}`monitoring contract <realtime-route-monitoring>` define ownership and display.
 

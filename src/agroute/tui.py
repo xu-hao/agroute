@@ -135,6 +135,7 @@ def _age(row: dict, now: datetime | None = None) -> str:
 _ROUTE_STYLES = {
     "routed": "bold cyan",
     "review": "bold yellow",
+    "stale": "dim",
     "done": "bold green",
     "done*": "bold yellow",
     "switched": "bold dark_orange",
@@ -266,6 +267,15 @@ def _invocation_summary(invocation: dict | None) -> str:
     return json.dumps(invocation, sort_keys=True)
 
 
+def _owner_pid_summary(row: dict) -> str | None:
+    proc = row.get("owner_process")
+    if not isinstance(proc, dict) or not isinstance(proc.get("pid"), int):
+        return None
+    alive = row.get("owner_alive")
+    state = "alive" if alive is True else ("exited" if alive is False else "recorded")
+    return f"{proc['pid']} ({state})"
+
+
 def _detail_text(row: dict) -> str:
     cap = "yes" if row.get("cap_met") is True else ("no" if row.get("cap_met") is False else "—")
     review = " · needs_review" if row.get("needs_review") else ""
@@ -287,6 +297,8 @@ def _detail_text(row: dict) -> str:
     available_credit = (f"${budget['available_credit_usd']:.4f} credit"
                         if type(budget.get("available_credit_usd")) in (int, float) else "—")
     dur = f"{row['seconds']:.1f}s" if type(row.get("seconds")) in (int, float) else "—"
+    owner_txt = _owner_pid_summary(row)
+    pid_suffix = f" · owner_pid: {owner_txt}" if owner_txt else ""
     return (
         f"{row['route_id']} · route={route_lbl} · {row['execution_mode']} "
         f"({row['host_agent']} → {row['target_agent']}) · {_repository_label(row['repository'])}\n"
@@ -296,7 +308,7 @@ def _detail_text(row: dict) -> str:
         f"selection: session_cost_usd={session_cost} · needed_credit_usd={needed_credit} · available_credit_usd={available_credit}\n"
         f"outcome: {outcome_text} · exec_id: {exec_id} · tokens: {tokens} · duration: {dur} · observed cost: {cost}\n"
         f"label: {row['label']}\n"
-        f"routed: {row['created_at']} · observed: {row.get('observed_at') or '—'}"
+        f"routed: {row['created_at']} · observed: {row.get('observed_at') or '—'}{pid_suffix}"
     )
 
 
@@ -324,6 +336,7 @@ def _modal_detail(row: dict) -> str:
         f"Label: {row['label']}",
         f"Routed at: {row['created_at']}",
         f"Observed at: {row.get('observed_at') or '—'}",
+        f"Owner PID: {_owner_pid_summary(row) or '—'}",
         f"Outcome: {outcome_disp}",
         f"Outcome source: {row.get('outcome_source') or '—'}",
         f"Cause: {row.get('cause') or '—'}",
@@ -1884,6 +1897,7 @@ def build_app(
                 (
                     "routed",
                     "review",
+                    "stale",
                     "done",
                     "switched",
                     "cancelled",
@@ -1932,9 +1946,11 @@ def build_app(
                     + "\n\nROUTE (agroute lifecycle):"
                     + "\n  routed      planned route in flight, awaiting completion"
                     + "\n  review      planned route in flight with silent-risk review required"
+                    + "\n  stale       owning process exited before outcome or agr close"
                     + "\n  done/done*  route finished (done* preserves needs_review / cap_met=false)"
                     + "\n  switched    route handed off mid-task via model switch (agr close --status switched)"
                     + "\n  cancelled   planned route declined or abandoned before execution (agr close --status cancelled)"
+                    + "\n  —           unplanned howhard receipt or standalone raw observation"
                     + "\n\nOUTCOME (howhard observation):"
                     + "\n  clean       observed execution completed without rework or escaped defect"
                     + "\n  loud        observed execution required caught rework/retry"

@@ -128,7 +128,8 @@ def test_routes_extract_selection_cells_cap_met_and_needs_review_from_saved_rece
 
     router = Router(project=repo, state_directory=state_dir, include_user_config=False)
     route = router.show_route(dec_id[:10], all_repos=False, now="2026-11-21T00:05:00Z")
-    assert route["status"] == "review"
+    assert route["route_status"] is None
+    assert route["status"] == "unrouted"
     assert route["cap_met"] is False
     assert route["needs_review"] is True
     assert route["session_cost_usd"] == pytest.approx(0.20)
