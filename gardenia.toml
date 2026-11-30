@@ -1,7 +1,6 @@
 # Tracked repository profile managed by gardenia.
 gate = "bash scripts/check"
-routing = "agroute"
-agcoord = "auto"
+tools = ["agrein", "agroute", "agcoord"]
 claude_symlink = true
 
 [params.gardenia]
