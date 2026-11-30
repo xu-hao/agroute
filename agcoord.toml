@@ -1,0 +1,16 @@
+[gate]
+command = ["bash", "scripts/check"]
+no_overflow = true
+
+[gate.resources]
+cpu = 4
+memory = "4G"
+
+[run]
+no_overflow = true
+
+[run.resources]
+cpu = { default = 4 }
+memory = { type = "bytes", default = "4G" }
+tmpfs = { type = "bytes", requires = ["memory", "tmpfs_inodes"] }
+tmpfs_inodes = { default = 262144, requires = ["tmpfs"] }
