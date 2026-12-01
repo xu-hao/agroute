@@ -337,8 +337,11 @@ required application dependency.
 
 `agr list`, `agr show` and `agr tui` combine route and howhard evidence
 for inspection. Active route counts include only admitted `agr plan` routes (and
-switched continuations) whose owning conversation (`owner_session`) and OS process
-(`owner_process`) remain active; unplanned `howhard` receipts carry no active route
+switched continuations) whose worker execution is still in flight and whose owning
+conversation (`owner_session`) and OS process (`owner_process`) remain active; workers
+terminated via `swarm` `kill` or `manage_subagents` `kill_all` or exited CLI
+`worker_process` executions leave `routed_count` (`ROUTE = done` with `OUTCOME = —`)
+while awaiting `howhard` observation, unplanned `howhard` receipts carry no active route
 status, and unclosed routes whose owning conversation stops via host lifecycle hooks
 or whose owning process exits render as `stale` without imposing a wall-clock TTL on
 long runs. A planned or pending record is not proof of completed execution.

@@ -1,5 +1,31 @@
 # Changelog
 
+## Unreleased
+
+- Keep `N routed` (`routed_count`) aligned with live active delegated workers and prevent
+  `agr hook` from hijacking unrelated conversations (#153):
+  - Extend Antigravity `hooks.json` `PostToolUse` to match `run_command|swarm|manage_subagents`.
+    When a native `swarm` worker is killed (`action = "kill"`), `manage_subagents` runs
+    `Action = "kill_all"`, or a synchronous CLI worker (`codex exec`, `claude -p`, `agy -p`)
+    exits, `agr hook post-tool` appends a non-close `agroute-route-ended-v1` event (and rebinds
+    custom `swarm` `action = "add"` roster names from default `"task-worker"`). When a CLI worker
+    command is backgrounded and still running at `PostToolUse` time, `agr hook post-tool` records
+    the worker's kernel-verified `worker_process` (`{pid, start_token, boot_id}`, surfaced in
+    `agr list --json`, `agr show`, and `agr tui`) so `routed_count` drops automatically as soon as
+    the worker exits and rises again if a `codex exec resume` turn starts on the same open route.
+  - Routes whose worker has finished without an observation or explicit `agr close` now report
+    `route_status = "done"` (`done*` when `needs_review` or `cap_met == false`) with
+    `outcome = null` (`OUTCOME = —`), removing finished workers from `routed_count` while still
+    holding credit calibration anchors and participating in `Stop` / `SessionEnd` unobserved-route
+    checks until `howhard observe` or `agr close` lands.
+  - Scope `agr hook post-tool` `owner_session` backfilling strictly to new route IDs emitted in
+    the output of `agr plan` or `agr close --switched-to` (excluding input argument IDs), so
+    read-only `agr list`, `agr show`, or inspection commands in another conversation never claim
+    unowned routes.
+  - Require explicit `fullyIdle: true` and treat `executionNum > 0` alongside `continuationActive`
+    as an already-nudged turn in Antigravity `agr hook stop`, matching `protojson` `omitempty`
+    encoding when background tasks or subagents are still running.
+
 ## 0.7.1 — 2026-12-01
 
 - Track conversation-scoped `owner_session` (`{host, session_id}`) consistently across both
