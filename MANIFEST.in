@@ -2,6 +2,7 @@ include AGENTS.md CHANGELOG.md LICENSE
 include AGENTS.snippet.md
 include .readthedocs.yaml
 include plugin.json
+include hooks.json hooks/hooks.json
 include .agents/plugins/marketplace.json
 include .claude-plugin/plugin.json .claude-plugin/marketplace.json
 include .antigravity-plugin/plugin.json

@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- Track conversation-scoped `owner_session` (`{host, session_id}`) consistently across both
+  `native` and `cli` routes and bundle cross-host plugin lifecycle hooks (`hooks.json` for
+  Antigravity and `hooks/hooks.json` for Claude Code and Codex) so abandoned or canceled
+  conversations inside multi-day host daemons (`agy -c`, `codex app-server`, long-lived `claude`
+  sessions) transition cleanly to `ROUTE = stale` without a wall-clock TTL (#149):
+  - `agr plan` (and `agr close --switched-to`) automatically captures `owner_session` from
+    `--session-id` / `AGROUTE_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`, `CODEX_THREAD_ID` /
+    `CODEX_SESSION_ID`, or `CLAUDE_SESSION_ID`, and `agr tui` / `agr show` display `Owner session`
+    alongside `Owner PID`.
+  - Added fail-open `agr hook {session-start,post-tool,stop,session-end} [--host
+    {agy,claude,codex}]`: exports `AGROUTE_SESSION_ID` via `$CLAUDE_ENV_FILE` on `SessionStart`,
+    backfills `owner_session` on `PostToolUse`, ignores Antigravity `Stop` events while
+    `fullyIdle == false` (background subagents/tasks running), nudges once on normal completion with
+    open routes across any registered repository, and records non-terminal `agroute-route-stale-v1`
+    events (releasing unspent credit reservations) on `USER_CANCELED`, `ERROR`, repeated idle stop,
+    or `SessionEnd`.
+
 - Keep `N routed` in `agr tui` and `agr list` accurate without imposing a wall-clock TTL on
   long-running agents (#147):
   - Unplanned `howhard` decision receipts without an `agr plan` record (`hh-*`) now carry

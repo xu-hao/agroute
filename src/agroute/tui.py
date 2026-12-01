@@ -276,6 +276,20 @@ def _owner_pid_summary(row: dict) -> str | None:
     return f"{proc['pid']} ({state})"
 
 
+def _owner_session_summary(row: dict, *, compact: bool = False) -> str | None:
+    sess = row.get("owner_session")
+    if not isinstance(sess, dict):
+        return None
+    sid = sess.get("session_id")
+    if not isinstance(sid, str) or not sid:
+        return None
+    host = sess.get("host")
+    full = f"{host}:{sid}" if isinstance(host, str) and host else sid
+    if compact and len(full) > 28:
+        return full[:27] + "…"
+    return full
+
+
 def _detail_text(row: dict) -> str:
     cap = "yes" if row.get("cap_met") is True else ("no" if row.get("cap_met") is False else "—")
     review = " · needs_review" if row.get("needs_review") else ""
@@ -297,6 +311,8 @@ def _detail_text(row: dict) -> str:
     available_credit = (f"${budget['available_credit_usd']:.4f} credit"
                         if type(budget.get("available_credit_usd")) in (int, float) else "—")
     dur = f"{row['seconds']:.1f}s" if type(row.get("seconds")) in (int, float) else "—"
+    sess_txt = _owner_session_summary(row, compact=True)
+    sess_suffix = f" · session: {sess_txt}" if sess_txt else ""
     owner_txt = _owner_pid_summary(row)
     pid_suffix = f" · owner_pid: {owner_txt}" if owner_txt else ""
     return (
@@ -308,7 +324,7 @@ def _detail_text(row: dict) -> str:
         f"selection: session_cost_usd={session_cost} · needed_credit_usd={needed_credit} · available_credit_usd={available_credit}\n"
         f"outcome: {outcome_text} · exec_id: {exec_id} · tokens: {tokens} · duration: {dur} · observed cost: {cost}\n"
         f"label: {row['label']}\n"
-        f"routed: {row['created_at']} · observed: {row.get('observed_at') or '—'}{pid_suffix}"
+        f"routed: {row['created_at']} · observed: {row.get('observed_at') or '—'}{sess_suffix}{pid_suffix}"
     )
 
 
@@ -336,6 +352,7 @@ def _modal_detail(row: dict) -> str:
         f"Label: {row['label']}",
         f"Routed at: {row['created_at']}",
         f"Observed at: {row.get('observed_at') or '—'}",
+        f"Owner session: {_owner_session_summary(row) or '—'}",
         f"Owner PID: {_owner_pid_summary(row) or '—'}",
         f"Outcome: {outcome_disp}",
         f"Outcome source: {row.get('outcome_source') or '—'}",

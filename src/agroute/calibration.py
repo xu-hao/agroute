@@ -469,6 +469,7 @@ def _load_routes_file(routes_path: Path) -> list[dict]:
     plan_rows: list[dict] = []
     close_by_route: dict[str, dict] = {}
     attach_by_route: dict[str, dict] = {}
+    stale_routes: set[str] = set()
     for rec in raw_rows:
         if rec.get("format") == "agroute-route-close-v1":
             rid = rec.get("route_id")
@@ -494,9 +495,16 @@ def _load_routes_file(routes_path: Path) -> list[dict]:
             continue
         if rec.get("format") == "agroute-route-attach-v1":
             rid = rec.get("route_id")
-            op = rec.get("owner_process")
-            if isinstance(rid, str) and rid and isinstance(op, dict):
-                attach_by_route[rid] = op
+            if isinstance(rid, str) and rid:
+                op = rec.get("owner_process")
+                if isinstance(op, dict):
+                    attach_by_route[rid] = op
+                stale_routes.discard(rid)
+            continue
+        if rec.get("format") == "agroute-route-stale-v1":
+            rid = rec.get("route_id")
+            if isinstance(rid, str) and rid:
+                stale_routes.add(rid)
             continue
         plan_rows.append(rec)
 
@@ -524,6 +532,7 @@ def _load_routes_file(routes_path: Path) -> list[dict]:
             "effort": str(resolved.get("effort") or "standard"),
             "created_dt": created_dt,
             "owner_process": owner_proc if isinstance(owner_proc, dict) else None,
+            "stale": route_id in stale_routes,
         }
         if route_id in close_by_route:
             entry.update(close_by_route[route_id])
@@ -983,7 +992,11 @@ def _record_usage_calibration_snapshot_unlocked(
                 from .liveness import is_process_alive
 
                 owner_proc = route.get("owner_process")
-                owner_alive = is_process_alive(owner_proc) if isinstance(owner_proc, dict) else True
+                owner_alive = (
+                    False
+                    if route.get("stale")
+                    else (is_process_alive(owner_proc) if isinstance(owner_proc, dict) else True)
+                )
                 if owner_alive and (t_curr - r_created).total_seconds() <= UNOBSERVED_ROUTE_TTL_SECONDS:
                     hold_anchor = True
                     break

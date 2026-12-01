@@ -191,6 +191,7 @@ def _build_parser():
     p_plan.add_argument("--workspace", default="inherit", help="Antigravity subagent workspace mode")
     p_plan.add_argument("--include-agents", default=None, help="Comma-separated subset of agents to consider")
     p_plan.add_argument("--pid", type=int, default=None, help="Owning coordinator or worker OS PID override")
+    p_plan.add_argument("--session-id", default=None, help="Owning coordinator conversation/session ID override")
     p_plan.add_argument(
         "--replaces",
         default=None,
@@ -201,11 +202,25 @@ def _build_parser():
 
     # attach
     p_attach = subparsers.add_parser(
-        "attach", help="Bind a live worker or runner OS PID onto an active planned route"
+        "attach", help="Bind a live OS PID and/or conversation session onto an active planned route"
     )
     p_attach.add_argument("route_id", help="Planned route ID (or unique prefix)")
-    p_attach.add_argument("--pid", type=int, required=True, help="Live OS process ID to bind")
+    p_attach.add_argument("--pid", type=int, default=None, help="Live OS process ID to bind")
+    p_attach.add_argument("--session-id", default=None, help="Conversation/session ID to bind")
+    p_attach.add_argument("--host", default=None, help="Host agent label for --session-id")
     _add_common_flags(p_attach)
+
+    # hook
+    p_hook = subparsers.add_parser(
+        "hook", help="Process host lifecycle hook JSON from stdin (fail-open)"
+    )
+    p_hook.add_argument(
+        "hook_event",
+        choices=("session-start", "post-tool", "stop", "session-end"),
+        help="Lifecycle hook event type",
+    )
+    p_hook.add_argument("--host", default=None, help="Host agent (agy|claude|codex)")
+    _add_common_flags(p_hook)
 
     # models
     p_models = subparsers.add_parser(
@@ -298,6 +313,22 @@ def main(argv=None):
         return 2
 
     try:
+        if args.command == "hook":
+            from .hooks import run_hook
+
+            raw_in = sys.stdin.read()
+            try:
+                router = Router(
+                    args.config,
+                    state_directory=args.state_dir,
+                    include_user_config=not args.no_user_config,
+                )
+                out = run_hook(router.config, args.hook_event, raw_in, host=args.host, now=args.now)
+            except Exception:
+                out = {}
+            _emit(out, as_json=True)
+            return 0
+
         if args.command == "config" and args.config_command == "set-plan":
             scope = "project" if args.project else "user"
             project_root = None
@@ -459,6 +490,7 @@ def main(argv=None):
                 include_agents=include,
                 pid=args.pid,
                 caller_pid=os.getppid(),
+                session_id=args.session_id,
                 replaces=args.replaces,
                 now=args.now,
             )
@@ -468,14 +500,22 @@ def main(argv=None):
             return 0
 
         if args.command == "attach":
-            attached = router.attach_route(args.route_id, args.pid, now=args.now)
+            attached = router.attach_route(
+                args.route_id,
+                args.pid,
+                session_id=args.session_id,
+                host=args.host,
+                now=args.now,
+            )
             if args.json:
                 _emit(attached, as_json=True)
             else:
-                _emit(
-                    f"attached pid {attached['owner_process']['pid']} to {attached['route_id']}",
-                    as_json=False,
-                )
+                parts = []
+                if "owner_process" in attached:
+                    parts.append(f"pid {attached['owner_process']['pid']}")
+                if "owner_session" in attached:
+                    parts.append(f"session {attached['owner_session']['host']}:{attached['owner_session']['session_id']}")
+                _emit(f"attached {' and '.join(parts)} to {attached['route_id']}", as_json=False)
             return 0
 
         if args.command == "models":

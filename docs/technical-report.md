@@ -337,10 +337,11 @@ required application dependency.
 
 `agr list`, `agr show` and `agr tui` combine route and howhard evidence
 for inspection. Active route counts include only admitted `agr plan` routes (and
-switched continuations) whose recorded owning OS process remains alive; unplanned
-`howhard` receipts carry no active route status, and unclosed routes whose owning
-process has exited render as `stale` without imposing a wall-clock TTL on long
-runs. A planned or pending record is not proof of completed execution.
+switched continuations) whose owning conversation (`owner_session`) and OS process
+(`owner_process`) remain active; unplanned `howhard` receipts carry no active route
+status, and unclosed routes whose owning conversation stops via host lifecycle hooks
+or whose owning process exits render as `stale` without imposing a wall-clock TTL on
+long runs. A planned or pending record is not proof of completed execution.
 The {ref}`state contract <worktree-state-contract>` and
 {ref}`monitoring contract <realtime-route-monitoring>` define ownership and display.
 

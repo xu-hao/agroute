@@ -55,8 +55,8 @@ while `howhard` owns model/effort selection, execution accounting, and writable 
      saving the decision JSON to `/tmp/TASK-decision.json`.
    - Run `agr plan --host HOST --decision /tmp/TASK-decision.json --json` (adding
      `--replaces OLD_ROUTE_ID` when re-planning an aborted or 429-refused route inside the same
-     session, or `--pid PID` to override automatic coordinator PID capture) to resolve the
-     decision into an `agroute-execution-plan-v1` payload (which also verifies that live
+     session, or `--session-id ID` / `--pid PID` to override automatic conversation/process
+     capture) to resolve the decision into an `agroute-execution-plan-v1` payload (which also verifies that live
      `credit_budget.available_credit_usd` covers the larger of `needed_credit_usd` and
      `credit_p80_usd` when present, including for a host-affinity override). In a
      `howhard-decision-v7`, `v8`, `v9`, `v10`, or `v11` result, read quota credit from
@@ -106,10 +106,11 @@ while `howhard` owns model/effort selection, execution accounting, and writable 
      Calibration counts the execution once: close credit fills a missing or zero `howhard`
      credit, and a positive `howhard` measurement wins.
 
-6. Keep route lifecycle separate from howhard outcome: `ROUTE` is `routed` / `review` while the
-   owning process is alive (turning `stale` with no wall-clock TTL if that process exits before
-   completion), then `done` / `switched` / `cancelled`; `done*` retains a plan review warning, and
-   unplanned `howhard` receipts display `—`. After an in-place
+6. Keep route lifecycle separate from howhard outcome: `ROUTE` is `routed` / `review` across both
+   `native` and `cli` modes while the owning conversation (`owner_session`) and process remain
+   active (turning `stale` with no wall-clock TTL via plugin `Stop`/`SessionEnd` hooks or process
+   exit if abandoned), then `done` / `switched` / `cancelled`; `done*` retains a plan review
+   warning, and unplanned `howhard` receipts display `—`. After an in-place
    model switch, score only the first model's interruption (`--cause usage_limit`), use
    `agr close ROUTE_ID --switched-to AGENT/MODEL --effort EFFORT` to create a continuation,
    and close its returned `continuation_route_id` with measured `--tokens`, `--seconds`,

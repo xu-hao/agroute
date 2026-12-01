@@ -33,6 +33,8 @@ with tarfile.open(sdist) as archive:
     assert snippet.read() == Path("AGENTS.snippet.md").read_bytes()
     for name in ("SKILL.md", "references/hosts.md", "references/workflow.md", "references/usage.md"):
         assert f"agroute-{expected}/skills/agroute/{name}" in sdist_names
+    for name in ("hooks.json", "hooks/hooks.json"):
+        assert f"agroute-{expected}/{name}" in sdist_names
     for name in ("plugin.json", ".claude-plugin/plugin.json", ".antigravity-plugin/plugin.json"):
         manifest = json.load(archive.extractfile(f"agroute-{expected}/{name}"))
         assert manifest["name"] == "agroute" and manifest["version"] == expected

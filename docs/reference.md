@@ -851,7 +851,8 @@ correlates these records with `.git/howhard/` (`payloads.sqlite3`, `decision-eve
 uses only `decision_id`; keep howhard's `--id` as a human-readable execution ID.
 
 The `ROUTE` column belongs to agroute: `routed` and `review` are active; `stale` marks an
-unobserved, unclosed route whose recorded owning OS process (`owner_process`) has exited;
+unobserved, unclosed route whose owning conversation (`owner_session`) ended or whose
+recorded owning OS process (`owner_process`) has exited;
 `done`, `switched`, and `cancelled` are terminal. Compact displays mark completed plans
 with `needs_review` or `cap_met == false` as `done*`, preserving the review warning after
 completion. Direct `howhard` decision receipts without an `agr plan` record (`hh-*`) and
@@ -860,8 +861,8 @@ not count toward `routed_count` (`N routed`). The separate `OUTCOME` column belo
 howhard: `clean`, `loud`, `silent`, or `interrupted`; `—` means no observation. A route
 closed as `done` without an observation displays `unscored`, an agroute marker that does
 not create a howhard capability observation. JSON exposes `route_status`, `outcome`,
-`outcome_source`, `owner_process`, and `owner_alive`; linked receipts use `matched_receipt`
-and explicitly linked raw observations use `linked_raw`.
+`outcome_source`, `owner_session`, `owner_process`, and `owner_alive`; linked receipts use
+`matched_receipt` and explicitly linked raw observations use `linked_raw`.
 
 - `agr tui [--repo NAME] [--agent AGENT] [--current-repo] [--limit N | --all] [--refresh-interval SEC] [--no-probe]`:
   interactive Textual terminal dashboard with two full-height `DataTable` views toggled with `u`
@@ -907,30 +908,49 @@ and explicitly linked raw observations use `linked_raw`.
   scriptable tabular or JSON view of the same route records. `--state` accepts route
   lifecycle (`routed`, `review`, `stale`, `done`, `switched`, `cancelled`) or outcome values,
   including `unscored`.
-- `agr show <id> [--json]`: full route record, invocation details, owner PID state, and decision metadata
+- `agr show <id> [--json]`: full route record, invocation details, owner session and PID state, and decision metadata
   for a route ID, decision ID, or execution ID.
 
-### Zero-TTL process liveness, `agr attach`, and `agr plan --replaces`
+### Zero-TTL conversation & process liveness (`owner_session`, `agr hook`, `agr attach`, `agr plan --replaces`)
 
-`agroute` never imposes a wall-clock TTL on active route status, so long-running agent
-workflows stay `routed` / `review` for hours or days as long as their owning OS process
-remains alive:
+`agroute` never imposes a wall-clock TTL on active route status, and treats `native` and
+`cli` routes identically: a route stays `routed` / `review` across multi-step workflows for
+hours or days until observed, closed, or ended with its owning conversation or process:
 
-- **Automatic `owner_process` capture**: `agr plan` walks parent PIDs past transient
+- **Consistent `owner_session` capture**: `agr plan` (and `agr close --switched-to`)
+  automatically records `owner_session` (`{host, session_id}`) from `--session-id` /
+  `AGROUTE_SESSION_ID`, `ANTIGRAVITY_CONVERSATION_ID`, `CODEX_THREAD_ID` /
+  `CODEX_SESSION_ID`, or `CLAUDE_SESSION_ID`. Both `native` and `cli` routes share the
+  coordinating conversation's lifecycle inside multi-day host daemons (`agy -c`, `codex
+  app-server`, long-lived `claude` sessions).
+- **Cross-host plugin lifecycle hooks (`hooks.json`, `hooks/hooks.json`, `agr hook`)**:
+  `agr hook {session-start,post-tool,stop,session-end} [--host {agy,claude,codex}]` reads
+  hook JSON on `stdin` and always fails open (`{}`) on invalid payloads:
+  - `session-start` writes `export AGROUTE_SESSION_ID=<session_id>` to `$CLAUDE_ENV_FILE`
+    when set so subsequent `Bash` commands (`agr plan`) inherit the Claude session ID.
+  - `post-tool` backfills `owner_session` onto newly created open routes when `agr plan`
+    ran before `AGROUTE_SESSION_ID` was present.
+  - `stop` ignores Antigravity turns with `fullyIdle == false` (background subagents or
+    tasks still running). When `fullyIdle == true` (or on Claude/Codex `Stop` with
+    `stop_hook_active == false`) and open routes exist for that conversation across any
+    registered repository, `stop` nudges once (`{"decision": "continue", ...}` on
+    Antigravity `NO_TOOL_CALL`, `{"decision": "block", ...}` on Claude/Codex) so forgotten
+    observations/closures complete cleanly; on `USER_CANCELED`, `ERROR`, budget/invocation
+    limits, or repeated Antigravity idle stop, it appends `agroute-route-stale-v1` events
+    and releases unspent reservations.
+  - `session-end` appends `agroute-route-stale-v1` events and releases unspent reservations
+    for any open routes of `session_id` when a session exits or clears.
+- **Automatic `owner_process` fallback**: `agr plan` also walks parent PIDs past transient
   shell/launcher wrappers (`sh -c`, `bash -c`, `uv`, etc.) to record `{pid, start_token,
-  boot_id}` for the owning coordinator or session process (using `/proc/<pid>/stat`
-  start-time ticks and `/proc/sys/kernel/random/boot_id` on Linux, with `ps` start-time
-  fallback on POSIX and zombie `Z`/`X` states treated as exited). Pass `--pid <PID>` on
-  `agr plan` to bind a specific live PID directly.
-- **Explicit worker/runner PID binding (`agr attach`)**: `agr attach <route_id> --pid <PID>
-  [--json]` (`Router.attach_route`) appends an `agroute-route-attach-v1` event to
-  `<state_root>/routes.sqlite3`, rebinding an unclosed planned route to a live worker or
-  runner PID (for example, `agr attach ROUTE_ID --pid $$ && exec codex exec ...`).
-- **Read-time `stale` transition**: when an unclosed, unobserved route's recorded
-  `owner_process` is no longer running (or its `start_token` / `boot_id` no longer matches),
-  `route_status` becomes `"stale"` at read time without mutating storage. If a late
-  `howhard` observation or `agr close` arrives afterward, the route still transitions to
-  `done` / `switched` / `cancelled`.
+  boot_id}` for hard OS crashes or reboots (`--pid <PID>` overrides).
+- **Explicit rebinding (`agr attach`)**: `agr attach <route_id> [--pid <PID>]
+  [--session-id <ID>] [--host <AGENT>] [--json]` (`Router.attach_route`) appends an
+  `agroute-route-attach-v1` event to `<state_root>/routes.sqlite3`, updating `owner_process`
+  and/or `owner_session` and clearing any prior `stale` marker.
+- **Non-terminal `stale` status**: when an unclosed, unobserved route receives an
+  `agroute-route-stale-v1` event or its `owner_process` is no longer running, `route_status`
+  becomes `"stale"`. If a late `howhard` observation or `agr close` arrives afterward, the
+  route still transitions to `done` / `switched` / `cancelled`.
 - **Atomic supersession (`agr plan --replaces <route_id>`)**: when re-planning inside a
   running session after a launch failure or HTTP 429, `--replaces <route_id>`
   (`Router.plan(..., replaces=...)`) excludes the superseded route's in-flight reservation
