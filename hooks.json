@@ -2,7 +2,7 @@
   "agroute-lifecycle": {
     "PostToolUse": [
       {
-        "matcher": "run_command|swarm|manage_subagents",
+        "matcher": "run_command|swarm|invoke_subagent|manage_subagents",
         "hooks": [
           {
             "type": "command",

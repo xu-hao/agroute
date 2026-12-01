@@ -115,7 +115,8 @@ def test_concrete_slug_plans_a_swarm_worker(tmp_path, agy_models):
             "brief": "implement parser",
         },
     }
-    assert result["fallback"]["argv"][:7] == [
+    assert result["fallback"]["argv"][:2] == ["agr", "exec"]
+    assert result["fallback"]["worker_argv"][:7] == [
         "agy", "--output-format", "stream-json", "--model", "claude-opus-5-5-high", "--effort", "high",
     ]
 

@@ -10,7 +10,7 @@ module remain `agroute`. This skill is the consumer integration: `agroute` owns 
 quota/rate-limit filtering, provider-qualified
 candidate emission (`<agent>/<model>`), and execution-plan resolution (`native` vs. `cli`),
 while `howhard` owns model/effort selection, execution accounting, and writable semantic memory.
-`agroute` is plan-only and never spawns worker processes itself.
+`agr exec` launches CLI workers and records their process and exit events in `routes.sqlite3`.
 
 1. Read the actual task and current project instructions/context. Identify the current host
    agent (`codex`, `claude`, or `agy`) and read [host execution surfaces](references/hosts.md).
@@ -80,10 +80,10 @@ while `howhard` owns model/effort selection, execution accounting, and writable 
        execution as `howhard observe ... interrupted --cause usage_limit`. When recording
        feedback after fallback execution, record raw native feedback
        (`howhard observe ... --native`) without attaching the unexecuted receipt.
-   - When `execution_mode == "cli"` (`target_agent != host_agent`), run the non-interactive
-     CLI command in `invocation.argv` (`codex exec --json`, `claude -p --verbose --output-format stream-json`,
-     or `agy -p --output-format stream-json`), capturing its output in a task-owned temporary file
-     (optionally binding a dedicated runner or worker PID with `agr attach ROUTE_ID --worker-pid PID`).
+   - When `execution_mode == "cli"` (`target_agent != host_agent`), run `invocation.argv`
+     (`agr exec ROUTE_ID -- <worker_argv...>`). Capture output in a task-owned file if needed;
+     `agr exec` binds the worker PID and records its exit automatically. For a later turn,
+     use `agr exec ROUTE_ID -- codex exec resume ...` while the route remains open.
 5. After actual execution, record feedback in `howhard` following `feedback` in the resolved plan:
    - When `feedback.mode == "matched_receipt"`, record `howhard observe DECISION_ID OUTCOME --id EXECUTION_ID --json`.
      Record usage-limit, provider/host error, or cancellation aborts as `interrupted --cause usage_limit`

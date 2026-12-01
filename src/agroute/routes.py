@@ -3,12 +3,17 @@
 from __future__ import annotations
 
 from copy import deepcopy
+from contextlib import ExitStack
 from datetime import datetime, timezone
 import fcntl
 import hashlib
 import json
 import os
 from pathlib import Path
+import signal
+import subprocess
+import threading
+import time
 
 from .files import atomic_write
 from .liveness import (
@@ -287,6 +292,7 @@ def record_plan_route(
             or "Task Worker"
         ),
         "invocation": deepcopy(plan["invocation"]),
+        "fallback": deepcopy(plan.get("fallback")),
         "feedback": deepcopy(plan["feedback"]),
     }
     effective_owner = owner_process if owner_process is not None else plan.get("owner_process")
@@ -502,7 +508,7 @@ def _index_route_events(
             if isinstance(rid, str) and rid:
                 stale_by_id[rid] = rec
             continue
-        if isinstance(rid, str) and rid:
+        if fmt == "agroute-route-v1" and isinstance(rid, str) and rid:
             plan_by_id[rid] = rec
     return plan_by_id, close_by_id, attach_by_id, session_by_id, stale_by_id
 
@@ -511,7 +517,7 @@ def resolve_open_plan_route(state_root: Path, identifier: str, *, action: str) -
     """Resolve an unclosed planned route with its latest owner process by ID or unique prefix."""
     needle = text(identifier, "route_id", max_length=128).strip()
     routes_path = state_root / "routes.sqlite3"
-    plan_by_id, close_by_id, attach_by_id, _, _ = _index_route_events(state_root)
+    plan_by_id, close_by_id, attach_by_id, session_by_id, _ = _index_route_events(state_root)
     if needle in plan_by_id:
         target_rec = plan_by_id[needle]
     else:
@@ -528,9 +534,94 @@ def resolve_open_plan_route(state_root: Path, identifier: str, *, action: str) -
         raise AgRouteError(
             f"{action}: route '{resolved_id}' is already closed ({existing_close['close_status']})"
         )
+    resolved = dict(target_rec)
     if resolved_id in attach_by_id:
-        return {**target_rec, "owner_process": attach_by_id[resolved_id]}
-    return target_rec
+        resolved["owner_process"] = attach_by_id[resolved_id]
+    if resolved_id in session_by_id:
+        resolved["owner_session"] = session_by_id[resolved_id]
+    return resolved
+
+
+def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_file=None,
+                    stderr_file=None, stdin=None, stdout=None, stderr=None, now=None) -> int:
+    """Run one CLI turn and persist its exact process and exit in the route store."""
+    target = resolve_open_plan_route(config.state_root, identifier, action="exec")
+    command = list(worker_argv or [])
+    if command[:1] == ["--"]:
+        command.pop(0)
+    if not command:
+        invocation = target.get("invocation") or {}
+        fallback = target.get("fallback") or {}
+        command = list(invocation.get("worker_argv") or fallback.get("worker_argv") or [])
+        legacy_argv = list(invocation.get("argv") or [])
+        if not command and legacy_argv and Path(legacy_argv[0]).name not in ("agr", "agroute"):
+            command = legacy_argv
+    if not command:
+        raise AgRouteError(f"exec: route '{target['route_id']}' has no CLI worker command")
+    prefix = command[:command.index("--")] if "--" in command else command
+    if Path(command[0]).name in ("agr", "agroute") and "exec" in prefix[1:]:
+        after_exec = prefix[prefix.index("exec", 1) + 1:]
+        if any(token.startswith("route-") and target["route_id"].startswith(token) for token in after_exec):
+            raise AgRouteError("exec: refusing recursive agr exec command")
+
+    with ExitStack() as files:
+        def destination(path, inherited):
+            if path is None:
+                return inherited
+            path = Path(path)
+            path.parent.mkdir(parents=True, exist_ok=True)
+            return files.enter_context(path.open("wb"))
+
+        try:
+            child_stdout = destination(output_file, stdout)
+            child_stderr = destination(stderr_file, stderr)
+            proc = subprocess.Popen(command, cwd=cwd, stdin=stdin, stdout=child_stdout, stderr=child_stderr)
+        except OSError as exc:
+            raise AgRouteError(f"exec: failed to launch {command[0]!r}: {exc}") from exc
+
+        started = time.monotonic()
+        prior_handlers = {}
+        try:
+            identity = capture_process_identity(proc.pid) or {
+                "pid": proc.pid, "start_token": None, "boot_id": None,
+            }
+            attach = {
+                "format": ROUTE_ATTACH_FORMAT,
+                "route_id": target["route_id"],
+                "attached_at": format_timestamp(_now_utc(now)),
+                "worker_process": identity,
+            }
+            if not target.get("owner_session"):
+                session = discover_owner_session(target["host_agent"])
+                if session is not None:
+                    attach["owner_session"] = session
+            with _usage_locked(config):
+                claim(config)
+                append_route_records(config.state_root, [attach])
+
+            if threading.current_thread() is threading.main_thread():
+                for sig in (signal.SIGINT, signal.SIGTERM):
+                    prior_handlers[sig] = signal.getsignal(sig)
+                    signal.signal(sig, lambda received, frame: proc.send_signal(received) if proc.poll() is None else None)
+            proc.wait()
+        finally:
+            for sig, handler in prior_handlers.items():
+                signal.signal(sig, handler)
+            if proc.poll() is None:
+                proc.terminate()
+                proc.wait()
+            ended = {
+                "format": ROUTE_ENDED_FORMAT,
+                "route_id": target["route_id"],
+                "ended_at": format_timestamp(_now_utc()),
+                "reason": "cli_exit",
+                "exit_code": proc.returncode,
+                "seconds": round(time.monotonic() - started, 6),
+            }
+            with _usage_locked(config):
+                claim(config)
+                append_route_records(config.state_root, [ended])
+    return proc.returncode
 
 
 def attach_plan_route(
@@ -809,6 +900,7 @@ def load_repository_routes(capture_root: Path, state_root: Path, repository_id: 
     attach_by_route: dict[str, dict] = {}
     worker_by_route: dict[str, dict] = {}
     worker_name_by_route: dict[str, str] = {}
+    subagent_by_route: dict[str, str] = {}
     ended_by_route: dict[str, dict] = {}
     session_by_route: dict[str, dict] = {}
     stale_by_route: dict[str, dict] = {}
@@ -834,6 +926,9 @@ def load_repository_routes(capture_root: Path, state_root: Path, repository_id: 
                 wn = item.get("worker_name")
                 if isinstance(wn, str) and wn.strip():
                     worker_name_by_route[rid] = wn.strip()
+                subagent_id = item.get("subagent_id")
+                if isinstance(subagent_id, str) and subagent_id:
+                    subagent_by_route[rid] = subagent_id
                 osess = item.get("owner_session")
                 if isinstance(osess, dict):
                     session_by_route[rid] = osess
@@ -1024,6 +1119,7 @@ def load_repository_routes(capture_root: Path, state_root: Path, repository_id: 
             "worker_process": worker_proc,
             "worker_alive": worker_alive,
             "worker_name": worker_name,
+            "subagent_id": subagent_by_route.get(route_id),
             "owner_session": owner_sess,
         }
         if isinstance(close_rec, dict) and type(close_rec.get("credit_usd")) in (int, float):

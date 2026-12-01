@@ -314,8 +314,10 @@ checks, available score fields and the emitted invocation parameters.
 | Native launch fails and the caller uses the supplied CLI fallback | Record raw native feedback for the execution that actually ran |
 | A plan is created but no worker runs | Retain the plan; do not invent an outcome or usage measurement |
 
-The host executes the invocation and captures only artifacts belonging to that
-execution. howhard records the outcome, measured usage and memory updates.
+The host invokes native tools or runs the emitted `agr exec` CLI wrapper, which launches
+the target worker. `agr exec` records process attachment and exit events in `routes.sqlite3`;
+native completion hooks write to the same store. howhard records the outcome, measured
+usage and memory updates.
 Unknown measurements stay unknown. agroute's route history provides planning
 provenance and does not replace howhard's execution evidence.
 
@@ -332,7 +334,7 @@ required application dependency.
 | `usage.json` | Native usage, reset and availability evidence |
 | `prices.json` | Validated local price resolutions and expiry |
 | `credit_calibration.json` | Pool snapshots and calibration statistics (in the user spool unless state is explicitly selected) |
-| `routes.sqlite3` | Complete route, PID-attachment, and closure history plus lightweight decision-summary cache |
+| `routes.sqlite3` | Authoritative route, worker attachment, completion, and closure history plus lightweight decision-summary cache |
 | howhard's own store | Decisions, execution outcomes, accounting and semantic memory |
 
 `agr list`, `agr show` and `agr tui` combine route and howhard evidence

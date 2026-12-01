@@ -304,7 +304,28 @@ with tempfile.TemporaryDirectory(prefix="agroute-wheel-") as directory:
         )
     )
     assert plan_cli["execution_mode"] == "cli"
-    assert plan_cli["invocation"]["argv"][:3] == ["claude", "-p", "--verbose"]
+    assert plan_cli["invocation"]["argv"][:2] == ["agr", "exec"]
+    assert plan_cli["invocation"]["worker_argv"][:3] == ["claude", "-p", "--verbose"]
+    assert plan_cli["invocation"]["argv"][-len(plan_cli["invocation"]["worker_argv"])-2:] == [
+        plan_cli["route_id"], "--", *plan_cli["invocation"]["worker_argv"]
+    ]
+    dummy_bin = root / "dummy-bin"
+    dummy_bin.mkdir()
+    dummy = dummy_bin / "claude"
+    dummy.write_text(f"#!{python}\nprint('wheel worker')\n", encoding="utf-8")
+    dummy.chmod(0o755)
+    environment["PATH"] = str(command.parent) + os.pathsep + str(dummy_bin) + os.pathsep + environment.get("PATH", "")
+    executed = subprocess.run(
+        plan_cli["invocation"]["argv"],
+        cwd=root, env=environment, capture_output=True, text=True,
+    )
+    assert executed.returncode == 0, executed.stderr
+    assert executed.stdout.strip() == "wheel worker"
+    from sqlite3 import connect
+    with connect(paths["state_root"] + "/routes.sqlite3") as db:
+        events = [json.loads(row[0]) for row in db.execute("SELECT payload FROM route_events")]
+    assert any(e.get("route_id") == plan_cli["route_id"] and e.get("format") == "agroute-route-attach-v1" for e in events)
+    assert any(e.get("route_id") == plan_cli["route_id"] and e.get("format") == "agroute-route-ended-v1" and e.get("reason") == "cli_exit" for e in events)
 
     listed = json.loads(
         subprocess.check_output(
@@ -324,5 +345,6 @@ with tempfile.TemporaryDirectory(prefix="agroute-wheel-") as directory:
         )
     )
     assert shown["route_id"] == plan_cli["route_id"]
+    assert shown["route_status"] == "done" and shown["outcome"] is None
 
 print(f"Verified agroute {expected} source distribution and clean installed wheel")

@@ -68,6 +68,17 @@ from .validation import (
 PLAN_FORMAT = "agroute-execution-plan-v1"
 
 
+def _wrap_cli_exec_argv(config, route_id, worker_argv):
+    argv = ["agr", "exec"]
+    if config.config_path is not None:
+        argv.extend(["--config", str(config.config_path)])
+    if config.explicit_state:
+        argv.extend(["--state-dir", str(config.state_root)])
+    if not config.include_user_config:
+        argv.append("--no-user-config")
+    return [*argv, route_id, "--", *worker_argv]
+
+
 def parse_qualified_model(qualified, where="model"):
     text(qualified, where, max_length=256)
     for sep in ("/", ":"):
@@ -1104,6 +1115,10 @@ class Router:
             session_cost = needed_credit * cell_cost_per_credit
         is_native = target_agent == host
         execution_mode = "native" if is_native else "cli"
+        evaluated_iso = format_timestamp(now_dt)
+        planned_route_id = mint_route_id(
+            evaluated_iso, decision_id, host, target_agent, target_model, target_effort,
+        )
 
         if is_native:
             adapter = get_adapter(host)
@@ -1122,7 +1137,8 @@ class Router:
             )
             fallback = {
                 "kind": "cli_command",
-                "argv": cli_res["argv"],
+                "argv": _wrap_cli_exec_argv(self.config, planned_route_id, cli_res["argv"]),
+                "worker_argv": list(cli_res["argv"]),
                 "prompt_delivery": cli_res["prompt_delivery"],
                 "output_capture_adapter": cli_res["capture_adapter"],
             }
@@ -1135,21 +1151,12 @@ class Router:
             )
             invocation = {
                 "kind": "cli_command",
-                "argv": cli_res["argv"],
+                "argv": _wrap_cli_exec_argv(self.config, planned_route_id, cli_res["argv"]),
+                "worker_argv": list(cli_res["argv"]),
                 "prompt_delivery": cli_res["prompt_delivery"],
                 "output_capture_adapter": cli_res["capture_adapter"],
             }
             fallback = None
-
-        evaluated_iso = format_timestamp(now_dt)
-        planned_route_id = mint_route_id(
-            evaluated_iso,
-            decision_id,
-            host,
-            target_agent,
-            target_model,
-            target_effort,
-        )
 
         if not host_affinity_applied:
             feedback = {
@@ -1373,6 +1380,15 @@ class Router:
         return attach_plan_route(
             self.config, identifier, pid, owner_pid=owner_pid, worker_pid=worker_pid,
             session_id=session_id, host=host, now=now,
+        )
+
+    def exec_route(self, identifier, worker_argv=None, *, cwd=None, output_file=None,
+                   stderr_file=None, stdin=None, stdout=None, stderr=None, now=None):
+        from .routes import exec_plan_route
+
+        return exec_plan_route(
+            self.config, identifier, worker_argv, cwd=cwd, output_file=output_file,
+            stderr_file=stderr_file, stdin=stdin, stdout=stdout, stderr=stderr, now=now,
         )
 
     def close_route(

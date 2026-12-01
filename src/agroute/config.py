@@ -174,6 +174,7 @@ class Config:
     namespace_separator: str
     agents: dict
     explicit_state: bool = False
+    include_user_config: bool = True
 
 
 def _validate_rate_card(card, where, *, expected_model=None):
@@ -659,6 +660,7 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
         namespace_separator=separator,
         agents=agents,
         explicit_state=bool(cfg_state_dir is not None or os.environ.get("AGROUTE_STATE_DIR")),
+        include_user_config=include_user_config,
     )
 
 

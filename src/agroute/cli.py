@@ -213,6 +213,14 @@ def _build_parser():
     p_attach.add_argument("--host", default=None, help="Host agent label for --session-id")
     _add_common_flags(p_attach)
 
+    # exec
+    p_exec = subparsers.add_parser("exec", help="Run a planned CLI worker and record its lifecycle")
+    p_exec.add_argument("route_id", help="Open planned route ID (or unique prefix)")
+    p_exec.add_argument("--cwd", default=None, help="Worker working directory")
+    p_exec.add_argument("--output-file", default=None, help="Write worker stdout to a file")
+    p_exec.add_argument("--stderr-file", default=None, help="Write worker stderr to a file")
+    _add_common_flags(p_exec)
+
     # hook
     p_hook = subparsers.add_parser(
         "hook", help="Process host lifecycle hook JSON from stdin (fail-open)"
@@ -310,7 +318,13 @@ def _emit(payload, *, as_json=True):
 
 def main(argv=None):
     parser = _build_parser()
-    args = parser.parse_args(argv)
+    raw_argv = list(sys.argv[1:] if argv is None else argv)
+    worker_argv = None
+    if raw_argv[:1] == ["exec"] and "--" in raw_argv:
+        marker = raw_argv.index("--")
+        worker_argv = raw_argv[marker + 1:]
+        raw_argv = raw_argv[:marker]
+    args = parser.parse_args(raw_argv)
     if not args.command:
         parser.print_help(sys.stderr)
         return 2
@@ -356,6 +370,12 @@ def main(argv=None):
             state_directory=args.state_dir,
             include_user_config=not args.no_user_config,
         )
+
+        if args.command == "exec":
+            return router.exec_route(
+                args.route_id, worker_argv, cwd=args.cwd,
+                output_file=args.output_file, stderr_file=args.stderr_file, now=args.now,
+            )
 
         if args.command == "config":
             sub = args.config_command or "show"
