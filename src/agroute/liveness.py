@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 import os
 from pathlib import Path
 import subprocess
@@ -394,18 +395,31 @@ def _list_live_entries(proc_root: Path | None = None) -> dict[int, dict]:
     return entries
 
 
-def _is_descendant_of(pid: int, ancestor_pid: int, entries: dict[int, dict]) -> bool:
+def _is_descendant_of(pid: int, ancestor_pid: int, inspect: Callable[[int], dict | None]) -> bool:
     cur = pid
     visited: set[int] = set()
-    while cur > 1 and cur not in visited and len(visited) < 64:
+    while cur > 0 and cur not in visited and len(visited) < 64:
         if cur == ancestor_pid:
             return True
         visited.add(cur)
-        entry = entries.get(cur)
+        entry = inspect(cur)
         if entry is None:
             return False
         cur = int(entry.get("ppid") or 0)
     return False
+
+
+def capture_cli_attach_process(pid: int, *, owner_process: dict | None = None) -> tuple[dict | None, bool]:
+    """Capture the identity and classify a legacy attach PID from the same process inspection."""
+    entry = _inspect_pid(pid)
+    if entry is None:
+        return None, False
+    identity = _to_identity(entry)
+    if _extract_cli_worker_args(entry) is not None:
+        return identity, True
+    if not isinstance(owner_process, dict) or pid == owner_process.get("pid") or not is_process_alive(owner_process):
+        return identity, False
+    return identity, _is_descendant_of(entry["ppid"], owner_process["pid"], _inspect_pid)
 
 
 def discover_live_cli_worker_process(
@@ -431,7 +445,7 @@ def discover_live_cli_worker_process(
             continue
         if model and proc_model and proc_model != model:
             continue
-        desc = 1 if (isinstance(owner_pid, int) and owner_pid > 0 and _is_descendant_of(pid, owner_pid, entries)) else 0
+        desc = 1 if (isinstance(owner_pid, int) and owner_pid > 0 and _is_descendant_of(pid, owner_pid, entries.get)) else 0
         raw_start = entry.get("start_token")
         start_rank = int(raw_start) if isinstance(raw_start, str) and raw_start.isdigit() else 0
         candidates.append((desc, start_rank, pid, entry))

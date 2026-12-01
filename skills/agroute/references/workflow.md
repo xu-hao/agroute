@@ -200,8 +200,10 @@ plus `owner_process`, `PostToolUse` tracks `swarm` `kill`, `manage_subagents` `k
 CLI `worker_process` PIDs so finished workers leave `routed_count` immediately (`ROUTE=done`,
 `OUTCOME=—`) until scored, and the bundled plugin `Stop`/`SessionEnd` hooks (`agr hook`) nudge once on
 normal completion with unsettled routes or mark cancelled/ended conversations `ROUTE=stale` without any
-wall-clock TTL (`agr attach ROUTE_ID [--pid PID] [--session-id ID] --json` rebinds explicitly),
-while unplanned `howhard` receipts render `ROUTE=—`.
+wall-clock TTL. Unplanned `howhard` receipts render `ROUTE=—`.
+Use `agr attach ROUTE_ID --worker-pid PID` to bind a dedicated CLI worker while keeping the
+coordinator identity. Use `--owner-pid PID` to rebind the coordinator explicitly and
+`--session-id ID` to rebind the conversation.
 `agr close ROUTE_ID --status cancelled --note "Declined after review"` abandons a plan.
 `--status` otherwise defaults to `done`, or `switched` with `--switched-to` /
 `--superseded-by`. Closure also accepts `--note`, `--tokens`, `--seconds`, and `--credit-usd`.

@@ -1367,9 +1367,12 @@ class Router:
             )
         return result
 
-    def attach_route(self, identifier, pid=None, *, session_id=None, host=None, now=None):
+    def attach_route(
+        self, identifier, pid=None, *, owner_pid=None, worker_pid=None, session_id=None, host=None, now=None
+    ):
         return attach_plan_route(
-            self.config, identifier, pid, session_id=session_id, host=host, now=now
+            self.config, identifier, pid, owner_pid=owner_pid, worker_pid=worker_pid,
+            session_id=session_id, host=host, now=now,
         )
 
     def close_route(

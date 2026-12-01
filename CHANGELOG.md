@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Bind CLI worker PIDs separately from their coordinator with `agr attach --worker-pid`
+  and recognize worker PIDs passed by existing `--pid` callers (#157). Worker exit now
+  leaves the live coordinator's route `done` and eligible for a Stop reminder until settled.
+
 ## 0.7.2 — 2026-12-01
 
 - Keep `N routed` (`routed_count`) aligned with live active delegated workers and prevent

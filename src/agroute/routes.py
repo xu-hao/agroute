@@ -12,6 +12,7 @@ from pathlib import Path
 
 from .files import atomic_write
 from .liveness import (
+    capture_cli_attach_process,
     capture_process_identity,
     discover_owner_process,
     discover_owner_session,
@@ -507,10 +508,10 @@ def _index_route_events(
 
 
 def resolve_open_plan_route(state_root: Path, identifier: str, *, action: str) -> dict:
-    """Resolve an existing unclosed planned route by exact ID or unique prefix."""
+    """Resolve an unclosed planned route with its latest owner process by ID or unique prefix."""
     needle = text(identifier, "route_id", max_length=128).strip()
     routes_path = state_root / "routes.sqlite3"
-    plan_by_id, close_by_id, _, _, _ = _index_route_events(state_root)
+    plan_by_id, close_by_id, attach_by_id, _, _ = _index_route_events(state_root)
     if needle in plan_by_id:
         target_rec = plan_by_id[needle]
     else:
@@ -527,6 +528,8 @@ def resolve_open_plan_route(state_root: Path, identifier: str, *, action: str) -
         raise AgRouteError(
             f"{action}: route '{resolved_id}' is already closed ({existing_close['close_status']})"
         )
+    if resolved_id in attach_by_id:
+        return {**target_rec, "owner_process": attach_by_id[resolved_id]}
     return target_rec
 
 
@@ -535,20 +538,22 @@ def attach_plan_route(
     identifier: str,
     pid: int | None = None,
     *,
+    owner_pid: int | None = None,
+    worker_pid: int | None = None,
     session_id: str | None = None,
     host: str | None = None,
     now=None,
 ) -> dict:
     """Bind a live OS process identity and/or conversation session onto an active planned route."""
-    if pid is None and session_id is None:
-        raise AgRouteError("attach: pass --pid and/or --session-id")
-    identity: dict | None = None
-    if pid is not None:
-        if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
-            raise AgRouteError("attach: pid must be a positive integer")
-        identity = capture_process_identity(pid)
-        if identity is None:
-            raise AgRouteError(f"attach: pid {pid} is not a running process")
+    if pid is not None and owner_pid is not None:
+        raise AgRouteError("attach: --pid and --owner-pid are mutually exclusive")
+    if pid is None and owner_pid is None and worker_pid is None and session_id is None:
+        raise AgRouteError("attach: pass --pid, --owner-pid, --worker-pid, and/or --session-id")
+    detect_worker = pid is not None and worker_pid is None
+    owner_pid = owner_pid if owner_pid is not None else pid
+    for label, process_pid in (("pid", owner_pid), ("worker pid", worker_pid)):
+        if process_pid is not None and (isinstance(process_pid, bool) or not isinstance(process_pid, int) or process_pid <= 0):
+            raise AgRouteError(f"attach: {label} must be a positive integer")
     sess_obj: dict | None = None
     if session_id is not None:
         sess_txt = text(session_id, "session_id", max_length=256).strip()
@@ -567,8 +572,20 @@ def attach_plan_route(
             "route_id": target_rec["route_id"],
             "attached_at": attached_iso,
         }
-        if identity is not None:
-            attach_record["owner_process"] = identity
+        if owner_pid is not None:
+            if detect_worker:
+                prior_owner = target_rec.get("owner_process") if target_rec.get("execution_mode") == "cli" else None
+                identity, is_worker = capture_cli_attach_process(owner_pid, owner_process=prior_owner)
+            else:
+                identity, is_worker = capture_process_identity(owner_pid), False
+            if identity is None:
+                raise AgRouteError(f"attach: pid {owner_pid} is not a running process")
+            attach_record["worker_process" if is_worker else "owner_process"] = identity
+        if worker_pid is not None:
+            worker_identity = capture_process_identity(worker_pid)
+            if worker_identity is None:
+                raise AgRouteError(f"attach: worker pid {worker_pid} is not a running process")
+            attach_record["worker_process"] = worker_identity
         if sess_obj is not None:
             attach_record["owner_session"] = sess_obj
         append_route_records(config.state_root, [attach_record])
@@ -807,12 +824,13 @@ def load_repository_routes(capture_root: Path, state_root: Path, repository_id: 
                 op = item.get("owner_process")
                 if isinstance(op, dict):
                     attach_by_route[rid] = op
-                    worker_by_route.pop(rid, None)
                     ended_by_route.pop(rid, None)
                 wp = item.get("worker_process")
                 if isinstance(wp, dict):
                     worker_by_route[rid] = wp
                     ended_by_route.pop(rid, None)
+                elif isinstance(op, dict):
+                    worker_by_route.pop(rid, None)
                 wn = item.get("worker_name")
                 if isinstance(wn, str) and wn.strip():
                     worker_name_by_route[rid] = wn.strip()
