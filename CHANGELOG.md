@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.1 — 2026-12-01
 
 - Track conversation-scoped `owner_session` (`{host, session_id}`) consistently across both
   `native` and `cli` routes and bundle cross-host plugin lifecycle hooks (`hooks.json` for
@@ -53,6 +53,7 @@
   The source distribution and the strict Antigravity validation payload include it, and the
   `test` extra now requires `setuptools>=77` so tests can build the sdist without network
   access (#139).
+- Bump the package, native plugin manifests, and quickstart installation pointers to `0.7.1` (#151).
 
 ## 0.7.0 — 2026-11-27
 
