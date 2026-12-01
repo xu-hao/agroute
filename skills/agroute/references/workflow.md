@@ -194,10 +194,12 @@ Do not attribute the whole task's capability outcome to Model 2. When re-plannin
 launch failure or HTTP 429 inside a running session, pass `--replaces OLD_ROUTE_ID` to the
 replacement `agr plan` call to close the old route as `switched` and hand off its credit
 reservation atomically (or link separately planned routes with `--from ROUTE_ID` and
-`--superseded-by ROUTE_ID`). Use `agr attach ROUTE_ID --pid PID --json` when binding a
-dedicated runner or CLI worker process; unclosed routes whose recorded owning process exits
-render `ROUTE=stale` without any wall-clock TTL, while unplanned `howhard` receipts render
-`ROUTE=—`.
+`--superseded-by ROUTE_ID`). Both `native` and `cli` routes automatically record `owner_session`
+(`ANTIGRAVITY_CONVERSATION_ID`, `CODEX_THREAD_ID`, `CLAUDE_SESSION_ID` / `AGROUTE_SESSION_ID`)
+plus `owner_process`, and the bundled plugin `Stop`/`SessionEnd` hooks (`agr hook`) nudge once on
+normal completion with open routes or mark cancelled/ended conversations `ROUTE=stale` without any
+wall-clock TTL (`agr attach ROUTE_ID [--pid PID] [--session-id ID] --json` rebinds explicitly),
+while unplanned `howhard` receipts render `ROUTE=—`.
 `agr close ROUTE_ID --status cancelled --note "Declined after review"` abandons a plan.
 `--status` otherwise defaults to `done`, or `switched` with `--switched-to` /
 `--superseded-by`. Closure also accepts `--note`, `--tokens`, `--seconds`, and `--credit-usd`.

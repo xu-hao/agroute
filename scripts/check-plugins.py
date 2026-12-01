@@ -23,6 +23,7 @@ run("claude", "plugin", "validate", str(root), "--strict")
 checkout = json.loads(run("agy", "plugin", "validate", str(root), "--json"))
 assert not any(finding["severity"] == "error" for finding in checkout["findings"])
 assert checkout["components"]["skills"] == 1
+assert checkout["components"]["hooks"] == 1
 
 # The multiprovider checkout intentionally contains contributor AGENTS.md and a
 # portable manifest that Agy ignores. Validate its exact host payload strictly too.
@@ -31,6 +32,8 @@ with tempfile.TemporaryDirectory(prefix="agroute-native-plugin-") as directory:
     shutil.copytree(root / ".antigravity-plugin", payload / ".antigravity-plugin")
     shutil.copytree(root / "skills", payload / "skills")
     shutil.copy(root / "AGENTS.snippet.md", payload / "AGENTS.snippet.md")
+    shutil.copy(root / "hooks.json", payload / "hooks.json")
     strict = json.loads(run("agy", "plugin", "validate", str(payload), "--strict", "--json"))
     assert strict["components"]["skills"] == 1
+    assert strict["components"]["hooks"] == 1
 print("Verified Claude native manifests and Antigravity checkout/exact host payload; no installs")

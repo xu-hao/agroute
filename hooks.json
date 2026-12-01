@@ -1,0 +1,23 @@
+{
+  "agroute-lifecycle": {
+    "PostToolUse": [
+      {
+        "matcher": "run_command",
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agr hook post-tool --host agy",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "Stop": [
+      {
+        "type": "command",
+        "command": "agr hook stop --host agy",
+        "timeout": 10
+      }
+    ]
+  }
+}

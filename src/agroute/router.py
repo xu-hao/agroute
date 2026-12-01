@@ -10,7 +10,7 @@ from .adapters import get_adapter
 from .calibration import build_agent_calibration_summary, read_calibration_store
 from .config import load_config, resolve_effective_plan_credit, resolve_plan_monthly_cost, set_agent_plan_in_config
 from .discovery import discover_agent_candidates
-from .liveness import capture_process_identity, discover_owner_process
+from .liveness import capture_process_identity, discover_owner_process, discover_owner_session
 from .price_store import (
     PENDING_FORMAT,
     build_price_request,
@@ -914,6 +914,7 @@ class Router:
         include_agents=None,
         pid=None,
         caller_pid=None,
+        session_id=None,
         replaces=None,
         now=None,
     ):
@@ -931,6 +932,13 @@ class Router:
         else:
             owner_process = discover_owner_process(os.getpid() if caller_pid is None else caller_pid)
 
+        if session_id is not None:
+            sid_txt = text(session_id, "session_id", max_length=256).strip()
+            if not sid_txt or any(ord(ch) < 32 for ch in sid_txt):
+                raise AgRouteError("plan: session_id must be non-empty printable text")
+        else:
+            sid_txt = None
+
         excluded_route_ids = (replaced_route_id,) if replaced_route_id is not None else ()
         host, now_dt, _, admitted_meta, excluded, warnings, _, _ = self._collect_eligible(
             host,
@@ -939,6 +947,7 @@ class Router:
             priced=False,
             exclude_route_ids=excluded_route_ids,
         )
+        owner_session = discover_owner_session(host, sid_txt)
         table(decision, "decision")
         decision_id = text(decision.get("decision_id"), "decision.decision_id", max_length=128)
         chosen = table(decision.get("chosen"), "decision.chosen")
@@ -1260,6 +1269,8 @@ class Router:
             result["weekly_cost_usd"] = meta["weekly_cost_usd"]
         if owner_process is not None:
             result["owner_process"] = deepcopy(owner_process)
+        if owner_session is not None:
+            result["owner_session"] = deepcopy(owner_session)
         if replaced_route_id is not None:
             result["switched_from"] = replaced_route_id
         # Reserve the average forecast; the 80% point stands in only when there is no average.
@@ -1324,6 +1335,7 @@ class Router:
                     route_id=planned_route_id,
                     task_text=prompt,
                     owner_process=owner_process,
+                    owner_session=owner_session,
                     switched_from=replaced_route_id,
                     close_record=close_record,
                 )
@@ -1351,11 +1363,14 @@ class Router:
                 route_id=planned_route_id,
                 task_text=prompt,
                 owner_process=owner_process,
+                owner_session=owner_session,
             )
         return result
 
-    def attach_route(self, identifier, pid, *, now=None):
-        return attach_plan_route(self.config, identifier, pid, now=now)
+    def attach_route(self, identifier, pid=None, *, session_id=None, host=None, now=None):
+        return attach_plan_route(
+            self.config, identifier, pid, session_id=session_id, host=host, now=now
+        )
 
     def close_route(
         self,

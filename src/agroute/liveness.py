@@ -272,3 +272,28 @@ def discover_owner_process(start_pid: int | None = None, *, proc_root: Path | No
             return _to_identity(entry)
 
     return _to_identity(chain[0])
+
+
+def discover_owner_session(host: str, explicit_session_id: str | None = None) -> dict | None:
+    """Resolve `{host, session_id}` for the calling coordinator conversation, if present."""
+    if explicit_session_id is not None:
+        cleaned = str(explicit_session_id).strip()
+        if not cleaned or len(cleaned) > 256 or any(ord(ch) < 32 for ch in cleaned):
+            return None
+        return {"host": host, "session_id": cleaned}
+
+    candidates = (
+        ("AGROUTE_SESSION_ID", host),
+        ("ANTIGRAVITY_CONVERSATION_ID", "agy"),
+        ("CODEX_THREAD_ID", "codex"),
+        ("CODEX_SESSION_ID", "codex"),
+        ("CLAUDE_SESSION_ID", "claude"),
+    )
+    for env_key, inferred_host in candidates:
+        raw = os.environ.get(env_key)
+        if not raw:
+            continue
+        cleaned = raw.strip()
+        if cleaned and len(cleaned) <= 256 and not any(ord(ch) < 32 for ch in cleaned):
+            return {"host": inferred_host, "session_id": cleaned}
+    return None

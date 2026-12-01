@@ -88,11 +88,13 @@ def test_strict_antigravity_payload_includes_the_snippet(tmp_path):
         f"#!{sys.executable}\n"
         "import json, os, sys\n"
         "from pathlib import Path\n"
+        "target = Path(sys.argv[3]) if len(sys.argv) > 3 else Path('.')\n"
+        "has_hooks = 1 if (target / 'hooks.json').is_file() else 0\n"
         "if sys.argv[0].endswith('agy') and '--strict' in sys.argv:\n"
-        "    snippet = Path(sys.argv[3]) / 'AGENTS.snippet.md'\n"
+        "    snippet = target / 'AGENTS.snippet.md'\n"
         "    content = snippet.read_text(encoding='utf-8') if snippet.is_file() else None\n"
         "    Path(os.environ['RECORDED_PAYLOAD']).write_text(json.dumps({'snippet': content}))\n"
-        "print(json.dumps({'findings': [], 'components': {'skills': 1}}))\n"
+        "print(json.dumps({'findings': [], 'components': {'skills': 1, 'hooks': has_hooks}}))\n"
     )
     for name in ("claude", "agy"):
         executable = fake_bin / name
