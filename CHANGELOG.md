@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.3 — 2026-12-01
 
 - Run planned CLI commands and native fallbacks through `agr exec`, which records exact
   worker attachment, exit code, and elapsed time in `routes.sqlite3`, supports resumed
@@ -11,6 +11,8 @@
 - Bind CLI worker PIDs separately from their coordinator with `agr attach --worker-pid`
   and recognize worker PIDs passed by existing `--pid` callers (#157). Worker exit now
   leaves the live coordinator's route `done` and eligible for a Stop reminder until settled.
+
+- Bump the package, native plugin manifests, and quickstart installation pointers to `0.7.3` (#161).
 
 ## 0.7.2 — 2026-12-01
 
