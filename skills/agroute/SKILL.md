@@ -107,10 +107,12 @@ while `howhard` owns model/effort selection, execution accounting, and writable 
      credit, and a positive `howhard` measurement wins.
 
 6. Keep route lifecycle separate from howhard outcome: `ROUTE` is `routed` / `review` across both
-   `native` and `cli` modes while the owning conversation (`owner_session`) and process remain
-   active (turning `stale` with no wall-clock TTL via plugin `Stop`/`SessionEnd` hooks or process
-   exit if abandoned), then `done` / `switched` / `cancelled`; `done*` retains a plan review
-   warning, and unplanned `howhard` receipts display `—`. After an in-place
+   `native` and `cli` modes while the worker execution, owning conversation (`owner_session`), and
+   owning process remain active (dropping out of `routed_count` to `done` with `OUTCOME=—` once a
+   `swarm` worker is killed or a CLI `worker_process` exits before scoring, or turning `stale` with
+   no wall-clock TTL via plugin `Stop`/`SessionEnd` hooks or coordinator exit if abandoned), then
+   `done` / `switched` / `cancelled`; `done*` retains a plan review warning, and unplanned
+   `howhard` receipts display `—`. After an in-place
    model switch, score only the first model's interruption (`--cause usage_limit`), use
    `agr close ROUTE_ID --switched-to AGENT/MODEL --effort EFFORT` to create a continuation,
    and close its returned `continuation_route_id` with measured `--tokens`, `--seconds`,

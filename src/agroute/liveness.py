@@ -297,3 +297,146 @@ def discover_owner_session(host: str, explicit_session_id: str | None = None) ->
         if cleaned and len(cleaned) <= 256 and not any(ord(ch) < 32 for ch in cleaned):
             return {"host": inferred_host, "session_id": cleaned}
     return None
+
+
+def _extract_cli_worker_args(entry: dict) -> tuple[str, str | None] | None:
+    """Return `(agent, model)` if `entry` is a non-interactive CLI worker invocation, else `None`."""
+    if _is_daemon_agent(entry):
+        return None
+    argv = entry.get("argv") or []
+    agent: str | None = None
+    rest: list[str] = []
+    for idx, token in enumerate(argv[:4]):
+        base = Path(token).name.lstrip("-")
+        if base in _HOST_AGENT_BINARIES:
+            agent = base
+            rest = list(argv[idx + 1 :])
+            break
+    if agent is None:
+        comm = str(entry.get("comm") or "").strip().lstrip("-")
+        if " (" in comm:
+            comm = comm.split(" (", 1)[0].strip()
+        if comm in _HOST_AGENT_BINARIES:
+            agent = comm
+            rest = list(argv[1:])
+
+    if agent == "codex":
+        if not rest or rest[0] != "exec":
+            return None
+    elif agent == "claude":
+        if not rest or rest[0] in ("auth", "plugin"):
+            return None
+        if "-p" not in rest and "--print" not in rest:
+            return None
+        if "/usage" in rest:
+            return None
+    elif agent == "agy":
+        if not rest or rest[0] in ("models", "plugin", "remote-control"):
+            return None
+        if "-p" not in rest and "--prompt" not in rest:
+            return None
+        if "/usage" in rest:
+            return None
+    else:
+        return None
+
+    model: str | None = None
+    for i, tok in enumerate(rest):
+        if tok in ("--model", "-m") and i + 1 < len(rest):
+            model = rest[i + 1].strip() or None
+            break
+        if tok.startswith("--model="):
+            model = tok.split("=", 1)[1].strip() or None
+            break
+    return agent, model
+
+
+def _list_live_entries(proc_root: Path | None = None) -> dict[int, dict]:
+    proc = proc_root if proc_root is not None else Path("/proc")
+    entries: dict[int, dict] = {}
+    if proc_root is not None or proc.is_dir():
+        boot_id = _read_boot_id(proc)
+        try:
+            children = list(proc.iterdir())
+        except OSError:
+            return {}
+        for item in children:
+            name = item.name
+            if not name.isdigit():
+                continue
+            pid = int(name)
+            if pid <= 0:
+                continue
+            parsed = _parse_proc_entry(proc, pid, boot_id)
+            if parsed is not None:
+                entries[pid] = parsed
+        return entries
+
+    try:
+        res = subprocess.run(
+            ["ps", "-eo", "pid="],
+            capture_output=True,
+            text=True,
+            timeout=2,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return {}
+    if res.returncode != 0:
+        return {}
+    for tok in res.stdout.split():
+        if tok.isdigit():
+            pid = int(tok)
+            if pid > 0:
+                parsed = _parse_ps_entry(pid)
+                if parsed is not None:
+                    entries[pid] = parsed
+    return entries
+
+
+def _is_descendant_of(pid: int, ancestor_pid: int, entries: dict[int, dict]) -> bool:
+    cur = pid
+    visited: set[int] = set()
+    while cur > 1 and cur not in visited and len(visited) < 64:
+        if cur == ancestor_pid:
+            return True
+        visited.add(cur)
+        entry = entries.get(cur)
+        if entry is None:
+            return False
+        cur = int(entry.get("ppid") or 0)
+    return False
+
+
+def discover_live_cli_worker_process(
+    target_agent: str,
+    model: str | None = None,
+    *,
+    owner_pid: int | None = None,
+    exclude_pids: set[int] | None = None,
+    proc_root: Path | None = None,
+) -> dict | None:
+    """Find a live non-daemon CLI worker OS process for `(target_agent, model)`, if running."""
+    excluded = exclude_pids or set()
+    entries = _list_live_entries(proc_root=proc_root)
+    candidates: list[tuple[int, int, int, dict]] = []
+    for pid, entry in entries.items():
+        if pid in excluded:
+            continue
+        parsed = _extract_cli_worker_args(entry)
+        if parsed is None:
+            continue
+        proc_agent, proc_model = parsed
+        if proc_agent != target_agent:
+            continue
+        if model and proc_model and proc_model != model:
+            continue
+        desc = 1 if (isinstance(owner_pid, int) and owner_pid > 0 and _is_descendant_of(pid, owner_pid, entries)) else 0
+        raw_start = entry.get("start_token")
+        start_rank = int(raw_start) if isinstance(raw_start, str) and raw_start.isdigit() else 0
+        candidates.append((desc, start_rank, pid, entry))
+
+    if not candidates:
+        return None
+    candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
+    return _to_identity(candidates[0][3])

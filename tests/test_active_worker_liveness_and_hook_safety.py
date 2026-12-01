@@ -1,0 +1,624 @@
+"""Behavioral tests for active worker liveness (`routed_count`) and hook safety (#153)."""
+
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+import re
+import subprocess
+import sys
+
+import pytest
+
+from agroute import Router
+from agroute.cli import main
+
+textual = pytest.importorskip("textual", reason="the TUI dependency is not installed")
+from agroute.tui import build_app  # noqa: E402
+from textual.widgets import DataTable, Static  # noqa: E402
+
+
+def _seed_repo(root: Path, name: str = "repo") -> tuple[Path, Path, Path]:
+    repo = root / name
+    git_dir = repo / ".git"
+    hh_dir = git_dir / "howhard"
+    hh_dir.mkdir(parents=True)
+    state_dir = git_dir / "agroute"
+    cfg = repo / "agroute.toml"
+    cfg.write_text(
+        '[agents.agy]\nplan = "ultra-200"\n'
+        '[[agents.agy.native_candidates]]\nmodel = "gemini-4-carbon-medium"\neffort = "medium"\n'
+        '[[agents.agy.native_candidates]]\nmodel = "pro"\neffort = "standard"\n'
+        '[[agents.agy.cli_candidates]]\nmodel = "gemini-4-carbon-medium"\neffort = "medium"\n\n'
+        '[agents.codex]\nplan = "plus-20"\n'
+        '[[agents.codex.native_candidates]]\nmodel = "gpt-6.2-sol"\neffort = "high"\n'
+        '[[agents.codex.cli_candidates]]\nmodel = "gpt-6.2-sol"\neffort = "high"\n\n'
+        '[agents.claude]\nplan = "max_20x"\n'
+        '[[agents.claude.native_candidates]]\nmodel = "claude-opus-5-5"\neffort = "high"\n'
+        '[[agents.claude.cli_candidates]]\nmodel = "claude-opus-5-5"\neffort = "high"\n',
+        encoding="utf-8",
+    )
+    return repo, hh_dir, state_dir
+
+
+def _seed_usage(router: Router, now: str = "2026-12-01T00:00:00Z") -> None:
+    for agent in ("agy", "codex", "claude"):
+        router.usage_set(
+            agent,
+            session_used_pct=10.0,
+            session_reset_at="2026-12-01T05:00:00Z",
+            weekly_used_pct=10.0,
+            weekly_reset_at="2026-12-07T00:00:00Z",
+            now=now,
+        )
+
+
+def _run_hook(monkeypatch, capsys, argv: list[str], payload: object) -> tuple[int, dict]:
+    raw = payload if isinstance(payload, str) else json.dumps(payload)
+    monkeypatch.setattr("sys.stdin", io.StringIO(raw))
+    rc = main(["hook", *argv])
+    out = capsys.readouterr().out.strip()
+    return rc, json.loads(out) if out else {}
+
+
+def _clear_session_env(monkeypatch, tmp_path: Path | None = None) -> None:
+    if tmp_path is not None:
+        fake_home = tmp_path / "isolated-home"
+        fake_home.mkdir(exist_ok=True)
+        monkeypatch.setenv("HOME", str(fake_home))
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(fake_home / ".config"))
+        monkeypatch.setenv("XDG_DATA_HOME", str(fake_home / ".local" / "share"))
+        monkeypatch.setenv("XDG_STATE_HOME", str(fake_home / ".local" / "state"))
+        monkeypatch.setenv("CODEX_HOME", str(fake_home / ".codex"))
+        monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(fake_home / ".claude"))
+    for var in (
+        "AGROUTE_SESSION_ID",
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "CODEX_THREAD_ID",
+        "CODEX_SESSION_ID",
+        "CLAUDE_SESSION_ID",
+    ):
+        monkeypatch.delenv(var, raising=False)
+
+
+def test_post_tool_never_hijacks_owner_session_on_read_or_inspection_commands(tmp_path, monkeypatch, capsys):
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(spool))
+    _clear_session_env(monkeypatch, tmp_path)
+
+    repo, _, _ = _seed_repo(tmp_path)
+    cfg = repo / "agroute.toml"
+    router = Router(cfg, project=repo, include_user_config=False)
+    _seed_usage(router)
+
+    # An unowned active route (e.g. planned before session env was present).
+    p_unowned = router.plan(
+        "agy",
+        {
+            "decision_id": "1" * 64,
+            "chosen": {"model": "codex/gpt-6.2-sol", "effort": "high"},
+            "cap_met": True,
+            "needs_review": True,
+        },
+        prompt="Background repair worker",
+        now="2026-12-01T00:10:00Z",
+    )
+    rid = p_unowned["route_id"]
+    assert router.show_route(rid, all_repos=False).get("owner_session") is None
+
+    # Another read-only conversation (`conv-reader`) runs `agr list`, `agr show`, and a Python inspection script.
+    for cmd_line, stdout_obj in (
+        ("agr list --limit 50 --json", {"routes": [{"route_id": rid}]}),
+        (f"agr show {rid} --json", {"route_id": rid, "route_status": "review"}),
+        (f"python3 -c 'print(\"{rid}\")' # inspect agr plan records", {"stdout": rid}),
+    ):
+        rc_agy, _ = _run_hook(
+            monkeypatch,
+            capsys,
+            ["post-tool", "--host", "agy", "--config", str(cfg), "--no-user-config"],
+            {
+                "conversationId": "conv-reader",
+                "workspacePaths": [str(repo)],
+                "cwd": str(repo),
+                "toolCall": {"name": "run_command", "args": {"CommandLine": cmd_line}},
+                "toolResult": stdout_obj,
+            },
+        )
+        assert rc_agy == 0
+        rc_claude, _ = _run_hook(
+            monkeypatch,
+            capsys,
+            ["post-tool", "--host", "claude", "--config", str(cfg), "--no-user-config"],
+            {
+                "session_id": "conv-reader-claude",
+                "cwd": str(repo),
+                "tool_name": "Bash",
+                "tool_input": {"command": cmd_line},
+                "tool_response": {"stdout": json.dumps(stdout_obj)},
+            },
+        )
+        assert rc_claude == 0
+
+    # Neither reader conversation hijacked `owner_session`!
+    assert router.show_route(rid, all_repos=False).get("owner_session") is None
+
+    # Reader conversation can end its turn (`fullyIdle == True`) without being blocked by `Stop`!
+    rc_stop, resp_stop = _run_hook(
+        monkeypatch,
+        capsys,
+        ["stop", "--host", "agy", "--config", str(cfg), "--no-user-config"],
+        {
+            "conversationId": "conv-reader",
+            "workspacePaths": [str(repo)],
+            "cwd": str(repo),
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": True,
+        },
+    )
+    assert rc_stop == 0 and resp_stop == {}
+
+    # Meanwhile, `agr close <old> --switched-to ...` backfills ONLY the newly created continuation in stdout,
+    # never attaching `owner_session` onto an unowned input argument if one was mentioned in `tool_input`.
+    p_unowned_2 = router.plan(
+        "claude",
+        {"decision_id": "2" * 64, "chosen": {"model": "claude/claude-opus-5-5", "effort": "high"}},
+        now="2026-12-01T00:11:00Z",
+    )
+    sw = router.close_route(
+        p_unowned_2["route_id"],
+        switched_to="claude/claude-opus-5-5",
+        effort="high",
+        now="2026-12-01T00:12:00Z",
+    )
+    cont_id = sw["continuation_route_id"]
+    assert router.show_route(cont_id, all_repos=False).get("owner_session") is None
+
+    rc_sw, _ = _run_hook(
+        monkeypatch,
+        capsys,
+        ["post-tool", "--host", "claude", "--config", str(cfg), "--no-user-config"],
+        {
+            "session_id": "conv-real-owner",
+            "cwd": str(repo),
+            "tool_name": "Bash",
+            "tool_input": {
+                "command": (
+                    f"agr close {p_unowned_2['route_id']} --switched-to claude/claude-opus-5-5 "
+                    f"# unrelated ref {rid}"
+                )
+            },
+            "tool_response": {"stdout": json.dumps(sw)},
+        },
+    )
+    assert rc_sw == 0
+    assert router.show_route(cont_id, all_repos=False)["owner_session"] == {
+        "host": "claude",
+        "session_id": "conv-real-owner",
+    }
+    assert router.show_route(rid, all_repos=False).get("owner_session") is None
+
+
+def test_antigravity_stop_hook_requires_explicit_fully_idle_true_and_honors_execution_num(
+    tmp_path, monkeypatch, capsys
+):
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(spool))
+    _clear_session_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "conv-busy")
+
+    repo, _, _ = _seed_repo(tmp_path)
+    cfg = repo / "agroute.toml"
+    router = Router(cfg, project=repo, include_user_config=False)
+    _seed_usage(router)
+
+    planned = router.plan(
+        "agy",
+        {"decision_id": "3" * 64, "chosen": {"model": "agy/gemini-4-carbon-medium", "effort": "medium"}},
+        role="impl-worker",
+        now="2026-12-01T00:05:00Z",
+    )
+
+    # 1. `protojson` omits `fullyIdle` when `fullyIdle == false` (background tasks/subagents running):
+    # `Stop` must treat omitted `fullyIdle` as non-idle and return `{}` without nudging or marking stale!
+    rc, resp = _run_hook(
+        monkeypatch,
+        capsys,
+        ["stop", "--host", "agy", "--config", str(cfg), "--no-user-config"],
+        {
+            "conversationId": "conv-busy",
+            "workspacePaths": [str(repo)],
+            "cwd": str(repo),
+            "terminationReason": "NO_TOOL_CALL",
+        },
+    )
+    assert rc == 0 and resp == {}
+    assert router.show_route(planned["route_id"], all_repos=False)["route_status"] == "routed"
+
+    # 2. When `fullyIdle` is `True` and `executionNum >= 1` (already nudged once this turn, even if
+    # `continuationActive` is omitted), `Stop` marks the abandoned route `stale` instead of looping forever!
+    rc2, resp2 = _run_hook(
+        monkeypatch,
+        capsys,
+        ["stop", "--host", "agy", "--config", str(cfg), "--no-user-config", "--now", "2026-12-01T00:06:00Z"],
+        {
+            "conversationId": "conv-busy",
+            "workspacePaths": [str(repo)],
+            "cwd": str(repo),
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": True,
+            "executionNum": 1,
+        },
+    )
+    assert rc2 == 0 and resp2 == {}
+    assert router.show_route(planned["route_id"], all_repos=False)["route_status"] == "stale"
+
+
+@pytest.mark.asyncio
+async def test_swarm_kill_and_subagent_kill_all_drop_routed_count_immediately_while_holding_calibration(
+    tmp_path, monkeypatch, capsys
+):
+    # Verify root Antigravity `hooks.json` matches `run_command`, `swarm`, and `manage_subagents`.
+    hooks_manifest = json.loads(
+        (Path(__file__).resolve().parents[1] / "hooks.json").read_text(encoding="utf-8")
+    )
+    post_matchers = [
+        entry["matcher"]
+        for entry in hooks_manifest["agroute-lifecycle"]["PostToolUse"]
+        if isinstance(entry, dict) and "matcher" in entry
+    ]
+    for tool in ("run_command", "swarm", "manage_subagents"):
+        assert any(re.fullmatch(m, tool) for m in post_matchers), f"hooks.json PostToolUse must match {tool}"
+
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(spool))
+    _clear_session_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "conv-swarm-coord")
+
+    repo, hh_dir, _ = _seed_repo(tmp_path)
+    cfg = repo / "agroute.toml"
+    router = Router(cfg, project=repo, include_user_config=False)
+    router.usage_set(
+        "agy",
+        tier="gemini-5h",
+        tier_used_pct=10.0,
+        tier_reset_at="2026-12-01T05:00:00Z",
+        now="2026-12-01T00:00:00Z",
+    )
+    router.usage_set(
+        "agy",
+        tier="gemini-weekly",
+        tier_used_pct=10.0,
+        tier_reset_at="2026-12-07T00:00:00Z",
+        now="2026-12-01T00:00:00Z",
+    )
+
+    # Plan 1: active swarm worker with default role, renamed at `swarm add` time to `impl-alpha`.
+    r_alpha = router.plan(
+        "agy",
+        {"decision_id": "a" * 64, "chosen": {"model": "agy/gemini-4-carbon-medium", "effort": "medium"}},
+        prompt="Implement alpha",
+        now="2026-12-01T00:01:00Z",
+    )
+    assert r_alpha["invocation"]["parameters"]["name"] == "task-worker"
+    _run_hook(
+        monkeypatch,
+        capsys,
+        ["post-tool", "--host", "agy", "--config", str(cfg), "--no-user-config", "--now", "2026-12-01T00:01:02Z"],
+        {
+            "conversationId": "conv-swarm-coord",
+            "workspacePaths": [str(repo)],
+            "cwd": str(repo),
+            "toolCall": {
+                "name": "swarm",
+                "args": {"action": "add", "name": "impl-alpha", "model": "gemini-4-carbon-medium"},
+            },
+        },
+    )
+
+    # Plan 2: swarm reviewer `rev-beta` (`needs_review=True`).
+    r_beta = router.plan(
+        "agy",
+        {
+            "format": "howhard-decision-v11",
+            "decision_id": "b" * 64,
+            "chosen": {
+                "model": "agy/gemini-4-carbon-medium",
+                "effort": "medium",
+                "needed_credit_usd": 4.0,
+            },
+            "cap_met": True,
+            "needs_review": True,
+        },
+        role="rev-beta",
+        prompt="Review beta",
+        now="2026-12-01T00:02:00Z",
+    )
+
+    # Plan 3: `invoke_subagent` worker (`pro` tier).
+    r_sub = router.plan(
+        "agy",
+        {"decision_id": "c" * 64, "chosen": {"model": "agy/pro", "effort": "standard"}},
+        role="Subagent Researcher",
+        prompt="Survey codebase",
+        now="2026-12-01T00:03:00Z",
+    )
+    assert r_sub["invocation"]["tool_name"] == "invoke_subagent"
+
+    assert router.snapshot(all_repos=False, now="2026-12-01T00:04:00Z")["routed_count"] == 3
+
+    # Coordinator permanently kills `rev-beta` via `swarm` `action="kill"` (deferring `howhard observe`).
+    rc_kill, _ = _run_hook(
+        monkeypatch,
+        capsys,
+        ["post-tool", "--host", "agy", "--config", str(cfg), "--no-user-config", "--now", "2026-12-01T00:10:00Z"],
+        {
+            "conversationId": "conv-swarm-coord",
+            "workspacePaths": [str(repo)],
+            "cwd": str(repo),
+            "toolCall": {"name": "swarm", "args": {"action": "kill", "name": "rev-beta"}},
+        },
+    )
+    assert rc_kill == 0
+
+    snap_after_kill = router.snapshot(all_repos=False, now="2026-12-01T00:10:05Z")
+    assert snap_after_kill["routed_count"] == 2
+    by_id = {r["route_id"]: r for r in snap_after_kill["routes"]}
+    assert by_id[r_beta["route_id"]]["route_status"] == "done"
+    assert by_id[r_beta["route_id"]]["outcome"] is None
+
+    # TUI immediately shows `2 routed`, renders `done*` / `—` for `rev-beta`, and hides it on `h`!
+    app = build_app(lambda: snap_after_kill, refresh_interval=60.0)
+    async with app.run_test(size=(130, 28)) as pilot:
+        await pilot.pause()
+        assert "2 routed · 1 observed" in str(app.query_one("#route-subject", Static).render())
+        table = app.query_one("#routes", DataTable)
+        assert table.get_row(r_beta["route_id"])[0].plain == "done*"
+        assert table.get_row(r_beta["route_id"])[1].plain == "—"
+        await pilot.press("h")
+        await pilot.pause()
+        assert table.row_count == 2
+
+    # Mid-turn usage probe before `howhard observe` STILL holds `last_snapshot` at `00:00:00Z`!
+    router.usage_set(
+        "agy",
+        tier="gemini-5h",
+        tier_used_pct=15.0,
+        tier_reset_at="2026-12-01T05:00:00Z",
+        now="2026-12-01T00:11:00Z",
+    )
+    cal_mid = json.loads((spool / "credit_calibration.json").read_text(encoding="utf-8"))
+    assert cal_mid["pools"]["agy:ultra-200:gemini:session_5h"]["last_snapshot"]["observed_at"] == "2026-12-01T00:00:00Z"
+
+    # Coordinator kills `impl-alpha` (bound via `swarm add` roster rename) and `kill_all` subagents.
+    _run_hook(
+        monkeypatch,
+        capsys,
+        ["post-tool", "--host", "agy", "--config", str(cfg), "--no-user-config", "--now", "2026-12-01T00:12:00Z"],
+        {
+            "conversationId": "conv-swarm-coord",
+            "workspacePaths": [str(repo)],
+            "cwd": str(repo),
+            "toolCall": {"name": "swarm", "args": {"action": "kill", "name": "impl-alpha"}},
+        },
+    )
+    _run_hook(
+        monkeypatch,
+        capsys,
+        ["post-tool", "--host", "agy", "--config", str(cfg), "--no-user-config", "--now", "2026-12-01T00:12:05Z"],
+        {
+            "conversationId": "conv-swarm-coord",
+            "workspacePaths": [str(repo)],
+            "cwd": str(repo),
+            "toolCall": {"name": "manage_subagents", "args": {"Action": "kill_all"}},
+        },
+    )
+    assert router.snapshot(all_repos=False, now="2026-12-01T00:12:10Z")["routed_count"] == 0
+
+    # Even though `routed_count == 0`, none of the 3 finished workers have been observed or `agr close`d yet,
+    # so `Stop` on `fullyIdle == True` still reminds the coordinator once to record outcomes!
+    rc_nudge, resp_nudge = _run_hook(
+        monkeypatch,
+        capsys,
+        ["stop", "--host", "agy", "--config", str(cfg), "--no-user-config"],
+        {
+            "conversationId": "conv-swarm-coord",
+            "workspacePaths": [str(repo)],
+            "cwd": str(repo),
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": True,
+            "continuationActive": False,
+        },
+    )
+    assert rc_nudge == 0 and resp_nudge["decision"] == "continue"
+    assert r_beta["route_id"] in resp_nudge["reason"]
+
+    # `agr close` and `howhard observe` still work seamlessly on ended routes (`close_rec` was not synthesized).
+    router.close_route(r_alpha["route_id"], credit_usd=2.0, now="2026-12-01T00:13:00Z")
+    router.close_route(r_sub["route_id"], status="cancelled", now="2026-12-01T00:13:05Z")
+    (hh_dir / "outcomes.jsonl").write_text(
+        json.dumps(
+            {
+                "id": "rev-beta-obs",
+                "decision_id": "b" * 64,
+                "model": "agy/gemini-4-carbon-medium",
+                "effort": "medium",
+                "outcome": "clean",
+                "needed_credit_usd": 4.0,
+                "observed_at": "2026-12-01T00:14:00+00:00",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    # Now `Stop` allows clean termination (`{}`), and the next probe calibrates the whole `[00:00, 00:15]` span!
+    rc_done, resp_done = _run_hook(
+        monkeypatch,
+        capsys,
+        ["stop", "--host", "agy", "--config", str(cfg), "--no-user-config"],
+        {
+            "conversationId": "conv-swarm-coord",
+            "workspacePaths": [str(repo)],
+            "cwd": str(repo),
+            "terminationReason": "NO_TOOL_CALL",
+            "fullyIdle": True,
+            "continuationActive": False,
+        },
+    )
+    assert rc_done == 0 and resp_done == {}
+
+    router.usage_set(
+        "agy",
+        tier="gemini-5h",
+        tier_used_pct=16.0,
+        tier_reset_at="2026-12-01T05:00:00Z",
+        now="2026-12-01T00:15:00Z",
+    )
+    cal_done = json.loads((spool / "credit_calibration.json").read_text(encoding="utf-8"))
+    pool_after = cal_done["pools"]["agy:ultra-200:gemini:session_5h"]
+    assert pool_after["matched_intervals"] == 1
+    assert pool_after["last_snapshot"]["observed_at"] == "2026-12-01T00:15:00Z"
+
+
+def test_cli_worker_background_pid_and_sync_exit_update_routed_count_and_support_resume(
+    tmp_path, monkeypatch, capsys
+):
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(spool))
+    _clear_session_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "conv-cli-coord")
+
+    repo, _, _ = _seed_repo(tmp_path)
+    cfg = repo / "agroute.toml"
+    router = Router(cfg, project=repo, include_user_config=False)
+    _seed_usage(router, now="2026-12-01T00:59:00Z")
+
+    r_codex = router.plan(
+        "agy",
+        {
+            "decision_id": "d" * 64,
+            "chosen": {"model": "codex/gpt-6.2-sol", "effort": "high"},
+            "cap_met": True,
+            "needs_review": True,
+        },
+        prompt="Fix parser bug",
+        now="2026-12-01T01:00:00Z",
+    )
+    r_claude = router.plan(
+        "agy",
+        {"decision_id": "e" * 64, "chosen": {"model": "claude/claude-opus-5-5", "effort": "high"}},
+        prompt="Audit invariants",
+        now="2026-12-01T01:00:05Z",
+    )
+    assert router.snapshot(all_repos=False, now="2026-12-01T01:00:10Z")["routed_count"] == 2
+
+    # Create a self-contained executable named `codex` so `/proc/<pid>/cmdline` matches a real background CLI worker.
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    fake_codex = fake_bin / "codex"
+    fake_codex.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(60)\n", encoding="utf-8")
+    fake_codex.chmod(0o755)
+
+    worker1 = subprocess.Popen(
+        [str(fake_codex), "exec", "--json", "--model", "gpt-6.2-sol", "-c", "model_reasoning_effort=high", "Fix bug"]
+    )
+    try:
+        # 1. Backgrounded `codex exec`: `PostToolUse` fires while `worker1` is alive -> binds `worker_process`!
+        rc1, _ = _run_hook(
+            monkeypatch,
+            capsys,
+            ["post-tool", "--host", "agy", "--config", str(cfg), "--no-user-config", "--now", "2026-12-01T01:00:15Z"],
+            {
+                "conversationId": "conv-cli-coord",
+                "workspacePaths": [str(repo)],
+                "cwd": str(repo),
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": (
+                            f"{fake_codex} exec --json --model gpt-6.2-sol -c model_reasoning_effort=high 'Fix bug'"
+                        )
+                    },
+                },
+            },
+        )
+        assert rc1 == 0
+        shown_running = router.show_route(r_codex["route_id"], all_repos=False)
+        assert shown_running["route_status"] == "review"
+        assert shown_running["worker_process"]["pid"] == worker1.pid
+        assert shown_running["worker_alive"] is True
+        assert router.snapshot(all_repos=False, now="2026-12-01T01:00:20Z")["routed_count"] == 2
+
+        # Terminate `worker1` while the coordinator (`os.getpid()`) stays alive!
+        worker1.terminate()
+        worker1.wait(timeout=5)
+    finally:
+        if worker1.poll() is None:
+            worker1.kill()
+            worker1.wait(timeout=5)
+
+    # Immediately at read time (no hook needed!), `r_codex` transitions to `done` (`outcome=None`) and drops from `routed_count`!
+    shown_exited = router.show_route(r_codex["route_id"], all_repos=False)
+    assert shown_exited["route_status"] == "done"
+    assert shown_exited["outcome"] is None
+    assert shown_exited["worker_alive"] is False
+    assert router.snapshot(all_repos=False, now="2026-12-01T01:05:00Z")["routed_count"] == 1
+
+    # 2. Multi-turn `codex exec resume` on the same open route: while Turn 2 runs, `routed_count` rises back to 2!
+    worker2 = subprocess.Popen(
+        [str(fake_codex), "exec", "resume", "--json", "--model", "gpt-6.2-sol", "thread-1", "Follow-up"]
+    )
+    try:
+        _run_hook(
+            monkeypatch,
+            capsys,
+            ["post-tool", "--host", "agy", "--config", str(cfg), "--no-user-config", "--now", "2026-12-01T01:06:00Z"],
+            {
+                "conversationId": "conv-cli-coord",
+                "workspacePaths": [str(repo)],
+                "cwd": str(repo),
+                "toolCall": {
+                    "name": "run_command",
+                    "args": {
+                        "CommandLine": f"{fake_codex} exec resume --json --model gpt-6.2-sol thread-1 'Follow-up'"
+                    },
+                },
+            },
+        )
+        assert router.show_route(r_codex["route_id"], all_repos=False)["route_status"] == "review"
+        assert router.snapshot(all_repos=False, now="2026-12-01T01:06:05Z")["routed_count"] == 2
+        worker2.terminate()
+        worker2.wait(timeout=5)
+    finally:
+        if worker2.poll() is None:
+            worker2.kill()
+            worker2.wait(timeout=5)
+
+    assert router.snapshot(all_repos=False, now="2026-12-01T01:07:00Z")["routed_count"] == 1
+
+    # 3. Synchronous `claude -p` worker that already exited before `PostToolUse` fires -> immediately `done` (`routed_count == 0`)!
+    rc_sync, _ = _run_hook(
+        monkeypatch,
+        capsys,
+        ["post-tool", "--host", "agy", "--config", str(cfg), "--no-user-config", "--now", "2026-12-01T01:08:00Z"],
+        {
+            "conversationId": "conv-cli-coord",
+            "workspacePaths": [str(repo)],
+            "cwd": str(repo),
+            "toolCall": {
+                "name": "run_command",
+                "args": {
+                    "CommandLine": "claude -p --verbose --output-format stream-json --model claude-opus-5-5 --effort high 'Audit'"
+                },
+            },
+        },
+    )
+    assert rc_sync == 0
+    assert router.show_route(r_claude["route_id"], all_repos=False)["route_status"] == "done"
+    assert router.show_route(r_claude["route_id"], all_repos=False)["outcome"] is None
+    assert router.snapshot(all_repos=False, now="2026-12-01T01:08:05Z")["routed_count"] == 0

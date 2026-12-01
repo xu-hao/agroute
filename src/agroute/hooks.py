@@ -8,9 +8,11 @@ from pathlib import Path
 import re
 
 from .config import load_config
+from .liveness import discover_live_cli_worker_process
 from .route_store import append_route_records, writable_store
 from .routes import (
     ROUTE_ATTACH_FORMAT,
+    ROUTE_ENDED_FORMAT,
     ROUTE_STALE_FORMAT,
     load_repository_routes,
     registered_repositories,
@@ -21,12 +23,18 @@ from .validation import AGENTS, format_timestamp
 
 _SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,256}$")
 _ROUTE_ID_RE = re.compile(r"\broute-[0-9a-f]{12}\b")
+_AGR_BIN_RE = re.compile(r"(?:^|[\s/\"'])ag(?:r|route)\b")
+_AGR_PLAN_RE = re.compile(r"\bplan\b")
+_CODEX_EXEC_RE = re.compile(r"(?:^|[\s/\"'])codex\s+exec\b")
+_CLAUDE_PRINT_RE = re.compile(r"(?:^|[\s/\"'])claude\b[^\n;|&]*(?:\s(?:-p|--print)\b)")
+_AGY_PRINT_RE = re.compile(r"(?:^|[\s/\"'])agy\b[^\n;|&]*(?:\s(?:-p|--prompt)\b)")
+_MODEL_FLAG_RE = re.compile(r"(?:--model(?:=|\s+)|-m\s+)['\"]?([A-Za-z0-9._:/-]+)['\"]?")
 
 
 def _infer_host(host: str | None, payload: dict) -> str:
     if host in AGENTS:
         return host
-    if "conversationId" in payload or "fullyIdle" in payload:
+    if any(k in payload for k in ("conversationId", "fullyIdle", "executionNum", "terminationReason")):
         return "agy"
     if "thread_id" in payload or "threadId" in payload:
         return "codex"
@@ -41,6 +49,16 @@ def _extract_session_id(payload: dict) -> str | None:
             if cleaned and len(cleaned) <= 256 and not any(ord(ch) < 32 for ch in cleaned):
                 return cleaned
     return None
+
+
+def _nonneg_int(value: object) -> int:
+    if isinstance(value, bool) or value is None:
+        return 0
+    try:
+        parsed = int(str(value).strip())
+        return parsed if parsed > 0 else 0
+    except (TypeError, ValueError):
+        return 0
 
 
 def _candidate_repositories(config, payload: dict) -> list[dict]:
@@ -86,6 +104,12 @@ def _candidate_repositories(config, payload: dict) -> list[dict]:
     ]
 
 
+def _is_unsettled_route(route: dict) -> bool:
+    """Return `True` when a planned route is neither observed, explicitly closed, nor `stale`."""
+    rs = route.get("route_status")
+    return rs in ("routed", "review") or (rs == "done" and route.get("outcome") is None)
+
+
 def _open_routes_for_session(config, payload: dict, session_id: str) -> list[tuple[Path, Path, dict]]:
     matched: list[tuple[Path, Path, dict]] = []
     for repo in _candidate_repositories(config, payload):
@@ -93,12 +117,38 @@ def _open_routes_for_session(config, payload: dict, session_id: str) -> list[tup
         sr = Path(repo["state_root"])
         routes = load_repository_routes(cr, sr, str(repo["repository_id"]))
         for r in routes:
-            if r.get("route_status") not in ("routed", "review"):
+            if not _is_unsettled_route(r):
                 continue
             sess = r.get("owner_session")
             if isinstance(sess, dict) and sess.get("session_id") == session_id:
                 matched.append((cr, sr, r))
     return matched
+
+
+def _repo_config_for(config, cr: Path, sr: Path):
+    return (
+        config
+        if sr == config.state_root
+        else load_config(
+            None,
+            project=cr,
+            state_directory=sr if getattr(config, "explicit_state", False) else None,
+            include_user_config=False,
+        )
+    )
+
+
+def _append_records_by_state_root(
+    config,
+    records_by_sr: dict[Path, tuple[Path, list[dict]]],
+) -> None:
+    for sr, (cr, records) in records_by_sr.items():
+        if not records or not writable_store(sr):
+            continue
+        repo_cfg = _repo_config_for(config, cr, sr)
+        with _usage_locked(repo_cfg):
+            claim(repo_cfg)
+            append_route_records(sr, records)
 
 
 def _mark_routes_stale(
@@ -117,16 +167,7 @@ def _mark_routes_stale(
     for sr, (cr, routes) in by_sr.items():
         if not writable_store(sr):
             continue
-        repo_cfg = (
-            config
-            if sr == config.state_root
-            else load_config(
-                None,
-                project=cr,
-                state_directory=sr if getattr(config, "explicit_state", False) else None,
-                include_user_config=False,
-            )
-        )
+        repo_cfg = _repo_config_for(config, cr, sr)
         records = [
             {
                 "format": ROUTE_STALE_FORMAT,
@@ -157,63 +198,273 @@ def _handle_session_start(payload: dict) -> dict:
     return {}
 
 
+def _extract_tool_context(payload: dict) -> tuple[str, dict, bool]:
+    tool_call = payload.get("toolCall") if isinstance(payload.get("toolCall"), dict) else {}
+    tool_name = str(payload.get("tool_name") or tool_call.get("name") or "").strip()
+    raw_args = tool_call.get("args") if "args" in tool_call else payload.get("tool_input")
+    if isinstance(raw_args, str):
+        try:
+            parsed_args = json.loads(raw_args)
+            tool_args = parsed_args if isinstance(parsed_args, dict) else {}
+        except ValueError:
+            tool_args = {}
+    elif isinstance(raw_args, dict):
+        tool_args = raw_args
+    else:
+        tool_args = {}
+
+    has_error = bool(payload.get("error")) or bool(payload.get("toolResultIsError"))
+    resp = payload.get("tool_response")
+    if isinstance(resp, dict) and bool(resp.get("is_error")):
+        has_error = True
+    return tool_name, tool_args, has_error
+
+
+def _invokes_route_creation(command_str: str) -> bool:
+    if not command_str or not _AGR_BIN_RE.search(command_str):
+        return False
+    return bool(_AGR_PLAN_RE.search(command_str) or "--switched-to" in command_str)
+
+
+def _parse_cli_worker_command(command_str: str) -> tuple[str, str | None] | None:
+    if not command_str:
+        return None
+    cli_agent: str | None = None
+    if _CODEX_EXEC_RE.search(command_str):
+        cli_agent = "codex"
+    elif _CLAUDE_PRINT_RE.search(command_str) and "/usage" not in command_str:
+        cli_agent = "claude"
+    elif _AGY_PRINT_RE.search(command_str) and "/usage" not in command_str:
+        cli_agent = "agy"
+    if cli_agent is None:
+        return None
+
+    m = _MODEL_FLAG_RE.search(command_str)
+    model = m.group(1) if m else None
+    if model and "/" in model:
+        prefix, rest = model.split("/", 1)
+        if prefix in AGENTS and rest:
+            model = rest
+    return cli_agent, model
+
+
+def _session_matches_or_unowned(route: dict, sid: str) -> bool:
+    sess = route.get("owner_session")
+    if isinstance(sess, dict) and sess.get("session_id"):
+        return sess.get("session_id") == sid
+    return True
+
+
+def _swarm_roster_name(route: dict) -> str | None:
+    wn = route.get("worker_name")
+    if isinstance(wn, str) and wn.strip():
+        return wn.strip()
+    inv = route.get("invocation")
+    if isinstance(inv, dict) and inv.get("tool_name") == "swarm":
+        params = inv.get("parameters") or {}
+        nm = params.get("name")
+        if isinstance(nm, str) and nm.strip():
+            return nm.strip()
+    return None
+
+
 def _handle_post_tool(config, host: str, payload: dict, now_dt) -> dict:
     sid = _extract_session_id(payload)
     if not sid:
         return {}
-    haystack = json.dumps(
-        {
-            "tool_input": payload.get("tool_input"),
-            "toolCall": payload.get("toolCall"),
-            "tool_response": payload.get("tool_response"),
-            "toolResult": payload.get("toolResult"),
-        },
-        default=str,
-    )
-    if "agr" not in haystack and "agroute" not in haystack and "route-" not in haystack:
-        return {}
-    mentioned_ids = set(_ROUTE_ID_RE.findall(haystack))
-    if not mentioned_ids:
+    tool_name, tool_args, has_error = _extract_tool_context(payload)
+    if has_error:
         return {}
 
-    attached_iso = format_timestamp(now_dt)
-    for repo in _candidate_repositories(config, payload):
-        cr = Path(repo["capture_root"])
-        sr = Path(repo["state_root"])
-        if not writable_store(sr):
-            continue
-        routes = load_repository_routes(cr, sr, str(repo["repository_id"]))
-        targets = [
-            r["route_id"]
-            for r in routes
-            if r["route_id"] in mentioned_ids
-            and r.get("route_status") in ("routed", "review")
-            and r.get("owner_session") is None
-        ]
-        if not targets:
-            continue
-        repo_cfg = (
-            config
-            if sr == config.state_root
-            else load_config(
-                None,
-                project=cr,
-                state_directory=sr if getattr(config, "explicit_state", False) else None,
-                include_user_config=False,
-            )
-        )
-        records = [
+    now_iso = format_timestamp(now_dt)
+
+    if tool_name == "swarm":
+        action = str(tool_args.get("action") or "").strip().lower()
+        name = str(tool_args.get("name") or "").strip()
+        if not name or action not in ("add", "kill"):
+            return {}
+        by_sr: dict[Path, tuple[Path, list[dict]]] = {}
+        for repo in _candidate_repositories(config, payload):
+            cr, sr = Path(repo["capture_root"]), Path(repo["state_root"])
+            routes = load_repository_routes(cr, sr, str(repo["repository_id"]))
+            if action == "kill":
+                for r in routes:
+                    if r.get("route_status") not in ("routed", "review"):
+                        continue
+                    if (r.get("invocation") or {}).get("tool_name") != "swarm":
+                        continue
+                    if _swarm_roster_name(r) == name and _session_matches_or_unowned(r, sid):
+                        by_sr.setdefault(sr, (cr, []))[1].append(
+                            {
+                                "format": ROUTE_ENDED_FORMAT,
+                                "route_id": r["route_id"],
+                                "ended_at": now_iso,
+                                "reason": "swarm_kill",
+                            }
+                        )
+            elif action == "add":
+                already_named = any(
+                    r.get("route_status") in ("routed", "review")
+                    and (r.get("invocation") or {}).get("tool_name") == "swarm"
+                    and _swarm_roster_name(r) == name
+                    and _session_matches_or_unowned(r, sid)
+                    for r in routes
+                )
+                if not already_named:
+                    req_model = str(tool_args.get("model") or "").strip()
+                    candidates = [
+                        r
+                        for r in routes
+                        if r.get("route_status") in ("routed", "review")
+                        and (r.get("invocation") or {}).get("tool_name") == "swarm"
+                        and _swarm_roster_name(r) == "task-worker"
+                        and (r.get("owner_session") or {}).get("session_id") == sid
+                        and (not req_model or r.get("model") == req_model)
+                    ]
+                    if candidates:
+                        candidates.sort(key=lambda r: r["created_at"], reverse=True)
+                        by_sr.setdefault(sr, (cr, []))[1].append(
+                            {
+                                "format": ROUTE_ATTACH_FORMAT,
+                                "route_id": candidates[0]["route_id"],
+                                "attached_at": now_iso,
+                                "worker_name": name,
+                            }
+                        )
+        _append_records_by_state_root(config, by_sr)
+        return {}
+
+    if tool_name == "manage_subagents":
+        sub_action = str(tool_args.get("Action") or tool_args.get("action") or "").strip().lower()
+        if sub_action != "kill_all":
+            return {}
+        by_sr = {}
+        for repo in _candidate_repositories(config, payload):
+            cr, sr = Path(repo["capture_root"]), Path(repo["state_root"])
+            routes = load_repository_routes(cr, sr, str(repo["repository_id"]))
+            for r in routes:
+                if (
+                    r.get("route_status") in ("routed", "review")
+                    and (r.get("invocation") or {}).get("tool_name") == "invoke_subagent"
+                    and (r.get("owner_session") or {}).get("session_id") == sid
+                ):
+                    by_sr.setdefault(sr, (cr, []))[1].append(
+                        {
+                            "format": ROUTE_ENDED_FORMAT,
+                            "route_id": r["route_id"],
+                            "ended_at": now_iso,
+                            "reason": "subagent_kill_all",
+                        }
+                    )
+        _append_records_by_state_root(config, by_sr)
+        return {}
+
+    if tool_name not in ("Bash", "run_command", ""):
+        return {}
+
+    raw_cmd = tool_args.get("command") if "command" in tool_args else tool_args.get("CommandLine")
+    command_str = str(raw_cmd) if isinstance(raw_cmd, str) else ""
+    if not command_str:
+        return {}
+
+    # 1. Backfill `owner_session` strictly from route-creation outputs (`agr plan` / `--switched-to`),
+    # never from read/inspection commands or input arguments.
+    if _invokes_route_creation(command_str):
+        output_haystack = json.dumps(
             {
-                "format": ROUTE_ATTACH_FORMAT,
-                "route_id": rid,
-                "attached_at": attached_iso,
-                "owner_session": {"host": host, "session_id": sid},
-            }
-            for rid in targets
-        ]
-        with _usage_locked(repo_cfg):
-            claim(repo_cfg)
-            append_route_records(sr, records)
+                "tool_response": payload.get("tool_response"),
+                "toolResult": payload.get("toolResult"),
+            },
+            default=str,
+        )
+        input_ids = set(_ROUTE_ID_RE.findall(command_str))
+        created_ids = set(_ROUTE_ID_RE.findall(output_haystack)) - input_ids
+        if created_ids:
+            by_sr = {}
+            for repo in _candidate_repositories(config, payload):
+                cr, sr = Path(repo["capture_root"]), Path(repo["state_root"])
+                routes = load_repository_routes(cr, sr, str(repo["repository_id"]))
+                for r in routes:
+                    if (
+                        r["route_id"] in created_ids
+                        and r.get("route_status") in ("routed", "review")
+                        and r.get("owner_session") is None
+                    ):
+                        by_sr.setdefault(sr, (cr, []))[1].append(
+                            {
+                                "format": ROUTE_ATTACH_FORMAT,
+                                "route_id": r["route_id"],
+                                "attached_at": now_iso,
+                                "owner_session": {"host": host, "session_id": sid},
+                            }
+                        )
+            _append_records_by_state_root(config, by_sr)
+
+    # 2. Track cross-agent CLI worker execution (`codex exec`, `claude -p`, `agy -p`).
+    cli_spec = _parse_cli_worker_command(command_str)
+    if cli_spec is not None:
+        cli_agent, cli_model = cli_spec
+        all_candidates: list[tuple[Path, Path, dict]] = []
+        bound_pids: set[int] = set()
+        for repo in _candidate_repositories(config, payload):
+            cr, sr = Path(repo["capture_root"]), Path(repo["state_root"])
+            routes = load_repository_routes(cr, sr, str(repo["repository_id"]))
+            for r in routes:
+                wp = r.get("worker_process")
+                if r.get("worker_alive") is True and isinstance(wp, dict) and isinstance(wp.get("pid"), int):
+                    bound_pids.add(wp["pid"])
+                if r.get("execution_mode") != "cli" or not _is_unsettled_route(r):
+                    continue
+                if r.get("target_agent") != cli_agent:
+                    continue
+                if cli_model is not None and r.get("model") != cli_model:
+                    continue
+                if not _session_matches_or_unowned(r, sid):
+                    continue
+                all_candidates.append((cr, sr, r))
+
+        if all_candidates:
+            all_candidates.sort(
+                key=lambda item: (
+                    item[2].get("worker_alive") is not True,
+                    item[2].get("route_status") in ("routed", "review"),
+                    item[2]["created_at"],
+                ),
+                reverse=True,
+            )
+            cr, sr, target_route = all_candidates[0]
+            owner_pid = (target_route.get("owner_process") or {}).get("pid")
+            live_worker = discover_live_cli_worker_process(
+                cli_agent,
+                target_route.get("model"),
+                owner_pid=owner_pid if isinstance(owner_pid, int) else None,
+                exclude_pids=bound_pids,
+            )
+            by_sr = {}
+            if live_worker is not None:
+                attach_rec: dict = {
+                    "format": ROUTE_ATTACH_FORMAT,
+                    "route_id": target_route["route_id"],
+                    "attached_at": now_iso,
+                    "worker_process": live_worker,
+                }
+                if target_route.get("owner_session") is None:
+                    attach_rec["owner_session"] = {"host": host, "session_id": sid}
+                by_sr[sr] = (cr, [attach_rec])
+            elif not bool(tool_args.get("IsDaemon")) and target_route.get("route_status") in ("routed", "review"):
+                by_sr[sr] = (
+                    cr,
+                    [
+                        {
+                            "format": ROUTE_ENDED_FORMAT,
+                            "route_id": target_route["route_id"],
+                            "ended_at": now_iso,
+                            "reason": "cli_exit",
+                        }
+                    ],
+                )
+            _append_records_by_state_root(config, by_sr)
+
     return {}
 
 
@@ -222,14 +473,15 @@ def _handle_stop(config, host: str, payload: dict, now_dt) -> dict:
     if not sid:
         return {}
 
-    if host == "agy" or "fullyIdle" in payload:
-        if payload.get("fullyIdle") is False:
+    if host == "agy" or any(k in payload for k in ("fullyIdle", "executionNum", "terminationReason", "continuationActive")):
+        # Antigravity encodes Stop payloads with protojson (`omitempty`), omitting `fullyIdle` when false.
+        if not bool(payload.get("fullyIdle", False)):
             return {}
         open_items = _open_routes_for_session(config, payload, sid)
         if not open_items:
             return {}
         term_reason = str(payload.get("terminationReason") or "NO_TOOL_CALL")
-        cont_active = bool(payload.get("continuationActive", False))
+        cont_active = bool(payload.get("continuationActive", False)) or _nonneg_int(payload.get("executionNum")) > 0
         if term_reason == "NO_TOOL_CALL" and not cont_active:
             ids = ", ".join(r["route_id"] for _, _, r in open_items[:6])
             return {

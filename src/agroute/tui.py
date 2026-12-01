@@ -276,6 +276,15 @@ def _owner_pid_summary(row: dict) -> str | None:
     return f"{proc['pid']} ({state})"
 
 
+def _worker_pid_summary(row: dict) -> str | None:
+    proc = row.get("worker_process")
+    if not isinstance(proc, dict) or not isinstance(proc.get("pid"), int):
+        return None
+    alive = row.get("worker_alive")
+    state = "alive" if alive is True else ("exited" if alive is False else "recorded")
+    return f"{proc['pid']} ({state})"
+
+
 def _owner_session_summary(row: dict, *, compact: bool = False) -> str | None:
     sess = row.get("owner_session")
     if not isinstance(sess, dict):
@@ -315,6 +324,8 @@ def _detail_text(row: dict) -> str:
     sess_suffix = f" · session: {sess_txt}" if sess_txt else ""
     owner_txt = _owner_pid_summary(row)
     pid_suffix = f" · owner_pid: {owner_txt}" if owner_txt else ""
+    worker_txt = _worker_pid_summary(row)
+    worker_suffix = f" · worker_pid: {worker_txt}" if worker_txt else ""
     return (
         f"{row['route_id']} · route={route_lbl} · {row['execution_mode']} "
         f"({row['host_agent']} → {row['target_agent']}) · {_repository_label(row['repository'])}\n"
@@ -324,7 +335,7 @@ def _detail_text(row: dict) -> str:
         f"selection: session_cost_usd={session_cost} · needed_credit_usd={needed_credit} · available_credit_usd={available_credit}\n"
         f"outcome: {outcome_text} · exec_id: {exec_id} · tokens: {tokens} · duration: {dur} · observed cost: {cost}\n"
         f"label: {row['label']}\n"
-        f"routed: {row['created_at']} · observed: {row.get('observed_at') or '—'}{sess_suffix}{pid_suffix}"
+        f"routed: {row['created_at']} · observed: {row.get('observed_at') or '—'}{sess_suffix}{pid_suffix}{worker_suffix}"
     )
 
 
@@ -354,6 +365,7 @@ def _modal_detail(row: dict) -> str:
         f"Observed at: {row.get('observed_at') or '—'}",
         f"Owner session: {_owner_session_summary(row) or '—'}",
         f"Owner PID: {_owner_pid_summary(row) or '—'}",
+        f"Worker PID: {_worker_pid_summary(row) or '—'}",
         f"Outcome: {outcome_disp}",
         f"Outcome source: {row.get('outcome_source') or '—'}",
         f"Cause: {row.get('cause') or '—'}",

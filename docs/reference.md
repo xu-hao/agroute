@@ -853,15 +853,19 @@ uses only `decision_id`; keep howhard's `--id` as a human-readable execution ID.
 The `ROUTE` column belongs to agroute: `routed` and `review` are active; `stale` marks an
 unobserved, unclosed route whose owning conversation (`owner_session`) ended or whose
 recorded owning OS process (`owner_process`) has exited;
-`done`, `switched`, and `cancelled` are terminal. Compact displays mark completed plans
+`done`, `switched`, and `cancelled` are terminal (a route whose worker execution has
+finished via `swarm` `kill`, `manage_subagents` `kill_all`, synchronous CLI exit, or
+exited `worker_process` before `howhard observe` or `agr close` also displays `done` /
+`done*` with `OUTCOME = —`, removing finished workers from `routed_count` while keeping the
+route open for observation, closure, and credit calibration). Compact displays mark completed plans
 with `needs_review` or `cap_met == false` as `done*`, preserving the review warning after
 completion. Direct `howhard` decision receipts without an `agr plan` record (`hh-*`) and
 standalone raw observations (`obs-*`) have no active agroute route lifecycle (`—`) and do
 not count toward `routed_count` (`N routed`). The separate `OUTCOME` column belongs to
 howhard: `clean`, `loud`, `silent`, or `interrupted`; `—` means no observation. A route
-closed as `done` without an observation displays `unscored`, an agroute marker that does
+explicitly closed as `done` via `agr close` without an observation displays `unscored`, an agroute marker that does
 not create a howhard capability observation. JSON exposes `route_status`, `outcome`,
-`outcome_source`, `owner_session`, `owner_process`, and `owner_alive`; linked receipts use
+`outcome_source`, `owner_session`, `owner_process`, `owner_alive`, `worker_process`, and `worker_alive`; linked receipts use
 `matched_receipt` and explicitly linked raw observations use `linked_raw`.
 
 - `agr tui [--repo NAME] [--agent AGENT] [--current-repo] [--limit N | --all] [--refresh-interval SEC] [--no-probe]`:
@@ -928,16 +932,23 @@ hours or days until observed, closed, or ended with its owning conversation or p
   hook JSON on `stdin` and always fails open (`{}`) on invalid payloads:
   - `session-start` writes `export AGROUTE_SESSION_ID=<session_id>` to `$CLAUDE_ENV_FILE`
     when set so subsequent `Bash` commands (`agr plan`) inherit the Claude session ID.
-  - `post-tool` backfills `owner_session` onto newly created open routes when `agr plan`
-    ran before `AGROUTE_SESSION_ID` was present.
-  - `stop` ignores Antigravity turns with `fullyIdle == false` (background subagents or
-    tasks still running). When `fullyIdle == true` (or on Claude/Codex `Stop` with
-    `stop_hook_active == false`) and open routes exist for that conversation across any
-    registered repository, `stop` nudges once (`{"decision": "continue", ...}` on
-    Antigravity `NO_TOOL_CALL`, `{"decision": "block", ...}` on Claude/Codex) so forgotten
-    observations/closures complete cleanly; on `USER_CANCELED`, `ERROR`, budget/invocation
-    limits, or repeated Antigravity idle stop, it appends `agroute-route-stale-v1` events
-    and releases unspent reservations.
+  - `post-tool` (`run_command|swarm|manage_subagents` in Antigravity, `Bash` in Claude Code /
+    Codex) backfills `owner_session` strictly from new route IDs emitted in `agr plan` or
+    `agr close --switched-to` outputs (never from `agr list`, `agr show`, or input arguments),
+    rebinds default `"task-worker"` swarm roster names on `swarm` `action = "add"`, records
+    non-close `agroute-route-ended-v1` events on `swarm` `action = "kill"`,
+    `manage_subagents` `Action = "kill_all"`, or synchronous CLI worker completion, and attaches
+    live background CLI `worker_process` identities (`{pid, start_token, boot_id}`) so
+    `routed_count` tracks active workers and resumes cleanly across `codex exec resume` turns.
+  - `stop` requires explicit `fullyIdle == true` on Antigravity (ignoring `protojson`-omitted
+    `fullyIdle` when background subagents or tasks are still running). When `fullyIdle == true`
+    (or on Claude/Codex `Stop` with `stop_hook_active == false`) and unsettled routes exist for
+    that conversation across any registered repository, `stop` nudges once
+    (`{"decision": "continue", ...}` on Antigravity `NO_TOOL_CALL` with
+    `not continuationActive` and `executionNum == 0`, `{"decision": "block", ...}` on
+    Claude/Codex) so forgotten observations/closures complete cleanly; on `USER_CANCELED`,
+    `ERROR`, budget/invocation limits, or repeated Antigravity idle stop, it appends
+    `agroute-route-stale-v1` events and releases unspent reservations.
   - `session-end` appends `agroute-route-stale-v1` events and releases unspent reservations
     for any open routes of `session_id` when a session exits or clears.
 - **Automatic `owner_process` fallback**: `agr plan` also walks parent PIDs past transient

@@ -33,6 +33,7 @@ SNAPSHOT_FORMAT = "agroute-snapshot-v1"
 REPOS_FORMAT = "agroute-repositories-v1"
 ROUTE_CLOSE_FORMAT = "agroute-route-close-v1"
 ROUTE_ATTACH_FORMAT = "agroute-route-attach-v1"
+ROUTE_ENDED_FORMAT = "agroute-route-ended-v1"
 ROUTE_STALE_FORMAT = "agroute-route-stale-v1"
 OBSERVED_STATUSES = frozenset({"clean", "loud", "silent", "interrupted"})
 CLOSE_STATUSES = ("done", "switched", "cancelled")
@@ -789,6 +790,9 @@ def load_repository_routes(capture_root: Path, state_root: Path, repository_id: 
     plan_records: list[dict] = []
     close_by_route: dict[str, dict] = {}
     attach_by_route: dict[str, dict] = {}
+    worker_by_route: dict[str, dict] = {}
+    worker_name_by_route: dict[str, str] = {}
+    ended_by_route: dict[str, dict] = {}
     session_by_route: dict[str, dict] = {}
     stale_by_route: dict[str, dict] = {}
     for item in raw_route_records:
@@ -803,10 +807,23 @@ def load_repository_routes(capture_root: Path, state_root: Path, repository_id: 
                 op = item.get("owner_process")
                 if isinstance(op, dict):
                     attach_by_route[rid] = op
+                    worker_by_route.pop(rid, None)
+                    ended_by_route.pop(rid, None)
+                wp = item.get("worker_process")
+                if isinstance(wp, dict):
+                    worker_by_route[rid] = wp
+                    ended_by_route.pop(rid, None)
+                wn = item.get("worker_name")
+                if isinstance(wn, str) and wn.strip():
+                    worker_name_by_route[rid] = wn.strip()
                 osess = item.get("owner_session")
                 if isinstance(osess, dict):
                     session_by_route[rid] = osess
                 stale_by_route.pop(rid, None)
+        elif fmt == ROUTE_ENDED_FORMAT:
+            rid = item.get("route_id")
+            if isinstance(rid, str) and rid:
+                ended_by_route[rid] = item
         elif fmt == ROUTE_STALE_FORMAT:
             rid = item.get("route_id")
             if isinstance(rid, str) and rid:
@@ -862,6 +879,14 @@ def load_repository_routes(capture_root: Path, state_root: Path, repository_id: 
         owner_proc = attach_by_route.get(route_id, rec.get("owner_process"))
         owner_proc = deepcopy(owner_proc) if isinstance(owner_proc, dict) else None
         owner_alive = is_process_alive(owner_proc) if owner_proc is not None else None
+        worker_proc = worker_by_route.get(route_id)
+        worker_proc = deepcopy(worker_proc) if isinstance(worker_proc, dict) else None
+        worker_alive = is_process_alive(worker_proc) if worker_proc is not None else None
+        worker_name = worker_name_by_route.get(route_id)
+        if not worker_name and isinstance(rec.get("invocation"), dict):
+            inv_p = rec["invocation"].get("parameters") or {}
+            if isinstance(inv_p.get("name"), str) and inv_p["name"].strip():
+                worker_name = inv_p["name"].strip()
         owner_sess = session_by_route.get(route_id, rec.get("owner_session"))
         owner_sess = deepcopy(owner_sess) if isinstance(owner_sess, dict) else None
 
@@ -872,6 +897,8 @@ def load_repository_routes(capture_root: Path, state_root: Path, repository_id: 
             route_status = "done"
         elif route_id in stale_by_route or owner_alive is False:
             route_status = "stale"
+        elif route_id in ended_by_route or worker_alive is False:
+            route_status = "done"
         elif needs_review or cap_met is False:
             route_status = "review"
         else:
@@ -879,7 +906,7 @@ def load_repository_routes(capture_root: Path, state_root: Path, repository_id: 
 
         if hh_outcome:
             outcome: str | None = str(hh_outcome)
-        elif route_status == "done":
+        elif close_rec is not None and route_status == "done":
             outcome = "unscored"
             outcome_source = "unscored"
         else:
@@ -976,6 +1003,9 @@ def load_repository_routes(capture_root: Path, state_root: Path, repository_id: 
             "task_text": task_text[:4000] if isinstance(task_text, str) else None,
             "owner_process": owner_proc,
             "owner_alive": owner_alive,
+            "worker_process": worker_proc,
+            "worker_alive": worker_alive,
+            "worker_name": worker_name,
             "owner_session": owner_sess,
         }
         if isinstance(close_rec, dict) and type(close_rec.get("credit_usd")) in (int, float):
