@@ -83,7 +83,7 @@ while `howhard` owns model/effort selection, execution accounting, and writable 
    - When `execution_mode == "cli"` (`target_agent != host_agent`), run the non-interactive
      CLI command in `invocation.argv` (`codex exec --json`, `claude -p --verbose --output-format stream-json`,
      or `agy -p --output-format stream-json`), capturing its output in a task-owned temporary file
-     (optionally binding a dedicated runner/worker PID with `agr attach ROUTE_ID --pid PID`).
+     (optionally binding a dedicated runner or worker PID with `agr attach ROUTE_ID --worker-pid PID`).
 5. After actual execution, record feedback in `howhard` following `feedback` in the resolved plan:
    - When `feedback.mode == "matched_receipt"`, record `howhard observe DECISION_ID OUTCOME --id EXECUTION_ID --json`.
      Record usage-limit, provider/host error, or cancellation aborts as `interrupted --cause usage_limit`

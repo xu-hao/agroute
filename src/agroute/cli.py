@@ -205,7 +205,10 @@ def _build_parser():
         "attach", help="Bind a live OS PID and/or conversation session onto an active planned route"
     )
     p_attach.add_argument("route_id", help="Planned route ID (or unique prefix)")
-    p_attach.add_argument("--pid", type=int, default=None, help="Live OS process ID to bind")
+    attach_pid = p_attach.add_mutually_exclusive_group()
+    attach_pid.add_argument("--pid", type=int, help="Bind a live PID, detecting CLI workers")
+    attach_pid.add_argument("--owner-pid", type=int, help="Explicitly bind a live coordinator PID")
+    p_attach.add_argument("--worker-pid", type=int, help="Explicitly bind a live worker PID")
     p_attach.add_argument("--session-id", default=None, help="Conversation/session ID to bind")
     p_attach.add_argument("--host", default=None, help="Host agent label for --session-id")
     _add_common_flags(p_attach)
@@ -503,6 +506,8 @@ def main(argv=None):
             attached = router.attach_route(
                 args.route_id,
                 args.pid,
+                owner_pid=args.owner_pid,
+                worker_pid=args.worker_pid,
                 session_id=args.session_id,
                 host=args.host,
                 now=args.now,
@@ -513,6 +518,8 @@ def main(argv=None):
                 parts = []
                 if "owner_process" in attached:
                     parts.append(f"pid {attached['owner_process']['pid']}")
+                if "worker_process" in attached:
+                    parts.append(f"worker pid {attached['worker_process']['pid']}")
                 if "owner_session" in attached:
                     parts.append(f"session {attached['owner_session']['host']}:{attached['owner_session']['session_id']}")
                 _emit(f"attached {' and '.join(parts)} to {attached['route_id']}", as_json=False)

@@ -280,7 +280,7 @@ def test_zombie_process_and_synthetic_proc_pid_reuse_and_ancestor_discovery(tmp_
     assert not is_process_alive(owner, proc_root=proc)
 
 
-def test_agr_attach_rebinds_worker_pid_and_validates_errors(tmp_path, capsys, monkeypatch):
+def test_agr_attach_rebinds_owner_pid_and_validates_errors(tmp_path, capsys, monkeypatch):
     repo, _, state_dir, spool_dir = _seed_repo(tmp_path)
     monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(spool_dir))
     cfg = repo / "agroute.toml"
@@ -307,14 +307,14 @@ def test_agr_attach_rebinds_worker_pid_and_validates_errors(tmp_path, capsys, mo
     )
     rid = plan["route_id"]
 
-    worker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    coordinator = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
     try:
         rc = main(
             [
                 "attach",
                 rid[:10],
-                "--pid",
-                str(worker.pid),
+                "--owner-pid",
+                str(coordinator.pid),
                 "--config",
                 str(cfg),
                 "--state-dir",
@@ -328,19 +328,19 @@ def test_agr_attach_rebinds_worker_pid_and_validates_errors(tmp_path, capsys, mo
         assert rc == 0
         attached = json.loads(capsys.readouterr().out)
         assert attached["route_id"] == rid
-        assert attached["owner_process"]["pid"] == worker.pid
+        assert attached["owner_process"]["pid"] == coordinator.pid
 
         assert router.show_route(rid, all_repos=False)["route_status"] == "routed"
 
-        worker.terminate()
-        worker.wait(timeout=5)
-        dead_pid = worker.pid
+        coordinator.terminate()
+        coordinator.wait(timeout=5)
+        dead_pid = coordinator.pid
     finally:
-        if worker.poll() is None:
-            worker.kill()
-            worker.wait(timeout=5)
+        if coordinator.poll() is None:
+            coordinator.kill()
+            coordinator.wait(timeout=5)
 
-    # Even though the parent coordinator (`os.getpid()`) is still alive, attached worker PID exited -> `stale`.
+    # The newly attached coordinator exited, making the route stale.
     shown = router.show_route(rid, all_repos=False)
     assert shown["route_status"] == "stale"
     assert shown["owner_process"]["pid"] == dead_pid

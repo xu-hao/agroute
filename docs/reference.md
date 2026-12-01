@@ -954,10 +954,22 @@ hours or days until observed, closed, or ended with its owning conversation or p
 - **Automatic `owner_process` fallback**: `agr plan` also walks parent PIDs past transient
   shell/launcher wrappers (`sh -c`, `bash -c`, `uv`, etc.) to record `{pid, start_token,
   boot_id}` for hard OS crashes or reboots (`--pid <PID>` overrides).
-- **Explicit rebinding (`agr attach`)**: `agr attach <route_id> [--pid <PID>]
-  [--session-id <ID>] [--host <AGENT>] [--json]` (`Router.attach_route`) appends an
-  `agroute-route-attach-v1` event to `<state_root>/routes.sqlite3`, updating `owner_process`
-  and/or `owner_session` and clearing any prior `stale` marker.
+- **Explicit rebinding (`agr attach`)** works on open routes. The command
+  `agr attach <route_id> [--pid <PID> | --owner-pid <PID>] [--worker-pid <PID>]
+  [--session-id <ID>] [--host <AGENT>] [--json]` (`Router.attach_route`) appends one
+  `agroute-route-attach-v1` event to `<state_root>/routes.sqlite3` and clears any prior
+  `stale` marker.
+  - `--worker-pid` binds `worker_process`, retains the existing coordinator identity, and
+    clears any prior worker-ended marker. While the coordinator is alive, a worker exit
+    makes the route `done` with `outcome = null`. It drops out of `routed_count` and still
+    qualifies for the Stop reminder until observed or closed.
+  - `--owner-pid` explicitly binds `owner_process`. An owner-only PID rebind clears the old
+    worker PID and worker-ended marker. Pair `--worker-pid` with `--owner-pid` or `--pid` to
+    bind both processes together.
+  - On its own, `--pid` binds the worker if the PID is a recognized CLI worker invocation
+    (`codex exec`, `claude -p`, or `agy -p`) or, for a CLI route, a distinct descendant of
+    the current live owner. Otherwise it binds the owner.
+  - `--session-id` binds `owner_session`. `--host` selects the session's host agent.
 - **Non-terminal `stale` status**: when an unclosed, unobserved route receives an
   `agroute-route-stale-v1` event or its `owner_process` is no longer running, `route_status`
   becomes `"stale"`. If a late `howhard` observation or `agr close` arrives afterward, the

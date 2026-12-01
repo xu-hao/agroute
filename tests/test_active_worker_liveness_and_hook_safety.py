@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import io
 import json
+import os
 from pathlib import Path
 import re
 import subprocess
@@ -622,3 +624,167 @@ def test_cli_worker_background_pid_and_sync_exit_update_routed_count_and_support
     assert router.show_route(r_claude["route_id"], all_repos=False)["route_status"] == "done"
     assert router.show_route(r_claude["route_id"], all_repos=False)["outcome"] is None
     assert router.snapshot(all_repos=False, now="2026-12-01T01:08:05Z")["routed_count"] == 0
+
+
+@contextmanager
+def _sleeping_process(*argv):
+    with subprocess.Popen(argv) as process:
+        try:
+            yield process
+        finally:
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+
+
+@pytest.fixture
+def attach_route_setup(tmp_path, monkeypatch):
+    _clear_session_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(tmp_path / "spool"))
+    repo, _, _ = _seed_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    cfg = repo / "agroute.toml"
+    router = Router(cfg, project=repo, include_user_config=False)
+    _seed_usage(router)
+
+    def plan(owner_pid):
+        return router.plan(
+            "agy",
+            {
+                "decision_id": "f" * 64,
+                "chosen": {"model": "codex/gpt-6.2-sol", "effort": "high", "needed_credit_usd": 1.0},
+                "needs_review": True,
+            },
+            pid=owner_pid,
+            session_id="conv-attach",
+            now="2026-12-01T00:10:00Z",
+        )["route_id"]
+
+    return router, cfg, plan
+
+
+def test_explicit_worker_attach_keeps_exited_worker_unsettled(attach_route_setup, monkeypatch, capsys):
+    from agroute.route_store import append_route_records, read_route_records
+    from agroute.usage import read_reservations
+
+    router, cfg, plan = attach_route_setup
+    rid = plan(os.getpid())
+    original_owner = router.show_route(rid, all_repos=False)["owner_process"]
+    reservations = read_reservations(router.config)
+    assert any(entry["route_id"] == rid for entry in reservations)
+
+    # Seed both historical markers, as if a previous worker and conversation had ended.
+    append_route_records(
+        router.config.state_root,
+        [{"format": f"agroute-route-{marker}-v1", "route_id": rid} for marker in ("ended", "stale")],
+    )
+    assert router.show_route(rid, all_repos=False)["route_status"] == "stale"
+
+    with _sleeping_process(sys.executable, "-c", "import time; time.sleep(60)") as worker:
+        rc = main([
+            "attach", rid, "--worker-pid", str(worker.pid), "--json",
+            "--config", str(cfg), "--no-user-config",
+        ])
+        assert rc == 0
+        attached = json.loads(capsys.readouterr().out)
+        assert attached["format"] == "agroute-route-attach-v1"
+        assert attached["worker_process"]["pid"] == worker.pid
+        assert "owner_process" not in attached
+        assert attached in read_route_records(router.config.state_root)
+
+        running = router.show_route(rid, all_repos=False)
+        assert running["route_status"] == "review"
+        assert running["owner_process"] == original_owner
+        assert running["owner_alive"] is True
+        assert running["worker_alive"] is True
+        assert router.snapshot(all_repos=False)["routed_count"] == 1
+
+    exited = router.show_route(rid, all_repos=False)
+    assert exited["route_status"] == "done"
+    assert exited["outcome"] is None
+    assert exited["owner_alive"] is True
+    assert exited["worker_alive"] is False
+    assert router.snapshot(all_repos=False)["routed_count"] == 0
+
+    rc, response = _run_hook(
+        monkeypatch,
+        capsys,
+        ["stop", "--host", "agy", "--config", str(cfg), "--no-user-config"],
+        {"conversationId": "conv-attach", "fullyIdle": True, "terminationReason": "NO_TOOL_CALL"},
+    )
+    assert rc == 0
+    assert response["decision"] == "continue"
+    assert rid in response["reason"]
+    assert read_reservations(router.config) == reservations
+
+
+@pytest.mark.parametrize("invocation", [("codex", "exec"), ("claude", "-p"), ("agy", "-p")])
+def test_legacy_pid_recognizes_cli_worker_outside_owner_tree(attach_route_setup, tmp_path, capsys, invocation):
+    router, cfg, plan = attach_route_setup
+    binary, subcommand = invocation
+    fake_cli = tmp_path / binary
+    fake_cli.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(60)\n", encoding="utf-8")
+    fake_cli.chmod(0o755)
+    with (
+        _sleeping_process(sys.executable, "-c", "import time; time.sleep(60)") as owner,
+        _sleeping_process(str(fake_cli), subcommand, "test task") as worker,
+    ):
+        rid = plan(owner.pid)
+        rc = main(["attach", rid, "--pid", str(worker.pid), "--config", str(cfg), "--no-user-config"])
+        assert rc == 0
+        assert capsys.readouterr().out.strip() == f"attached worker pid {worker.pid} to {rid}"
+        assert router.show_route(rid, all_repos=False)["owner_process"]["pid"] == owner.pid
+
+    assert router.show_route(rid, all_repos=False)["route_status"] == "stale"
+    rebound = router.attach_route(rid, os.getpid())
+    assert rebound["owner_process"]["pid"] == os.getpid()
+    resumed = router.show_route(rid, all_repos=False)
+    assert resumed["route_status"] == "review"
+    assert resumed["worker_process"] is None
+
+
+def test_legacy_pid_uses_latest_owner_to_classify_cli_descendant(attach_route_setup):
+    router, _, plan = attach_route_setup
+    with _sleeping_process(sys.executable, "-c", "import time; time.sleep(60)") as old_owner:
+        rid = plan(old_owner.pid)
+        # An ancestor of the live owner is a coordinator rebind, not a worker.
+        rebound = router.attach_route(rid, os.getpid())
+        assert rebound["owner_process"]["pid"] == os.getpid()
+
+        with _sleeping_process(sys.executable, "-c", "import time; time.sleep(60)") as worker:
+            attached = router.attach_route(rid, worker.pid)
+            assert attached["worker_process"]["pid"] == worker.pid
+            shown = router.show_route(rid, all_repos=False)
+            assert shown["owner_process"] == rebound["owner_process"]
+            assert shown["worker_process"] == attached["worker_process"]
+
+
+def test_attach_both_pids_and_force_owner_rebind(attach_route_setup, capsys):
+    router, cfg, plan = attach_route_setup
+    rid = plan(os.getpid())
+    cli = ["attach", rid, "--config", str(cfg), "--no-user-config"]
+    sleeper = (sys.executable, "-c", "import time; time.sleep(60)")
+    with _sleeping_process(*sleeper) as owner, _sleeping_process(*sleeper) as worker:
+        rc = main([*cli, "--pid", str(owner.pid), "--worker-pid", str(worker.pid), "--json"])
+        assert rc == 0
+        attached = json.loads(capsys.readouterr().out)
+        assert attached["owner_process"]["pid"] == owner.pid
+        assert attached["worker_process"]["pid"] == worker.pid
+        shown = router.show_route(rid, all_repos=False)
+        assert shown["owner_process"] == attached["owner_process"]
+        assert shown["worker_process"] == attached["worker_process"]
+        assert shown["owner_alive"] is True and shown["worker_alive"] is True
+        worker.terminate()
+        worker.wait(timeout=5)
+        assert router.show_route(rid, all_repos=False)["route_status"] == "done"
+
+        router.attach_route(rid, pid=os.getpid())
+        assert router.show_route(rid, all_repos=False)["worker_process"] is None
+        with _sleeping_process(*sleeper) as coordinator:
+            router.attach_route(rid, worker_pid=owner.pid)
+            assert main([*cli, "--owner-pid", str(coordinator.pid)]) == 0
+            assert capsys.readouterr().out.strip() == f"attached pid {coordinator.pid} to {rid}"
+            shown = router.show_route(rid, all_repos=False)
+            assert shown["owner_process"]["pid"] == coordinator.pid
+            assert shown["worker_process"] is None
+            assert shown["route_status"] == "review"
