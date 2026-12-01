@@ -64,6 +64,157 @@ def _run_hook(monkeypatch, capsys, argv: list[str], payload: object) -> tuple[in
     return rc, json.loads(out) if out else {}
 
 
+def test_agr_exec_records_direct_subprocess_lifecycle_and_resume(tmp_path, monkeypatch, capsys):
+    from agroute.route_store import read_route_records
+
+    repo, _, _ = _seed_repo(tmp_path)
+    monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(tmp_path / "spool"))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg"))
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "exec-owner")
+    router = Router(repo / "agroute.toml", project=repo, include_user_config=False)
+    _seed_usage(router)
+    plan = router.plan("agy", {
+        "decision_id": "9" * 64,
+        "chosen": {"model": "codex/gpt-6.2-sol", "effort": "high"},
+    }, prompt="worker task", now="2026-12-01T00:01:00Z")
+    rid = plan["route_id"]
+    fake_bin = tmp_path / "bin"
+    fake_bin.mkdir()
+    codex = fake_bin / "codex"
+    ready = tmp_path / "ready"
+    codex.write_text(
+        f"#!{sys.executable}\nfrom pathlib import Path\nimport json, sys, time\n"
+        f"Path({str(ready)!r}).write_text(json.dumps(sys.argv[1:]))\ntime.sleep(2)\nprint('worker output')\n",
+        encoding="utf-8",
+    )
+    codex.chmod(0o755)
+    environment = os.environ.copy()
+    environment["PATH"] = str(fake_bin) + os.pathsep + str(Path(sys.executable).parent) + os.pathsep + environment.get("PATH", "")
+    proc = subprocess.Popen(plan["invocation"]["argv"], cwd=repo, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    try:
+        import time
+        deadline = time.monotonic() + 5
+        while not ready.exists() and time.monotonic() < deadline:
+            time.sleep(0.02)
+        while ready.exists() and router.show_route(rid, all_repos=False)["worker_alive"] is not True and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert ready.exists()
+        assert json.loads(ready.read_text()) == plan["invocation"]["worker_argv"][1:]
+        running = router.show_route(rid, all_repos=False)
+        assert running["worker_alive"] is True
+        assert router.snapshot(all_repos=False)["routed_count"] == 1
+        cli_flags = ["--config", str(repo / "agroute.toml"), "--no-user-config", "--json"]
+        assert main(["list", *cli_flags]) == 0
+        listed = json.loads(capsys.readouterr().out)
+        assert listed["routed_count"] == 1
+        assert next(r for r in listed["routes"] if r["route_id"] == rid)["worker_alive"] is True
+        assert main(["show", rid, *cli_flags]) == 0
+        assert json.loads(capsys.readouterr().out)["worker_alive"] is True
+        stdout, stderr = proc.communicate(timeout=5)
+        assert proc.returncode == 0, stderr
+        assert stdout.strip() == "worker output"
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.communicate(timeout=5)
+    assert router.show_route(rid, all_repos=False)["route_status"] == "done"
+    assert router.show_route(rid, all_repos=False)["outcome"] is None
+    assert router.snapshot(all_repos=False)["routed_count"] == 0
+    events = read_route_records(router.config.state_root)
+    assert any(e.get("route_id") == rid and e.get("reason") == "cli_exit" and e.get("exit_code") == 0 for e in events)
+    rc, nudge = _run_hook(monkeypatch, capsys, ["stop", "--host", "agy", "--config", str(repo / "agroute.toml"), "--no-user-config"],
+                          {"conversationId": "exec-owner", "fullyIdle": True, "terminationReason": "NO_TOOL_CALL"})
+    assert rc == 0 and nudge.get("decision") == "continue"
+
+    ready.unlink()
+    out = tmp_path / "out" / "stdout"
+    err = tmp_path / "out" / "stderr"
+    resumed = subprocess.Popen([
+        sys.executable, "-m", "agroute", "exec", "--config", str(repo / "agroute.toml"),
+        "--no-user-config", rid, "--output-file", str(out), "--stderr-file", str(err),
+        "--", sys.executable, "-c", "import time; time.sleep(2); print('turn two'); raise SystemExit(7)",
+    ], cwd=repo, env=environment)
+    try:
+        deadline = time.monotonic() + 5
+        while router.snapshot(all_repos=False)["routed_count"] != 1 and time.monotonic() < deadline:
+            time.sleep(0.02)
+        assert router.snapshot(all_repos=False)["routed_count"] == 1
+        assert resumed.wait(timeout=5) == 7
+    finally:
+        if resumed.poll() is None:
+            resumed.kill()
+            resumed.wait(timeout=5)
+    assert out.read_text().strip() == "turn two"
+    assert err.read_text() == ""
+    assert router.snapshot(all_repos=False)["routed_count"] == 0
+    events = [e for e in read_route_records(router.config.state_root) if e.get("route_id") == rid]
+    assert [e.get("exit_code") for e in events if e.get("reason") == "cli_exit"] == [0, 7]
+    monkeypatch.setenv("PATH", environment["PATH"])
+    assert main(["exec", rid, "--config", str(repo / "agroute.toml"), "--no-user-config"]) == 0
+    events = [e for e in read_route_records(router.config.state_root) if e.get("route_id") == rid]
+    assert [e.get("exit_code") for e in events if e.get("reason") == "cli_exit"] == [0, 7, 0]
+    count_before = len(events)
+    assert main(["exec", rid, "--config", str(repo / "agroute.toml"), "--no-user-config",
+                 "--", "missing-agroute-worker-binary"]) == 1
+    assert main(["exec", rid, "--config", str(repo / "agroute.toml"), "--no-user-config",
+                 "--", "agr", "exec", rid]) == 1
+    assert len([e for e in read_route_records(router.config.state_root) if e.get("route_id") == rid]) == count_before
+    assert main(["close", rid, "--config", str(repo / "agroute.toml"), "--no-user-config"]) == 0
+    capsys.readouterr()
+    assert main(["exec", rid, "--config", str(repo / "agroute.toml"), "--no-user-config"]) == 1
+    assert main(["exec", "route-unknown", "--config", str(repo / "agroute.toml"), "--no-user-config"]) == 1
+
+
+def test_native_subagent_post_tool_completion_events(tmp_path, monkeypatch, capsys):
+    from agroute.route_store import read_route_records
+
+    repo, _, _ = _seed_repo(tmp_path)
+    monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(tmp_path / "spool"))
+    cfg = repo / "agroute.toml"
+    router = Router(cfg, project=repo, include_user_config=False)
+    _seed_usage(router)
+
+    def plan(host, model, decision, when):
+        return router.plan(host, {
+            "decision_id": decision * 64,
+            "chosen": {"model": f"{host}/{model}", "effort": "standard" if model == "pro" else "high"},
+        }, prompt="native worker", session_id="owner-native", now=when)["route_id"]
+
+    rid_agy = plan("agy", "pro", "a", "2026-12-01T00:01:00Z")
+    payload = {
+        "conversationId": "owner-native", "workspacePaths": [str(repo)], "cwd": str(repo),
+        "toolCall": {"name": "invoke_subagent", "args": {}},
+        "toolResult": '{"conversationId": "child-123"}',
+    }
+    hook_args = ["post-tool", "--host", "agy", "--config", str(cfg), "--no-user-config"]
+    assert _run_hook(monkeypatch, capsys, hook_args, payload)[0] == 0
+    assert router.show_route(rid_agy, all_repos=False)["subagent_id"] == "child-123"
+    payload["toolCall"] = {"name": "manage_subagents", "args": {"Action": "kill", "ConversationIds": ["child-123"]}}
+    assert _run_hook(monkeypatch, capsys, hook_args, payload)[0] == 0
+    assert router.show_route(rid_agy, all_repos=False)["route_status"] == "done"
+
+    rid_claude = plan("claude", "claude-opus-5-5", "b", "2026-12-01T00:02:00Z")
+    claude_payload = {
+        "session_id": "owner-native", "cwd": str(repo),
+        "tool_name": "Agent", "tool_input": {"model": "claude-opus-5-5", "run_in_background": True},
+    }
+    claude_args = ["post-tool", "--host", "claude", "--config", str(cfg), "--no-user-config"]
+    _run_hook(monkeypatch, capsys, claude_args, claude_payload)
+    assert router.show_route(rid_claude, all_repos=False)["route_status"] == "routed"
+    claude_payload["tool_input"]["run_in_background"] = False
+    _run_hook(monkeypatch, capsys, claude_args, claude_payload)
+    assert router.show_route(rid_claude, all_repos=False)["route_status"] == "done"
+
+    rid_codex = plan("codex", "gpt-6.2-sol", "c", "2026-12-01T00:03:00Z")
+    _run_hook(monkeypatch, capsys, ["post-tool", "--host", "codex", "--config", str(cfg), "--no-user-config"],
+              {"thread_id": "owner-native", "cwd": str(repo), "tool_name": "close_agent", "tool_input": {}})
+    assert router.show_route(rid_codex, all_repos=False)["route_status"] == "done"
+    events = read_route_records(router.config.state_root)
+    assert {(e.get("route_id"), e.get("reason")) for e in events if e.get("reason") in
+            ("subagent_kill", "agent_complete", "agent_close")} == {
+                (rid_agy, "subagent_kill"), (rid_claude, "agent_complete"), (rid_codex, "agent_close")}
+
+
 def _clear_session_env(monkeypatch, tmp_path: Path | None = None) -> None:
     if tmp_path is not None:
         fake_home = tmp_path / "isolated-home"

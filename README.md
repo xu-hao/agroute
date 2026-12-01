@@ -20,9 +20,10 @@ and resolves a `howhard` decision into a deterministic execution plan.
 When the selected target agent matches the current host agent, `agroute` emits a
 native delegation tool directive (`swarm` or `invoke_subagent`, `Agent`, or `spawn_agent`).
 When the target agent differs from the host, `agroute` emits a non-interactive CLI
-execution plan (`codex exec`, `claude -p`, or `agy -p`). `agroute` never spawns
-worker processes itself; selection, outcome observation, execution accounting, and
-writable semantic memory remain in `howhard`.
+execution plan through `agr exec`, which launches `codex exec`, `claude -p`, or `agy -p`
+and records the worker's process identity and exit in `routes.sqlite3`. Native completion
+hooks update the same route store. Outcome observation, execution accounting, and writable
+semantic memory remain in `howhard`.
 
 ## Quickstart
 

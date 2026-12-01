@@ -1,6 +1,6 @@
 # Routing and storage contracts
 
-`agroute` is a plan-only router that connects native agent quota state to `howhard` 6.0.0+
+`agroute` connects native agent quota state to `howhard` 6.0.0+
 candidate selection and host execution surfaces.
 
 The [technical report](technical-report.md) connects these contracts into one
@@ -704,6 +704,9 @@ eligible candidate pool and emits an `agroute-execution-plan-v1` object:
   - `codex`: `tool_name = "spawn_agent"` with `model`, `reasoning_effort`, optional
     `agent_type`, and optional `prompt`.
 - **`execution_mode = "cli"` (`target_agent != host_agent`)**:
+  - `invocation.argv` runs `agr exec <route_id> -- <worker_argv...>`; `worker_argv`
+    preserves the target command for inspection. The wrapper carries explicit config,
+    state-directory, and `--no-user-config` settings from the plan.
   - `codex`: `codex exec --json --model <model> -c model_reasoning_effort=<effort>`,
     `output_capture_adapter = "codex-exec-v1"`.
   - `claude`: `claude -p --verbose --output-format stream-json --model <model> --effort <effort>`,
@@ -712,10 +715,18 @@ eligible candidate pool and emits an `agroute-execution-plan-v1` object:
     `output_capture_adapter = "agy-print-v1"`.
 
 When `execution_mode = "native"`, `agr plan` also attaches a `fallback` CLI command object
-(`argv`, `output_capture_adapter`, `prompt_delivery`) for the target model and effort. If native
+(`argv`, `worker_argv`, `output_capture_adapter`, `prompt_delivery`) for the target model and effort. If native
 tool delegation fails at launch (for example, if a host client reaches its local concurrent subagent
 limit), the host agent can immediately execute `fallback` via CLI and record the outcome as raw native
-feedback (`howhard observe ... --native`).
+feedback (`howhard observe ... --native`). The fallback `argv` also runs through `agr exec`.
+
+`agr exec <route_id> [--cwd DIR] [--output-file PATH] [--stderr-file PATH]
+[-- <worker_argv...>]` resolves an open planned route, runs its stored `worker_argv` when
+none is supplied, streams stdout and stderr by default, and returns the worker's exit
+code. It writes `agroute-route-attach-v1` with the child's process identity at launch and
+`agroute-route-ended-v1` (`reason = "cli_exit"`, exit code, elapsed seconds) at exit.
+Another `agr exec` turn on an unclosed route reattaches a new worker and restores its
+active status until that turn ends. Unknown and closed routes are refused.
 
 An Antigravity native `swarm` worker writes no CLI capture artifact. Its actual token usage is
 recorded in the worker's own conversation transcript,
@@ -853,8 +864,9 @@ uses only `decision_id`; keep howhard's `--id` as a human-readable execution ID.
 The `ROUTE` column belongs to agroute: `routed` and `review` are active; `stale` marks an
 unobserved, unclosed route whose owning conversation (`owner_session`) ended or whose
 recorded owning OS process (`owner_process`) has exited;
-`done`, `switched`, and `cancelled` are terminal (a route whose worker execution has
-finished via `swarm` `kill`, `manage_subagents` `kill_all`, synchronous CLI exit, or
+  `done`, `switched`, and `cancelled` are terminal (a route whose worker execution has
+finished via `swarm` `kill`, `manage_subagents` `kill` / `kill_all`, `Agent` completion,
+`close_agent`, `agr exec` CLI exit, or
 exited `worker_process` before `howhard observe` or `agr close` also displays `done` /
 `done*` with `OUTCOME = —`, removing finished workers from `routed_count` while keeping the
 route open for observation, closure, and credit calibration). Compact displays mark completed plans
@@ -865,7 +877,7 @@ not count toward `routed_count` (`N routed`). The separate `OUTCOME` column belo
 howhard: `clean`, `loud`, `silent`, or `interrupted`; `—` means no observation. A route
 explicitly closed as `done` via `agr close` without an observation displays `unscored`, an agroute marker that does
 not create a howhard capability observation. JSON exposes `route_status`, `outcome`,
-`outcome_source`, `owner_session`, `owner_process`, `owner_alive`, `worker_process`, and `worker_alive`; linked receipts use
+`outcome_source`, `owner_session`, `owner_process`, `owner_alive`, `worker_process`, `worker_alive`, and `subagent_id`; linked receipts use
 `matched_receipt` and explicitly linked raw observations use `linked_raw`.
 
 - `agr tui [--repo NAME] [--agent AGENT] [--current-repo] [--limit N | --all] [--refresh-interval SEC] [--no-probe]`:
@@ -932,14 +944,18 @@ hours or days until observed, closed, or ended with its owning conversation or p
   hook JSON on `stdin` and always fails open (`{}`) on invalid payloads:
   - `session-start` writes `export AGROUTE_SESSION_ID=<session_id>` to `$CLAUDE_ENV_FILE`
     when set so subsequent `Bash` commands (`agr plan`) inherit the Claude session ID.
-  - `post-tool` (`run_command|swarm|manage_subagents` in Antigravity, `Bash` in Claude Code /
-    Codex) backfills `owner_session` strictly from new route IDs emitted in `agr plan` or
+  - `post-tool` (`run_command|swarm|invoke_subagent|manage_subagents` in Antigravity,
+    `Bash|Agent|close_agent` in Claude Code / Codex) backfills `owner_session` strictly from new route IDs emitted in `agr plan` or
     `agr close --switched-to` outputs (never from `agr list`, `agr show`, or input arguments),
     rebinds default `"task-worker"` swarm roster names on `swarm` `action = "add"`, records
     non-close `agroute-route-ended-v1` events on `swarm` `action = "kill"`,
-    `manage_subagents` `Action = "kill_all"`, or synchronous CLI worker completion, and attaches
+    `manage_subagents` `Action = "kill"` / `"kill_all"`, synchronous Claude `Agent`
+    completion, Codex `close_agent`, or raw synchronous CLI worker completion, and attaches
     live background CLI `worker_process` identities (`{pid, start_token, boot_id}`) so
     `routed_count` tracks active workers and resumes cleanly across `codex exec resume` turns.
+    `invoke_subagent` binds its returned `conversationId` as `subagent_id` for targeted kills.
+    `agr exec` writes its own exact CLI lifecycle events; the command-string hook remains a
+    fallback for direct worker CLI calls.
   - `stop` requires explicit `fullyIdle == true` on Antigravity (ignoring `protojson`-omitted
     `fullyIdle` when background subagents or tasks are still running). When `fullyIdle == true`
     (or on Claude/Codex `Stop` with `stop_hook_active == false`) and unsettled routes exist for

@@ -92,7 +92,7 @@ def test_plan_resolution_native_and_cross_agent_across_all_hosts(tmp_path):
     }
     assert {k: v for k, v in plan_agy_native["fallback"].items() if k != "feedback"} == {
         "kind": "cli_command",
-        "argv": [
+        "worker_argv": [
             "agy",
             "--output-format",
             "stream-json",
@@ -103,9 +103,11 @@ def test_plan_resolution_native_and_cross_agent_across_all_hosts(tmp_path):
             "-p",
             "implement parser",
         ],
+        "argv": plan_agy_native["fallback"]["argv"],
         "prompt_delivery": "argv",
         "output_capture_adapter": "agy-print-v1",
     }
+    assert plan_agy_native["fallback"]["argv"][:4] == ["agr", "exec", "--config", str(cfg)]
     assert plan_agy_native["feedback"]["mode"] == "matched_receipt"
 
     # 2. Host agy -> cross-agent codex/gpt-5.4
@@ -122,7 +124,7 @@ def test_plan_resolution_native_and_cross_agent_across_all_hosts(tmp_path):
     assert plan_agy_to_codex["execution_mode"] == "cli"
     assert plan_agy_to_codex["fallback"] is None
     assert plan_agy_to_codex["needs_review"] is True
-    assert plan_agy_to_codex["invocation"]["argv"] == [
+    assert plan_agy_to_codex["invocation"]["worker_argv"] == [
         "codex",
         "exec",
         "--json",
@@ -133,6 +135,10 @@ def test_plan_resolution_native_and_cross_agent_across_all_hosts(tmp_path):
         "--",
         "fix bug",
     ]
+    assert plan_agy_to_codex["invocation"]["argv"][-len(plan_agy_to_codex["invocation"]["worker_argv"])-2:] == [
+        plan_agy_to_codex["route_id"], "--", *plan_agy_to_codex["invocation"]["worker_argv"]
+    ]
+    assert plan_agy_to_codex["invocation"]["argv"][:4] == ["agr", "exec", "--config", str(cfg)]
     assert plan_agy_to_codex["invocation"]["output_capture_adapter"] == "codex-exec-v1"
 
     # 3. Host claude -> native claude/claude-sonnet-4-6 and cross-agent agy/gemini-2.5-pro
@@ -157,7 +163,7 @@ def test_plan_resolution_native_and_cross_agent_across_all_hosts(tmp_path):
         prompt="audit",
     )
     assert plan_claude_to_agy["execution_mode"] == "cli"
-    assert plan_claude_to_agy["invocation"]["argv"] == [
+    assert plan_claude_to_agy["invocation"]["worker_argv"] == [
         "agy",
         "--output-format",
         "stream-json",
@@ -168,6 +174,7 @@ def test_plan_resolution_native_and_cross_agent_across_all_hosts(tmp_path):
         "-p",
         "audit",
     ]
+    assert plan_claude_to_agy["invocation"]["argv"][:2] == ["agr", "exec"]
 
     # 4. Host codex -> native codex/gpt-5.4
     plan_codex_native = router.plan(
@@ -183,7 +190,7 @@ def test_plan_resolution_native_and_cross_agent_across_all_hosts(tmp_path):
     assert plan_codex_native["invocation"]["parameters"]["reasoning_effort"] == "high"
     assert {k: v for k, v in plan_codex_native["fallback"].items() if k != "feedback"} == {
         "kind": "cli_command",
-        "argv": [
+        "worker_argv": [
             "codex",
             "exec",
             "--json",
@@ -194,9 +201,11 @@ def test_plan_resolution_native_and_cross_agent_across_all_hosts(tmp_path):
             "--",
             "refactor",
         ],
+        "argv": plan_codex_native["fallback"]["argv"],
         "prompt_delivery": "argv_after_double_dash",
         "output_capture_adapter": "codex-exec-v1",
     }
+    assert plan_codex_native["fallback"]["argv"][:2] == ["agr", "exec"]
 
 
 def test_host_affinity_epsilon_override_switches_feedback_to_raw_native(tmp_path):

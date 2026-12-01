@@ -24,6 +24,7 @@ opaque identities. `agr candidates` prefixes every bare model ID with its agent 
 - `claude/claude-sonnet-4-6` (`effort = "high"`)
 
 `agr plan` verifies the qualified cell against the current host's active eligible pool,
-strips the `<agent>/` prefix for `invocation.parameters` or `invocation.argv`, and retains
+strips the `<agent>/` prefix for `invocation.parameters` or `invocation.worker_argv` (the
+target CLI command wrapped by `invocation.argv` as `agr exec`), and retains
 the exact `<agent>/<model>` string in `howhard_cell` and `feedback` so `howhard observe`
 matches the decision receipt.

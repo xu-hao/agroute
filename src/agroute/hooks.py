@@ -29,6 +29,8 @@ _CODEX_EXEC_RE = re.compile(r"(?:^|[\s/\"'])codex\s+exec\b")
 _CLAUDE_PRINT_RE = re.compile(r"(?:^|[\s/\"'])claude\b[^\n;|&]*(?:\s(?:-p|--print)\b)")
 _AGY_PRINT_RE = re.compile(r"(?:^|[\s/\"'])agy\b[^\n;|&]*(?:\s(?:-p|--prompt)\b)")
 _MODEL_FLAG_RE = re.compile(r"(?:--model(?:=|\s+)|-m\s+)['\"]?([A-Za-z0-9._:/-]+)['\"]?")
+_AGR_EXEC_RE = re.compile(r"(?:^|[\s/\"'])ag(?:r|route)\s+exec\b")
+_CONVERSATION_ID_RE = re.compile(r'"conversationId"\s*:\s*"([^"\\]+)"')
 
 
 def _infer_host(host: str | None, payload: dict) -> str:
@@ -223,11 +225,13 @@ def _extract_tool_context(payload: dict) -> tuple[str, dict, bool]:
 def _invokes_route_creation(command_str: str) -> bool:
     if not command_str or not _AGR_BIN_RE.search(command_str):
         return False
+    if _AGR_EXEC_RE.search(command_str):
+        return False
     return bool(_AGR_PLAN_RE.search(command_str) or "--switched-to" in command_str)
 
 
 def _parse_cli_worker_command(command_str: str) -> tuple[str, str | None] | None:
-    if not command_str:
+    if not command_str or _AGR_EXEC_RE.search(command_str):
         return None
     cli_agent: str | None = None
     if _CODEX_EXEC_RE.search(command_str):
@@ -277,6 +281,59 @@ def _handle_post_tool(config, host: str, payload: dict, now_dt) -> dict:
         return {}
 
     now_iso = format_timestamp(now_dt)
+
+    if tool_name == "invoke_subagent":
+        raw_result = payload.get("toolResult") or payload.get("tool_response")
+        child_id = None
+        if isinstance(raw_result, dict):
+            child_id = raw_result.get("conversationId")
+        if not isinstance(child_id, str):
+            match = _CONVERSATION_ID_RE.search(json.dumps(raw_result) if isinstance(raw_result, dict) else str(raw_result))
+            child_id = match.group(1) if match else None
+        if not isinstance(child_id, str) or not child_id.strip():
+            return {}
+        candidates = []
+        for repo in _candidate_repositories(config, payload):
+            cr, sr = Path(repo["capture_root"]), Path(repo["state_root"])
+            for route in load_repository_routes(cr, sr, str(repo["repository_id"])):
+                if (route.get("route_status") in ("routed", "review")
+                    and (route.get("invocation") or {}).get("tool_name") == "invoke_subagent"
+                    and (route.get("owner_session") or {}).get("session_id") == sid
+                    and route.get("subagent_id") is None):
+                    candidates.append((cr, sr, route))
+        if candidates:
+            cr, sr, route = max(candidates, key=lambda item: item[2]["created_at"])
+            _append_records_by_state_root(config, {sr: (cr, [{
+                "format": ROUTE_ATTACH_FORMAT, "route_id": route["route_id"],
+                "attached_at": now_iso, "subagent_id": child_id.strip(),
+            }])})
+        return {}
+
+    if tool_name in ("Agent", "close_agent"):
+        if tool_name == "Agent" and bool(tool_args.get("run_in_background")):
+            return {}
+        expected_host = "claude" if tool_name == "Agent" else "codex"
+        expected_tool = "Agent" if tool_name == "Agent" else "spawn_agent"
+        requested_model = str(tool_args.get("model") or "").strip() if tool_name == "Agent" else ""
+        candidates = []
+        for repo in _candidate_repositories(config, payload):
+            cr, sr = Path(repo["capture_root"]), Path(repo["state_root"])
+            for route in load_repository_routes(cr, sr, str(repo["repository_id"])):
+                if (route.get("route_status") in ("routed", "review")
+                    and route.get("execution_mode") == "native"
+                    and route.get("host_agent") == expected_host
+                    and (route.get("invocation") or {}).get("tool_name") == expected_tool
+                    and _session_matches_or_unowned(route, sid)
+                    and (not requested_model or route.get("model") == requested_model)):
+                    candidates.append((cr, sr, route))
+        if candidates:
+            cr, sr, route = max(candidates, key=lambda item: item[2]["created_at"])
+            _append_records_by_state_root(config, {sr: (cr, [{
+                "format": ROUTE_ENDED_FORMAT, "route_id": route["route_id"],
+                "ended_at": now_iso,
+                "reason": "agent_complete" if tool_name == "Agent" else "agent_close",
+            }])})
+        return {}
 
     if tool_name == "swarm":
         action = str(tool_args.get("action") or "").strip().lower()
@@ -336,8 +393,10 @@ def _handle_post_tool(config, host: str, payload: dict, now_dt) -> dict:
 
     if tool_name == "manage_subagents":
         sub_action = str(tool_args.get("Action") or tool_args.get("action") or "").strip().lower()
-        if sub_action != "kill_all":
+        if sub_action not in ("kill_all", "kill"):
             return {}
+        ids = tool_args.get("ConversationIds") or tool_args.get("conversationIds") or []
+        ids = {value for value in ids if isinstance(value, str)} if isinstance(ids, list) else set()
         by_sr = {}
         for repo in _candidate_repositories(config, payload):
             cr, sr = Path(repo["capture_root"]), Path(repo["state_root"])
@@ -347,13 +406,14 @@ def _handle_post_tool(config, host: str, payload: dict, now_dt) -> dict:
                     r.get("route_status") in ("routed", "review")
                     and (r.get("invocation") or {}).get("tool_name") == "invoke_subagent"
                     and (r.get("owner_session") or {}).get("session_id") == sid
+                    and (sub_action == "kill_all" or r.get("subagent_id") in ids)
                 ):
                     by_sr.setdefault(sr, (cr, []))[1].append(
                         {
                             "format": ROUTE_ENDED_FORMAT,
                             "route_id": r["route_id"],
                             "ended_at": now_iso,
-                            "reason": "subagent_kill_all",
+                            "reason": "subagent_kill_all" if sub_action == "kill_all" else "subagent_kill",
                         }
                     )
         _append_records_by_state_root(config, by_sr)

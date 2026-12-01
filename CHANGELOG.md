@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Run planned CLI commands and native fallbacks through `agr exec`, which records exact
+  worker attachment, exit code, and elapsed time in `routes.sqlite3`, supports resumed
+  turns, and returns the child's exit status (#159). Native lifecycle hooks now record
+  Antigravity `invoke_subagent` child IDs and targeted kills, synchronous Claude `Agent`
+  completion, and Codex `close_agent` completion in the same store.
+
 - Bind CLI worker PIDs separately from their coordinator with `agr attach --worker-pid`
   and recognize worker PIDs passed by existing `--pid` callers (#157). Worker exit now
   leaves the live coordinator's route `done` and eligible for a Stop reminder until settled.
