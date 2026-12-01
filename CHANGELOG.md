@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.2 — 2026-12-01
 
 - Keep `N routed` (`routed_count`) aligned with live active delegated workers and prevent
   `agr hook` from hijacking unrelated conversations (#153):
@@ -25,6 +25,7 @@
   - Require explicit `fullyIdle: true` and treat `executionNum > 0` alongside `continuationActive`
     as an already-nudged turn in Antigravity `agr hook stop`, matching `protojson` `omitempty`
     encoding when background tasks or subagents are still running.
+- Bump the package, native plugin manifests, and quickstart installation pointers to `0.7.2` (#155).
 
 ## 0.7.1 — 2026-12-01
 
