@@ -581,6 +581,13 @@ windows and Codex or Antigravity shared-cache windows individually with local ev
 retaining newer local measurements and the local probe record. Expiry and supersession of individual
 rejections continue to follow the rules below.
 
+Codex account quota probes report `ordinaryUsageAllowed`. A boolean updates account
+availability independently of the five-hour and weekly counters. An explicit allowance
+clears an older global rate limit, including one saved without a cooldown before an
+early reset. A missing or null allowance leaves the previous decision in effect.
+Configured cutoffs, credit reserves, and scoped rejections still apply. Press `P` in
+`agr tui` to request a fresh account decision immediately.
+
 ### Claude availability evidence and freshness
 
 Claude reports may name a limit with a string scope or a structured

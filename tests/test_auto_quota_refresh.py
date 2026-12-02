@@ -1,5 +1,8 @@
 """Routing refreshes quota evidence without calling real provider backends."""
 
+import json
+import sys
+
 import pytest
 
 from agroute import AgRouteError, Router
@@ -425,3 +428,62 @@ def test_unrelated_success_does_not_refresh_old_availability(tmp_path):
     state = router.usage_show("codex", now=STALE)["agents"]["codex"]
     assert state["probe"].get("succeeded_at") is None
     assert state["updated_at"] == T0
+
+
+def codex_quota_probe_router(project, allowed):
+    reply = {
+        "ordinaryUsageAllowed": allowed,
+        "rateLimits": {"primary": {"usedPercent": 0, "windowDurationMins": 10080}},
+    }
+    command = [sys.executable, "-c", f"print({json.dumps({'result': reply})!r})"]
+    config = project / "agroute.toml"
+    config.write_text(
+        "[agents.codex]\nusage_probe_cmd = " + json.dumps(command)
+        + "\n[agents.claude]\nenabled=false\n[agents.agy]\nenabled=false\n"
+    )
+    return Router(config, project=project)
+
+
+@pytest.mark.parametrize("allowed, expected", [(True, True), (False, False), (None, False)])
+def test_codex_probe_after_early_weekly_reset(tmp_path, allowed, expected):
+    router = codex_quota_probe_router(tmp_path, allowed)
+    # Reproduce the store written before Codex's account allowance was tracked.
+    router.usage_set("codex", weekly_used_pct=100, now=T0)
+    path = router.config.state_root / "usage.json"
+    store = json.loads(path.read_text())
+    store["agents"]["codex"]["rate_limited"] = True
+    path.write_text(json.dumps(store))
+
+    router.usage_probe("codex", now=STALE)
+    state = router.usage_show("codex", now=STALE)["agents"]["codex"]
+    assert state["weekly_7d"]["used_pct"] == 0
+    assert state["eligible_as_target"] is expected
+    assert state["eligible_as_host_native"] is expected
+    assert state["rate_limited"] is not expected
+
+
+def test_codex_allowance_denial_survives_sparse_report_and_older_allowance(tmp_path):
+    router = Router(project=tmp_path)
+
+    def ingest(allowed, observed):
+        reply = {"rateLimits": {"primary": {"usedPercent": 1, "windowDurationMins": 10080}}}
+        if allowed is not None:
+            reply["ordinaryUsageAllowed"] = allowed
+        router.usage_ingest("codex", json.dumps({"result": reply, "timestamp": observed}), now=STALE)
+
+    ingest(False, T1)
+    ingest(None, STALE)
+    ingest(True, T0)
+    assert not router.usage_show("codex", now=STALE)["agents"]["codex"]["eligible_as_target"]
+    ingest(True, STALE)
+    assert router.candidates("codex", include_agents=["codex"], now=STALE)["candidates"]
+
+
+def test_tui_automatically_rechecks_old_codex_denial_despite_fresh_weekly_counter(tmp_path, monkeypatch):
+    router = codex_quota_probe_router(tmp_path, True)
+    router.usage_set("codex", rate_limited=True, now=T0)
+    fresh_counter = {"weekly_7d": {"used_pct": 2, "reset_at": None, "observed_at": STALE, "measured_at": STALE}}
+    monkeypatch.setattr(get_adapter("codex"), "discover_live_usage_patch", lambda: fresh_counter)
+    assert not router.usage_show("codex", now=STALE)["agents"]["codex"]["eligible_as_target"]
+    router.tui_probe(now=STALE)
+    assert router.usage_show("codex", now=STALE)["agents"]["codex"]["eligible_as_target"]
