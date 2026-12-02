@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.7.4 — 2026-12-02
 
 - Restore Codex routing and TUI eligibility when an account quota probe explicitly allows
   ordinary usage after an early reset. An older undated rejection no longer sticks (#163).
