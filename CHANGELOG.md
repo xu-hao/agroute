@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- Restore Codex routing and TUI eligibility when an account quota probe explicitly allows
+  ordinary usage after an early reset. An older undated rejection no longer sticks (#163).
+
 ## 0.7.3 — 2026-12-01
 
 - Run planned CLI commands and native fallbacks through `agr exec`, which records exact

@@ -218,6 +218,8 @@ def _validate_store_payload(payload):
             "probe": _validate_probe(raw.get("probe", {}), f"{where}.probe"),
             "auth": _validate_auth(raw.get("auth", {}), f"{where}.auth"),
         }
+        if name == "codex":
+            _migrate_codex_limit(normalized["agents"][name])
         if name == "claude" and "availability" not in raw and "probe" not in raw:
             _migrate_legacy_claude_state(normalized["agents"][name])
         if name == "agy":
@@ -255,6 +257,29 @@ def _migrate_legacy_agy_epoch_windows(state):
             if win.get("observed_at"):
                 updated["observed_at"] = win["observed_at"]
             _put_window(state, key, updated)
+
+
+def _codex_availability(limited, cooldown=None, observed_at=None):
+    status = "rejected" if limited or cooldown else "allowed"
+    window = {"used_pct": None, "reset_at": cooldown, "status": status}
+    if observed_at is not None:
+        window["observed_at"] = observed_at
+    return window
+
+
+def _normalize_codex_limit(patch):
+    if "rate_limited" in patch or "cooldown_until" in patch:
+        limited = patch.pop("rate_limited", None)
+        cooldown = patch.pop("cooldown_until", None)
+        patch["availability"] = _codex_availability(limited, cooldown, patch.get("updated_at"))
+
+
+def _migrate_codex_limit(state):
+    """Put legacy global refusals on their own clock before merging newer counters."""
+    if state.get("rate_limited") or state.get("cooldown_until"):
+        window = _codex_availability(True, state.get("cooldown_until"), state.get("updated_at"))
+        state["availability"] = _merge_window(state.get("availability") or _empty_window(), window)
+        state["rate_limited"], state["cooldown_until"] = False, None
 
 
 def _migrate_legacy_claude_state(state):
@@ -657,6 +682,8 @@ def read_store(config):
         # local probe attempt. Reconcile both sources independently, allowing
         # passive windows to advance only strictly newer local windows.
         for patch in (_read_shared_probe_cache(name), discover_live_usage_patch(name)):
+            if name == "codex":
+                _migrate_codex_limit(patch)
             patch_advanced = False
             for key, win in _patch_windows(patch):
                 validated = _validate_window(win, f"discovered.{name}.{key}")
@@ -2384,7 +2411,7 @@ def _claude_auth_status_from_obj(obj: dict, *, raw_text: str = "", now_dt=None) 
     return None
 
 
-def _parse_json_events(raw_text, patch, *, now_dt=None):
+def _parse_json_events(raw_text, patch, *, agent=None, now_dt=None):
     lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
     if not lines:
         return False
@@ -2436,7 +2463,9 @@ def _parse_json_events(raw_text, patch, *, now_dt=None):
             saw_estimated_cost = True
 
         event_patch = {}
-        recognized = _parse_json_object(obj, event_patch, now_dt=now_dt)
+        recognized = _parse_json_object(obj, event_patch, agent=agent, now_dt=now_dt)
+        if agent == "codex":
+            _normalize_codex_limit(event_patch)
         if event_patch.get("detected_plan"):
             patch["detected_plan"] = event_patch["detected_plan"]
         if event_patch.get("logged_in") is True and "auth" not in event_patch:
@@ -2513,7 +2542,7 @@ def _parse_json_events(raw_text, patch, *, now_dt=None):
     return changed
 
 
-def _parse_json_object(obj, patch, *, now_dt=None):
+def _parse_json_object(obj, patch, *, agent=None, now_dt=None):
     """Normalize one external event before combining independent observations."""
     changed = False
     effective_now = now_dt
@@ -2539,6 +2568,10 @@ def _parse_json_object(obj, patch, *, now_dt=None):
             changed = True
     rpc_res = obj.get("result")
     if isinstance(rpc_res, dict):
+        allowed = rpc_res.get("ordinaryUsageAllowed")
+        if agent == "codex" and isinstance(allowed, bool) and isinstance(rpc_res.get("rateLimits"), dict):
+            patch["availability"] = _codex_availability(not allowed)
+            changed = True
         if "rateLimits" in rpc_res and isinstance(rpc_res["rateLimits"], dict):
             if _apply_rate_limits_dict(rpc_res["rateLimits"], patch, "result.rateLimits"):
                 changed = True
@@ -2762,7 +2795,7 @@ def parse_native_usage(agent, raw_text, *, tier=None, now=None):
         raise AgRouteError("usage ingest: input text is empty")
     now_dt = _now_utc(now) if now is not None else None
     patch = {}
-    recognized = _parse_json_events(raw_text, patch, now_dt=now_dt)
+    recognized = _parse_json_events(raw_text, patch, agent=agent, now_dt=now_dt)
     if not recognized:
         recognized = _parse_text_usage(raw_text, patch, agent=agent)
     if not recognized:
@@ -2825,6 +2858,9 @@ def apply_usage_patch(config, agent, patch, *, source="ingest", now=None):
             for key in ("session_5h", "weekly_7d"):
                 if key not in patch:
                     current[key] = _empty_window()
+        if agent == "codex" and ("rate_limited" in patch or "cooldown_until" in patch):
+            patch = dict(patch)
+            _normalize_codex_limit(patch)
         for key, win in _patch_windows(patch):
             incoming = _validate_window(win, key)
             if source in ("ingest", "probe", "set"):
