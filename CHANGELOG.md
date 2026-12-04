@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add `d` decision trace in `agr tui` (#168), showing the capability fit band,
+  stated or position-derived `P_clear`, forecast cost race, refusal reasons, and
+  `o` to toggle capability and cost order.
+
 - **Require `howhard` 7.0.0 (#167).** The install instructions now name `howhard>=7.0.0`,
   whose capability filter answers with a stated `P_clear` for every cell instead of an order
   with two cut points; 6.0.x refuses that answer and 7.0.0 refuses the old one. agroute's own

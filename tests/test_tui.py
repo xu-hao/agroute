@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from copy import deepcopy
 import json
+from types import SimpleNamespace
 
 import pytest
 
@@ -17,7 +18,110 @@ from agroute.discovery import (
 textual = pytest.importorskip("textual", reason="the TUI dependency is not installed")
 
 from agroute.tui import build_app  # noqa: E402
+from test_decision_trace import _receipt  # noqa: E402
+from textual.containers import VerticalScroll  # noqa: E402
 from textual.widgets import DataTable, Input, OptionList, Static  # noqa: E402
+
+
+@pytest.mark.asyncio
+async def test_decision_trace_key_opens_receipt_and_missing_message():
+    snapshot = _make_snapshot()
+    snapshot["routes"][1]["decision_id"] = None
+    loaded = []
+
+    def load(row):
+        loaded.append(row["route_id"])
+        return _receipt()
+
+    app = build_app(lambda: deepcopy(snapshot), decision_loader=load, refresh_interval=60.0)
+    async with app.run_test(size=(150, 32)) as pilot:
+        await pilot.pause()
+        assert loaded == []
+        await pilot.press("d")
+        await pilot.pause()
+        assert loaded == ["route-alpha000001"]
+        body = app.screen.query_one("#trace-body", Static)
+        assert "stated P_clear" in str(body.render())
+        await pilot.press("o")
+        await pilot.pause()
+        assert "order: cost" in str(body.render())
+        await pilot.press("escape")
+        await pilot.pause()
+        await pilot.press("down", "d")
+        await pilot.pause()
+        message = app.screen.query_one("#show-body", Static)
+        assert str(message.render()) == "No linked decision receipt for this route."
+        assert loaded == ["route-alpha000001"]
+
+
+@pytest.mark.asyncio
+async def test_trace_scrolls_both_axes_with_black_ink_scrollbars():
+    receipt = _receipt()
+    for index in range(44):
+        receipt["capability"]["cells"].append({
+            "key": f"extra-{index}", "model": f"fixture/long-inventory-option-{index:02d}",
+            "family": f"extra-{index}", "effort": "high", "agent": "codex",
+            "P_clear": .94 + index / 1000, "prior": .94 + index / 1000,
+            "reversal": False,
+        })
+        receipt["capability"]["order"].append(f"extra-{index}")
+    app = build_app(lambda: deepcopy(_make_snapshot()), decision_loader=lambda row: receipt,
+                    refresh_interval=60.0)
+    async with app.run_test(size=(100, 24)) as pilot:
+        await pilot.pause()
+        await pilot.press("d")
+        await pilot.pause()
+        scroll = app.screen.query_one("#show-scroll", VerticalScroll)
+        body = app.screen.query_one("#trace-body", Static)
+        assert scroll.show_vertical_scrollbar
+        assert body.styles.text_wrap == "nowrap"
+        assert scroll.max_scroll_x > 0
+        assert body.size.width > scroll.size.width
+        for name in ("scrollbar_background", "scrollbar_background_hover", "scrollbar_background_active"):
+            assert getattr(scroll.styles, name).hex == "#FFFFFF"
+        for name in ("scrollbar_color", "scrollbar_color_hover", "scrollbar_color_active"):
+            assert getattr(scroll.styles, name).hex == "#000000"
+
+
+@pytest.mark.parametrize("current_repo", [True, False])
+def test_cli_trace_lookup_searches_distinct_known_stores(monkeypatch, tmp_path, current_repo):
+    from agroute import cli, route_store, routes
+
+    checkout_a, checkout_b, checkout_c = (tmp_path / name for name in ("a", "b", "c"))
+    shared_state = tmp_path / "shared" / "agroute"
+    other_state = tmp_path / "other" / "agroute"
+    shared_hh = shared_state.parent / "howhard"
+    other_hh = other_state.parent / "howhard"
+    stores = []
+    expected = {"format": "howhard-decision-v11"}
+
+    class FakeRouter:
+        def __init__(self, *args, **kwargs):
+            self.config = SimpleNamespace(capture_root=checkout_b, state_root=shared_state)
+
+    monkeypatch.setattr(cli, "Router", FakeRouter)
+    monkeypatch.setattr(routes, "registered_repositories", lambda config: [
+        {"capture_root": str(checkout_a), "state_root": str(shared_state)},
+        {"capture_root": str(checkout_b), "state_root": str(shared_state)},
+        {"capture_root": str(checkout_c), "state_root": str(other_state)},
+    ])
+    monkeypatch.setattr(routes, "_resolve_howhard_root", lambda capture, state: state.parent / "howhard")
+
+    def load(hh_root, decision_id):
+        stores.append(hh_root)
+        return expected if hh_root == (shared_hh if current_repo else other_hh) else None
+
+    monkeypatch.setattr(route_store, "load_howhard_decision_document", load)
+
+    def fake_run(snapshot, **kwargs):
+        row = {"repository": str(checkout_a), "decision_id": "a" * 64}
+        assert kwargs["decision_loader"](row) is expected
+        return 0
+
+    monkeypatch.setattr(cli.tui, "run", fake_run)
+    args = ["tui", "--no-probe"] + (["--current-repo"] if current_repo else [])
+    assert cli.main(args) == 0
+    assert stores == ([shared_hh] if current_repo else [shared_hh, other_hh])
 
 
 def _make_snapshot() -> dict:
@@ -228,6 +332,7 @@ async def test_tui_renders_routes_modals_and_filters():
         assert "Observed cost USD: —" in str(show_body.render())
         await pilot.press("escape")
         await pilot.pause()
+
 
         # Switch to QUOTAS view with 'u', open full breakdown modal with Enter, close modal, and return to ROUTES with Tab
         await pilot.press("u")
