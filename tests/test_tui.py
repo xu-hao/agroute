@@ -17,7 +17,39 @@ from agroute.discovery import (
 textual = pytest.importorskip("textual", reason="the TUI dependency is not installed")
 
 from agroute.tui import build_app  # noqa: E402
+from test_decision_trace import _receipt  # noqa: E402
 from textual.widgets import DataTable, Input, OptionList, Static  # noqa: E402
+
+
+@pytest.mark.asyncio
+async def test_decision_trace_key_opens_receipt_and_missing_message():
+    snapshot = _make_snapshot()
+    snapshot["routes"][1]["decision_id"] = None
+    loaded = []
+
+    def load(row):
+        loaded.append(row["route_id"])
+        return _receipt()
+
+    app = build_app(lambda: deepcopy(snapshot), decision_loader=load, refresh_interval=60.0)
+    async with app.run_test(size=(150, 32)) as pilot:
+        await pilot.pause()
+        assert loaded == []
+        await pilot.press("d")
+        await pilot.pause()
+        assert loaded == ["route-alpha000001"]
+        body = app.screen.query_one("#trace-body", Static)
+        assert "stated P_clear" in str(body.render())
+        await pilot.press("o")
+        await pilot.pause()
+        assert "order: cost" in str(body.render())
+        await pilot.press("escape")
+        await pilot.pause()
+        await pilot.press("down", "d")
+        await pilot.pause()
+        message = app.screen.query_one("#show-body", Static)
+        assert str(message.render()) == "No linked decision receipt for this route."
+        assert loaded == ["route-alpha000001"]
 
 
 def _make_snapshot() -> dict:
@@ -228,6 +260,7 @@ async def test_tui_renders_routes_modals_and_filters():
         assert "Observed cost USD: —" in str(show_body.render())
         await pilot.press("escape")
         await pilot.pause()
+
 
         # Switch to QUOTAS view with 'u', open full breakdown modal with Enter, close modal, and return to ROUTES with Tab
         await pilot.press("u")

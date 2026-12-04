@@ -11,6 +11,7 @@ import time
 from typing import Any, Callable
 
 from . import frame
+from .decision_trace import build_decision_trace, render_decision_trace
 from .routes import OBSERVED_STATUSES
 from .validation import AGENTS, AgRouteError
 
@@ -1148,6 +1149,7 @@ def _usage_modal_body(snapshot: dict) -> str:
 def build_app(
     snapshot_factory: Callable[[], dict],
     *,
+    decision_loader: Callable[[dict], dict | None] | None = None,
     refresh_interval: float = 1.0,
     probe_factory: Callable[[bool], Any] | None = None,
     limit: int | None = 200,
@@ -1180,6 +1182,42 @@ def build_app(
             if self.wide:
                 self.query_one("#show", Vertical).styles.height = "94%"
                 self.query_one("#show-scroll", VerticalScroll).styles.height = "1fr"
+
+        def action_close(self) -> None:
+            self.dismiss(None)
+
+    class DecisionTrace(ModalScreen[None]):
+        CSS = """
+        DecisionTrace, DecisionTrace #show, DecisionTrace #show-title,
+        DecisionTrace #show-scroll, DecisionTrace #trace-body,
+        DecisionTrace #show-keys { background: #ffffff; color: #000000; }
+        """
+        BINDINGS = [Binding("o", "toggle_order", "capability/cost order"),
+                    Binding("escape,enter,q", "close", "close")]
+
+        def __init__(self, trace: dict) -> None:
+            super().__init__()
+            self.trace = trace
+            self.order = "capability"
+
+        def compose(self) -> ComposeResult:
+            with Vertical(id="show", classes="wide"):
+                yield Label("Decision trace", markup=False, id="show-title")
+                with VerticalScroll(id="show-scroll"):
+                    yield Static(id="trace-body")
+                yield Static("o order · Esc/Enter close", markup=False, id="show-keys", classes="status")
+
+        def on_mount(self) -> None:
+            self.query_one("#show", Vertical).styles.height = "94%"
+            self.query_one("#show-scroll", VerticalScroll).styles.height = "1fr"
+            self._update_trace()
+
+        def _update_trace(self) -> None:
+            self.query_one("#trace-body", Static).update(Text("\n").join(render_decision_trace(self.trace, order=self.order)))
+
+        def action_toggle_order(self) -> None:
+            self.order = "cost" if self.order == "capability" else "capability"
+            self._update_trace()
 
         def action_close(self) -> None:
             self.dismiss(None)
@@ -1271,6 +1309,7 @@ def build_app(
 
     class RouteTable(DataTable):
         BINDINGS = [
+            Binding("d", "app.decision_trace", "decision trace", show=False),
             Binding("enter", "select_cursor", "details"),
             Binding("tab", "app.toggle_view", "switch view", show=False),
             *DataTable.BINDINGS[1:],
@@ -1302,9 +1341,11 @@ def build_app(
         #filter-options { height: 1fr; margin: 0 1; background: #ffffff;
                           color: #111111; }
         #filter-keys { height: 1; }
+        #trace-body { height: auto; background: #ffffff; color: #000000; }
         """
         ENABLE_COMMAND_PALETTE = False
         BINDINGS = [
+            Binding("d", "decision_trace", "decision trace"),
             Binding("u", "toggle_view", "quotas/routes"),
             Binding("H", "cycle_role_filter", "cycle quota role filter"),
             Binding("h", "history", "hide/show observed"),
@@ -1826,6 +1867,24 @@ def build_app(
             if self._snapshot is not None:
                 self._render_snapshot(self._snapshot)
 
+        async def action_decision_trace(self) -> None:
+            if self._view != "routes":
+                return
+            row = self._selected()
+            if row is None:
+                return
+            if not row.get("decision_id") or decision_loader is None:
+                self.push_screen(Show("Decision trace", "No linked decision receipt for this route."))
+                return
+            try:
+                document = await _off_loop(lambda: decision_loader(row))
+            except (AgRouteError, OSError, ValueError):
+                document = None
+            if not isinstance(document, dict):
+                self.push_screen(Show("Decision trace", "No linked decision receipt for this route."))
+            else:
+                self.push_screen(DecisionTrace(build_decision_trace(document)))
+
         def _filter_rows(self) -> list[dict]:
             if self._snapshot is None:
                 return []
@@ -2001,6 +2060,7 @@ def build_app(
 def run(
     snapshot_factory: Callable[[], dict],
     *,
+    decision_loader: Callable[[dict], dict | None] | None = None,
     refresh_interval: float = 1.0,
     probe_factory: Callable[[bool], Any] | None = None,
     limit: int | None = 200,
@@ -2012,6 +2072,7 @@ def run(
         return 2
     build_app(
         snapshot_factory,
+        decision_loader=decision_loader,
         refresh_interval=refresh_interval,
         probe_factory=probe_factory,
         limit=limit,

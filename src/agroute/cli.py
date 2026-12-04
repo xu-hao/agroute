@@ -620,6 +620,26 @@ def main(argv=None):
             return 0
 
         if args.command == "tui":
+            def load_trace_receipt(row):
+                from .route_store import load_howhard_decision_document
+                from .routes import _resolve_howhard_root, registered_repositories
+
+                decision_id = row.get("decision_id")
+                if not isinstance(decision_id, str):
+                    return None
+                config = Router(
+                    args.config, state_directory=args.state_dir,
+                    include_user_config=not args.no_user_config,
+                ).config
+                repos = registered_repositories(config) if not args.current_repo else [{
+                    "capture_root": str(config.capture_root), "state_root": str(config.state_root),
+                }]
+                for repo in repos:
+                    if repo["capture_root"] == row.get("repository"):
+                        hh_root = _resolve_howhard_root(Path(repo["capture_root"]), Path(repo["state_root"]))
+                        return load_howhard_decision_document(hh_root, decision_id)
+                return None
+
             return tui.run(
                 lambda: Router(
                     args.config,
@@ -634,6 +654,7 @@ def main(argv=None):
                 limit=args.limit,
                 initial_repository_filter=args.repo,
                 initial_agent_filter=args.agent,
+                decision_loader=load_trace_receipt,
             )
 
     except AgRouteError as exc:
