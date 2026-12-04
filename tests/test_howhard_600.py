@@ -26,7 +26,15 @@ def _own_route_json_cache():
 
 
 def _require_howhard():
-    return pytest.importorskip("howhard", minversion="6.0.0")
+    # 7.0.0 answers the capability filter with stated probabilities (howhard #175).
+    return pytest.importorskip("howhard", minversion="7.0.0")
+
+
+def _stated(keys):
+    """A stated filter rising evenly from 0.7 to 0.9 along ``keys``: the prior the earlier ordinal
+    answer (lower cut at the first key, upper at the last) gave, so each test keeps its band."""
+    n = len(keys)
+    return {key: 0.9 if n == 1 else round(0.7 + 0.2 * i / (n - 1), 12) for i, key in enumerate(keys)}
 
 
 def _router(tmp_path, *, epsilon: float = 0.0, separator: str | None = None) -> Router:
@@ -258,7 +266,7 @@ class _ForecastLLM:
         if request["kind"] == "filter":
             order = sorted(cell["key"] for cell in request["cells"])
             return {
-                "filter": {"order": order, "lower": order[0], "upper": order[-1]},
+                "filter": {"P_clear": _stated(order)},
                 "memory_filters": [],
                 "reason": "synthetic inventory",
             }

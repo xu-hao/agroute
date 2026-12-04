@@ -27,7 +27,7 @@ semantic memory remain in `howhard`.
 
 ## Quickstart
 
-You need Python 3.11+, a POSIX shell, Git, [`howhard` 6.0.0+](https://pypi.org/project/howhard/6.0.0/)
+You need Python 3.11+, a POSIX shell, Git, [`howhard` 7.0.0+](https://pypi.org/project/howhard/7.0.0/)
 and a current Codex, Claude Code or Antigravity client with native plugin support.
 
 Install the Python backend from [PyPI](https://pypi.org/project/agroute/0.7.4/) in your
@@ -36,7 +36,7 @@ project directory:
 ```sh
 python3 -m venv .venv-agroute
 . .venv-agroute/bin/activate
-python -m pip install "agroute==0.7.4" "howhard>=6.0.0"
+python -m pip install "agroute==0.7.4" "howhard>=7.0.0"
 agr --version
 ```
 

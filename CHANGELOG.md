@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **Require `howhard` 7.0.0 (#167).** The install instructions now name `howhard>=7.0.0`,
+  whose capability filter answers with a stated `P_clear` for every cell instead of an order
+  with two cut points; 6.0.x refuses that answer and 7.0.0 refuses the old one. agroute's own
+  code does not read the filter answer, so routing is unchanged; the test fixtures that answer
+  the filter now state probabilities, and the tests that run a real `howhard` engine require
+  7.0.0.
+
 ## 0.7.4 — 2026-12-02
 
 - Restore Codex routing and TUI eligibility when an account quota probe explicitly allows

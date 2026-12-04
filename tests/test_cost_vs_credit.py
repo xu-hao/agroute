@@ -206,6 +206,13 @@ def test_candidate_cost_per_credit_uses_free_payg_and_proportional_pool_costs(tm
     assert payg_cell["cost_per_credit"] == 1.0
 
 
+def _stated(keys):
+    """A stated filter rising evenly from 0.7 to 0.9 along ``keys``: the prior the earlier ordinal
+    answer (lower cut at the first key, upper at the last) gave, so each test keeps its band."""
+    n = len(keys)
+    return {key: 0.9 if n == 1 else round(0.7 + 0.2 * i / (n - 1), 12) for i, key in enumerate(keys)}
+
+
 class _FixtureLLM:
     identity = "cost-credit-routing-fixture"
 
@@ -214,7 +221,7 @@ class _FixtureLLM:
             cells = sorted(request["cells"], key=lambda cell: (cell["model"], cell["effort"]))
             order = [cell["key"] for cell in cells]
             return {
-                "filter": {"order": order, "lower": order[0], "upper": order[-1]},
+                "filter": {"P_clear": _stated(order)},
                 "memory_filters": [],
                 "reason": "synthetic integration inventory",
             }
@@ -240,7 +247,7 @@ class _FixtureLLM:
 
 
 def test_howhard_v7_ranks_by_session_cost_and_plan_checks_credit_budget(tmp_path, monkeypatch):
-    howhard = pytest.importorskip("howhard")
+    howhard = pytest.importorskip("howhard", minversion="7.0.0")
     codex_home = tmp_path / "codex"
     codex_home.mkdir()
     _write_codex_cache(codex_home)
@@ -277,7 +284,7 @@ def test_howhard_v7_ranks_by_session_cost_and_plan_checks_credit_budget(tmp_path
     pending = engine.decide(
         pending["request_id"],
         {
-            "filter": {"order": keys, "lower": keys[0], "upper": keys[-1]},
+            "filter": {"P_clear": _stated(keys)},
             "memory_filters": [],
             "reason": "all emitted routes are in scope",
         },
