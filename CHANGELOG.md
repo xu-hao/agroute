@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.8.0 — 2026-12-04
 
 - Add `d` decision trace in `agr tui` (#168), showing the capability fit band,
   stated or position-derived `P_clear`, forecast cost race, refusal reasons, and
@@ -12,6 +12,8 @@
   code does not read the filter answer, so routing is unchanged; the test fixtures that answer
   the filter now state probabilities, and the tests that run a real `howhard` engine require
   7.0.0.
+
+- Bump the package, native plugin manifests, and quickstart installation pointers to `0.8.0` (#173).
 
 ## 0.7.4 — 2026-12-02
 
