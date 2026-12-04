@@ -901,12 +901,18 @@ not create a howhard capability observation. JSON exposes `route_status`, `outco
     `[fit]` bracket and vertical `┃` marker show the fit band and its reach; a dashed `┊` on
     forecast rows marks the winner's sampled cost. A v7 capability receipt shows the filter's
     stated prior beside the posterior `P_clear`, with `↶ reversal` where higher effort was rated
-    lower; v6 and older label
-    `P_clear` as position-derived. Forecast rows show expected cost (`█`), its spread from
+    lower. v6 and older label `P_clear` as position-derived. Decision v11 also shows each
+    forecast row's admission tier; older formats omit it. Forecast rows show expected cost
+    (`█`), its spread from
     `cost_sd` (`┣━┫` for a competing option or `├┄┤` for one that dropped out), a sampled
-    cost (`●`), and the winner (`★`). Refused options appear below the separator with their
-    admission or credit reason. `o` toggles capability and expected-cost row order; `Esc` or
-    `Enter` closes the trace. A route without a linked receipt shows a short message.
+    cost (`●`), and the winner (`★`). When marks project to the same column, the draw
+    (`★` or `●`) takes priority, followed by expected cost (`█`) and the dashed guide (`┊`);
+    lower-priority point marks move to a nearby free column. The numbers after the plot give
+    the recorded values. Refused options appear below the separator with their capability
+    bar and recorded admission or credit reason. A winner or eligible fallback competitor
+    stays in the race even when its admission tier is `excluded`. Long lines scroll
+    horizontally without wrapping. `o` toggles capability and expected-cost row order;
+    `Esc` or `Enter` closes the trace. A route without a linked receipt shows a short message.
   - **`QUOTAS` view (`u` / `Tab`)**: full-height, cursor-navigable `#quotas` Textual `DataTable`
     with 16 columns (`POOL`, `PLAN`, `ROLE`, `STATUS`, `WIN`, `%USED`, `%RSV(nom)`, `%RSV(eff)`,
     `%LEFT`, `$CAP`, `$USED`, `$RSV(nom)`, `$LIVE`, `$RSV(eff)`, `$LEFT`, and `RESETS`) across multi-pool

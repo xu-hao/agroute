@@ -1191,6 +1191,17 @@ def build_app(
         DecisionTrace, DecisionTrace #show, DecisionTrace #show-title,
         DecisionTrace #show-scroll, DecisionTrace #trace-body,
         DecisionTrace #show-keys { background: #ffffff; color: #000000; }
+        DecisionTrace #show-scroll {
+            overflow-x: auto;
+            scrollbar-background: #ffffff;
+            scrollbar-background-hover: #ffffff;
+            scrollbar-background-active: #ffffff;
+            scrollbar-color: #000000;
+            scrollbar-color-hover: #000000;
+            scrollbar-color-active: #000000;
+            scrollbar-corner-color: #ffffff;
+        }
+        DecisionTrace #trace-body { text-wrap: nowrap; }
         """
         BINDINGS = [Binding("o", "toggle_order", "capability/cost order"),
                     Binding("escape,enter,q", "close", "close")]
@@ -1213,7 +1224,10 @@ def build_app(
             self._update_trace()
 
         def _update_trace(self) -> None:
-            self.query_one("#trace-body", Static).update(Text("\n").join(render_decision_trace(self.trace, order=self.order)))
+            lines = render_decision_trace(self.trace, order=self.order)
+            body = self.query_one("#trace-body", Static)
+            body.styles.width = max((len(line.plain) for line in lines), default=1)
+            body.update(Text("\n").join(lines))
 
         def action_toggle_order(self) -> None:
             self.order = "cost" if self.order == "capability" else "capability"

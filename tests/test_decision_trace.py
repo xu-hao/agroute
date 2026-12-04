@@ -93,7 +93,8 @@ def test_trace_extracts_three_receipt_shapes(cap_format, dec_format, kind):
     rendered = render_decision_trace(trace)
     plain = "\n".join(line.plain for line in rendered)
     assert f"{kind} P_clear" in plain
-    assert "#2" in plain and "[fit]" in plain and "★" in plain
+    winner_line = next(line.plain for line in rendered if "fixture/strong" in line.plain)
+    assert "#2" in plain and "[fit]" in plain and "★" in winner_line.split("│", 1)[1]
     assert "refused before race" in plain and "insufficient credit" in plain
     assert ("reversal" in plain) == (kind == "stated")
     assert ("stated → posterior" in plain) == (kind == "stated")
@@ -112,16 +113,80 @@ def test_trace_cost_order_and_dropped_forecast():
     assert "× out" in plain[4] and "├" in plain[4]
 
 
-def test_v11_excluded_tier_uses_receipt_reason_without_refusing_on_trial():
+def test_v11_excluded_tier_reason_comes_from_recorded_probabilities():
     receipt = _receipt()
     excluded = receipt["selection"]["cells"][2]
     excluded["credit_ok"] = True
-    receipt["why"] = [{"model": "fixture/over", "effort": "high",
-                       "reason": "silent-cap", "message": "excluded: pi below trial_probability"}]
+    excluded["pi"] = .08
+    excluded["P_silent_accepted"] = {"mean": .32, "upper": .56}
+    receipt["selection"]["sampling_policy"] = {"trial_probability": .20}
+    receipt["selection"]["constants"] = {"epsilon": .10}
     trace = build_decision_trace(receipt)
     assert trace["rows"][2]["tier"] == "on-trial"
-    assert trace["refused"][0]["refusal_reason"] == "excluded: pi below trial_probability"
-    assert "pi below trial_probability" in render_decision_trace(trace)[-1].plain
+    reason = trace["refused"][0]["refusal_reason"]
+    assert "pi 0.08" in reason and "trial_probability 0.2" in reason
+    assert "epsilon 0.1" in reason and "P_silent_accepted" in reason
+    assert reason in render_decision_trace(trace)[-1].plain
+
+
+def test_all_excluded_fallback_keeps_competitors_and_winner_in_race():
+    receipt = _receipt()
+    for cell in receipt["selection"]["cells"]:
+        cell["tier"] = "excluded"
+        cell["admissible"] = False
+        cell["credit_ok"] = True
+    receipt["selection"]["exploration"]["pool"] = "all-excluded"
+    trace = build_decision_trace(receipt)
+    assert {r["model"] for r in trace["rows"]} >= {"fixture/fit", "fixture/strong"}
+    assert trace["rows"][2]["winner"] and trace["rows"][2]["competing"]
+    winner_line = next(line.plain for line in render_decision_trace(trace)
+                       if "fixture/strong" in line.plain)
+    assert "★" in winner_line.split("│", 1)[1]
+
+
+def test_legacy_flag_review_keeps_inadmissible_winner_in_race():
+    receipt = _receipt("howhard-capability-v5", "howhard-decision-v10")
+    receipt["selection"]["cells"][1]["admissible"] = False
+    trace = build_decision_trace(receipt)
+    assert trace["rows"][2]["model"] == "fixture/strong"
+    assert trace["rows"][2]["winner"]
+    assert "★" in next(line.plain for line in render_decision_trace(trace)
+                       if "fixture/strong" in line.plain).split("│", 1)[1]
+
+
+def test_capability_and_cost_lanes_align_across_reversal_labels():
+    trace = build_decision_trace(_receipt())
+    rows = [line.plain for line in render_decision_trace(trace) if line.plain.startswith("#") and "fixture/" in line.plain]
+    assert len({line.index("│") for line in rows}) == 1
+
+
+def test_tier_label_is_present_only_when_receipt_records_it():
+    current = build_decision_trace(_receipt())
+    old = build_decision_trace(_receipt("howhard-capability-v5", "howhard-decision-v10"))
+    current_row = next(line.plain for line in render_decision_trace(current)
+                       if "fixture/strong" in line.plain)
+    old_row = next(line.plain for line in render_decision_trace(old)
+                   if "fixture/strong" in line.plain)
+    assert "[on-trial]" in current_row
+    assert "[on-trial]" not in old_row
+
+
+def test_collision_retains_expected_cost_and_winner_marks_on_option_row():
+    receipt = json.loads((FIXTURES / "decision-v11-capability-v6.json").read_text())
+    trace = build_decision_trace(receipt)
+    winner = next(line.plain for line in render_decision_trace(trace)
+                  if "fixture/model-c" in line.plain)
+    lane = winner.split("│", 1)[1].split("  25.36", 1)[0]
+    assert "█" in lane and "★" in lane and "┊" in lane
+
+
+def test_credit_refusal_uses_recorded_budget_values():
+    receipt = _receipt()
+    credit = receipt["selection"]["cells"][2]
+    credit.update(available_credit_usd=.05, credit_p80_usd=.12)
+    trace = build_decision_trace(receipt)
+    reason = trace["refused"][0]["refusal_reason"]
+    assert "credit_p80_usd 0.12" in reason and "available_credit_usd 0.05" in reason
 
 
 FIXTURES = Path(__file__).parent / "fixtures" / "howhard-receipts"
@@ -139,8 +204,20 @@ def test_trace_reads_receipts_howhard_wrote(name, kind, refused):
     assert [r["model"] for r in trace["refused"]] == refused
     assert trace["winner"] == (receipt["chosen"]["model"], receipt["chosen"]["effort"])
     assert {r["model"] for r in trace["rows"] + trace["refused"]} == {c["model"] for c in receipt["capability"]["cells"]}
-    plain = "\n".join(line.plain for line in render_decision_trace(trace))
-    assert f"{kind} P_clear" in plain and "★" in plain
+    rendered = [line.plain for line in render_decision_trace(trace)]
+    assert f"{kind} P_clear" in rendered[0]
+    winner_line = next(line for line in rendered if receipt["chosen"]["model"] in line)
+    assert "★" in winner_line.split("│", 1)[1]
+
+
+def test_refused_fit_endpoint_keeps_capability_lane():
+    receipt = json.loads((FIXTURES / "decision-v10.json").read_text())
+    trace = build_decision_trace(receipt)
+    refused = next(line.plain for line in render_decision_trace(trace)
+                   if "fixture/model-b" in line.plain)
+    assert "#2" in refused and "0.96" in refused
+    assert "[fit]" in refused and "┃" in refused
+    assert "│ ×" in refused
 
 
 def test_option_label_names_the_agent_once_and_keeps_the_effort():
@@ -150,3 +227,13 @@ def test_option_label_names_the_agent_once_and_keeps_the_effort():
     plain = [line.plain for line in render_decision_trace(trace)]
     assert "codex/codex/" not in plain[4] and "… / low  " in plain[4]
     assert "claude/fixture/fit / medium" in plain[5]
+
+
+def test_header_titles_sit_over_their_columns():
+    trace = build_decision_trace(_receipt())
+    plain = [line.plain for line in render_decision_trace(trace)]
+    header = next(line for line in plain if line.startswith("#rank"))
+    rows = [line for line in plain if line.startswith("#") and not line.startswith("#rank")]
+    assert {line.index("│") for line in rows} == {header.index("│")}
+    assert header.index("option / effort") == 6 and all(line[5] == " " and line[6] != " " for line in rows)
+    assert {line.index("█") for line in rows} == {header.index("P_clear")}

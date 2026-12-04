@@ -631,13 +631,20 @@ def main(argv=None):
                     args.config, state_directory=args.state_dir,
                     include_user_config=not args.no_user_config,
                 ).config
-                repos = registered_repositories(config) if not args.current_repo else [{
+                repos = [{
                     "capture_root": str(config.capture_root), "state_root": str(config.state_root),
                 }]
+                if not args.current_repo:
+                    repos.extend(registered_repositories(config))
+                seen_stores = set()
                 for repo in repos:
-                    if repo["capture_root"] == row.get("repository"):
-                        hh_root = _resolve_howhard_root(Path(repo["capture_root"]), Path(repo["state_root"]))
-                        return load_howhard_decision_document(hh_root, decision_id)
+                    hh_root = _resolve_howhard_root(Path(repo["capture_root"]), Path(repo["state_root"]))
+                    if hh_root is None or hh_root in seen_stores:
+                        continue
+                    seen_stores.add(hh_root)
+                    document = load_howhard_decision_document(hh_root, decision_id)
+                    if document is not None:
+                        return document
                 return None
 
             return tui.run(
