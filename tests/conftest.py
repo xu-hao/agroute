@@ -28,6 +28,11 @@ def isolated_env(monkeypatch, tmp_path, request):
     monkeypatch.chdir(work_cwd)
     monkeypatch.delenv("AGROUTE_STATE_DIR", raising=False)
     monkeypatch.delenv("AGROUTE_USER_CONFIG", raising=False)
+    # A suite run from inside an agent session must not inherit that session's identity:
+    # route ownership reads these before anything a test sets (#170).
+    for var in ("AGROUTE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID",
+                "CLAUDE_SESSION_ID"):
+        monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
