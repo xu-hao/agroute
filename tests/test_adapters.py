@@ -102,6 +102,17 @@ def test_build_native_and_cli_invocation_dispatch():
     assert cli_agy["prompt_delivery"] == "argv"
     assert cli_agy["capture_adapter"] == "agy-print-v1"
 
+    cli_agy_fixed = agy.build_cli_invocation("gemini-pro-orchestrator", None, prompt="audit")
+    assert cli_agy_fixed["argv"] == [
+        "agy",
+        "--output-format",
+        "stream-json",
+        "--model",
+        "gemini-pro-orchestrator",
+        "-p",
+        "audit",
+    ]
+
     cli_claude = claude.build_cli_invocation("claude-opus-4-6", "medium", prompt="refactor")
     assert cli_claude["argv"] == [
         "claude",
@@ -117,6 +128,10 @@ def test_build_native_and_cli_invocation_dispatch():
         "refactor",
     ]
     assert cli_claude["capture_adapter"] == "claude-sdk-v1"
+    assert claude.build_cli_invocation("claude-opus-4-6", None, prompt="refactor")["argv"] == [
+        "claude", "-p", "--verbose", "--output-format", "stream-json", "--model", "claude-opus-4-6", "--", "refactor",
+    ]
+    assert "effort" not in claude.build_native_invocation("claude-opus-4-6", None, prompt="refactor")["parameters"]
 
     cli_codex = codex.build_cli_invocation("gpt-5.4", "high", prompt="test")
     assert cli_codex["argv"] == [
@@ -131,6 +146,10 @@ def test_build_native_and_cli_invocation_dispatch():
         "test",
     ]
     assert cli_codex["capture_adapter"] == "codex-exec-v1"
+    assert codex.build_cli_invocation("gpt-5.4", None, prompt="test")["argv"] == [
+        "codex", "exec", "--json", "--model", "gpt-5.4", "--", "test",
+    ]
+    assert "reasoning_effort" not in codex.build_native_invocation("gpt-5.4", None, prompt="test")["parameters"]
 
 
 def test_resolve_quota_group_specializations():
@@ -200,7 +219,7 @@ def test_custom_agent_adapter_registration(tmp_path):
         def build_native_invocation(self, model: str, effort: str, *, prompt=None, **kwargs) -> dict:
             return {"kind": "native_tool", "tool_name": "custom_call", "parameters": {"prompt": prompt}}
 
-        def build_cli_invocation(self, model: str, effort: str, *, prompt=None) -> dict:
+        def build_cli_invocation(self, model: str, effort: str | None, *, prompt=None) -> dict:
             return {
                 "argv": ["bot", "run", "--model", model, prompt or ""],
                 "prompt_delivery": "argv",

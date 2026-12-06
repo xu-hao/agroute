@@ -1,5 +1,11 @@
 # Changelog
 
+## Unreleased
+
+- Omit `--effort` in `agy` CLI invocations and native fallbacks for fixed-effort models
+  whose `agy models` entry declares no effort level (such as `gemini-pro-orchestrator*`)
+  or whose candidate configuration sets `supports_effort = false` (#176).
+
 ## 0.8.0 — 2026-12-04
 
 - Add `d` decision trace in `agr tui` (#168), showing the capability fit band,

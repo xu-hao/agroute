@@ -200,6 +200,17 @@ def discover_claude_candidates(*, claude_home: Path | None = None) -> list[dict]
     return candidates
 
 
+def _agy_effort_from_entry(slug: str, display: str) -> tuple[str, bool]:
+    """Return `(effort, supports_effort)` inferred from an `agy models` slug and display label."""
+    paren = _PAREN_EFFORT.search(display or "")
+    if paren and paren.group(1).lower() in _EFFORT_SUFFIXES:
+        return paren.group(1).lower(), True
+    for suffix in _EFFORT_SUFFIXES:
+        if slug.endswith(f"-{suffix}"):
+            return suffix, True
+    return "medium", False
+
+
 def parse_agy_models_output(raw_text: str) -> list[dict]:
     """Parse `agy models` output into candidate cells without assuming static model prefixes."""
     cleaned = _ANSI_ESCAPE.sub("\n", raw_text or "")
@@ -222,15 +233,7 @@ def parse_agy_models_output(raw_text: str) -> list[dict]:
     candidates: list[dict] = []
     seen: set[tuple[str, str]] = set()
     for slug, display in entries:
-        effort = "medium"
-        paren = _PAREN_EFFORT.search(display)
-        if paren and paren.group(1).lower() in _EFFORT_SUFFIXES:
-            effort = paren.group(1).lower()
-        else:
-            for suffix in _EFFORT_SUFFIXES:
-                if slug.endswith(f"-{suffix}"):
-                    effort = suffix
-                    break
+        effort, supports_effort = _agy_effort_from_entry(slug, display)
         lower_slug = slug.lower()
         slug_parts = set(re.split(r"[-.]", lower_slug))
         if "flash_lite" in lower_slug or ("flash" in slug_parts and "lite" in slug_parts) or "lite" in slug_parts:
@@ -242,11 +245,29 @@ def parse_agy_models_output(raw_text: str) -> list[dict]:
         pair = (slug, effort)
         if pair not in seen:
             seen.add(pair)
-            cell: dict = {"model": slug, "effort": effort, "tier": tier}
+            cell: dict = {"model": slug, "effort": effort, "tier": tier, "supports_effort": supports_effort}
             if display:
                 cell["display_name"] = display
             candidates.append(cell)
     return candidates
+
+
+def _normalize_agy_cached_candidates(candidates: list[dict]) -> list[dict]:
+    normalized: list[dict] = []
+    for raw in candidates:
+        if not isinstance(raw, dict):
+            continue
+        cell = deepcopy(raw)
+        if (
+            not isinstance(cell.get("supports_effort"), bool)
+            and isinstance(cell.get("model"), str)
+            and isinstance(cell.get("display_name"), str)
+            and cell["display_name"].strip()
+        ):
+            _, supports_effort = _agy_effort_from_entry(cell["model"], cell["display_name"])
+            cell["supports_effort"] = supports_effort
+        normalized.append(cell)
+    return normalized
 
 
 def discover_agy_cli_candidates(*, refresh: bool = False, timeout: float = 15.0) -> list[dict]:
@@ -269,8 +290,10 @@ def discover_agy_cli_candidates(*, refresh: bool = False, timeout: float = 15.0)
                 and isinstance(data.get("candidates"), list)
                 and data["candidates"]
             ):
-                _MEM_CACHE[mem_key] = (float(data["fetched_at"]), data["candidates"])
-                return deepcopy(data["candidates"])
+                normalized = _normalize_agy_cached_candidates(data["candidates"])
+                if normalized:
+                    _MEM_CACHE[mem_key] = (float(data["fetched_at"]), normalized)
+                    return deepcopy(normalized)
         except (OSError, ValueError):
             pass
 

@@ -714,12 +714,16 @@ eligible candidate pool and emits an `agroute-execution-plan-v1` object:
   - `invocation.argv` runs `agr exec <route_id> -- <worker_argv...>`; `worker_argv`
     preserves the target command for inspection. The wrapper carries explicit config,
     state-directory, and `--no-user-config` settings from the plan.
-  - `codex`: `codex exec --json --model <model> -c model_reasoning_effort=<effort>`,
+  - `codex`: `codex exec --json --model <model> [-c model_reasoning_effort=<effort>]`,
     `output_capture_adapter = "codex-exec-v1"`.
-  - `claude`: `claude -p --verbose --output-format stream-json --model <model> --effort <effort>`,
+  - `claude`: `claude -p --verbose --output-format stream-json --model <model> [--effort <effort>]`,
     `output_capture_adapter = "claude-sdk-v1"`.
-  - `agy`: `agy --output-format stream-json --model <model> --effort <effort> -p <prompt>`,
-    `output_capture_adapter = "agy-print-v1"`.
+  - `agy`: `agy --output-format stream-json --model <model> [--effort <effort>] -p <prompt>`,
+    `output_capture_adapter = "agy-print-v1"`. The effort flag (and native effort parameter
+    on `claude`/`codex`) is omitted for fixed-effort models whose `agy models` entry declares
+    no effort level (such as `gemini-pro-orchestrator*`) or whose candidate configuration sets
+    `supports_effort = false`, while `resolved_target.effort`, `howhard_cell.effort`, and
+    `feedback.effort` keep the cell's effort label for `howhard` accounting.
 
 When `execution_mode = "native"`, `agr plan` also attaches a `fallback` CLI command object
 (`argv`, `worker_argv`, `output_capture_adapter`, `prompt_delivery`) for the target model and effort. If native
