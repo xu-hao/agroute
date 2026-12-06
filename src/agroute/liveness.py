@@ -10,8 +10,6 @@ import subprocess
 from .adapters import get_adapter
 from .validation import registered_agents
 
-_HOST_AGENT_BINARIES = frozenset({"agy", "claude", "codex"})
-
 
 def host_agent_binaries() -> frozenset[str]:
     """Return executable basenames across all registered backend adapters."""
