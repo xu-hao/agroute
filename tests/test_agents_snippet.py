@@ -117,3 +117,23 @@ def test_strict_antigravity_payload_includes_the_snippet(tmp_path):
     assert result.returncode == 0, result.stdout + result.stderr
     payload = json.loads(recorded.read_text(encoding="utf-8"))
     assert payload["snippet"] == SNIPPET.read_text(encoding="utf-8")
+
+
+def test_verify_wheel_reads_version_from_checkout_and_liveness_has_no_static_binaries(tmp_path):
+    import importlib.util
+    from agroute import liveness
+
+    assert not hasattr(liveness, "_HOST_AGENT_BINARIES")
+
+    script = ROOT / "scripts" / "verify-wheel.py"
+    source_text = script.read_text(encoding="utf-8")
+    assert "importlib.metadata" not in source_text
+    spec = importlib.util.spec_from_file_location("agroute_verify_wheel", script)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+
+    fake_pkg = tmp_path / "src" / "agroute"
+    fake_pkg.mkdir(parents=True)
+    (fake_pkg / "__init__.py").write_text('__version__ = "99.88.77"\n', encoding="utf-8")
+    assert module.read_checkout_version(tmp_path) == "99.88.77"
+    assert module.read_checkout_version(ROOT) == agroute.__version__
