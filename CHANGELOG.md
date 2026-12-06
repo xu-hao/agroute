@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.9.0 — 2026-12-06
 
 - Complete the `AgentAdapter` backend abstraction across validation, config/plan presets,
   calibration and TUI pool ordering/filters, OS/session liveness, lifecycle hooks, usage
@@ -12,6 +12,8 @@
 - Omit `--effort` in `agy` CLI invocations and native fallbacks for fixed-effort models
   whose `agy models` entry declares no effort level (such as `gemini-pro-orchestrator*`)
   or whose candidate configuration sets `supports_effort = false` (#176).
+
+- Bump the package, native plugin manifests, and quickstart installation pointers to `0.9.0` (#180).
 
 ## 0.8.0 — 2026-12-04
 
