@@ -68,7 +68,7 @@ class AgentAdapter(abc.ABC):
     def build_cli_invocation(
         self,
         model: str,
-        effort: str,
+        effort: str | None,
         *,
         prompt: str | None = None,
     ) -> dict:
@@ -245,7 +245,7 @@ class AgyAdapter(AgentAdapter):
     def build_cli_invocation(
         self,
         model: str,
-        effort: str,
+        effort: str | None,
         *,
         prompt: str | None = None,
     ) -> dict:
@@ -255,10 +255,10 @@ class AgyAdapter(AgentAdapter):
             "stream-json",
             "--model",
             model,
-            "--effort",
-            effort,
-            "-p",
         ]
+        if effort is not None:
+            argv.extend(["--effort", effort])
+        argv.append("-p")
         if prompt is not None:
             argv.append(prompt)
         return {

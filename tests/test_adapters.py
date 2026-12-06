@@ -102,6 +102,17 @@ def test_build_native_and_cli_invocation_dispatch():
     assert cli_agy["prompt_delivery"] == "argv"
     assert cli_agy["capture_adapter"] == "agy-print-v1"
 
+    cli_agy_fixed = agy.build_cli_invocation("gemini-pro-orchestrator", None, prompt="audit")
+    assert cli_agy_fixed["argv"] == [
+        "agy",
+        "--output-format",
+        "stream-json",
+        "--model",
+        "gemini-pro-orchestrator",
+        "-p",
+        "audit",
+    ]
+
     cli_claude = claude.build_cli_invocation("claude-opus-4-6", "medium", prompt="refactor")
     assert cli_claude["argv"] == [
         "claude",

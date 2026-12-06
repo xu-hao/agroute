@@ -212,7 +212,7 @@ def _validate_candidate_list(items, where, *, agent, separator="/"):
         keys(
             raw,
             ["model", "effort"],
-            ["tier", "usd_per_mtok", "rate_card"],
+            ["tier", "usd_per_mtok", "rate_card", "supports_effort"],
             where=entry_where,
         )
         model = text(raw["model"], f"{entry_where}.model", max_length=200)
@@ -232,6 +232,10 @@ def _validate_candidate_list(items, where, *, agent, separator="/"):
         cell = {"model": model, "effort": effort}
         if raw.get("tier") is not None:
             cell["tier"] = text(raw["tier"], f"{entry_where}.tier", label=True, max_length=64)
+        if "supports_effort" in raw and raw["supports_effort"] is not None:
+            if type(raw["supports_effort"]) is not bool:
+                raise AgRouteError(f"{entry_where}.supports_effort: expected a boolean")
+            cell["supports_effort"] = raw["supports_effort"]
         if raw.get("usd_per_mtok") is not None:
             cell["usd_per_mtok"] = number(raw["usd_per_mtok"], f"{entry_where}.usd_per_mtok", positive=True)
         if raw.get("rate_card") is not None:

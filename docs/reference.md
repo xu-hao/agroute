@@ -718,8 +718,10 @@ eligible candidate pool and emits an `agroute-execution-plan-v1` object:
     `output_capture_adapter = "codex-exec-v1"`.
   - `claude`: `claude -p --verbose --output-format stream-json --model <model> --effort <effort>`,
     `output_capture_adapter = "claude-sdk-v1"`.
-  - `agy`: `agy --output-format stream-json --model <model> --effort <effort> -p <prompt>`,
-    `output_capture_adapter = "agy-print-v1"`.
+  - `agy`: `agy --output-format stream-json --model <model> [--effort <effort>] -p <prompt>`,
+    `output_capture_adapter = "agy-print-v1"`. `--effort` is omitted for fixed-effort models
+    whose `agy models` entry declares no effort level (such as `gemini-pro-orchestrator*`)
+    or whose candidate configuration sets `supports_effort = false`.
 
 When `execution_mode = "native"`, `agr plan` also attaches a `fallback` CLI command object
 (`argv`, `worker_argv`, `output_capture_adapter`, `prompt_delivery`) for the target model and effort. If native
