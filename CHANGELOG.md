@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Complete the `AgentAdapter` backend abstraction across validation, config/plan presets,
+  calibration and TUI pool ordering/filters, OS/session liveness, lifecycle hooks, usage
+  store loading/migration, and bare-model inference so registering a new backend via
+  `register_adapter()` works end to end without editing core modules; also auto-detect
+  `supports_effort = false` in Codex and Claude model discovery when catalogs explicitly
+  declare an empty effort list (#178).
+
 - Omit `--effort` in `agy` CLI invocations and native fallbacks for fixed-effort models
   whose `agy models` entry declares no effort level (such as `gemini-pro-orchestrator*`)
   or whose candidate configuration sets `supports_effort = false` (#176).

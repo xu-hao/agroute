@@ -247,3 +247,210 @@ def test_custom_agent_adapter_registration(tmp_path):
     finally:
         default_registry.unregister("custom_bot")
     assert "custom_bot" not in list_adapters()
+
+
+def test_fourth_backend_plugs_in_across_core_modules_without_core_edits(tmp_path):
+    from agroute import Router
+    from agroute.adapters import AgentAdapter, default_registry, register_adapter
+    from agroute.calibration import _canonical_pool_group_for_window
+    from agroute.config import load_config, set_agent_plan_in_config
+    from agroute.discovery import discover_claude_candidates, discover_codex_candidates
+    from agroute.hooks import _extract_session_id, _infer_host, _parse_cli_worker_command
+    from agroute.liveness import _binary_base, discover_owner_session, host_agent_binaries
+    from agroute.routes import infer_agent_from_model
+    from agroute.tui import _ordered_pool_entries, role_filter_cycle
+    from agroute.usage import USAGE_STORE_FORMAT, _empty_agent_state, _validate_store_payload
+    from agroute.validation import agent_id
+
+    migrated_calls = []
+
+    class FourthBackendAdapter(AgentAdapter):
+        @property
+        def name(self) -> str:
+            return "custombot"
+
+        @property
+        def display_name(self) -> str:
+            return "CustomBot"
+
+        @property
+        def capture_adapter(self) -> str:
+            return "custombot-cli-v1"
+
+        @property
+        def cli_binary(self) -> str | None:
+            return "custombot"
+
+        @property
+        def session_env_vars(self) -> tuple[str, ...]:
+            return ("CUSTOMBOT_SESSION_ID",)
+
+        @property
+        def session_payload_keys(self) -> tuple[str, ...]:
+            return ("custombotSessionId",)
+
+        @property
+        def plan_presets(self) -> dict[str, dict]:
+            return {
+                "starter-10": {
+                    "monthly_cost_usd": 10.0,
+                    "credit": {
+                        "session_5h_credit_usd": 15.0,
+                        "weekly_7d_credit_usd": 40.0,
+                        "tiers": {"alpha_pool": {"session_5h_credit_usd": 8.0, "weekly_7d_credit_usd": 20.0}},
+                    },
+                }
+            }
+
+        @property
+        def plan_aliases(self) -> dict[str, str]:
+            return {"starter": "starter-10"}
+
+        def pool_group_alias(self, quota_group: str) -> str | None:
+            return "alpha_pool" if quota_group == "alpha" else None
+
+        def default_pool_order(self) -> list[str]:
+            return ["shared", "alpha_pool"]
+
+        def matches_cli_command(self, command_str: str) -> bool:
+            return "custombot run" in command_str
+
+        def matches_host_payload(self, payload: dict) -> bool:
+            return "custombotSessionId" in payload
+
+        def matches_model_hint(self, model: str) -> bool:
+            return model.lower().startswith("cb-")
+
+        def migrate_usage_state(self, state: dict, raw: dict) -> None:
+            migrated_calls.append(raw.get("source"))
+
+        def discover_candidates(self, surface: str, *, refresh: bool = False, **kwargs) -> list[dict]:
+            return [
+                {"model": "cb-fixed", "effort": "medium", "tier": "alpha", "supports_effort": False},
+                {"model": "cb-flex", "effort": "high", "tier": "alpha", "supports_effort": True},
+            ]
+
+        def build_native_invocation(self, model: str, effort: str | None, *, prompt=None, role="Task Worker", subagent_type=None, workspace="inherit") -> dict:
+            params = {"model": model, "role": role}
+            if effort is not None:
+                params["effort"] = effort
+            if prompt is not None:
+                params["prompt"] = prompt
+            return {"kind": "native_tool", "tool_name": "spawn_custombot", "parameters": params}
+
+        def build_cli_invocation(self, model: str, effort: str | None, *, prompt=None) -> dict:
+            argv = ["custombot", "run", "--model", model]
+            if effort is not None:
+                argv.extend(["--effort", effort])
+            if prompt is not None:
+                argv.extend(["-p", prompt])
+            return {"argv": argv, "prompt_delivery": "argv" if prompt else "append_arg_or_stdin", "capture_adapter": self.capture_adapter}
+
+        def discover_live_usage_patch(self) -> dict:
+            return {}
+
+        def probe_usage(self, cwd) -> dict | None:
+            return {
+                "session_5h": {"used_pct": 12.0, "reset_at": "2026-12-06T17:00:00Z"},
+                "weekly_7d": {"used_pct": 20.0, "reset_at": "2026-12-13T12:00:00Z"},
+                "rate_limited": False,
+            }
+
+    register_adapter(FourthBackendAdapter())
+    try:
+        assert agent_id("custombot") == "custombot"
+        assert "custombot" in host_agent_binaries()
+        assert _binary_base({"comm": "node", "argv": ["/usr/local/bin/custombot", "--interactive"]}) == "custombot"
+        assert "custombot" in role_filter_cycle()
+        assert infer_agent_from_model("cb-fixed") == ("custombot", "cb-fixed")
+        assert _parse_cli_worker_command("custombot run --model cb-fixed -p hello") == ("custombot", "cb-fixed")
+        assert _infer_host(None, {"custombotSessionId": "s1"}) == "custombot"
+        assert _extract_session_id({"custombotSessionId": "s1"}) == "s1"
+        assert discover_owner_session("custombot", env={"CUSTOMBOT_SESSION_ID": "cb-sess-1"}) == {
+            "host": "custombot",
+            "session_id": "cb-sess-1",
+        }
+
+        plan_cfg_path = tmp_path / "plan-only.toml"
+        set_res = set_agent_plan_in_config("codex", "pro-200", config_path=plan_cfg_path, scope="project")
+        assert set_res["plan"] == "pro-200"
+
+        cfg_path = tmp_path / "agroute.toml"
+        cfg_path.write_text(
+            '[agents.codex]\nenabled = false\n'
+            '[agents.claude]\nenabled = false\n'
+            '[agents.agy]\nnative_candidates = [{ model = "pro", effort = "high" }]\n'
+            '[agents.custombot]\nplan = "starter"\n',
+            encoding="utf-8",
+        )
+        cfg = load_config(cfg_path, project=tmp_path, include_user_config=False)
+        assert cfg.agents["custombot"]["plan"] == "starter-10"
+        assert cfg.agents["custombot"]["monthly_cost_usd"] == pytest.approx(10.0)
+
+        # Legacy 3-agent usage store loads cleanly with a 4th backend registered and runs migrate_usage_state.
+        legacy_store = {
+            "format": USAGE_STORE_FORMAT,
+            "agents": {k: _empty_agent_state() for k in ("codex", "claude", "agy")},
+        }
+        validated = _validate_store_payload(legacy_store)
+        assert "custombot" in validated["agents"]
+        assert len(migrated_calls) == 1
+
+        # Pool alias + ordering delegate to the adapter.
+        pool_group, prior, _ = _canonical_pool_group_for_window(
+            "custombot", "alpha", "session_5h",
+            cfg.agents["custombot"]["credit"], {},
+        )
+        assert pool_group == "alpha_pool" and prior == pytest.approx(8.0)
+        ordered = _ordered_pool_entries("custombot", {"other": {}, "alpha_pool": {}, "shared": {}})
+        assert [k for k, _ in ordered] == ["shared", "alpha_pool", "other"]
+
+        # End-to-end Router.plan works for native + fixed-effort CLI fallback + cross-agent CLI.
+        now = "2026-12-06T12:00:00Z"
+        router = Router(cfg_path, project=tmp_path, state_directory=tmp_path / "state", include_user_config=False)
+        router.usage_set("agy", session_used_pct=10.0, weekly_used_pct=10.0, now=now)
+        native_fixed = router.plan(
+            "custombot",
+            {"decision_id": "dec-cb-1", "chosen": {"model": "custombot/cb-fixed", "effort": "medium"}, "cap_met": True, "needs_review": False},
+            prompt="check",
+            now=now,
+        )
+        assert native_fixed["invocation"]["tool_name"] == "spawn_custombot"
+        assert "effort" not in native_fixed["invocation"]["parameters"]
+        assert native_fixed["fallback"]["worker_argv"] == ["custombot", "run", "--model", "cb-fixed", "-p", "check"]
+        assert native_fixed["resolved_target"]["effort"] == "medium"
+
+        cross_flex = router.plan(
+            "agy",
+            {"decision_id": "dec-cb-2", "chosen": {"model": "custombot/cb-flex", "effort": "high"}, "cap_met": True, "needs_review": False},
+            prompt="check",
+            now=now,
+        )
+        assert cross_flex["invocation"]["worker_argv"] == ["custombot", "run", "--model", "cb-flex", "--effort", "high", "-p", "check"]
+    finally:
+        default_registry.unregister("custombot")
+
+    # Codex and Claude discovery also auto-detect supports_effort=False when catalogs declare empty effort lists.
+    codex_dir = tmp_path / "codex_home"
+    codex_dir.mkdir()
+    (codex_dir / "models_cache.json").write_text(
+        '{"models": [{"slug": "gpt-fixed", "supported_reasoning_levels": [], "default_reasoning_level": "medium"},'
+        ' {"slug": "gpt-flex", "supported_reasoning_levels": [{"effort": "high"}]}]}',
+        encoding="utf-8",
+    )
+    codex_by_model = {c["model"]: c for c in discover_codex_candidates(codex_home=codex_dir)}
+    assert codex_by_model["gpt-fixed"]["supports_effort"] is False
+    assert codex_by_model["gpt-flex"]["supports_effort"] is True
+
+    claude_dir = tmp_path / "claude_home"
+    (claude_dir / "cache" / "model-catalog").mkdir(parents=True)
+    (claude_dir / "cache" / "model-catalog" / "catalog.json").write_text(
+        '{"catalog": {"config": {"models": ['
+        '{"id": "claude-fixed-1", "runtime": {"effort_levels": [], "default_effort": "medium"}},'
+        ' {"id": "claude-flex-1", "runtime": {"effort_levels": ["high"]}}'
+        ']}}}',
+        encoding="utf-8",
+    )
+    claude_by_model = {c["model"]: c for c in discover_claude_candidates(claude_home=claude_dir)}
+    assert claude_by_model["claude-fixed-1"]["supports_effort"] is False
+    assert claude_by_model["claude-flex-1"]["supports_effort"] is True

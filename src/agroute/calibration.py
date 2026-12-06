@@ -29,7 +29,6 @@ from .config import resolve_plan_credit_sources, resolve_plan_monthly_cost
 from .files import atomic_write
 from .state import check, claim
 from .validation import (
-    AGENTS,
     AgRouteError,
     agent_id,
     format_timestamp,
@@ -37,9 +36,24 @@ from .validation import (
     number,
     parse_timestamp,
     percentage,
+    registered_agents,
     table,
     text,
 )
+
+
+def _pool_alias(agent_name: str, quota_group: str) -> str | None:
+    try:
+        return get_adapter(agent_name).pool_group_alias(quota_group)
+    except AgRouteError:
+        return None
+
+
+def _uses_top_level_fallback(agent_name: str, pool_group: str) -> bool:
+    try:
+        return get_adapter(agent_name).uses_top_level_fallback_for_pool(pool_group)
+    except AgRouteError:
+        return False
 
 CALIBRATION_STORE_FORMAT = "agroute-credit-calibration-v2"
 LEGACY_CALIBRATION_STORE_FORMAT = "agroute-credit-calibration-v1"
@@ -521,7 +535,7 @@ def _load_routes_file(routes_path: Path) -> list[dict]:
         resolved = rec.get("resolved_target") if isinstance(rec.get("resolved_target"), dict) else {}
         target_agent = str(rec.get("target_agent") or resolved.get("agent") or "")
         model = str(resolved.get("model") or "")
-        if target_agent not in AGENTS or not model:
+        if target_agent not in registered_agents() or not model:
             continue
         owner_proc = attach_by_route.get(route_id, rec.get("owner_process"))
         entry = {
@@ -657,8 +671,9 @@ def _canonical_pool_group_for_window(
     candidate_groups = [quota_group]
     if "-" in quota_group:
         candidate_groups.append(quota_group.split("-", 1)[0])
-    if agent_name == "agy" and quota_group in ("argon", "carbon", "hydrogen"):
-        candidate_groups.append("gemini")
+    alias = _pool_alias(agent_name, quota_group)
+    if alias and alias not in candidate_groups:
+        candidate_groups.append(alias)
 
     manual_credit_usd = None
     manual_group = None
@@ -682,9 +697,7 @@ def _canonical_pool_group_for_window(
         prior_credit_usd = float(preset_credit[field])
         prior_group = "shared"
 
-    pool_group = manual_group or prior_group or (
-        "gemini" if agent_name == "agy" and quota_group in ("argon", "carbon", "hydrogen") else quota_group
-    )
+    pool_group = manual_group or prior_group or (alias or quota_group)
     return pool_group, prior_credit_usd, manual_credit_usd
 
 
@@ -702,8 +715,9 @@ def _model_pool_groups(agent_name: str, model_id: str, agent_state: dict, preset
         groups.add(grp)
         if "-" in grp:
             groups.add(grp.split("-", 1)[0])
-        if agent_name == "agy" and grp in ("argon", "carbon", "hydrogen") and grp not in p_tiers:
-            groups.add("gemini")
+        alias = _pool_alias(agent_name, grp)
+        if alias and grp not in p_tiers:
+            groups.add(alias)
     return groups
 
 
@@ -718,7 +732,7 @@ def _extract_pool_window(agent_name: str, pool_group: str, window: str, agent_st
         tier_win = tiers.get(f"{pool_group}-5h")
         if isinstance(tier_win, dict) and tier_win.get("used_pct") is not None:
             return tier_win
-        if agent_name == "agy" and pool_group == "gemini" and not tiers:
+        if _uses_top_level_fallback(agent_name, pool_group) and not tiers:
             top = agent_state.get("session_5h")
             if isinstance(top, dict) and top.get("used_pct") is not None:
                 return top
@@ -728,7 +742,7 @@ def _extract_pool_window(agent_name: str, pool_group: str, window: str, agent_st
         tier_win = tiers.get(key)
         if isinstance(tier_win, dict) and tier_win.get("used_pct") is not None:
             return tier_win
-    if agent_name == "agy" and pool_group == "gemini" and not tiers:
+    if _uses_top_level_fallback(agent_name, pool_group) and not tiers:
         top = agent_state.get("weekly_7d")
         if isinstance(top, dict) and top.get("used_pct") is not None:
             return top
@@ -1279,7 +1293,7 @@ def build_agent_calibration_summary(
         else:
             s5 = tiers.get(f"{grp}-5h") or (
                 effective_state.get("session_5h")
-                if agent_name == "agy" and grp == "gemini" and not tiers
+                if _uses_top_level_fallback(agent_name, grp) and not tiers
                 else {"used_pct": None, "reset_at": None}
             )
             w7 = (
@@ -1287,7 +1301,7 @@ def build_agent_calibration_summary(
                 or tiers.get(grp)
                 or (
                     effective_state.get("weekly_7d")
-                    if agent_name == "agy" and grp == "gemini" and not tiers
+                    if _uses_top_level_fallback(agent_name, grp) and not tiers
                     else {"used_pct": None, "reset_at": None}
                 )
             )

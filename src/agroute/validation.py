@@ -74,10 +74,21 @@ def text(value, where, *, label=False, max_length=256):
     return value
 
 
+def registered_agents() -> tuple[str, ...]:
+    """Return canonical registered agent names, built-ins first in standard order."""
+    from .adapters import default_registry
+
+    names = default_registry.list()
+    ordered = [agent for agent in AGENTS if agent in names]
+    extras = [agent for agent in names if agent not in AGENTS]
+    return tuple(ordered + extras)
+
+
 def agent_id(value, where="agent"):
     text(value, where, label=True, max_length=32)
-    if value not in AGENTS:
-        raise AgRouteError(f"{where}: unsupported agent '{value}' (expected one of {list(AGENTS)})")
+    valid = registered_agents()
+    if value not in valid:
+        raise AgRouteError(f"{where}: unsupported agent '{value}' (expected one of {list(valid)})")
     return value
 
 

@@ -2,12 +2,25 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 import os
 from pathlib import Path
 import subprocess
 
+from .adapters import get_adapter
+from .validation import registered_agents
+
 _HOST_AGENT_BINARIES = frozenset({"agy", "claude", "codex"})
+
+
+def host_agent_binaries() -> frozenset[str]:
+    """Return executable basenames across all registered backend adapters."""
+    binaries: set[str] = set()
+    for name in registered_agents():
+        binary = get_adapter(name).cli_binary
+        if binary:
+            binaries.add(binary)
+    return frozenset(binaries)
 _SUPERVISOR_BOUNDARIES = frozenset(
     {
         "systemd",
@@ -205,7 +218,7 @@ def _binary_base(entry: dict) -> str:
         comm = comm.split(" (", 1)[0].strip()
     argv = entry.get("argv") or []
     first = Path(argv[0]).name.lstrip("-") if argv else ""
-    if first in _HOST_AGENT_BINARIES or first in _SHELL_NAMES or first in _TRANSIENT_WRAPPERS:
+    if first in host_agent_binaries() or first in _SHELL_NAMES or first in _TRANSIENT_WRAPPERS:
         return first
     return comm.lstrip("-") or first
 
@@ -260,8 +273,9 @@ def discover_owner_process(start_pid: int | None = None, *, proc_root: Path | No
     if not chain:
         return capture_process_identity(os.getpid() if start_pid is None else start_pid, proc_root=proc_root)
 
+    binaries = host_agent_binaries()
     for entry in chain:
-        if _binary_base(entry) in _HOST_AGENT_BINARIES and not _is_daemon_agent(entry):
+        if _binary_base(entry) in binaries and not _is_daemon_agent(entry):
             return _to_identity(entry)
 
     for entry in chain:
@@ -275,7 +289,12 @@ def discover_owner_process(start_pid: int | None = None, *, proc_root: Path | No
     return _to_identity(chain[0])
 
 
-def discover_owner_session(host: str, explicit_session_id: str | None = None) -> dict | None:
+def discover_owner_session(
+    host: str,
+    explicit_session_id: str | None = None,
+    *,
+    env: Mapping[str, str] | None = None,
+) -> dict | None:
     """Resolve `{host, session_id}` for the calling coordinator conversation, if present."""
     if explicit_session_id is not None:
         cleaned = str(explicit_session_id).strip()
@@ -283,15 +302,18 @@ def discover_owner_session(host: str, explicit_session_id: str | None = None) ->
             return None
         return {"host": host, "session_id": cleaned}
 
-    candidates = (
-        ("AGROUTE_SESSION_ID", host),
-        ("ANTIGRAVITY_CONVERSATION_ID", "agy"),
-        ("CODEX_THREAD_ID", "codex"),
-        ("CODEX_SESSION_ID", "codex"),
-        ("CLAUDE_SESSION_ID", "claude"),
-    )
+    environ = os.environ if env is None else env
+    candidates: list[tuple[str, str]] = [("AGROUTE_SESSION_ID", host)]
+    ordered = registered_agents()
+    # Keep built-in precedence (agy, codex, claude) before extra registered adapters.
+    priority = [a for a in ("agy", "codex", "claude") if a in ordered] + [
+        a for a in ordered if a not in ("agy", "codex", "claude")
+    ]
+    for name in priority:
+        for env_key in get_adapter(name).session_env_vars:
+            candidates.append((env_key, name))
     for env_key, inferred_host in candidates:
-        raw = os.environ.get(env_key)
+        raw = environ.get(env_key)
         if not raw:
             continue
         cleaned = raw.strip()
@@ -304,41 +326,30 @@ def _extract_cli_worker_args(entry: dict) -> tuple[str, str | None] | None:
     """Return `(agent, model)` if `entry` is a non-interactive CLI worker invocation, else `None`."""
     if _is_daemon_agent(entry):
         return None
+    by_binary = {}
+    for name in registered_agents():
+        adapter = get_adapter(name)
+        if adapter.cli_binary:
+            by_binary[adapter.cli_binary] = adapter
+
     argv = entry.get("argv") or []
-    agent: str | None = None
+    matched_adapter = None
     rest: list[str] = []
     for idx, token in enumerate(argv[:4]):
         base = Path(token).name.lstrip("-")
-        if base in _HOST_AGENT_BINARIES:
-            agent = base
+        if base in by_binary:
+            matched_adapter = by_binary[base]
             rest = list(argv[idx + 1 :])
             break
-    if agent is None:
+    if matched_adapter is None:
         comm = str(entry.get("comm") or "").strip().lstrip("-")
         if " (" in comm:
             comm = comm.split(" (", 1)[0].strip()
-        if comm in _HOST_AGENT_BINARIES:
-            agent = comm
+        if comm in by_binary:
+            matched_adapter = by_binary[comm]
             rest = list(argv[1:])
 
-    if agent == "codex":
-        if not rest or rest[0] != "exec":
-            return None
-    elif agent == "claude":
-        if not rest or rest[0] in ("auth", "plugin"):
-            return None
-        if "-p" not in rest and "--print" not in rest:
-            return None
-        if "/usage" in rest:
-            return None
-    elif agent == "agy":
-        if not rest or rest[0] in ("models", "plugin", "remote-control"):
-            return None
-        if "-p" not in rest and "--prompt" not in rest:
-            return None
-        if "/usage" in rest:
-            return None
-    else:
+    if matched_adapter is None or not matched_adapter.matches_cli_worker_argv(rest):
         return None
 
     model: str | None = None
@@ -349,7 +360,7 @@ def _extract_cli_worker_args(entry: dict) -> tuple[str, str | None] | None:
         if tok.startswith("--model="):
             model = tok.split("=", 1)[1].strip() or None
             break
-    return agent, model
+    return matched_adapter.name, model
 
 
 def _list_live_entries(proc_root: Path | None = None) -> dict[int, dict]:

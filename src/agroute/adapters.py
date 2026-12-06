@@ -13,6 +13,10 @@ from typing import Any
 
 from .validation import AgRouteAuthError, AgRouteError
 
+_CODEX_EXEC_RE = re.compile(r"(?:^|[\s/\"'])codex\s+exec\b")
+_CLAUDE_PRINT_RE = re.compile(r"(?:^|[\s/\"'])claude\b[^\n;|&]*(?:\s(?:-p|--print)\b)")
+_AGY_PRINT_RE = re.compile(r"(?:^|[\s/\"'])agy\b[^\n;|&]*(?:\s(?:-p|--prompt)\b)")
+
 
 class AgentAdapter(abc.ABC):
     """Abstract interface defining agent-specific discovery, invocation, and quota behavior."""
@@ -142,6 +146,76 @@ class AgentAdapter(abc.ABC):
         primary_group, s5, w7 = self.resolve_quota_group(model_id, candidate, effective_state)
         return [(primary_group, s5, w7)]
 
+    @property
+    def cli_binary(self) -> str | None:
+        """Executable basename used for process/liveness detection, if this backend has a CLI."""
+        return None
+
+    @property
+    def session_env_vars(self) -> tuple[str, ...]:
+        """Host environment variables identifying an owner conversation/session."""
+        return ()
+
+    @property
+    def session_payload_keys(self) -> tuple[str, ...]:
+        """Hook payload keys identifying an owner conversation/session for this backend."""
+        return ()
+
+    @property
+    def plan_presets(self) -> dict[str, dict]:
+        """Subscription plan presets `{slug: {monthly_cost_usd, credit}}` for this backend."""
+        return {}
+
+    @property
+    def plan_aliases(self) -> dict[str, str]:
+        """Case-insensitive aliases mapping telemetry/user labels to canonical `plan_presets` slugs."""
+        return {}
+
+    def pool_group_alias(self, quota_group: str) -> str | None:
+        """Return a canonical parent pool group alias for `quota_group`, if any."""
+        return None
+
+    def uses_top_level_fallback_for_pool(self, pool_group: str) -> bool:
+        """Whether `pool_group` may fall back to top-level `session_5h`/`weekly_7d` windows."""
+        return False
+
+    def default_pool_order(self) -> list[str]:
+        """Preferred display/priority order of quota pool groups in TUI views."""
+        return ["shared"]
+
+    def matches_cli_worker_argv(self, rest: list[str]) -> bool:
+        """Return True when argv tokens after `cli_binary` represent a non-interactive CLI worker."""
+        return bool(rest)
+
+    def matches_cli_command(self, command_str: str) -> bool:
+        """Return True when a shell command string invokes a non-interactive CLI worker for this backend."""
+        return False
+
+    def matches_host_payload(self, payload: dict) -> bool:
+        """Return True when a lifecycle hook payload uniquely identifies this backend as host."""
+        return False
+
+    def native_completion_tools(self) -> dict[str, tuple[str, str]]:
+        """Map post-tool completion tool names to `(expected_launch_tool, ended_reason)`."""
+        return {}
+
+    @property
+    def uses_idle_stop_protocol(self) -> bool:
+        """Whether this host's Stop hook uses `fullyIdle`/`terminationReason` idle signaling."""
+        return False
+
+    def handles_stop_payload(self, payload: dict) -> bool:
+        """Return True when a Stop hook payload uses this backend's stop protocol."""
+        return False
+
+    def migrate_usage_state(self, state: dict, raw: dict) -> None:
+        """Run optional backward-compatibility migrations on a loaded usage store agent state."""
+        pass
+
+    def matches_model_hint(self, model: str) -> bool:
+        """Return True when an unqualified model ID should default to this backend."""
+        return False
+
 
 # Antigravity `invoke_subagent` model enum: abstract tiers that name no concrete model.
 AGY_SUBAGENT_TIERS = ("inherit", "flash_lite", "flash", "pro")
@@ -173,6 +247,113 @@ class AgyAdapter(AgentAdapter):
     @property
     def capture_adapter(self) -> str:
         return "agy-print-v1"
+
+    @property
+    def cli_binary(self) -> str:
+        return "agy"
+
+    @property
+    def session_env_vars(self) -> tuple[str, ...]:
+        return ("ANTIGRAVITY_CONVERSATION_ID",)
+
+    @property
+    def session_payload_keys(self) -> tuple[str, ...]:
+        return ("conversationId",)
+
+    @property
+    def plan_presets(self) -> dict[str, dict]:
+        return {
+            "free": {
+                "monthly_cost_usd": 0.0,
+                "credit": {"tiers": {"gemini": {"session_5h_credit_usd": 3.0, "weekly_7d_credit_usd": 10.0}}},
+            },
+            "plus-8": {
+                "monthly_cost_usd": 8.0,
+                "credit": {"tiers": {"gemini": {"session_5h_credit_usd": 12.0, "weekly_7d_credit_usd": 50.0}}},
+            },
+            "pro-20": {
+                "monthly_cost_usd": 20.0,
+                "credit": {
+                    "tiers": {
+                        "gemini": {"session_5h_credit_usd": 32.0, "weekly_7d_credit_usd": 135.0},
+                        "3p": {"session_5h_credit_usd": 5.0, "weekly_7d_credit_usd": 10.0},
+                    },
+                },
+            },
+            "ultra-100": {
+                "monthly_cost_usd": 100.0,
+                "credit": {
+                    "tiers": {
+                        "gemini": {"session_5h_credit_usd": 80.0, "weekly_7d_credit_usd": 337.5},
+                        "3p": {"session_5h_credit_usd": 12.5, "weekly_7d_credit_usd": 25.0},
+                    },
+                },
+            },
+            "ultra-200": {
+                "monthly_cost_usd": 200.0,
+                "credit": {
+                    "tiers": {
+                        "gemini": {"session_5h_credit_usd": 320.0, "weekly_7d_credit_usd": 1350.0},
+                        "3p": {"session_5h_credit_usd": 25.0, "weekly_7d_credit_usd": 50.0},
+                    },
+                },
+            },
+        }
+
+    @property
+    def plan_aliases(self) -> dict[str, str]:
+        return {
+            "free": "free",
+            "google-ai-free": "free",
+            "google ai free": "free",
+            "plus": "plus-8",
+            "google-ai-plus": "plus-8",
+            "google ai plus": "plus-8",
+            "pro": "pro-20",
+            "google-ai-pro": "pro-20",
+            "google ai pro": "pro-20",
+            "ultra": "ultra-200",
+            "google-ai-ultra": "ultra-200",
+            "google ai ultra": "ultra-200",
+        }
+
+    def pool_group_alias(self, quota_group: str) -> str | None:
+        return "gemini" if quota_group in ("argon", "carbon", "hydrogen") else None
+
+    def uses_top_level_fallback_for_pool(self, pool_group: str) -> bool:
+        return pool_group == "gemini"
+
+    def default_pool_order(self) -> list[str]:
+        return ["shared", "gemini", "3p"]
+
+    def matches_cli_worker_argv(self, rest: list[str]) -> bool:
+        return (
+            bool(rest)
+            and rest[0] not in ("models", "plugin", "remote-control")
+            and ("-p" in rest or "--prompt" in rest)
+            and "/usage" not in rest
+        )
+
+    def matches_cli_command(self, command_str: str) -> bool:
+        return bool(_AGY_PRINT_RE.search(command_str)) and "/usage" not in command_str
+
+    def matches_host_payload(self, payload: dict) -> bool:
+        return any(k in payload for k in ("conversationId", "fullyIdle", "executionNum", "terminationReason"))
+
+    @property
+    def uses_idle_stop_protocol(self) -> bool:
+        return True
+
+    def handles_stop_payload(self, payload: dict) -> bool:
+        return any(k in payload for k in ("fullyIdle", "executionNum", "terminationReason", "continuationActive"))
+
+    def migrate_usage_state(self, state: dict, raw: dict) -> None:
+        from .usage import _migrate_legacy_agy_epoch_windows
+        _migrate_legacy_agy_epoch_windows(state)
+
+    def matches_model_hint(self, model: str) -> bool:
+        lower = model.lower()
+        return lower.startswith("gemini-") or lower in ("pro", "flash", "flash_lite", "inherit")
 
     def validate_native_candidate(self, model: str, where: str) -> None:
         from .discovery import _MODEL_SLUG
@@ -507,6 +688,77 @@ class ClaudeAdapter(AgentAdapter):
     def capture_adapter(self) -> str:
         return "claude-sdk-v1"
 
+    @property
+    def cli_binary(self) -> str:
+        return "claude"
+
+    @property
+    def session_env_vars(self) -> tuple[str, ...]:
+        return ("CLAUDE_SESSION_ID",)
+
+    @property
+    def session_payload_keys(self) -> tuple[str, ...]:
+        return ("session_id", "sessionId")
+
+    @property
+    def plan_presets(self) -> dict[str, dict]:
+        return {
+            "pro-20": {
+                "monthly_cost_usd": 20.0,
+                "credit": {"session_5h_credit_usd": 18.0, "weekly_7d_credit_usd": 45.0, "tiers": {}},
+            },
+            "max-5x": {
+                "monthly_cost_usd": 100.0,
+                "credit": {
+                    "session_5h_credit_usd": 90.0,
+                    "weekly_7d_credit_usd": 225.0,
+                    "tiers": {"fable": {"weekly_7d_credit_usd": 75.0}},
+                },
+            },
+            "max-20x": {
+                "monthly_cost_usd": 200.0,
+                "credit": {
+                    "session_5h_credit_usd": 360.0,
+                    "weekly_7d_credit_usd": 900.0,
+                    "tiers": {"fable": {"weekly_7d_credit_usd": 300.0}},
+                },
+            },
+        }
+
+    @property
+    def plan_aliases(self) -> dict[str, str]:
+        return {
+            "pro": "pro-20",
+            "claude-pro": "pro-20",
+            "max_5x": "max-5x",
+            "claude-max-5x": "max-5x",
+            "max_20x": "max-20x",
+            "claude-max-20x": "max-20x",
+        }
+
+    def matches_cli_worker_argv(self, rest: list[str]) -> bool:
+        return (
+            bool(rest)
+            and rest[0] not in ("auth", "plugin")
+            and ("-p" in rest or "--print" in rest)
+            and "/usage" not in rest
+        )
+
+    def matches_cli_command(self, command_str: str) -> bool:
+        return bool(_CLAUDE_PRINT_RE.search(command_str)) and "/usage" not in command_str
+
+    def native_completion_tools(self) -> dict[str, tuple[str, str]]:
+        return {"Agent": ("Agent", "agent_complete")}
+
+    def migrate_usage_state(self, state: dict, raw: dict) -> None:
+        if "availability" not in raw and "probe" not in raw:
+            from .usage import _migrate_legacy_claude_state
+            _migrate_legacy_claude_state(state)
+
+    def matches_model_hint(self, model: str) -> bool:
+        lower = model.lower()
+        return lower.startswith("claude-") or lower in ("opus", "sonnet", "haiku", "fable")
+
     def discover_candidates(
         self,
         surface: str,
@@ -795,6 +1047,66 @@ class CodexAdapter(AgentAdapter):
     @property
     def capture_adapter(self) -> str:
         return "codex-exec-v1"
+
+    @property
+    def cli_binary(self) -> str:
+        return "codex"
+
+    @property
+    def session_env_vars(self) -> tuple[str, ...]:
+        return ("CODEX_THREAD_ID", "CODEX_SESSION_ID")
+
+    @property
+    def session_payload_keys(self) -> tuple[str, ...]:
+        return ("thread_id", "threadId")
+
+    @property
+    def plan_presets(self) -> dict[str, dict]:
+        return {
+            "plus-20": {
+                "monthly_cost_usd": 20.0,
+                "credit": {"session_5h_credit_usd": 20.0, "weekly_7d_credit_usd": 50.0, "tiers": {}},
+            },
+            "pro-100": {
+                "monthly_cost_usd": 100.0,
+                "credit": {"session_5h_credit_usd": 100.0, "weekly_7d_credit_usd": 250.0, "tiers": {}},
+            },
+            "pro-200": {
+                "monthly_cost_usd": 200.0,
+                "credit": {"session_5h_credit_usd": 200.0, "weekly_7d_credit_usd": 500.0, "tiers": {}},
+            },
+            "pro-500": {
+                "monthly_cost_usd": 500.0,
+                "credit": {"session_5h_credit_usd": 500.0, "weekly_7d_credit_usd": 1250.0, "tiers": {}},
+            },
+        }
+
+    @property
+    def plan_aliases(self) -> dict[str, str]:
+        return {
+            "plus": "plus-20",
+            "chatgpt-plus": "plus-20",
+            "prolite": "pro-100",
+            "pro": "pro-200",
+            "promax": "pro-500",
+            "chatgpt-pro": "pro-200",
+        }
+
+    def matches_cli_worker_argv(self, rest: list[str]) -> bool:
+        return bool(rest) and rest[0] == "exec"
+
+    def matches_cli_command(self, command_str: str) -> bool:
+        return bool(_CODEX_EXEC_RE.search(command_str))
+
+    def matches_host_payload(self, payload: dict) -> bool:
+        return "thread_id" in payload or "threadId" in payload
+
+    def native_completion_tools(self) -> dict[str, tuple[str, str]]:
+        return {"close_agent": ("spawn_agent", "agent_close")}
+
+    def migrate_usage_state(self, state: dict, raw: dict) -> None:
+        from .usage import _migrate_codex_limit
+        _migrate_codex_limit(state)
 
     def discover_candidates(
         self,

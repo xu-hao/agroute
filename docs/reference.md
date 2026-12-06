@@ -857,11 +857,12 @@ interface and dynamic dispatch registry (`agroute.adapters`). Each supported age
 - `build_cli_invocation`: constructs the non-interactive CLI argv and prompt delivery mechanism.
 - `discover_live_usage_patch`: discovers rate-limit telemetry from local session files and probe caches.
 - `probe_usage`: performs zero-token or RPC rate-limit probing.
-- `resolve_quota_group`: resolves model-specific or multi-provider quota buckets (such as `3p` and `gemini` pools).
+- `resolve_quota_group` & `resolve_quota_pools`: resolves model-specific or multi-provider quota buckets (such as `3p` and `gemini` pools).
 - `rate_card_key`: resolves a candidate cell to its exact built-in {ref}`rate-card <built-in-rate-cards>` catalog key, or `None`.
+- Optional default-implemented backend hooks (`plan_presets`, `plan_aliases`, `pool_group_alias`, `uses_top_level_fallback_for_pool`, `default_pool_order`, `cli_binary`, `session_env_vars`, `session_payload_keys`, `matches_cli_worker_argv`, `matches_cli_command`, `matches_host_payload`, `native_completion_tools`, `uses_idle_stop_protocol`, `handles_stop_payload`, `migrate_usage_state`, and `matches_model_hint`) that decouple configuration plans, calibration/TUI pool ordering, OS/session liveness, lifecycle hooks, legacy usage store migration, and bare-model inference from hardcoded agent lists.
 
 New agent integrations or mock adapters can be registered dynamically via `register_adapter(adapter)`
-and queried with `get_adapter(name)`.
+and queried with `get_adapter(name)` (with `registered_agents()` exposing every registered backend across validation, config loading, usage stores, hooks, liveness, TUI, and routing without core edits).
 
 (realtime-route-monitoring)=
 ## Realtime route monitoring (`tui`, `list`, `show`)
