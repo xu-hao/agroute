@@ -1120,13 +1120,13 @@ class Router:
             evaluated_iso, decision_id, host, target_agent, target_model, target_effort,
         )
 
-        cli_effort = None if meta["candidate"].get("supports_effort") is False else target_effort
+        invocation_effort = None if meta["candidate"].get("supports_effort") is False else target_effort
 
         if is_native:
             adapter = get_adapter(host)
             invocation = adapter.build_native_invocation(
                 target_model,
-                target_effort,
+                invocation_effort,
                 prompt=prompt,
                 role=role,
                 subagent_type=subagent_type,
@@ -1134,7 +1134,7 @@ class Router:
             )
             cli_res = adapter.build_cli_invocation(
                 target_model,
-                cli_effort,
+                invocation_effort,
                 prompt=prompt,
             )
             fallback = {
@@ -1148,7 +1148,7 @@ class Router:
             adapter = get_adapter(target_agent)
             cli_res = adapter.build_cli_invocation(
                 target_model,
-                cli_effort,
+                invocation_effort,
                 prompt=prompt,
             )
             invocation = {

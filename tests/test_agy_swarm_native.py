@@ -209,10 +209,17 @@ def test_fixed_effort_agy_models_omit_effort_flag_in_cli_and_fallback(tmp_path):
     native_plan = plan(tmp_path, "agy/gemini-pro-orchestrator-argon", "medium", prompt="review PR")
     assert native_plan["execution_mode"] == "native"
     assert native_plan["resolved_target"]["effort"] == "medium"
+    assert native_plan["howhard_cell"]["effort"] == "medium"
+    assert native_plan["feedback"]["effort"] == "medium"
+    assert native_plan["fallback"]["feedback"]["effort"] == "medium"
     assert native_plan["fallback"]["worker_argv"] == [
         "agy", "--output-format", "stream-json", "--model", "gemini-pro-orchestrator-argon", "-p", "review PR",
     ]
     assert "--effort" not in native_plan["fallback"]["argv"]
+
+    # supports_effort must never leak into howhard candidate cells.
+    cands_out = Router(project=tmp_path, state_directory=tmp_path / "state", include_user_config=False).candidates("agy")
+    assert all("supports_effort" not in cell for cell in cands_out["candidates"])
 
     # Cross-agent claude -> agy CLI omits --effort for fixed-effort orchestrator, keeps --effort for effort-variant slug.
     router = Router(project=tmp_path, state_directory=tmp_path / "state", include_user_config=False)

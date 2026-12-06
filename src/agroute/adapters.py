@@ -54,7 +54,7 @@ class AgentAdapter(abc.ABC):
     def build_native_invocation(
         self,
         model: str,
-        effort: str,
+        effort: str | None,
         *,
         prompt: str | None = None,
         role: str = "Task Worker",
@@ -205,7 +205,7 @@ class AgyAdapter(AgentAdapter):
     def build_native_invocation(
         self,
         model: str,
-        effort: str,
+        effort: str | None,
         *,
         prompt: str | None = None,
         role: str = "Task Worker",
@@ -520,7 +520,7 @@ class ClaudeAdapter(AgentAdapter):
     def build_native_invocation(
         self,
         model: str,
-        effort: str,
+        effort: str | None,
         *,
         prompt: str | None = None,
         role: str = "Task Worker",
@@ -531,8 +531,9 @@ class ClaudeAdapter(AgentAdapter):
             "subagent_type": subagent_type or "general-purpose",
             "description": role,
             "model": model,
-            "effort": effort,
         }
+        if effort is not None:
+            params["effort"] = effort
         if prompt is not None:
             params["prompt"] = prompt
         return {
@@ -544,7 +545,7 @@ class ClaudeAdapter(AgentAdapter):
     def build_cli_invocation(
         self,
         model: str,
-        effort: str,
+        effort: str | None,
         *,
         prompt: str | None = None,
     ) -> dict:
@@ -556,9 +557,9 @@ class ClaudeAdapter(AgentAdapter):
             "stream-json",
             "--model",
             model,
-            "--effort",
-            effort,
         ]
+        if effort is not None:
+            argv.extend(["--effort", effort])
         if prompt is not None:
             argv.extend(["--", prompt])
         return {
@@ -808,7 +809,7 @@ class CodexAdapter(AgentAdapter):
     def build_native_invocation(
         self,
         model: str,
-        effort: str,
+        effort: str | None,
         *,
         prompt: str | None = None,
         role: str = "Task Worker",
@@ -817,8 +818,9 @@ class CodexAdapter(AgentAdapter):
     ) -> dict:
         params: dict[str, Any] = {
             "model": model,
-            "reasoning_effort": effort,
         }
+        if effort is not None:
+            params["reasoning_effort"] = effort
         if subagent_type is not None:
             params["agent_type"] = subagent_type
         if prompt is not None:
@@ -832,7 +834,7 @@ class CodexAdapter(AgentAdapter):
     def build_cli_invocation(
         self,
         model: str,
-        effort: str,
+        effort: str | None,
         *,
         prompt: str | None = None,
     ) -> dict:
@@ -842,9 +844,9 @@ class CodexAdapter(AgentAdapter):
             "--json",
             "--model",
             model,
-            "-c",
-            f"model_reasoning_effort={effort}",
         ]
+        if effort is not None:
+            argv.extend(["-c", f"model_reasoning_effort={effort}"])
         if prompt is not None:
             argv.extend(["--", prompt])
         return {

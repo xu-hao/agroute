@@ -291,8 +291,9 @@ def discover_agy_cli_candidates(*, refresh: bool = False, timeout: float = 15.0)
                 and data["candidates"]
             ):
                 normalized = _normalize_agy_cached_candidates(data["candidates"])
-                _MEM_CACHE[mem_key] = (float(data["fetched_at"]), normalized)
-                return deepcopy(normalized)
+                if normalized:
+                    _MEM_CACHE[mem_key] = (float(data["fetched_at"]), normalized)
+                    return deepcopy(normalized)
         except (OSError, ValueError):
             pass
 

@@ -157,6 +157,11 @@ agr config set-plan codex promax --json
 - `exclude_quota_groups = []`: list of quota-group labels (for example `["3p"]` under
   `[agents.agy]`) to exclude while keeping dynamic model discovery active for remaining groups.
   See {ref}`remaining credit budgets <remaining-credit-budgets>`.
+- Optional per-candidate `supports_effort = false` on configured `native_candidates` /
+  `cli_candidates` entries omits the CLI `--effort` / `-c model_reasoning_effort=...` flag
+  (and native effort parameter on `claude`/`codex`) while keeping the cell's `effort` label
+  for `howhard` routing and feedback. Discovered Antigravity models whose `agy models` entry
+  declares no effort level automatically set `supports_effort = false`.
 
 (credit-reserves)=
 ## Credit reserves

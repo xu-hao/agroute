@@ -233,9 +233,7 @@ def _validate_candidate_list(items, where, *, agent, separator="/"):
         if raw.get("tier") is not None:
             cell["tier"] = text(raw["tier"], f"{entry_where}.tier", label=True, max_length=64)
         if "supports_effort" in raw and raw["supports_effort"] is not None:
-            if type(raw["supports_effort"]) is not bool:
-                raise AgRouteError(f"{entry_where}.supports_effort: expected a boolean")
-            cell["supports_effort"] = raw["supports_effort"]
+            cell["supports_effort"] = boolean(raw["supports_effort"], f"{entry_where}.supports_effort")
         if raw.get("usd_per_mtok") is not None:
             cell["usd_per_mtok"] = number(raw["usd_per_mtok"], f"{entry_where}.usd_per_mtok", positive=True)
         if raw.get("rate_card") is not None:
