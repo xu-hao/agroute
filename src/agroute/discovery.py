@@ -100,12 +100,14 @@ def discover_codex_candidates(*, codex_home: Path | None = None) -> list[dict]:
         slug = str(m["slug"]).strip()
         levels_raw = m.get("supported_reasoning_levels")
         supported: list[str] = []
+        supports_effort: bool | None = None
         if isinstance(levels_raw, list):
             for entry in levels_raw:
                 if isinstance(entry, dict) and isinstance(entry.get("effort"), str):
                     supported.append(entry["effort"])
                 elif isinstance(entry, str):
                     supported.append(entry)
+            supports_effort = bool(supported)
         default_eff = m.get("default_reasoning_level") if isinstance(m.get("default_reasoning_level"), str) else None
         raw_disp = m.get("display_name")
         disp = raw_disp.strip() if isinstance(raw_disp, str) and raw_disp.strip() else None
@@ -114,6 +116,8 @@ def discover_codex_candidates(*, codex_home: Path | None = None) -> list[dict]:
             if pair not in seen:
                 seen.add(pair)
                 cell: dict = {"model": slug, "effort": eff}
+                if supports_effort is not None:
+                    cell["supports_effort"] = supports_effort
                 if disp:
                     cell["display_name"] = disp
                 candidates.append(cell)
@@ -177,11 +181,13 @@ def discover_claude_candidates(*, claude_home: Path | None = None) -> list[dict]
     for m in selected_models:
         model_id = str(m["id"]).strip()
         runtime = m.get("runtime") if isinstance(m.get("runtime"), dict) else {}
+        levels_raw = runtime.get("effort_levels")
         supported = [
             str(e)
-            for e in (runtime.get("effort_levels") or [])
+            for e in (levels_raw or [])
             if isinstance(e, str) and e
         ]
+        supports_effort = bool(supported) if isinstance(levels_raw, list) else None
         default_eff = runtime.get("default_effort") if isinstance(runtime.get("default_effort"), str) else "medium"
         tier = _infer_claude_tier(m)
         raw_disp = m.get("display_name") or m.get("name") or m.get("short_name")
@@ -192,6 +198,8 @@ def discover_claude_candidates(*, claude_home: Path | None = None) -> list[dict]
             if pair not in seen:
                 seen.add(pair)
                 cell: dict = {"model": model_id, "effort": eff}
+                if supports_effort is not None:
+                    cell["supports_effort"] = supports_effort
                 if tier:
                     cell["tier"] = tier
                 if disp:

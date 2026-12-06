@@ -11,9 +11,10 @@ import time
 from typing import Any, Callable
 
 from . import frame
+from .adapters import get_adapter
 from .decision_trace import build_decision_trace, render_decision_trace
 from .routes import OBSERVED_STATUSES
-from .validation import AGENTS, AgRouteError
+from .validation import AGENTS, AgRouteError, registered_agents
 
 try:
     from rich.text import Text
@@ -458,6 +459,13 @@ def _reset_countdown(reset_at: str | None, now: datetime) -> str:
     return f"{seconds // 86400}d {(seconds % 86400) // 3600:02d}h"
 
 
+def _uses_top_level_fallback(name: str, pool_name: str) -> bool:
+    try:
+        return get_adapter(name).uses_top_level_fallback_for_pool(pool_name)
+    except AgRouteError:
+        return False
+
+
 def _pool_window_state(name: str, info: dict, pool_name: str, win_key: str) -> dict:
     if pool_name == "shared":
         return info.get(win_key) or {}
@@ -466,14 +474,14 @@ def _pool_window_state(name: str, info: dict, pool_name: str, win_key: str) -> d
         win = tiers.get(f"{pool_name}-5h")
         if isinstance(win, dict):
             return win
-        if name == "agy" and pool_name == "gemini":
+        if _uses_top_level_fallback(name, pool_name):
             return info.get("session_5h") or {}
         return {}
     for candidate in (f"{pool_name}-weekly", pool_name):
         win = tiers.get(candidate)
         if isinstance(win, dict):
             return win
-    if name == "agy" and pool_name == "gemini":
+    if _uses_top_level_fallback(name, pool_name):
         return info.get("weekly_7d") or {}
     return {}
 
@@ -481,7 +489,10 @@ def _pool_window_state(name: str, info: dict, pool_name: str, win_key: str) -> d
 def _ordered_pool_entries(name: str, cal: dict | None) -> list[tuple[str, dict | None]]:
     if not isinstance(cal, dict) or not cal:
         return [("shared", None)]
-    preferred = ["shared", "gemini", "3p"] if name == "agy" else ["shared"]
+    try:
+        preferred = get_adapter(name).default_pool_order()
+    except AgRouteError:
+        preferred = ["shared"]
     ordered_keys: list[str] = []
     for key in preferred:
         if key in cal and isinstance(cal[key], dict):
@@ -566,6 +577,11 @@ _QUOTA_STATUS_STYLES = {
 _ROLE_FILTER_CYCLE: tuple[str, ...] = ("all", "target", "host", "agy", "claude", "codex")
 
 
+def role_filter_cycle() -> tuple[str, ...]:
+    """Return the active TUI role filter cycle including every registered backend."""
+    return ("all", "target", "host", *sorted(registered_agents()))
+
+
 def _auth_login_required(info: dict) -> bool:
     return (info.get("auth") or {}).get("status") in ("expired", "logged_out")
 
@@ -582,7 +598,7 @@ def _roles_for_agent(agent: str, role_filter: str) -> tuple[str, ...]:
 
 def _agent_status_summary(agents_info: dict) -> str:
     parts = []
-    for name in AGENTS:
+    for name in registered_agents():
         info = agents_info.get(name) or {}
         if not info.get("enabled", True):
             st = "OFF"
@@ -720,7 +736,7 @@ def _build_quota_rows(snapshot: dict, *, role_filter: str = "all", now: datetime
     rows_out: list[dict] = []
     agents = snapshot.get("agents") or {}
 
-    for name in AGENTS:
+    for name in registered_agents():
         info = agents.get(name) or {}
         limits = info.get("quota_limits") or {}
         excluded_groups = set(limits.get("exclude_quota_groups") or ())
@@ -964,8 +980,18 @@ def _primary_credit_pool(name: str, info: dict) -> dict | None:
         return None
     if isinstance(cal.get("shared"), dict):
         return cal["shared"]
-    if name == "agy" and isinstance(cal.get("gemini"), dict):
-        return cal["gemini"]
+    try:
+        adapter = get_adapter(name)
+    except AgRouteError:
+        adapter = None
+    if adapter is not None:
+        for pool_name in adapter.default_pool_order():
+            if (
+                pool_name != "shared"
+                and adapter.uses_top_level_fallback_for_pool(pool_name)
+                and isinstance(cal.get(pool_name), dict)
+            ):
+                return cal[pool_name]
     if len(cal) == 1:
         sole = next(iter(cal.values()))
         return sole if isinstance(sole, dict) else None
@@ -1034,7 +1060,7 @@ def _agent_quota_badge(name: str, info: dict) -> str:
 def _usage_modal_body(snapshot: dict) -> str:
     lines = [f"Evaluated at: {snapshot.get('captured_at', '—')}", ""]
     agents = snapshot.get("agents") or {}
-    for name in AGENTS:
+    for name in registered_agents():
         info = agents.get(name) or {}
         s5 = info.get("session_5h") or {}
         w7 = info.get("weekly_7d") or {}
@@ -1833,12 +1859,13 @@ def build_app(
             self._update_detail()
 
         def action_cycle_role_filter(self) -> None:
+            cycle = role_filter_cycle()
             idx = (
-                _ROLE_FILTER_CYCLE.index(self._role_filter)
-                if self._role_filter in _ROLE_FILTER_CYCLE
+                cycle.index(self._role_filter)
+                if self._role_filter in cycle
                 else 0
             )
-            self._role_filter = _ROLE_FILTER_CYCLE[(idx + 1) % len(_ROLE_FILTER_CYCLE)]
+            self._role_filter = cycle[(idx + 1) % len(cycle)]
             if self._snapshot is not None:
                 self._render_snapshot(self._snapshot)
 
@@ -1939,7 +1966,7 @@ def build_app(
 
         def action_agent(self) -> None:
             agents = {str(row["target_agent"]) for row in self._filter_rows()}
-            agents.update(AGENTS)
+            agents.update(registered_agents())
             if self._agent_filter is not None:
                 agents.add(self._agent_filter)
             choices = [(ag, ag) for ag in sorted(agents)]

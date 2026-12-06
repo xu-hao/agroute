@@ -22,122 +22,54 @@ from .validation import (
     number,
     parse_timestamp,
     percentage,
+    registered_agents,
     table,
     text,
 )
 
 PLAN_PRESETS = {
-    "agy": {
-        "free": {
-            "monthly_cost_usd": 0.0,
-            "credit": {"tiers": {"gemini": {"session_5h_credit_usd": 3.0, "weekly_7d_credit_usd": 10.0}}},
-        },
-        "plus-8": {
-            "monthly_cost_usd": 8.0,
-            "credit": {"tiers": {"gemini": {"session_5h_credit_usd": 12.0, "weekly_7d_credit_usd": 50.0}}},
-        },
-        "pro-20": {
-            "monthly_cost_usd": 20.0,
-            "credit": {
-                "tiers": {
-                    "gemini": {"session_5h_credit_usd": 32.0, "weekly_7d_credit_usd": 135.0},
-                    "3p": {"session_5h_credit_usd": 5.0, "weekly_7d_credit_usd": 10.0},
-                },
-            },
-        },
-        "ultra-100": {
-            "monthly_cost_usd": 100.0,
-            "credit": {
-                "tiers": {
-                    "gemini": {"session_5h_credit_usd": 80.0, "weekly_7d_credit_usd": 337.5},
-                    "3p": {"session_5h_credit_usd": 12.5, "weekly_7d_credit_usd": 25.0},
-                },
-            },
-        },
-        "ultra-200": {
-            "monthly_cost_usd": 200.0,
-            "credit": {
-                "tiers": {
-                    "gemini": {"session_5h_credit_usd": 320.0, "weekly_7d_credit_usd": 1350.0},
-                    "3p": {"session_5h_credit_usd": 25.0, "weekly_7d_credit_usd": 50.0},
-                },
-            },
-        },
-    },
-    "claude": {
-        "pro-20": {
-            "monthly_cost_usd": 20.0,
-            "credit": {"session_5h_credit_usd": 18.0, "weekly_7d_credit_usd": 45.0, "tiers": {}},
-        },
-        "max-5x": {
-            "monthly_cost_usd": 100.0,
-            "credit": {
-                "session_5h_credit_usd": 90.0,
-                "weekly_7d_credit_usd": 225.0,
-                "tiers": {"fable": {"weekly_7d_credit_usd": 75.0}},
-            },
-        },
-        "max-20x": {
-            "monthly_cost_usd": 200.0,
-            "credit": {
-                "session_5h_credit_usd": 360.0,
-                "weekly_7d_credit_usd": 900.0,
-                "tiers": {"fable": {"weekly_7d_credit_usd": 300.0}},
-            },
-        },
-    },
-    "codex": {
-        "plus-20": {
-            "monthly_cost_usd": 20.0,
-            "credit": {"session_5h_credit_usd": 20.0, "weekly_7d_credit_usd": 50.0, "tiers": {}},
-        },
-        "pro-100": {
-            "monthly_cost_usd": 100.0,
-            "credit": {"session_5h_credit_usd": 100.0, "weekly_7d_credit_usd": 250.0, "tiers": {}},
-        },
-        "pro-200": {
-            "monthly_cost_usd": 200.0,
-            "credit": {"session_5h_credit_usd": 200.0, "weekly_7d_credit_usd": 500.0, "tiers": {}},
-        },
-        "pro-500": {
-            "monthly_cost_usd": 500.0,
-            "credit": {"session_5h_credit_usd": 500.0, "weekly_7d_credit_usd": 1250.0, "tiers": {}},
-        },
-    },
+    name: deepcopy(get_adapter(name).plan_presets)
+    for name in ("agy", "claude", "codex")
 }
 
 PLAN_ALIASES = {
-    "agy": {
-        "free": "free",
-        "google-ai-free": "free",
-        "google ai free": "free",
-        "plus": "plus-8",
-        "google-ai-plus": "plus-8",
-        "google ai plus": "plus-8",
-        "pro": "pro-20",
-        "google-ai-pro": "pro-20",
-        "google ai pro": "pro-20",
-        "ultra": "ultra-200",
-        "google-ai-ultra": "ultra-200",
-        "google ai ultra": "ultra-200",
-    },
-    "claude": {
-        "pro": "pro-20",
-        "claude-pro": "pro-20",
-        "max_5x": "max-5x",
-        "claude-max-5x": "max-5x",
-        "max_20x": "max-20x",
-        "claude-max-20x": "max-20x",
-    },
-    "codex": {
-        "plus": "plus-20",
-        "chatgpt-plus": "plus-20",
-        "prolite": "pro-100",
-        "pro": "pro-200",
-        "promax": "pro-500",
-        "chatgpt-pro": "pro-200",
-    },
+    name: deepcopy(get_adapter(name).plan_aliases)
+    for name in ("agy", "claude", "codex")
 }
+
+_DEFAULT_AGENT_SPEC = {
+    "enabled": True,
+    "max_session_used_pct": 90.0,
+    "max_weekly_used_pct": 95.0,
+    "max_tier_used_pct": 95.0,
+    "host_reserve_pct": 0.0,
+    "host_reserve_credit_usd": 0.0,
+    "min_remaining_credit_usd": 0.0,
+    "usage_probe_cmd": [],
+    "usage_stale_after_seconds": 1800,
+    "usage_low_headroom_pct": 20.0,
+    "usage_low_headroom_stale_after_seconds": 60,
+    "native_candidates": [],
+    "cli_candidates": [],
+    "prices": {},
+    "plan": "auto",
+    "credit": {},
+    "exclude_quota_groups": [],
+}
+
+
+def _agent_plan_presets(agent: str) -> dict[str, dict]:
+    try:
+        return get_adapter(agent).plan_presets
+    except AgRouteError:
+        return PLAN_PRESETS.get(agent, {})
+
+
+def _agent_plan_aliases(agent: str) -> dict[str, str]:
+    try:
+        return get_adapter(agent).plan_aliases
+    except AgRouteError:
+        return PLAN_ALIASES.get(agent, {})
 
 _AGENT_KEYS = (
     "enabled",
@@ -276,8 +208,8 @@ def normalize_plan_slug(agent: str, raw: str | None) -> str | None:
     norm = raw.strip().lower()
     if not norm:
         return None
-    presets = PLAN_PRESETS.get(agent, {})
-    aliases = PLAN_ALIASES.get(agent, {})
+    presets = _agent_plan_presets(agent)
+    aliases = _agent_plan_aliases(agent)
     if norm in presets:
         return norm
     if norm in aliases:
@@ -326,12 +258,12 @@ def resolve_plan_credit_sources(
         canonical = normalize_plan_slug(agent_name, detected_plan)
         if canonical is None:
             return "", {"tiers": {}}, manual_credit, _merge_credit_dict({"tiers": {}}, manual_credit)
-        preset = deepcopy(PLAN_PRESETS[agent_name][canonical]["credit"])
+        preset = deepcopy(_agent_plan_presets(agent_name)[canonical]["credit"])
         preset.setdefault("tiers", {})
         return canonical, preset, manual_credit, _merge_credit_dict(preset, manual_credit)
 
     canonical = normalize_plan_slug(agent_name, configured) or configured
-    preset = deepcopy(PLAN_PRESETS.get(agent_name, {}).get(canonical, {}).get("credit", {"tiers": {}}))
+    preset = deepcopy(_agent_plan_presets(agent_name).get(canonical, {}).get("credit", {"tiers": {}}))
     preset.setdefault("tiers", {})
     if not has_overrides_key:
         # Infer manual overrides when a synthetic dict omitted `credit_overrides`.
@@ -368,7 +300,7 @@ def resolve_plan_monthly_cost(agent_name: str, agent_cfg: dict, detected_plan: s
     canonical = normalize_plan_slug(agent_name, raw_plan)
     if canonical is None:
         return None
-    return float(PLAN_PRESETS[agent_name][canonical]["monthly_cost_usd"])
+    return float(_agent_plan_presets(agent_name)[canonical]["monthly_cost_usd"])
 
 
 def _validate_plan(raw, where, *, agent):
@@ -379,8 +311,8 @@ def _validate_plan(raw, where, *, agent):
         return "", {"tiers": {}}
     if norm == "auto":
         return "auto", {"tiers": {}}
-    presets = PLAN_PRESETS[agent]
-    aliases = PLAN_ALIASES[agent]
+    presets = _agent_plan_presets(agent)
+    aliases = _agent_plan_aliases(agent)
     canonical = normalize_plan_slug(agent, raw)
     if canonical is None:
         valid = sorted({"auto"} | set(presets) | set(aliases))
@@ -470,6 +402,7 @@ def _merge_config(base, override, where):
         a_override = table(override["agents"], f"{where}.agents")
         for name, spec in a_override.items():
             agent_id(name, f"{where}.agents.{name}")
+            merged["agents"].setdefault(name, deepcopy(_DEFAULT_AGENT_SPEC))
             table(spec, f"{where}.agents.{name}")
             unknown_a = set(spec) - set(_AGENT_KEYS) - set(_AGENT_OPTIONAL_KEYS)
             if unknown_a:
@@ -509,9 +442,10 @@ def _validate_merged(raw):
         raise AgRouteError("routing.namespace_separator: expected '/' or ':'")
 
     agents_raw = table(raw.get("agents"), "agents")
-    keys(agents_raw, AGENTS, where="agents")
+    valid_agents = registered_agents()
+    keys(agents_raw, valid_agents, where="agents")
     agents = {}
-    for name in AGENTS:
+    for name in valid_agents:
         where = f"agents.{name}"
         spec = table(agents_raw[name], where)
         keys(spec, _AGENT_KEYS, _AGENT_OPTIONAL_KEYS, where=where)
@@ -543,9 +477,10 @@ def _validate_merged(raw):
             if "monthly_cost_usd" in spec
             else None
         )
+        presets = _agent_plan_presets(name)
         preset_cost = (
-            float(PLAN_PRESETS[name][plan_id]["monthly_cost_usd"])
-            if plan_id in PLAN_PRESETS[name]
+            float(presets[plan_id]["monthly_cost_usd"])
+            if plan_id in presets
             else None
         )
         monthly_cost = monthly_override if monthly_override is not None else preset_cost
@@ -604,6 +539,8 @@ def _read_toml(path, where):
 def load_config(path=None, *, project=None, state_directory=None, include_user_config=True):
     default_bytes = files("agroute").joinpath("data/default_config.toml").read_text(encoding="utf-8")
     merged = tomllib.loads(default_bytes)
+    for name in registered_agents():
+        merged.setdefault("agents", {}).setdefault(name, deepcopy(_DEFAULT_AGENT_SPEC))
 
     user_cfg_path = None
     if include_user_config:

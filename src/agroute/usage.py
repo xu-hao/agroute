@@ -15,6 +15,7 @@ import shutil
 import subprocess
 import time
 
+from .adapters import get_adapter
 from .discovery import _claude_home, _codex_home
 from .files import atomic_write
 from .state import check, claim, identity_locked
@@ -29,6 +30,7 @@ from .validation import (
     number,
     percentage,
     parse_timestamp,
+    registered_agents,
     table,
     text,
 )
@@ -67,7 +69,7 @@ def _empty_agent_state():
 def _empty_store():
     return {
         "format": USAGE_STORE_FORMAT,
-        "agents": {name: _empty_agent_state() for name in AGENTS},
+        "agents": {name: _empty_agent_state() for name in registered_agents()},
     }
 
 
@@ -167,10 +169,16 @@ def _validate_store_payload(payload):
     if payload["format"] != USAGE_STORE_FORMAT:
         raise AgRouteError(f"usage store: unsupported format {payload['format']!r}")
     agents_obj = table(payload["agents"], "usage store.agents")
-    keys(agents_obj, AGENTS, where="usage store.agents")
+    valid_agents = registered_agents()
+    extra_agents = tuple(name for name in valid_agents if name not in AGENTS)
+    keys(agents_obj, AGENTS, optional=extra_agents, where="usage store.agents")
     normalized = {"format": USAGE_STORE_FORMAT, "agents": {}}
-    for name in AGENTS:
+    for name in valid_agents:
         where = f"usage store.agents.{name}"
+        if name not in agents_obj:
+            normalized["agents"][name] = _empty_agent_state()
+            get_adapter(name).migrate_usage_state(normalized["agents"][name], {})
+            continue
         raw = table(agents_obj[name], where)
         keys(
             raw,
@@ -218,12 +226,7 @@ def _validate_store_payload(payload):
             "probe": _validate_probe(raw.get("probe", {}), f"{where}.probe"),
             "auth": _validate_auth(raw.get("auth", {}), f"{where}.auth"),
         }
-        if name == "codex":
-            _migrate_codex_limit(normalized["agents"][name])
-        if name == "claude" and "availability" not in raw and "probe" not in raw:
-            _migrate_legacy_claude_state(normalized["agents"][name])
-        if name == "agy":
-            _migrate_legacy_agy_epoch_windows(normalized["agents"][name])
+        get_adapter(name).migrate_usage_state(normalized["agents"][name], raw)
     return normalized
 
 
@@ -613,7 +616,7 @@ def _read_raw_store(config):
 
 def read_store(config):
     store = _read_raw_store(config)
-    for name in AGENTS:
+    for name in registered_agents():
         ag = store["agents"][name]
         if name == "claude":
             patch = _discover_claude_live_patch()
@@ -1122,7 +1125,7 @@ def routing_freshness_reason(state, cfg, now_dt, *, agent_name="agent", is_host=
     wide = _agent_wide_freshness_reason(agent_name, state, cfg, now_dt, is_host=is_host)
     if wide is not None:
         return wide
-    if agent_name in AGENTS and _has_any_fresh_bucket(agent_name, state, cfg, now_dt, is_host=is_host):
+    if agent_name in registered_agents() and _has_any_fresh_bucket(agent_name, state, cfg, now_dt, is_host=is_host):
         return None
     return _freshness_reason(state, cfg, now_dt, is_host=is_host, include_invalid=True)
 
@@ -1535,6 +1538,13 @@ def reconcile_reservation_on_close_locked(
         _write_reservations(config, kept)
 
 
+def _uses_top_level_fallback(agent_name: str, pool_group: str) -> bool:
+    try:
+        return get_adapter(agent_name).uses_top_level_fallback_for_pool(pool_group)
+    except AgRouteError:
+        return False
+
+
 def _state_window_for_pool(agent_name: str, effective_state: dict, pool_group: str, window: str) -> dict:
     if pool_group == "shared":
         return effective_state.get(window) or _empty_window()
@@ -1546,7 +1556,7 @@ def _state_window_for_pool(agent_name: str, effective_state: dict, pool_group: s
         for tk, twin in tiers.items():
             if tk.endswith("-5h") and _pool_matches_tier_key(pool_group, tk[:-3]):
                 return twin
-        if agent_name == "agy" and pool_group == "gemini":
+        if _uses_top_level_fallback(agent_name, pool_group):
             return effective_state.get("session_5h") or _empty_window()
         return _empty_window()
     for candidate_key in (f"{pool_group}-weekly", pool_group):
@@ -1555,7 +1565,7 @@ def _state_window_for_pool(agent_name: str, effective_state: dict, pool_group: s
     for tk, twin in tiers.items():
         if tk.endswith("-weekly") and _pool_matches_tier_key(pool_group, tk[:-7]):
             return twin
-    if agent_name == "agy" and pool_group == "gemini":
+    if _uses_top_level_fallback(agent_name, pool_group):
         return effective_state.get("weekly_7d") or _empty_window()
     return _empty_window()
 
@@ -2967,7 +2977,7 @@ def clear_usage(config, agent=None):
         agent_id(agent, "agent")
     with _usage_locked(config):
         store = _read_raw_store(config)
-        targets = [agent] if agent is not None else list(AGENTS)
+        targets = [agent] if agent is not None else list(registered_agents())
         for name in targets:
             store["agents"][name] = _empty_agent_state()
         write_store(config, store)
@@ -3086,7 +3096,7 @@ def _record_probe_failure(config, name, exc, now):
 
 def probe_usage(config, agent=None, *, now=None):
     targets = [agent_id(agent, "agent")] if agent is not None else [
-        name for name in AGENTS if config.agents[name]["enabled"]
+        name for name in registered_agents() if config.agents[name]["enabled"]
     ]
     results = {}
     for name in targets:

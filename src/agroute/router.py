@@ -61,6 +61,7 @@ from .validation import (
     effort_id,
     format_timestamp,
     number,
+    registered_agents,
     table,
     text,
 )
@@ -353,7 +354,7 @@ class Router:
         now_dt = _now_utc(now)
         store = read_store(self.config)
         cal_store = read_calibration_store(self.config)
-        names = [agent_id(agent, "agent")] if agent is not None else list(AGENTS)
+        names = [agent_id(agent, "agent")] if agent is not None else list(registered_agents())
         agents_out = {}
         warnings = []
         for name in names:
@@ -544,7 +545,7 @@ class Router:
             agent_order = [agent_id(a, "include_agents") for a in include_agents]
         else:
             # Put host agent first so native candidates appear first in deterministic order
-            agent_order = [host] + [a for a in AGENTS if a != host]
+            agent_order = [host] + [a for a in registered_agents() if a != host]
 
         store, refresh_failures = ensure_fresh_usage(self.config, agent_order, host=host, now=now)
         now_dt = _now_utc(now)
@@ -795,7 +796,7 @@ class Router:
                 raise AgRouteError("include_agents: expected a non-empty list of agent IDs")
             agent_order = [agent_id(a, "include_agents") for a in include_agents]
         else:
-            agent_order = [host] + [a for a in AGENTS if a != host]
+            agent_order = [host] + [a for a in registered_agents() if a != host]
 
         snapshot = read_snapshot(self.config)
         pending_prices: dict[str, dict] = {}
@@ -1475,7 +1476,7 @@ class Router:
         store = read_store(self.config)
         cal_store = read_calibration_store(self.config)
         out = {}
-        for name in AGENTS:
+        for name in registered_agents():
             cfg = self.config.agents[name]
             eff = effective_agent_state(store["agents"][name], now_dt)
             reserved_by_pool = active_reserved_credit_by_pool(self.config, name, eff, now_dt)
@@ -1510,7 +1511,7 @@ class Router:
         now_dt = _now_utc(now)
         store = read_store(self.config)
         agents_out = {}
-        for name in AGENTS:
+        for name in registered_agents():
             cfg = {
                 k: v
                 for k, v in deepcopy(self.config.agents[name]).items()

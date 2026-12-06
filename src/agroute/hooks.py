@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 import re
 
+from .adapters import get_adapter
 from .config import load_config
 from .liveness import discover_live_cli_worker_process
 from .route_store import append_route_records, writable_store
@@ -19,7 +20,7 @@ from .routes import (
 )
 from .state import claim
 from .usage import _now_utc, _usage_locked, reconcile_reservation_on_close_locked
-from .validation import AGENTS, format_timestamp
+from .validation import AgRouteError, format_timestamp, registered_agents
 
 _SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,256}$")
 _ROUTE_ID_RE = re.compile(r"\broute-[0-9a-f]{12}\b")
@@ -34,12 +35,15 @@ _CONVERSATION_ID_RE = re.compile(r'"conversationId"\s*:\s*"([^"\\]+)"')
 
 
 def _infer_host(host: str | None, payload: dict) -> str:
-    if host in AGENTS:
+    valid = registered_agents()
+    if host in valid:
         return host
-    if any(k in payload for k in ("conversationId", "fullyIdle", "executionNum", "terminationReason")):
-        return "agy"
-    if "thread_id" in payload or "threadId" in payload:
-        return "codex"
+    priority = [a for a in ("agy", "codex") if a in valid] + [
+        a for a in valid if a not in ("agy", "codex", "claude")
+    ] + ([a for a in ("claude",) if a in valid])
+    for name in priority:
+        if get_adapter(name).matches_host_payload(payload):
+            return name
     return "claude"
 
 
@@ -234,12 +238,11 @@ def _parse_cli_worker_command(command_str: str) -> tuple[str, str | None] | None
     if not command_str or _AGR_EXEC_RE.search(command_str):
         return None
     cli_agent: str | None = None
-    if _CODEX_EXEC_RE.search(command_str):
-        cli_agent = "codex"
-    elif _CLAUDE_PRINT_RE.search(command_str) and "/usage" not in command_str:
-        cli_agent = "claude"
-    elif _AGY_PRINT_RE.search(command_str) and "/usage" not in command_str:
-        cli_agent = "agy"
+    valid = registered_agents()
+    for name in valid:
+        if get_adapter(name).matches_cli_command(command_str):
+            cli_agent = name
+            break
     if cli_agent is None:
         return None
 
@@ -247,7 +250,7 @@ def _parse_cli_worker_command(command_str: str) -> tuple[str, str | None] | None
     model = m.group(1) if m else None
     if model and "/" in model:
         prefix, rest = model.split("/", 1)
-        if prefix in AGENTS and rest:
+        if prefix in valid and rest:
             model = rest
     return cli_agent, model
 
@@ -309,11 +312,15 @@ def _handle_post_tool(config, host: str, payload: dict, now_dt) -> dict:
             }])})
         return {}
 
-    if tool_name in ("Agent", "close_agent"):
+    completion_tools: dict[str, tuple[str, str, str]] = {}
+    for agent_name in registered_agents():
+        for comp_tool, (launch_tool, ended_reason) in get_adapter(agent_name).native_completion_tools().items():
+            completion_tools[comp_tool] = (agent_name, launch_tool, ended_reason)
+
+    if tool_name in completion_tools:
+        expected_host, expected_tool, ended_reason = completion_tools[tool_name]
         if tool_name == "Agent" and bool(tool_args.get("run_in_background")):
             return {}
-        expected_host = "claude" if tool_name == "Agent" else "codex"
-        expected_tool = "Agent" if tool_name == "Agent" else "spawn_agent"
         requested_model = str(tool_args.get("model") or "").strip() if tool_name == "Agent" else ""
         candidates = []
         for repo in _candidate_repositories(config, payload):
@@ -331,7 +338,7 @@ def _handle_post_tool(config, host: str, payload: dict, now_dt) -> dict:
             _append_records_by_state_root(config, {sr: (cr, [{
                 "format": ROUTE_ENDED_FORMAT, "route_id": route["route_id"],
                 "ended_at": now_iso,
-                "reason": "agent_complete" if tool_name == "Agent" else "agent_close",
+                "reason": ended_reason,
             }])})
         return {}
 
@@ -533,7 +540,13 @@ def _handle_stop(config, host: str, payload: dict, now_dt) -> dict:
     if not sid:
         return {}
 
-    if host == "agy" or any(k in payload for k in ("fullyIdle", "executionNum", "terminationReason", "continuationActive")):
+    try:
+        host_uses_idle_stop = get_adapter(host).uses_idle_stop_protocol
+    except AgRouteError:
+        host_uses_idle_stop = False
+    if host_uses_idle_stop or any(
+        get_adapter(name).handles_stop_payload(payload) for name in registered_agents()
+    ):
         # Antigravity encodes Stop payloads with protojson (`omitempty`), omitting `fullyIdle` when false.
         if not bool(payload.get("fullyIdle", False)):
             return {}

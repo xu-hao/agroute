@@ -33,7 +33,8 @@ from .route_store import (
 )
 from .state import claim
 from .usage import _now_utc, _usage_locked, reconcile_reservation_on_close_locked
-from .validation import AGENTS, AgRouteError, format_timestamp, number, text
+from .adapters import get_adapter
+from .validation import AGENTS, AgRouteError, format_timestamp, number, registered_agents, text
 
 SNAPSHOT_FORMAT = "agroute-snapshot-v1"
 REPOS_FORMAT = "agroute-repositories-v1"
@@ -107,16 +108,15 @@ def _read_cached_jsonl(path: Path) -> list[dict]:
 def infer_agent_from_model(raw_model: str) -> tuple[str, str]:
     """Return (agent, bare_model) from either a provider-qualified or native model ID."""
     value = (raw_model or "").strip()
+    valid = registered_agents()
     for sep in ("/", ":"):
         if sep in value:
             prefix, rest = value.split(sep, 1)
-            if prefix in AGENTS and rest:
+            if prefix in valid and rest:
                 return prefix, rest
-    lower = value.lower()
-    if lower.startswith("claude-") or lower in ("opus", "sonnet", "haiku", "fable"):
-        return "claude", value
-    if lower.startswith("gemini-") or lower in ("pro", "flash", "flash_lite", "inherit"):
-        return "agy", value
+    for name in valid:
+        if get_adapter(name).matches_model_hint(value):
+            return name, value
     return "codex", value
 
 
@@ -650,13 +650,14 @@ def attach_plan_route(
         sess_txt = text(session_id, "session_id", max_length=256).strip()
         if not sess_txt or any(ord(ch) < 32 for ch in sess_txt):
             raise AgRouteError("attach: session_id must be non-empty printable text")
-        sess_host = host if host in AGENTS else config.default_host
+        valid = registered_agents()
+        sess_host = host if host in valid else config.default_host
         sess_obj = {"host": sess_host, "session_id": sess_txt}
     attached_iso = format_timestamp(_now_utc(now))
     with _usage_locked(config):
         claim(config)
         target_rec = resolve_open_plan_route(config.state_root, identifier, action="attach")
-        if sess_obj is not None and host is None and target_rec.get("host_agent") in AGENTS:
+        if sess_obj is not None and host is None and target_rec.get("host_agent") in registered_agents():
             sess_obj["host"] = target_rec["host_agent"]
         attach_record: dict = {
             "format": ROUTE_ATTACH_FORMAT,
@@ -770,7 +771,7 @@ def close_plan_route(
         if "/" in raw_sw or ":" in raw_sw:
             sep = "/" if "/" in raw_sw else ":"
             prefix, rest = raw_sw.split(sep, 1)
-            if prefix not in AGENTS or not rest.strip():
+            if prefix not in registered_agents() or not rest.strip():
                 raise AgRouteError(f"close: invalid --switched-to model '{raw_sw}'")
             cont_agent, cont_model = prefix, rest.strip()
         else:
