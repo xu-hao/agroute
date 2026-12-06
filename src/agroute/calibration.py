@@ -29,7 +29,6 @@ from .config import resolve_plan_credit_sources, resolve_plan_monthly_cost
 from .files import atomic_write
 from .state import check, claim
 from .validation import (
-    AGENTS,
     AgRouteError,
     agent_id,
     format_timestamp,

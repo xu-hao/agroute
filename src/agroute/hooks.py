@@ -26,9 +26,6 @@ _SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,256}$")
 _ROUTE_ID_RE = re.compile(r"\broute-[0-9a-f]{12}\b")
 _AGR_BIN_RE = re.compile(r"(?:^|[\s/\"'])ag(?:r|route)\b")
 _AGR_PLAN_RE = re.compile(r"\bplan\b")
-_CODEX_EXEC_RE = re.compile(r"(?:^|[\s/\"'])codex\s+exec\b")
-_CLAUDE_PRINT_RE = re.compile(r"(?:^|[\s/\"'])claude\b[^\n;|&]*(?:\s(?:-p|--print)\b)")
-_AGY_PRINT_RE = re.compile(r"(?:^|[\s/\"'])agy\b[^\n;|&]*(?:\s(?:-p|--prompt)\b)")
 _MODEL_FLAG_RE = re.compile(r"(?:--model(?:=|\s+)|-m\s+)['\"]?([A-Za-z0-9._:/-]+)['\"]?")
 _AGR_EXEC_RE = re.compile(r"(?:^|[\s/\"'])ag(?:r|route)\s+exec\b")
 _CONVERSATION_ID_RE = re.compile(r'"conversationId"\s*:\s*"([^"\\]+)"')
@@ -48,7 +45,12 @@ def _infer_host(host: str | None, payload: dict) -> str:
 
 
 def _extract_session_id(payload: dict) -> str | None:
-    for key in ("conversationId", "session_id", "sessionId", "thread_id", "threadId"):
+    keys: list[str] = ["conversationId", "session_id", "sessionId", "thread_id", "threadId"]
+    for name in registered_agents():
+        for k in get_adapter(name).session_payload_keys:
+            if k not in keys:
+                keys.append(k)
+    for key in keys:
         val = payload.get(key)
         if isinstance(val, str):
             cleaned = val.strip()

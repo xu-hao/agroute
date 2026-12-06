@@ -157,6 +157,11 @@ class AgentAdapter(abc.ABC):
         return ()
 
     @property
+    def session_payload_keys(self) -> tuple[str, ...]:
+        """Hook payload keys identifying an owner conversation/session for this backend."""
+        return ()
+
+    @property
     def plan_presets(self) -> dict[str, dict]:
         """Subscription plan presets `{slug: {monthly_cost_usd, credit}}` for this backend."""
         return {}
@@ -250,6 +255,10 @@ class AgyAdapter(AgentAdapter):
     @property
     def session_env_vars(self) -> tuple[str, ...]:
         return ("ANTIGRAVITY_CONVERSATION_ID",)
+
+    @property
+    def session_payload_keys(self) -> tuple[str, ...]:
+        return ("conversationId",)
 
     @property
     def plan_presets(self) -> dict[str, dict]:
@@ -688,6 +697,10 @@ class ClaudeAdapter(AgentAdapter):
         return ("CLAUDE_SESSION_ID",)
 
     @property
+    def session_payload_keys(self) -> tuple[str, ...]:
+        return ("session_id", "sessionId")
+
+    @property
     def plan_presets(self) -> dict[str, dict]:
         return {
             "pro-20": {
@@ -1042,6 +1055,10 @@ class CodexAdapter(AgentAdapter):
     @property
     def session_env_vars(self) -> tuple[str, ...]:
         return ("CODEX_THREAD_ID", "CODEX_SESSION_ID")
+
+    @property
+    def session_payload_keys(self) -> tuple[str, ...]:
+        return ("thread_id", "threadId")
 
     @property
     def plan_presets(self) -> dict[str, dict]:

@@ -34,7 +34,7 @@ from .route_store import (
 from .state import claim
 from .usage import _now_utc, _usage_locked, reconcile_reservation_on_close_locked
 from .adapters import get_adapter
-from .validation import AGENTS, AgRouteError, format_timestamp, number, registered_agents, text
+from .validation import AgRouteError, format_timestamp, number, registered_agents, text
 
 SNAPSHOT_FORMAT = "agroute-snapshot-v1"
 REPOS_FORMAT = "agroute-repositories-v1"

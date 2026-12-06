@@ -218,7 +218,7 @@ def _binary_base(entry: dict) -> str:
         comm = comm.split(" (", 1)[0].strip()
     argv = entry.get("argv") or []
     first = Path(argv[0]).name.lstrip("-") if argv else ""
-    if first in _HOST_AGENT_BINARIES or first in _SHELL_NAMES or first in _TRANSIENT_WRAPPERS:
+    if first in host_agent_binaries() or first in _SHELL_NAMES or first in _TRANSIENT_WRAPPERS:
         return first
     return comm.lstrip("-") or first
 

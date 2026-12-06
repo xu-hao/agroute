@@ -13,7 +13,6 @@ from .files import atomic_write
 from .pricing import RATE_CATEGORIES
 from .state import roots
 from .validation import (
-    AGENTS,
     AgRouteError,
     agent_id,
     boolean,
@@ -536,11 +535,16 @@ def _read_toml(path, where):
         raise AgRouteError(f"{where}: invalid TOML in {path}: {exc}") from exc
 
 
-def load_config(path=None, *, project=None, state_directory=None, include_user_config=True):
+def _load_default_config_dict() -> dict:
     default_bytes = files("agroute").joinpath("data/default_config.toml").read_text(encoding="utf-8")
     merged = tomllib.loads(default_bytes)
     for name in registered_agents():
         merged.setdefault("agents", {}).setdefault(name, deepcopy(_DEFAULT_AGENT_SPEC))
+    return merged
+
+
+def load_config(path=None, *, project=None, state_directory=None, include_user_config=True):
+    merged = _load_default_config_dict()
 
     user_cfg_path = None
     if include_user_config:
@@ -699,8 +703,7 @@ def set_agent_plan_in_config(
     except tomllib.TOMLDecodeError as exc:
         raise AgRouteError(f"config set-plan: invalid TOML in {target_path}: {exc}") from exc
 
-    default_bytes = files("agroute").joinpath("data/default_config.toml").read_text(encoding="utf-8")
-    merged = _merge_config(tomllib.loads(default_bytes), parsed, str(target_path))
+    merged = _merge_config(_load_default_config_dict(), parsed, str(target_path))
     _, _, _, validated_agents = _validate_merged(merged)
 
     atomic_write(target_path, new_text)

@@ -253,10 +253,10 @@ def test_fourth_backend_plugs_in_across_core_modules_without_core_edits(tmp_path
     from agroute import Router
     from agroute.adapters import AgentAdapter, default_registry, register_adapter
     from agroute.calibration import _canonical_pool_group_for_window
-    from agroute.config import load_config
+    from agroute.config import load_config, set_agent_plan_in_config
     from agroute.discovery import discover_claude_candidates, discover_codex_candidates
-    from agroute.hooks import _infer_host, _parse_cli_worker_command
-    from agroute.liveness import discover_owner_session, host_agent_binaries
+    from agroute.hooks import _extract_session_id, _infer_host, _parse_cli_worker_command
+    from agroute.liveness import _binary_base, discover_owner_session, host_agent_binaries
     from agroute.routes import infer_agent_from_model
     from agroute.tui import _ordered_pool_entries, role_filter_cycle
     from agroute.usage import USAGE_STORE_FORMAT, _empty_agent_state, _validate_store_payload
@@ -284,6 +284,10 @@ def test_fourth_backend_plugs_in_across_core_modules_without_core_edits(tmp_path
         @property
         def session_env_vars(self) -> tuple[str, ...]:
             return ("CUSTOMBOT_SESSION_ID",)
+
+        @property
+        def session_payload_keys(self) -> tuple[str, ...]:
+            return ("custombotSessionId",)
 
         @property
         def plan_presets(self) -> dict[str, dict]:
@@ -356,14 +360,20 @@ def test_fourth_backend_plugs_in_across_core_modules_without_core_edits(tmp_path
     try:
         assert agent_id("custombot") == "custombot"
         assert "custombot" in host_agent_binaries()
+        assert _binary_base({"comm": "node", "argv": ["/usr/local/bin/custombot", "--interactive"]}) == "custombot"
         assert "custombot" in role_filter_cycle()
         assert infer_agent_from_model("cb-fixed") == ("custombot", "cb-fixed")
         assert _parse_cli_worker_command("custombot run --model cb-fixed -p hello") == ("custombot", "cb-fixed")
         assert _infer_host(None, {"custombotSessionId": "s1"}) == "custombot"
+        assert _extract_session_id({"custombotSessionId": "s1"}) == "s1"
         assert discover_owner_session("custombot", env={"CUSTOMBOT_SESSION_ID": "cb-sess-1"}) == {
             "host": "custombot",
             "session_id": "cb-sess-1",
         }
+
+        plan_cfg_path = tmp_path / "plan-only.toml"
+        set_res = set_agent_plan_in_config("codex", "pro-200", config_path=plan_cfg_path, scope="project")
+        assert set_res["plan"] == "pro-200"
 
         cfg_path = tmp_path / "agroute.toml"
         cfg_path.write_text(
