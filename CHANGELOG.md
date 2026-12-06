@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.9.1 — 2026-12-06
+
+- Read the expected package version directly from `src/agroute/__init__.py` in
+  `scripts/verify-wheel.py` instead of `importlib.metadata`, and remove the unused
+  `_HOST_AGENT_BINARIES` constant in `src/agroute/liveness.py` (#182).
+- Bump the package, native plugin manifests, and quickstart installation pointers to `0.9.1` (#184).
+
 ## 0.9.0 — 2026-12-06
 
 - Complete the `AgentAdapter` backend abstraction across validation, config/plan presets,
