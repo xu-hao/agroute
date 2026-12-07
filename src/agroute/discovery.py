@@ -50,9 +50,16 @@ def _agy_cache_file() -> Path | None:
     return base / "agy_models_cache.json"
 
 
-def _ordered_efforts(supported: list[str], default_effort: str | None = None) -> list[str]:
+def _ordered_efforts(
+    supported: list[str],
+    default_effort: str | None = None,
+    *,
+    supports_effort: bool | None = None,
+) -> list[str | None]:
     """Keep every declared effort, with known levels first and extensions in catalog order."""
     if not supported:
+        if supports_effort is False:
+            return [None]
         return [default_effort or "medium"]
     canonical = ["low", "medium", "high", "xhigh", "max"]
     return list(dict.fromkeys([e for e in canonical if e in supported] + supported))
@@ -95,7 +102,7 @@ def discover_codex_candidates(*, codex_home: Path | None = None) -> list[dict]:
     selected_models = [m for m, g in zip(visible, generations) if g is None or g == newest]
 
     candidates: list[dict] = []
-    seen: set[tuple[str, str]] = set()
+    seen: set[tuple[str, str | None]] = set()
     for m in selected_models:
         slug = str(m["slug"]).strip()
         levels_raw = m.get("supported_reasoning_levels")
@@ -111,7 +118,7 @@ def discover_codex_candidates(*, codex_home: Path | None = None) -> list[dict]:
         default_eff = m.get("default_reasoning_level") if isinstance(m.get("default_reasoning_level"), str) else None
         raw_disp = m.get("display_name")
         disp = raw_disp.strip() if isinstance(raw_disp, str) and raw_disp.strip() else None
-        for eff in _ordered_efforts(supported, default_eff):
+        for eff in _ordered_efforts(supported, default_eff, supports_effort=supports_effort):
             pair = (slug, eff)
             if pair not in seen:
                 seen.add(pair)
@@ -177,7 +184,7 @@ def discover_claude_candidates(*, claude_home: Path | None = None) -> list[dict]
     selected_models = main_models or raw_models
 
     candidates: list[dict] = []
-    seen: set[tuple[str, str]] = set()
+    seen: set[tuple[str, str | None]] = set()
     for m in selected_models:
         model_id = str(m["id"]).strip()
         runtime = m.get("runtime") if isinstance(m.get("runtime"), dict) else {}
@@ -192,7 +199,7 @@ def discover_claude_candidates(*, claude_home: Path | None = None) -> list[dict]
         tier = _infer_claude_tier(m)
         raw_disp = m.get("display_name") or m.get("name") or m.get("short_name")
         disp = raw_disp.strip() if isinstance(raw_disp, str) and raw_disp.strip() else None
-        efforts = _ordered_efforts(supported, default_eff)
+        efforts = _ordered_efforts(supported, default_eff, supports_effort=supports_effort)
         for eff in efforts:
             pair = (model_id, eff)
             if pair not in seen:
@@ -208,7 +215,7 @@ def discover_claude_candidates(*, claude_home: Path | None = None) -> list[dict]
     return candidates
 
 
-def _agy_effort_from_entry(slug: str, display: str) -> tuple[str, bool]:
+def _agy_effort_from_entry(slug: str, display: str) -> tuple[str | None, bool]:
     """Return `(effort, supports_effort)` inferred from an `agy models` slug and display label."""
     paren = _PAREN_EFFORT.search(display or "")
     if paren and paren.group(1).lower() in _EFFORT_SUFFIXES:
@@ -216,7 +223,7 @@ def _agy_effort_from_entry(slug: str, display: str) -> tuple[str, bool]:
     for suffix in _EFFORT_SUFFIXES:
         if slug.endswith(f"-{suffix}"):
             return suffix, True
-    return "medium", False
+    return None, False
 
 
 def parse_agy_models_output(raw_text: str) -> list[dict]:
@@ -239,7 +246,7 @@ def parse_agy_models_output(raw_text: str) -> list[dict]:
                 entries.append((first, rest))
 
     candidates: list[dict] = []
-    seen: set[tuple[str, str]] = set()
+    seen: set[tuple[str, str | None]] = set()
     for slug, display in entries:
         effort, supports_effort = _agy_effort_from_entry(slug, display)
         lower_slug = slug.lower()
@@ -267,13 +274,17 @@ def _normalize_agy_cached_candidates(candidates: list[dict]) -> list[dict]:
             continue
         cell = deepcopy(raw)
         if (
-            not isinstance(cell.get("supports_effort"), bool)
-            and isinstance(cell.get("model"), str)
+            isinstance(cell.get("model"), str)
             and isinstance(cell.get("display_name"), str)
             and cell["display_name"].strip()
         ):
-            _, supports_effort = _agy_effort_from_entry(cell["model"], cell["display_name"])
-            cell["supports_effort"] = supports_effort
+            effort, supports_effort = _agy_effort_from_entry(cell["model"], cell["display_name"])
+            if not isinstance(cell.get("supports_effort"), bool):
+                cell["supports_effort"] = supports_effort
+            if cell["supports_effort"] is False and not supports_effort:
+                cell["effort"] = effort
+        elif cell.get("supports_effort") is False:
+            cell["effort"] = None
         normalized.append(cell)
     return normalized
 

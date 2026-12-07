@@ -166,6 +166,8 @@ def _summary_from_howhard_columns(
             parsed = json.loads(chosen_raw)
             if isinstance(parsed, dict):
                 chosen = {k: parsed[k] for k in ("model", "family", "effort") if isinstance(parsed.get(k), str)}
+                if "effort" in parsed and parsed["effort"] is None:
+                    chosen["effort"] = None
         except ValueError:
             pass
     task_text = None

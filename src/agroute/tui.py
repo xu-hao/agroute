@@ -328,10 +328,11 @@ def _detail_text(row: dict) -> str:
     pid_suffix = f" · owner_pid: {owner_txt}" if owner_txt else ""
     worker_txt = _worker_pid_summary(row)
     worker_suffix = f" · worker_pid: {worker_txt}" if worker_txt else ""
+    eff_suffix = f" ({row['effort']})" if row.get("effort") is not None else ""
     return (
         f"{row['route_id']} · route={route_lbl} · {row['execution_mode']} "
         f"({row['host_agent']} → {row['target_agent']}) · {_repository_label(row['repository'])}\n"
-        f"target: {row['qualified_model']} ({row['effort']}) · type: {row['task_type']} · "
+        f"target: {row['qualified_model']}{eff_suffix} · type: {row['task_type']} · "
         f"risk: {risk} · cap_met: {cap}{review}{affinity}\n"
         f"invocation: {_invocation_summary(row.get('invocation'))}\n"
         f"selection: session_cost_usd={session_cost} · needed_credit_usd={needed_credit} · available_credit_usd={available_credit}\n"
@@ -355,7 +356,7 @@ def _modal_detail(row: dict) -> str:
         f"Target agent: {row['target_agent']}",
         f"Qualified model: {row['qualified_model']}",
         f"Bare model: {row['model']}",
-        f"Effort: {row['effort']}",
+        f"Effort: {row['effort'] if row.get('effort') is not None else '—'}",
         f"Task type: {row['task_type']}",
         f"Risk class: {row.get('risk_class') or '—'}",
         f"Cap met: {row.get('cap_met') if row.get('cap_met') is not None else '—'}",
@@ -391,7 +392,7 @@ def _modal_detail(row: dict) -> str:
         lines.append("\nForecast panel (top 8):")
         for item in forecasts[:8]:
             model = item.get("model") or item.get("family") or "?"
-            eff = item.get("effort") or "?"
+            eff = "—" if ("effort" in item and item["effort"] is None) else (item.get("effort") or "?")
             clean = item.get("clean")
             loud = item.get("loud")
             silent = item.get("silent")
@@ -1927,9 +1928,10 @@ def build_app(
                 return
             row = self._selected()
             if row is not None:
+                eff_suffix = f" ({row['effort']})" if row.get("effort") is not None else ""
                 self.push_screen(
                     Show(
-                        f"{row['qualified_model']} ({row['effort']}) · {row['route_id']}",
+                        f"{row['qualified_model']}{eff_suffix} · {row['route_id']}",
                         _modal_detail(row),
                         wide=True,
                     )

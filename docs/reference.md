@@ -50,7 +50,9 @@ Explicit `[[agents.<name>.native_candidates]]` or `[[agents.<name>.cli_candidate
 `agr candidates --host HOST` evaluates enabled agents, selects `native_candidates` for
 `agent == HOST` and `cli_candidates` for `agent != HOST`, filters out quota-blocked agents
 and model tiers, and prefixes every bare model ID with `<agent>/` (or `<agent>:` when
-`namespace_separator = ":"`). `model_default`, `null`, and empty effort controls are refused.
+`namespace_separator = ":"`). `effort = null` (or omitted `effort` in TOML configuration and
+generated `howhard.toml` inventories) represents a fixed-effort model with no selectable reasoning
+effort; string `"model_default"`, `"none"`, `"null"`, and empty effort values are refused.
 Every candidate cell also carries `agent`, the ID (`codex`, `claude`, or `agy`) of the agent
 that would run it, in `candidates` output and in `inventory` JSON and TOML. `howhard` 6.0.0+
 stores this label; it is not part of the cell's identity. Earlier `howhard` releases refuse a
@@ -719,11 +721,15 @@ eligible candidate pool and emits an `agroute-execution-plan-v1` object:
   - `claude`: `claude -p --verbose --output-format stream-json --model <model> [--effort <effort>]`,
     `output_capture_adapter = "claude-sdk-v1"`.
   - `agy`: `agy --output-format stream-json --model <model> [--effort <effort>] -p <prompt>`,
-    `output_capture_adapter = "agy-print-v1"`. The effort flag (and native effort parameter
-    on `claude`/`codex`) is omitted for fixed-effort models whose `agy models` entry declares
-    no effort level (such as `gemini-pro-orchestrator*`) or whose candidate configuration sets
-    `supports_effort = false`, while `resolved_target.effort`, `howhard_cell.effort`, and
-    `feedback.effort` keep the cell's effort label for `howhard` accounting.
+    `output_capture_adapter = "agy-print-v1"`. Fixed-effort models whose `agy models` entry
+    declares no effort level (such as `gemini-pro-orchestrator*`), Codex/Claude models declaring
+    an empty effort list (`[]`), or configured candidates that omit `effort` carry `effort = null`
+    across `agr candidates`, `resolved_target.effort`, `howhard_cell.effort`, `feedback.effort`,
+    and route logs (omitting `--effort` / native effort parameters, omitting the effort positional
+    argument in `raw_native` `howhard observe` command templates, and rendering as `—` in
+    `agr list`, `agr tui`, and decision traces). Configured candidates with an explicit string
+    `effort` and `supports_effort = false` continue to omit the effort flag while preserving their
+    configured effort label.
 
 When `execution_mode = "native"`, `agr plan` also attaches a `fallback` CLI command object
 (`argv`, `worker_argv`, `output_capture_adapter`, `prompt_delivery`) for the target model and effort. If native
@@ -1079,7 +1085,8 @@ limit of 50, and `agr show` always searches all history.
 `agr close <route_id>` accepts a full route ID or unique prefix and appends a durable
 `agroute-route-close-v1` event to `<state_root>/routes.sqlite3`. Options are
 `--status {done,switched,cancelled}`, `--obs EXECUTION_ID`, `--from ROUTE_ID`,
-`--superseded-by ROUTE_ID`, `--switched-to MODEL`, `--effort EFFORT`, `--tokens N`,
+`--superseded-by ROUTE_ID`, `--switched-to MODEL`, `--effort EFFORT` (or `--no-effort` for a
+fixed-effort continuation with `effort = null`), `--tokens N`,
 `--seconds SEC`, `--credit-usd USD`, `--note TEXT`, and `--json`. Status defaults to `done`,
 or `switched` when `--switched-to` or `--superseded-by` is given.
 

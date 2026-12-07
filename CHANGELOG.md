@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Accept and emit `null` effort for fixed-effort models (#186).** Discovered fixed-effort
+  models (such as `agy` `gemini-pro-orchestrator*` presets and Codex/Claude models declaring an
+  empty effort list) and TOML-configured candidates that omit `effort` now carry `effort = null`
+  across `agr candidates`, `agr inventory` (with `effort` omitted in TOML), `agr plan`
+  (`resolved_target`, `howhard_cell`, `feedback`, and 3-arg `raw_native` `howhard observe`
+  templates), route logs, `agr close --switched-to` (preserving `null` or via `--no-effort`),
+  `agr list`, `agr tui`, and `decision_trace` (rendered as `—`). Legacy cached `agy` model
+  entries for fixed-effort slugs automatically normalize to `effort = null`.
 - **Show decision inputs, task text, and project context in `agr tui` decision trace (#187).**
   `build_decision_trace()` now extracts recorded task metadata (`task_type`, `risk_class`, `host`,
   `project`, `seed`), `context.task_text`, `context.project_context` (revision, fingerprint,
