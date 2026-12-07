@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- **Show decision inputs, task text, and project context in `agr tui` decision trace (#187).**
+  `build_decision_trace()` now extracts recorded task metadata (`task_type`, `risk_class`, `host`,
+  `project`, `seed`), `context.task_text`, `context.project_context` (revision, fingerprint,
+  parameters, `\x0c` section names, and text), `selection.constants`, `cost_policy`,
+  `capability.reason`, `semantic.reason`, `semantic.memories`, `semantic.evidence_candidates`,
+  and `semantic.stored_forecasts`. `render_decision_trace()` appends a compact `decision inputs`
+  summary below the capability/cost race graph, and pressing `c` inside the `d` Decision Trace
+  modal toggles the full wrapped `Decision inputs & context` view (`render_decision_inputs()`).
+
 ## 0.9.1 — 2026-12-06
 
 - Read the expected package version directly from `src/agroute/__init__.py` in

@@ -6,7 +6,7 @@ from pathlib import Path
 
 import pytest
 
-from agroute.decision_trace import build_decision_trace, render_decision_trace
+from agroute.decision_trace import build_decision_trace, render_decision_inputs, render_decision_trace
 
 
 def _receipt(capability_format="howhard-capability-v7", decision_format="howhard-decision-v11"):
@@ -126,7 +126,8 @@ def test_v11_excluded_tier_reason_comes_from_recorded_probabilities():
     reason = trace["refused"][0]["refusal_reason"]
     assert "pi 0.08" in reason and "trial_probability 0.2" in reason
     assert "epsilon 0.1" in reason and "P_silent_accepted" in reason
-    assert reason in render_decision_trace(trace)[-1].plain
+    refused_line = next(line.plain for line in render_decision_trace(trace) if "fixture/over" in line.plain)
+    assert reason in refused_line
 
 
 def test_all_excluded_fallback_keeps_competitors_and_winner_in_race():
@@ -237,3 +238,80 @@ def test_header_titles_sit_over_their_columns():
     assert {line.index("│") for line in rows} == {header.index("│")}
     assert header.index("option / effort") == 6 and all(line[5] == " " and line[6] != " " for line in rows)
     assert {line.index("█") for line in rows} == {header.index("P_clear")}
+
+
+def test_trace_extracts_and_renders_decision_inputs_task_and_project_context():
+    receipt = json.loads((FIXTURES / "decision-v11-capability-v6.json").read_text())
+    receipt["host"] = "agy"
+    receipt["context"]["task_text"] = "Repair rollback ordering across journal flush.\nVerify atomic replay."
+    receipt["context"]["project_context"]["revision"] = "abcdef1234567890"
+    receipt["context"]["project_context"]["text"] = (
+        "\x0cREADME.md\nFirst section line\n"
+        + "\n".join(f"Detail line {i}" for i in range(12))
+        + "\n\x0cpyproject.toml\nname = 'demo'\n"
+    )
+    receipt["semantic"]["memories"].append({
+        "id": "mem-lesson-1",
+        "version": 1,
+        "active": True,
+        "title": "Rollback replays must preserve idempotency",
+        "body": "Always check journal checkpoints before truncation.",
+        "scope": "project",
+        "evidence_ids": ["run-0"],
+        "parents": [],
+    })
+    receipt["semantic"]["stored_forecasts"] = [
+        {"family": "weak", "effort": "high", "sources": [{"prototype_id": "p1", "weight": 1.0, "share": 1.0}]}
+    ]
+
+    original = deepcopy(receipt)
+    trace = build_decision_trace(receipt)
+    assert receipt == original
+
+    inputs = trace["inputs"]
+    assert inputs["task_type"] == "task"
+    assert inputs["risk_class"] == "standard"
+    assert inputs["host"] == "agy"
+    assert inputs["seed"] == 7
+    assert "Repair rollback ordering" in inputs["task_text"]
+    assert inputs["project_context"]["revision"] == "abcdef1234567890"
+    assert inputs["project_context"]["sections"] == ["README.md", "pyproject.toml"]
+    assert inputs["constants"]["C_silent"] == 1000.0
+    assert inputs["cost_policy"]["comparison"] == "full-cost"
+    assert inputs["capability_reason"] == "Synthetic fit band"
+    assert inputs["semantic_reason"] == "Synthetic forecasts"
+    assert any(m["id"] == "mem-lesson-1" and not m["is_execution"] for m in inputs["memories"])
+    assert inputs["evidence_candidates"]["matched"] == 7
+    assert inputs["stored_forecasts"] == [{"family": "weak", "effort": "high", "source_count": 1}]
+
+    # Summary trace includes inputs below graph and truncates long project context with a hint.
+    trace_plain = "\n".join(line.plain for line in render_decision_trace(trace))
+    assert "decision inputs (press c for full view)" in trace_plain
+    assert "task_type=task" in trace_plain and "risk=standard" in trace_plain and "host=agy" in trace_plain
+    assert "C_loud=$50" in trace_plain and "C_silent=$1000" in trace_plain and "epsilon=0.1" in trace_plain
+    assert "Repair rollback ordering" in trace_plain
+    assert "sections: README.md, pyproject.toml" in trace_plain
+    assert "Synthetic fit band" in trace_plain and "Synthetic forecasts" in trace_plain
+    assert "Rollback replays must preserve idempotency" in trace_plain
+    assert "Evidence candidates: 7 matched" in trace_plain
+    assert "Reused prototype forecasts: 1 cells" in trace_plain
+    assert "press c for full project context" in trace_plain
+    assert "\x0c" not in trace_plain
+
+    # Dedicated inputs view renders full project context sections without control characters.
+    full_plain = "\n".join(line.plain for line in render_decision_inputs(trace, width=90))
+    assert "Decision inputs & context" in full_plain
+    assert "── README.md ──" in full_plain
+    assert "── pyproject.toml ──" in full_plain
+    assert "name = 'demo'" in full_plain
+    assert "Always check journal checkpoints" in full_plain
+    assert "weak / high (1 prototype sources)" in full_plain
+    assert "\x0c" not in full_plain
+
+
+def test_trace_handles_minimal_receipt_without_inputs():
+    trace = build_decision_trace(_receipt())
+    plain = "\n".join(line.plain for line in render_decision_trace(trace))
+    assert "decision inputs" not in plain
+    empty_inputs = "\n".join(line.plain for line in render_decision_inputs(trace))
+    assert "No decision inputs recorded in this receipt." in empty_inputs
