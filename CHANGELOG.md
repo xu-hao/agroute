@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.10.0 — 2026-12-07
 
 - **Accept and emit `null` effort for fixed-effort models (#186).** Discovered fixed-effort
   models (such as `agy` `gemini-pro-orchestrator*` presets and Codex/Claude models declaring an
@@ -18,6 +18,7 @@
   and `semantic.stored_forecasts`. `render_decision_trace()` appends a compact `decision inputs`
   summary below the capability/cost race graph, and pressing `c` inside the `d` Decision Trace
   modal toggles the full wrapped `Decision inputs & context` view (`render_decision_inputs()`).
+- Bump the package, native plugin manifests, and quickstart installation pointers to `0.10.0` (#190).
 
 ## 0.9.1 — 2026-12-06
 
