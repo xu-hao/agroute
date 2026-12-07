@@ -94,9 +94,9 @@ def _extract_inputs(document: dict) -> dict:
     if type(raw_cost_policy.get("worker_money_included")) is bool:
         cost_policy["worker_money_included"] = raw_cost_policy["worker_money_included"]
     if isinstance(raw_cost_policy.get("unknown_price_models"), list):
-        cost_policy["unknown_price_models"] = [
-            m for m in raw_cost_policy["unknown_price_models"] if isinstance(m, str)
-        ]
+        unknown_models = [m for m in raw_cost_policy["unknown_price_models"] if isinstance(m, str)]
+        if unknown_models:
+            cost_policy["unknown_price_models"] = unknown_models
 
     capability = document.get("capability") if isinstance(document.get("capability"), dict) else {}
     semantic = document.get("semantic") if isinstance(document.get("semantic"), dict) else {}
@@ -167,27 +167,6 @@ def _extract_inputs(document: dict) -> dict:
         "evidence_candidates": evidence_candidates,
         "stored_forecasts": stored_forecasts,
     }
-
-
-def _has_inputs(inputs: dict | None) -> bool:
-    if not isinstance(inputs, dict):
-        return False
-    return bool(
-        inputs.get("task_type")
-        or inputs.get("risk_class")
-        or inputs.get("host")
-        or inputs.get("project")
-        or inputs.get("seed") is not None
-        or inputs.get("task_text")
-        or inputs.get("project_context") is not None
-        or inputs.get("constants")
-        or inputs.get("cost_policy")
-        or inputs.get("capability_reason")
-        or inputs.get("semantic_reason")
-        or inputs.get("memories")
-        or inputs.get("evidence_candidates") is not None
-        or inputs.get("stored_forecasts")
-    )
 
 
 def build_decision_trace(document: dict) -> dict:
@@ -354,10 +333,28 @@ def _render_inputs_lines(inputs: dict, *, full: bool, width: int) -> list[Text]:
     from rich.text import Text
 
     lines: list[Text] = []
+    wrap_width = max(40, width)
 
     def add(content: str, *, bold: bool = False) -> None:
         style = "bold black on white" if bold else "black on white"
         lines.append(Text(content, style=style))
+
+    def add_wrapped(content: str, *, indent: str = "", continuation: str = "  ", bold: bool = False) -> None:
+        if not content:
+            add("", bold=bold)
+            return
+        wrapped = textwrap.wrap(
+            content,
+            width=wrap_width,
+            initial_indent=indent,
+            subsequent_indent=continuation,
+            break_long_words=True,
+            break_on_hyphens=False,
+            replace_whitespace=False,
+            drop_whitespace=True,
+        )
+        for part in wrapped or [indent]:
+            add(part, bold=bold)
 
     meta_parts = []
     if inputs.get("task_type"):
@@ -373,7 +370,7 @@ def _render_inputs_lines(inputs: dict, *, full: bool, width: int) -> list[Text]:
     if inputs.get("seed") is not None:
         meta_parts.append(f"seed={inputs['seed']}")
     if meta_parts:
-        add("Metadata: " + " · ".join(meta_parts))
+        add_wrapped("Metadata: " + " · ".join(meta_parts))
 
     constants = inputs.get("constants") or {}
     if constants:
@@ -390,7 +387,7 @@ def _render_inputs_lines(inputs: dict, *, full: bool, width: int) -> list[Text]:
         for key, val in sorted(constants.items()):
             if key not in ("C_loud", "C_silent", "lambda_per_hour", "epsilon", "explore_within"):
                 const_parts.append(f"{key}={val:g}")
-        add("Constants: " + " · ".join(const_parts))
+        add_wrapped("Constants: " + " · ".join(const_parts))
 
     cost_policy = inputs.get("cost_policy") or {}
     if cost_policy:
@@ -405,17 +402,17 @@ def _render_inputs_lines(inputs: dict, *, full: bool, width: int) -> list[Text]:
         if unknown:
             cp_parts.append(f"unknown_price_models={len(unknown)}")
         if cp_parts:
-            add("Cost policy: " + " · ".join(cp_parts))
+            add_wrapped("Cost policy: " + " · ".join(cp_parts))
 
     task_text = inputs.get("task_text")
     if isinstance(task_text, str):
         add("Task prompt:", bold=True)
         if task_text.strip():
-            wrapped, truncated = _wrap_block(task_text, width, max_lines=None if full else 8)
+            wrapped, truncated = _wrap_block(task_text, wrap_width, max_lines=None if full else 8)
             for part in wrapped:
                 add(part)
             if truncated:
-                add("  … (press c for full task & project context)")
+                add_wrapped("… (press c for full task & project context)", indent="  ", continuation="  ")
         else:
             add("  (empty)")
 
@@ -432,74 +429,82 @@ def _render_inputs_lines(inputs: dict, *, full: bool, width: int) -> list[Text]:
         if pc.get("truncated") is not None:
             pc_meta.append(f"truncated={pc['truncated']}")
         if pc_meta:
-            add("  " + " · ".join(pc_meta))
+            add_wrapped(" · ".join(pc_meta), indent="  ", continuation="  ")
         params = pc.get("parameters") or {}
-        if params:
-            param_parts = [f"{k}={v}" for k, v in sorted(params.items()) if v is not None]
-            for part in _wrap_block("parameters: " + ", ".join(param_parts), width, indent="  ")[0]:
-                add(part)
+        param_parts = [f"{k}={v}" for k, v in sorted(params.items()) if v is not None]
+        if param_parts:
+            add_wrapped("parameters: " + ", ".join(param_parts), indent="  ", continuation="  ")
         sections = pc.get("sections") or []
         if sections:
-            sec_text = "sections: " + ", ".join(sections)
-            for part in _wrap_block(sec_text, width, indent="  ")[0]:
-                add(part)
+            add_wrapped("sections: " + ", ".join(sections), indent="  ", continuation="  ")
         pc_text = pc.get("text")
         if isinstance(pc_text, str) and pc_text.strip():
-            wrapped, truncated = _wrap_block(pc_text, width, max_lines=None if full else 6)
+            wrapped, truncated = _wrap_block(pc_text, wrap_width, max_lines=None if full else 6)
             for part in wrapped:
                 add(part)
             if truncated:
-                add("  … (press c for full project context)")
-        elif not pc_meta and not params:
+                add_wrapped("… (press c for full project context)", indent="  ", continuation="  ")
+        elif not pc_meta and not param_parts and not sections:
             add("  (empty)")
 
     cap_reason = inputs.get("capability_reason")
     if cap_reason:
         add("Filter reasoning:", bold=True)
-        for part in _wrap_block(cap_reason, width)[0]:
+        for part in _wrap_block(cap_reason, wrap_width)[0]:
             add(part)
 
     sem_reason = inputs.get("semantic_reason")
     if sem_reason:
         add("Forecast reasoning:", bold=True)
-        for part in _wrap_block(sem_reason, width)[0]:
+        for part in _wrap_block(sem_reason, wrap_width)[0]:
             add(part)
 
     stored_fc = inputs.get("stored_forecasts") or []
     if stored_fc:
-        add(f"Reused prototype forecasts: {len(stored_fc)} cells", bold=True)
+        add_wrapped(f"Reused prototype forecasts: {len(stored_fc)} cells", bold=True)
         if full:
             for item in stored_fc:
-                add(f"  {item['family']} / {_fmt_effort(item['effort'])} ({item['source_count']} prototype sources)")
+                add_wrapped(
+                    f"{item['family']} / {_fmt_effort(item['effort'])} ({item['source_count']} prototype sources)",
+                    indent="  ",
+                    continuation="    ",
+                )
 
     memories = inputs.get("memories") or []
     if memories:
         lessons = [m for m in memories if not m.get("is_execution")]
         exec_mems = [m for m in memories if m.get("is_execution")]
-        add(f"Memories: {len(lessons)} lessons, {len(exec_mems)} execution records", bold=True)
+        add_wrapped(f"Memories: {len(lessons)} lessons, {len(exec_mems)} execution records", bold=True)
         shown_lessons = lessons if full else lessons[:8]
         for mem in shown_lessons:
             scope = f" [{mem['scope']}]" if mem.get("scope") else ""
             status = "" if mem.get("active", True) else " (inactive)"
             title = mem.get("title") or mem.get("id")
-            add(f"  {mem['id']}: {title}{scope}{status}")
+            add_wrapped(f"{mem['id']}: {title}{scope}{status}", indent="  ", continuation="    ")
             if full and mem.get("body"):
-                for part in _wrap_block(mem["body"], width, indent="    ", max_lines=6)[0]:
+                for part in _wrap_block(mem["body"], wrap_width, indent="    ", max_lines=None)[0]:
                     add(part)
         if not full and len(lessons) > len(shown_lessons):
-            add(f"  … (+{len(lessons) - len(shown_lessons)} more lessons; press c for full view)")
+            add_wrapped(
+                f"… (+{len(lessons) - len(shown_lessons)} more lessons; press c for full view)",
+                indent="  ",
+                continuation="  ",
+            )
         if full and exec_mems:
-            add(f"  Execution memories ({len(exec_mems)}):")
+            add_wrapped(f"Execution memories ({len(exec_mems)}):", indent="  ", continuation="  ")
             for mem in exec_mems:
-                add(f"    {mem['id']}: {mem.get('title') or ''}")
+                add_wrapped(f"{mem['id']}: {mem.get('title') or ''}", indent="    ", continuation="      ")
 
     ec = inputs.get("evidence_candidates")
     if isinstance(ec, dict):
         cands = ec.get("candidates") or []
-        add(f"Evidence candidates: {ec.get('matched', len(cands))} matched ({len(cands)} listed)", bold=True)
+        add_wrapped(f"Evidence candidates: {ec.get('matched', len(cands))} matched ({len(cands)} listed)", bold=True)
         shown_cands = cands if full else cands[:8]
         for item in shown_cands:
-            parts = [item["id"], item["outcome"], f"effort={_fmt_effort(item.get('effort'))}"]
+            parts = [item["id"], item["outcome"]]
+            if item.get("family"):
+                parts.append(f"family={item['family']}")
+            parts.append(f"effort={_fmt_effort(item.get('effort'))}")
             if item.get("similarity") is not None:
                 parts.append(f"sim={item['similarity']:.3f}")
             if item.get("days") is not None:
@@ -508,9 +513,13 @@ def _render_inputs_lines(inputs: dict, *, full: bool, width: int) -> list[Text]:
                 parts.append(f"active={item['active_seconds']:.0f}s")
             if item.get("ticket"):
                 parts.append(f"ticket={item['ticket']}")
-            add("  " + " · ".join(parts))
+            add_wrapped(" · ".join(parts), indent="  ", continuation="    ")
         if not full and len(cands) > len(shown_cands):
-            add(f"  … (+{len(cands) - len(shown_cands)} more runs; press c for full view)")
+            add_wrapped(
+                f"… (+{len(cands) - len(shown_cands)} more runs; press c for full view)",
+                indent="  ",
+                continuation="  ",
+            )
 
     return lines
 
@@ -519,15 +528,22 @@ def render_decision_inputs(trace: dict, *, width: int = 100) -> list[Text]:
     """Render the full wrapped task, project context, policy, reasoning, memory, and evidence view."""
     from rich.text import Text
 
-    lines = [
-        Text("Decision inputs & context  │  press c for capability & cost trace", style="bold black on white"),
-        Text("─" * max(40, min(width, 100)), style="black on white"),
-    ]
+    wrap_width = max(40, width)
+    header_text = "Decision inputs & context  │  press c for capability & cost trace"
+    header_lines = textwrap.wrap(
+        header_text,
+        width=wrap_width,
+        break_long_words=True,
+        break_on_hyphens=False,
+    ) or [header_text]
+    lines = [Text(part, style="bold black on white") for part in header_lines]
+    lines.append(Text("─" * min(wrap_width, 100), style="black on white"))
     inputs = trace.get("inputs") if isinstance(trace, dict) else None
-    if not _has_inputs(inputs):
+    rendered = _render_inputs_lines(inputs, full=True, width=wrap_width) if isinstance(inputs, dict) else []
+    if not rendered:
         lines.append(Text("No decision inputs recorded in this receipt.", style="black on white"))
     else:
-        lines.extend(_render_inputs_lines(inputs, full=True, width=max(40, width)))
+        lines.extend(rendered)
     for line in lines:
         line.no_wrap = True
     return lines
@@ -602,10 +618,11 @@ def render_decision_trace(trace: dict, *, order: str = "capability", width: int 
         lines.append(Text("─" * 40 + " refused before race", style="black on white"))
         lines.extend(render_row(row) for row in trace["refused"])
     inputs = trace.get("inputs") if isinstance(trace, dict) else None
-    if _has_inputs(inputs):
+    rendered_inputs = _render_inputs_lines(inputs, full=False, width=max(40, width)) if isinstance(inputs, dict) else []
+    if rendered_inputs:
         lines.append(Text("", style="black on white"))
         lines.append(Text("─" * 40 + " decision inputs (press c for full view)", style="bold black on white"))
-        lines.extend(_render_inputs_lines(inputs, full=False, width=max(40, width)))
+        lines.extend(rendered_inputs)
     for line in lines:
         line.no_wrap = True
     return lines

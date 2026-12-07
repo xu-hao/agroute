@@ -243,22 +243,34 @@ def test_header_titles_sit_over_their_columns():
 def test_trace_extracts_and_renders_decision_inputs_task_and_project_context():
     receipt = json.loads((FIXTURES / "decision-v11-capability-v6.json").read_text())
     receipt["host"] = "agy"
+    receipt["project"] = "demo-repo"
     receipt["context"]["task_text"] = "Repair rollback ordering across journal flush.\nVerify atomic replay."
-    receipt["context"]["project_context"]["revision"] = "abcdef1234567890"
+    full_revision = "a" * 40
+    full_fingerprint = "f" * 64
+    receipt["context"]["project_context"]["revision"] = full_revision
+    receipt["context"]["project_context"]["fingerprint"] = full_fingerprint
+    receipt["context"]["project_context"]["truncated"] = True
+    receipt["context"]["project_context"]["parameters"] = {"files": 18, "branch": "main", "skipped": None}
     receipt["context"]["project_context"]["text"] = (
         "\x0cREADME.md\nFirst section line\n"
         + "\n".join(f"Detail line {i}" for i in range(12))
         + "\n\x0cpyproject.toml\nname = 'demo'\n"
     )
+    receipt["cost_policy"]["unknown_price_models"] = ["fixture/model-x"]
+    long_lesson_body = "\n".join(f"Lesson detail line {i}" for i in range(1, 10))
     receipt["semantic"]["memories"].append({
         "id": "mem-lesson-1",
         "version": 1,
-        "active": True,
+        "active": False,
         "title": "Rollback replays must preserve idempotency",
-        "body": "Always check journal checkpoints before truncation.",
+        "body": long_lesson_body,
         "scope": "project",
         "evidence_ids": ["run-0"],
         "parents": [],
+    })
+    receipt["semantic"]["evidence_candidates"]["candidates"][0].update({
+        "ticket": "#187",
+        "active_seconds": 125.4,
     })
     receipt["semantic"]["stored_forecasts"] = [
         {"family": "weak", "effort": "high", "sources": [{"prototype_id": "p1", "weight": 1.0, "share": 1.0}]}
@@ -272,46 +284,107 @@ def test_trace_extracts_and_renders_decision_inputs_task_and_project_context():
     assert inputs["task_type"] == "task"
     assert inputs["risk_class"] == "standard"
     assert inputs["host"] == "agy"
+    assert inputs["project"] == "demo-repo"
     assert inputs["seed"] == 7
     assert "Repair rollback ordering" in inputs["task_text"]
-    assert inputs["project_context"]["revision"] == "abcdef1234567890"
+    assert inputs["project_context"]["revision"] == full_revision
+    assert inputs["project_context"]["fingerprint"] == full_fingerprint
+    assert inputs["project_context"]["truncated"] is True
+    assert inputs["project_context"]["parameters"] == {"files": 18, "branch": "main", "skipped": None}
     assert inputs["project_context"]["sections"] == ["README.md", "pyproject.toml"]
     assert inputs["constants"]["C_silent"] == 1000.0
-    assert inputs["cost_policy"]["comparison"] == "full-cost"
+    assert inputs["cost_policy"] == {
+        "comparison": "full-cost",
+        "basis": "legacy-unspecified",
+        "worker_money_included": True,
+        "unknown_price_models": ["fixture/model-x"],
+    }
     assert inputs["capability_reason"] == "Synthetic fit band"
     assert inputs["semantic_reason"] == "Synthetic forecasts"
-    assert any(m["id"] == "mem-lesson-1" and not m["is_execution"] for m in inputs["memories"])
+    lesson = next(m for m in inputs["memories"] if m["id"] == "mem-lesson-1")
+    assert lesson["scope"] == "project"
+    assert lesson["active"] is False
+    assert lesson["is_execution"] is False
+    assert "Lesson detail line 9" in lesson["body"]
+    assert any(m["is_execution"] and m["id"].startswith("execution:") for m in inputs["memories"])
     assert inputs["evidence_candidates"]["matched"] == 7
+    first_cand = inputs["evidence_candidates"]["candidates"][0]
+    assert first_cand["id"] == "run-6"
+    assert first_cand["family"] == "native-c616dad02ea5553a62dace50aa7f1b4ecd0f0757957a52076ef0f86f6ebdef7e"
+    assert first_cand["effort"] == "high"
+    assert first_cand["outcome"] == "clean"
+    assert first_cand["similarity"] == pytest.approx(0.9996646498695336)
+    assert first_cand["days"] == pytest.approx(7.47019675925926e-06)
+    assert first_cand["active_seconds"] == 125.4
+    assert first_cand["ticket"] == "#187"
     assert inputs["stored_forecasts"] == [{"family": "weak", "effort": "high", "source_count": 1}]
 
     # Summary trace includes inputs below graph and truncates long project context with a hint.
     trace_plain = "\n".join(line.plain for line in render_decision_trace(trace))
+    trace_flat = " ".join(trace_plain.split())
     assert "decision inputs (press c for full view)" in trace_plain
-    assert "task_type=task" in trace_plain and "risk=standard" in trace_plain and "host=agy" in trace_plain
+    assert "task_type=task" in trace_plain and "risk=standard" in trace_plain
+    assert "host=agy" in trace_plain and "project=demo-repo" in trace_plain
     assert "C_loud=$50" in trace_plain and "C_silent=$1000" in trace_plain and "epsilon=0.1" in trace_plain
+    assert (
+        "Cost policy: comparison=full-cost · worker_money_included=True · "
+        "basis=legacy-unspecified · unknown_price_models=1"
+    ) in trace_flat
     assert "Repair rollback ordering" in trace_plain
+    assert "parameters: branch=main, files=18" in trace_plain
     assert "sections: README.md, pyproject.toml" in trace_plain
     assert "Synthetic fit band" in trace_plain and "Synthetic forecasts" in trace_plain
-    assert "Rollback replays must preserve idempotency" in trace_plain
+    assert "mem-lesson-1: Rollback replays must preserve idempotency [project] (inactive)" in trace_plain
     assert "Evidence candidates: 7 matched" in trace_plain
+    assert (
+        "run-6 · clean · family=native-c616dad02ea5553a62dace50aa7f1b4ecd0f0757957a52076ef0f86f6ebdef7e"
+        " · effort=high · sim=1.000 · days=0.0 · active=125s · ticket=#187"
+    ) in trace_flat
     assert "Reused prototype forecasts: 1 cells" in trace_plain
     assert "press c for full project context" in trace_plain
     assert "\x0c" not in trace_plain
 
-    # Dedicated inputs view renders full project context sections without control characters.
-    full_plain = "\n".join(line.plain for line in render_decision_inputs(trace, width=90))
+    # Dedicated inputs view renders full project context, untruncated lesson bodies, execution memories,
+    # and respects the caller-supplied wrap width even with 40-hex revision and 64-hex fingerprint.
+    full_lines = render_decision_inputs(trace, width=90)
+    assert all(len(line.plain) <= 90 for line in full_lines), [line.plain for line in full_lines if len(line.plain) > 90]
+    full_plain = "\n".join(line.plain for line in full_lines)
     assert "Decision inputs & context" in full_plain
+    assert full_revision in full_plain
+    assert "fingerprint=" in full_plain and "f" * 30 in full_plain
+    assert "truncated=True" in full_plain
     assert "── README.md ──" in full_plain
     assert "── pyproject.toml ──" in full_plain
     assert "name = 'demo'" in full_plain
-    assert "Always check journal checkpoints" in full_plain
+    assert "Lesson detail line 1" in full_plain and "Lesson detail line 9" in full_plain
+    assert "Execution memories (" in full_plain
+    assert "execution:run-0:" in full_plain
     assert "weak / high (1 prototype sources)" in full_plain
     assert "\x0c" not in full_plain
 
 
-def test_trace_handles_minimal_receipt_without_inputs():
+def test_trace_handles_minimal_receipt_and_empty_input_subobjects():
     trace = build_decision_trace(_receipt())
     plain = "\n".join(line.plain for line in render_decision_trace(trace))
     assert "decision inputs" not in plain
     empty_inputs = "\n".join(line.plain for line in render_decision_inputs(trace))
     assert "No decision inputs recorded in this receipt." in empty_inputs
+
+    # cost_policy containing only empty unknown_price_models produces no empty inputs section.
+    receipt_empty_cp = _receipt()
+    receipt_empty_cp["cost_policy"] = {"unknown_price_models": []}
+    trace_cp = build_decision_trace(receipt_empty_cp)
+    assert trace_cp["inputs"]["cost_policy"] == {}
+    assert "decision inputs" not in "\n".join(line.plain for line in render_decision_trace(trace_cp))
+    assert "No decision inputs recorded in this receipt." in "\n".join(
+        line.plain for line in render_decision_inputs(trace_cp)
+    )
+
+    # project_context whose parameters are all None emits no bare "parameters:" line and keeps "(empty)".
+    receipt_null_params = _receipt()
+    receipt_null_params["context"] = {"project_context": {"parameters": {"branch": None, "files": None}}}
+    trace_pc = build_decision_trace(receipt_null_params)
+    pc_plain = "\n".join(line.plain for line in render_decision_inputs(trace_pc, width=80))
+    assert "Project context:" in pc_plain
+    assert "parameters:" not in pc_plain
+    assert "  (empty)" in pc_plain

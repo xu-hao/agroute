@@ -1277,8 +1277,12 @@ def build_app(
                 self._update_trace()
 
         def action_toggle_order(self) -> None:
+            switched_from_inputs = self.mode == "inputs"
             self.mode = "trace"
             self.order = "cost" if self.order == "capability" else "capability"
+            if switched_from_inputs:
+                scroll = self.query_one("#show-scroll", VerticalScroll)
+                scroll.scroll_to(x=0, y=0, animate=False, force=True, immediate=True)
             self._update_trace()
 
         def action_toggle_context(self) -> None:

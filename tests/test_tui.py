@@ -71,15 +71,17 @@ async def test_decision_trace_context_toggle_shows_task_and_project_context():
         "project_context": {
             "revision": "deadbeef1234",
             "parameters": {"files": 42, "has_ci": True},
-            "text": "\x0cREADME.md\nProject overview body\n",
+            "text": "\x0cREADME.md\nProject overview body\n" + "\n".join(f"Overflow line {i}" for i in range(60)),
             "truncated": False,
         },
     }
     receipt["capability"]["reason"] = "High confidence on review tasks."
     receipt["semantic"]["reason"] = "Low rework risk observed."
 
+    snap = _make_snapshot()
+    snap["routes"][1]["decision_id"] = None
     app = build_app(
-        lambda: deepcopy(_make_snapshot()),
+        lambda: deepcopy(snap),
         decision_loader=lambda _row: receipt,
         refresh_interval=60.0,
     )
@@ -103,19 +105,31 @@ async def test_decision_trace_context_toggle_shows_task_and_project_context():
         assert "deadbeef1234" in inputs_txt
         assert "Low rework risk observed." in inputs_txt
 
-        # Pressing o from inputs mode switches back to trace view in cost order.
+        # Scroll down inside inputs mode, then press o to switch back to trace view: scroll must reset to (0, 0).
+        scroll = app.screen.query_one("#show-scroll", VerticalScroll)
+        scroll.scroll_to(0, 20, animate=False)
+        await pilot.pause()
+        assert scroll.scroll_y > 0
+
         await pilot.press("o")
         await pilot.pause()
         back_txt = str(app.screen.query_one("#trace-body", Static).render())
         assert "order: cost" in back_txt
+        assert scroll.scroll_x == 0 and scroll.scroll_y == 0
 
-        # Enter detail modal points linked routes to d / c for full decision context.
+        # Enter detail modal points linked routes to d / c, and omits that hint when decision_id is None.
         await pilot.press("escape")
         await pilot.pause()
         await pilot.press("enter")
         await pilot.pause()
         modal_txt = str(app.screen.query_one("#show-body", Static).render())
         assert "press d (then c)" in modal_txt
+        await pilot.press("escape")
+        await pilot.pause()
+        await pilot.press("down", "enter")
+        await pilot.pause()
+        unlinked_txt = str(app.screen.query_one("#show-body", Static).render())
+        assert "press d (then c)" not in unlinked_txt
 
 
 @pytest.mark.asyncio
