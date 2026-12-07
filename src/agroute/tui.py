@@ -12,7 +12,7 @@ from typing import Any, Callable
 
 from . import frame
 from .adapters import get_adapter
-from .decision_trace import build_decision_trace, render_decision_trace
+from .decision_trace import build_decision_trace, render_decision_inputs, render_decision_trace
 from .routes import OBSERVED_STATUSES
 from .validation import AgRouteError, registered_agents
 
@@ -415,6 +415,8 @@ def _modal_detail(row: dict) -> str:
         lines.append(f"\nObservation note:\n{row['note']}")
     if row.get("task_text"):
         lines.append(f"\nTask prompt excerpt:\n{row['task_text']}")
+    if row.get("decision_id"):
+        lines.append("\nDecision trace & full context/inputs: press d (then c) from the routes view.")
     return "\n".join(lines)
 
 
@@ -1230,19 +1232,26 @@ def build_app(
         DecisionTrace #trace-body { text-wrap: nowrap; }
         """
         BINDINGS = [Binding("o", "toggle_order", "capability/cost order"),
+                    Binding("c", "toggle_context", "context/inputs"),
                     Binding("escape,enter,q", "close", "close")]
 
         def __init__(self, trace: dict) -> None:
             super().__init__()
             self.trace = trace
             self.order = "capability"
+            self.mode = "trace"
 
         def compose(self) -> ComposeResult:
             with Vertical(id="show", classes="wide"):
                 yield Label("Decision trace", markup=False, id="show-title")
                 with VerticalScroll(id="show-scroll"):
                     yield Static(id="trace-body")
-                yield Static("o order · Esc/Enter close", markup=False, id="show-keys", classes="status")
+                yield Static(
+                    "o order · c context/inputs · Esc/Enter close",
+                    markup=False,
+                    id="show-keys",
+                    classes="status",
+                )
 
         def on_mount(self) -> None:
             self.query_one("#show", Vertical).styles.height = "94%"
@@ -1250,13 +1259,36 @@ def build_app(
             self._update_trace()
 
         def _update_trace(self) -> None:
-            lines = render_decision_trace(self.trace, order=self.order)
+            title = self.query_one("#show-title", Label)
+            scroll = self.query_one("#show-scroll", VerticalScroll)
+            if self.mode == "inputs":
+                title.update("Decision inputs & context")
+                viewport = max(60, (scroll.size.width or self.size.width or 100) - 4)
+                lines = render_decision_inputs(self.trace, width=viewport)
+            else:
+                title.update("Decision trace")
+                lines = render_decision_trace(self.trace, order=self.order)
             body = self.query_one("#trace-body", Static)
             body.styles.width = max((len(line.plain) for line in lines), default=1)
             body.update(Text("\n").join(lines))
 
+        def on_resize(self, _event: Resize) -> None:
+            if self.mode == "inputs":
+                self._update_trace()
+
         def action_toggle_order(self) -> None:
+            switched_from_inputs = self.mode == "inputs"
+            self.mode = "trace"
             self.order = "cost" if self.order == "capability" else "capability"
+            if switched_from_inputs:
+                scroll = self.query_one("#show-scroll", VerticalScroll)
+                scroll.scroll_to(x=0, y=0, animate=False, force=True, immediate=True)
+            self._update_trace()
+
+        def action_toggle_context(self) -> None:
+            self.mode = "inputs" if self.mode == "trace" else "trace"
+            scroll = self.query_one("#show-scroll", VerticalScroll)
+            scroll.scroll_to(x=0, y=0, animate=False, force=True, immediate=True)
             self._update_trace()
 
         def action_close(self) -> None:

@@ -45,6 +45,12 @@ async def test_decision_trace_key_opens_receipt_and_missing_message():
         await pilot.press("o")
         await pilot.pause()
         assert "order: cost" in str(body.render())
+        await pilot.press("c")
+        await pilot.pause()
+        assert "Decision inputs & context" in str(body.render())
+        await pilot.press("c")
+        await pilot.pause()
+        assert "order: cost" in str(body.render())
         await pilot.press("escape")
         await pilot.pause()
         await pilot.press("down", "d")
@@ -52,6 +58,78 @@ async def test_decision_trace_key_opens_receipt_and_missing_message():
         message = app.screen.query_one("#show-body", Static)
         assert str(message.render()) == "No linked decision receipt for this route."
         assert loaded == ["route-alpha000001"]
+
+
+@pytest.mark.asyncio
+async def test_decision_trace_context_toggle_shows_task_and_project_context():
+    receipt = _receipt()
+    receipt["task_type"] = "review"
+    receipt["risk_class"] = "critical"
+    receipt["host"] = "agy"
+    receipt["context"] = {
+        "task_text": "Verify full context visibility inside DecisionTrace.",
+        "project_context": {
+            "revision": "deadbeef1234",
+            "parameters": {"files": 42, "has_ci": True},
+            "text": "\x0cREADME.md\nProject overview body\n" + "\n".join(f"Overflow line {i}" for i in range(60)),
+            "truncated": False,
+        },
+    }
+    receipt["capability"]["reason"] = "High confidence on review tasks."
+    receipt["semantic"]["reason"] = "Low rework risk observed."
+
+    snap = _make_snapshot()
+    snap["routes"][1]["decision_id"] = None
+    app = build_app(
+        lambda: deepcopy(snap),
+        decision_loader=lambda _row: receipt,
+        refresh_interval=60.0,
+    )
+    async with app.run_test(size=(120, 32)) as pilot:
+        await pilot.pause()
+        await pilot.press("d")
+        await pilot.pause()
+        trace_txt = str(app.screen.query_one("#trace-body", Static).render())
+        keys_txt = str(app.screen.query_one("#show-keys", Static).render())
+        assert "c context/inputs" in keys_txt
+        assert "Verify full context visibility inside DecisionTrace." in trace_txt
+        assert "High confidence on review tasks." in trace_txt
+
+        await pilot.press("c")
+        await pilot.pause()
+        inputs_txt = str(app.screen.query_one("#trace-body", Static).render())
+        assert "Decision inputs & context" in inputs_txt
+        assert "Verify full context visibility inside DecisionTrace." in inputs_txt
+        assert "── README.md ──" in inputs_txt
+        assert "Project overview body" in inputs_txt
+        assert "deadbeef1234" in inputs_txt
+        assert "Low rework risk observed." in inputs_txt
+
+        # Scroll down inside inputs mode, then press o to switch back to trace view: scroll must reset to (0, 0).
+        scroll = app.screen.query_one("#show-scroll", VerticalScroll)
+        scroll.scroll_to(0, 20, animate=False)
+        await pilot.pause()
+        assert scroll.scroll_y > 0
+
+        await pilot.press("o")
+        await pilot.pause()
+        back_txt = str(app.screen.query_one("#trace-body", Static).render())
+        assert "order: cost" in back_txt
+        assert scroll.scroll_x == 0 and scroll.scroll_y == 0
+
+        # Enter detail modal points linked routes to d / c, and omits that hint when decision_id is None.
+        await pilot.press("escape")
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        modal_txt = str(app.screen.query_one("#show-body", Static).render())
+        assert "press d (then c)" in modal_txt
+        await pilot.press("escape")
+        await pilot.pause()
+        await pilot.press("down", "enter")
+        await pilot.pause()
+        unlinked_txt = str(app.screen.query_one("#show-body", Static).render())
+        assert "press d (then c)" not in unlinked_txt
 
 
 @pytest.mark.asyncio

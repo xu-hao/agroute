@@ -916,7 +916,12 @@ not create a howhard capability observation. JSON exposes `route_status`, `outco
     the recorded values. Refused options appear below the separator with their capability
     bar and recorded admission or credit reason. A winner or eligible fallback competitor
     stays in the race even when its admission tier is `excluded`. Long lines scroll
-    horizontally without wrapping. `o` toggles capability and expected-cost row order;
+    horizontally without wrapping. Below the race graph, `d` summarizes the recorded decision
+    inputs from the receipt (task type, risk class, host, constants, cost policy, task prompt,
+    project context revision/parameters/sections/excerpt, filter and forecast reasoning,
+    memories, evidence candidates, and reused prototype forecast count). `o` toggles capability
+    and expected-cost row order; `c` toggles the dedicated wrapped `Decision inputs & context`
+    view showing the full task prompt, full project context, memories, and evidence runs;
     `Esc` or `Enter` closes the trace. A route without a linked receipt shows a short message.
   - **`QUOTAS` view (`u` / `Tab`)**: full-height, cursor-navigable `#quotas` Textual `DataTable`
     with 16 columns (`POOL`, `PLAN`, `ROLE`, `STATUS`, `WIN`, `%USED`, `%RSV(nom)`, `%RSV(eff)`,
