@@ -766,6 +766,9 @@ def close_plan_route(
                 linked_obs_credit = float(matched_raw[k])
                 break
 
+    if no_effort and effort is not None:
+        raise AgRouteError("close: --effort cannot be combined with --no-effort")
+
     continuation_record: dict | None = None
     continuation_route_id: str | None = None
     price_warning: str | None = None
@@ -780,16 +783,17 @@ def close_plan_route(
         else:
             cont_agent, cont_model = infer_agent_from_model(raw_sw)
         prev_target = target_rec.get("resolved_target") or {}
-        if no_effort and effort is not None:
-            raise AgRouteError("close: --effort cannot be combined with --no-effort")
         if no_effort:
             cont_effort: str | None = None
         elif effort is not None:
             cont_effort = effort_id(effort, "effort")
-        elif "effort" in prev_target and (prev_target["effort"] is None or isinstance(prev_target["effort"], str)):
+        elif "effort" in prev_target and (
+            prev_target["effort"] is None
+            or (isinstance(prev_target["effort"], str) and prev_target["effort"].strip())
+        ):
             cont_effort = prev_target["effort"]
         else:
-            cont_effort = str(prev_target.get("effort") or "high")
+            cont_effort = "high"
         host_agent = str(target_rec.get("host_agent") or "agy")
         cont_mode = "native" if cont_agent == host_agent else "cli"
         continuation_route_id = mint_route_id(

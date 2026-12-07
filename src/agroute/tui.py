@@ -328,7 +328,7 @@ def _detail_text(row: dict) -> str:
     pid_suffix = f" · owner_pid: {owner_txt}" if owner_txt else ""
     worker_txt = _worker_pid_summary(row)
     worker_suffix = f" · worker_pid: {worker_txt}" if worker_txt else ""
-    eff_suffix = f" ({row['effort']})" if row.get("effort") is not None else ""
+    eff_suffix = f" ({row['effort'] if row.get('effort') is not None else '—'})"
     return (
         f"{row['route_id']} · route={route_lbl} · {row['execution_mode']} "
         f"({row['host_agent']} → {row['target_agent']}) · {_repository_label(row['repository'])}\n"
@@ -1928,7 +1928,7 @@ def build_app(
                 return
             row = self._selected()
             if row is not None:
-                eff_suffix = f" ({row['effort']})" if row.get("effort") is not None else ""
+                eff_suffix = f" ({row['effort'] if row.get('effort') is not None else '—'})"
                 self.push_screen(
                     Show(
                         f"{row['qualified_model']}{eff_suffix} · {row['route_id']}",

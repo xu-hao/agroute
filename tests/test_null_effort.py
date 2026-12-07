@@ -141,6 +141,7 @@ def test_discovery_emits_null_effort_for_fixed_effort_models_across_agents(tmp_p
     assert agy_cands[0]["effort"] is None
     assert agy_cands[0]["supports_effort"] is False
     assert get_adapter("agy").rate_card_key("gemini-pro-orchestrator-neon", None, "native") == "gemini-pro-orchestrator-neon"
+    assert get_adapter("agy").rate_card_key("gemini-4-neon-None", None, "native") == "gemini-4-neon-None"
 
 
 def test_host_affinity_and_close_preserve_null_effort_and_three_arg_observe_template(tmp_path, capsys):
@@ -220,11 +221,177 @@ def test_host_affinity_and_close_preserve_null_effort_and_three_arg_observe_temp
     with pytest.raises(AgRouteError, match="--no-effort"):
         router_str.close_route(
             close_res["continuation_route_id"],
-            switched_to="agy/gemini-pro-orchestrator-argon",
             effort="high",
             no_effort=True,
             now=NOW,
         )
+
+    with pytest.raises(SystemExit) as exc:
+        main([
+            "close", close_res["continuation_route_id"],
+            "--effort", "high",
+            "--no-effort",
+            "--config", str(cfg_path),
+            "--state-dir", str(tmp_path / "state2"),
+            "--no-user-config",
+            "--now", NOW,
+        ])
+    assert exc.value.code == 2
+    assert "--no-effort" in capsys.readouterr().err
+
+
+def test_plan_panel_extraction_and_credit_fit_with_null_effort(tmp_path):
+    """Router.plan() extracts credit/cost fields from panel cells and checks credit fit when chosen.effort is None."""
+    cfg_path = tmp_path / "agroute.toml"
+    cfg_path.write_text(
+        '[agents.agy]\n'
+        'plan = "ultra-200"\n'
+        'min_remaining_credit_usd = 0.0\n'
+        'host_reserve_credit_usd = 0.0\n'
+        '[agents.agy.credit.tiers.gemini]\n'
+        'session_5h_credit_usd = 10.0\n'
+        'weekly_7d_credit_usd = 10.0\n'
+        '[[agents.agy.native_candidates]]\n'
+        'model = "gemini-pro-orchestrator-neon"\n'
+        'tier = "pro"\n'
+        'usd_per_mtok = 2.0\n'
+        '[agents.claude]\nenabled = false\n'
+        '[agents.codex]\nenabled = false\n',
+        encoding="utf-8",
+    )
+    router = Router(cfg_path, project=tmp_path, state_directory=tmp_path / "state", include_user_config=False)
+    # 50% used on $10 ceiling => $5.00 available credit.
+    router.usage_set("agy", session_used_pct=50.0, weekly_used_pct=50.0, now=NOW)
+    decision_fit = {
+        "decision_id": "d" * 64,
+        "chosen": {"model": "agy/gemini-pro-orchestrator-neon", "effort": None},
+        "cap_met": True,
+        "needs_review": False,
+        "selection": {
+            "cells": [
+                {
+                    "model": "agy/gemini-pro-orchestrator-neon",
+                    "effort": None,
+                    "J": 8.0,
+                    "admissible": True,
+                    "needed_credit_usd": 1.25,
+                    "credit_p80_usd": 1.50,
+                    "session_cost_usd": 0.40,
+                    "cost_per_credit": 0.32,
+                }
+            ]
+        },
+    }
+    planned = router.plan("agy", decision_fit, prompt="Panel extract null effort", now=NOW)
+    assert planned["resolved_target"]["effort"] is None
+    assert planned["needed_credit_usd"] == pytest.approx(1.25)
+    assert planned["credit_p80_usd"] == pytest.approx(1.50)
+    assert planned["session_cost_usd"] == pytest.approx(0.40)
+    assert planned["cost_per_credit"] == pytest.approx(0.32)
+
+    # Exceeding available credit ($5.00) must fail credit-fit enforcement.
+    decision_over = {
+        "decision_id": "e" * 64,
+        "chosen": {"model": "agy/gemini-pro-orchestrator-neon", "effort": None},
+        "cap_met": True,
+        "needs_review": False,
+        "selection": {
+            "cells": [
+                {
+                    "model": "agy/gemini-pro-orchestrator-neon",
+                    "effort": None,
+                    "J": 8.0,
+                    "admissible": True,
+                    "needed_credit_usd": 8.50,
+                    "credit_p80_usd": 9.00,
+                    "session_cost_usd": 2.72,
+                    "cost_per_credit": 0.32,
+                }
+            ]
+        },
+    }
+    with pytest.raises(AgRouteError, match="credit"):
+        router.plan("agy", decision_over, prompt="Panel over budget null effort", now=NOW)
+
+
+def test_route_store_column_fallback_and_calibration_routes_preserve_null_effort(tmp_path):
+    """Column fallback in payloads.sqlite3 and closed-route calibration synthesis both preserve effort=None."""
+    import sqlite3
+
+    repo = tmp_path / "repo"
+    hh_dir = repo / ".git" / "howhard"
+    hh_dir.mkdir(parents=True)
+    state_dir = repo / ".git" / "agroute"
+
+    # 1. Corrupt/empty payload blob in payloads.sqlite3 forces _summary_from_howhard_columns() fallback.
+    dec_fallback = "f" * 64
+    db = sqlite3.connect(hh_dir / "payloads.sqlite3")
+    try:
+        db.execute(
+            """
+            CREATE TABLE decisions (
+                decision_id TEXT PRIMARY KEY,
+                created_at TEXT,
+                task_type TEXT,
+                risk_class TEXT,
+                cap_met INTEGER,
+                needs_review INTEGER,
+                chosen TEXT,
+                context_summary TEXT,
+                payload BLOB
+            )
+            """
+        )
+        db.execute(
+            "INSERT INTO decisions VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
+            (
+                dec_fallback,
+                NOW,
+                "review",
+                "standard",
+                1,
+                0,
+                json.dumps({"model": "agy/gemini-pro-orchestrator-neon", "family": "orch", "effort": None}),
+                json.dumps({"task_text": "Fallback column null effort"}),
+                b"",
+            ),
+        )
+        db.commit()
+    finally:
+        db.close()
+
+    cfg_path = tmp_path / "agroute.toml"
+    cfg_path.write_text(
+        '[[agents.agy.native_candidates]]\nmodel = "gemini-pro-orchestrator-neon"\nusd_per_mtok = 2.0\n'
+        '[agents.claude]\nenabled = false\n[agents.codex]\nenabled = false\n',
+        encoding="utf-8",
+    )
+    router = Router(cfg_path, project=repo, state_directory=state_dir, include_user_config=False)
+    snap = router.snapshot(all_repos=False, now=NOW)
+    fallback_row = next(r for r in snap["routes"] if r.get("decision_id") == dec_fallback)
+    assert fallback_row["model"] == "gemini-pro-orchestrator-neon"
+    assert fallback_row["effort"] is None
+
+    # 2. Plan a null-effort route and close it with credit_usd -> _load_routes_file and close:<id> preserve effort=None.
+    planned = router.plan(
+        "agy",
+        {
+            "decision_id": "1" * 64,
+            "chosen": {"model": "agy/gemini-pro-orchestrator-neon", "effort": None},
+            "cap_met": True,
+            "needs_review": False,
+        },
+        prompt="Calibration closed null effort",
+        now=NOW,
+    )
+    router.close_route(planned["route_id"], status="done", credit_usd=0.42, now=NOW)
+
+    _, obs_list, route_list = _collect_telemetry_sources(router.config)
+    loaded_route = next(r for r in route_list if r["route_id"] == planned["route_id"])
+    assert loaded_route["effort"] is None
+    synth_obs = next(o for o in obs_list if o["id"] == f"close:{planned['route_id']}")
+    assert synth_obs["effort"] is None
+    assert synth_obs["credit_usd"] == pytest.approx(0.42)
 
 
 def test_howhard_direct_and_raw_null_effort_preserved_in_snapshot_calibration_tui_and_trace(tmp_path):
@@ -273,6 +440,11 @@ def test_howhard_direct_and_raw_null_effort_preserved_in_snapshot_calibration_tu
                 "P_clean": {"mean": 0.9},
                 "P_loud": {"mean": 0.08},
                 "P_silent": {"mean": 0.02},
+                "session_cost_usd": 0.35,
+                "needed_credit_usd": 0.70,
+                "credit_p80_usd": 0.85,
+                "cost_per_credit": 0.50,
+                "credit_budget": {"available_credit_usd": 4.20},
             }],
             "exploration": {
                 "pool": "trusted-and-on-trial",
@@ -309,9 +481,14 @@ def test_howhard_direct_and_raw_null_effort_preserved_in_snapshot_calibration_tu
 
     # TUI detail & modal rendering show em-dash and never "(None)" or "Effort: None".
     row = by_model["gemini-pro-orchestrator-neon"]
+    assert row["session_cost_usd"] == pytest.approx(0.35)
+    assert row["needed_credit_usd"] == pytest.approx(0.70)
+    assert row["credit_p80_usd"] == pytest.approx(0.85)
+    assert row["cost_per_credit"] == pytest.approx(0.50)
+    assert (row.get("credit_budget") or {}).get("available_credit_usd") == pytest.approx(4.20)
     detail = _detail_text(row)
     assert "(None)" not in detail
-    assert "target: agy/gemini-pro-orchestrator-neon ·" in detail
+    assert "target: agy/gemini-pro-orchestrator-neon (—) ·" in detail
     modal = _modal_detail(row)
     assert "Effort: —" in modal
     assert "Effort: None" not in modal
@@ -384,10 +561,11 @@ async def test_tui_renders_em_dash_for_null_effort_route_and_modal_title():
         assert str(row_cells[6]) == "—"
         detail_txt = str(app.query_one("#route-detail", Static).render())
         assert "(None)" not in detail_txt
+        assert "target: agy/gemini-pro-orchestrator-neon (—) ·" in detail_txt
         await pilot.press("enter")
         await pilot.pause()
         title_txt = str(app.screen.query_one("#show-title", Label).render())
-        assert title_txt == "agy/gemini-pro-orchestrator-neon · route-null00000001"
+        assert title_txt == "agy/gemini-pro-orchestrator-neon (—) · route-null00000001"
         body_txt = str(app.screen.query_one("#show-body", Static).render())
         assert "Effort: —" in body_txt
 
