@@ -118,8 +118,11 @@ def _toml_value(value):
     if isinstance(value, (int, float)):
         return repr(value)
     if isinstance(value, dict):
-        items = (f"{k if re.fullmatch(r'[A-Za-z0-9_-]+', k) else _toml_string(k)} = {_toml_value(v)}"
-                 for k, v in value.items())
+        items = (
+            f"{k if re.fullmatch(r'[A-Za-z0-9_-]+', k) else _toml_string(k)} = {_toml_value(v)}"
+            for k, v in value.items()
+            if v is not None
+        )
         return "{ " + ", ".join(items) + " }"
     raise AgRouteError(f"inventory: cannot render {type(value).__name__} as TOML")
 
@@ -232,7 +235,7 @@ def _find_panel_cell(decision, cell_key):
                 continue
             m_raw = item.get("model")
             eff_raw = item.get("effort")
-            if not isinstance(m_raw, str) or not isinstance(eff_raw, str):
+            if not isinstance(m_raw, str) or (eff_raw is not None and not isinstance(eff_raw, str)):
                 continue
             try:
                 ag, nat_m, _ = parse_qualified_model(m_raw, "decision panel.model")
@@ -1018,7 +1021,7 @@ class Router:
                         continue
                     m_raw = item.get("model")
                     eff_raw = item.get("effort")
-                    if not isinstance(m_raw, str) or not isinstance(eff_raw, str):
+                    if not isinstance(m_raw, str) or (eff_raw is not None and not isinstance(eff_raw, str)):
                         continue
                     try:
                         ag, nat_m, _ = parse_qualified_model(m_raw, "decision panel.model")
@@ -1177,6 +1180,9 @@ class Router:
                 ],
             }
         else:
+            target_disp = f"{qualified_target_model} ({target_effort})" if target_effort is not None else qualified_target_model
+            chosen_disp = f"{chosen_raw_model} ({chosen_effort})" if chosen_effort is not None else chosen_raw_model
+            effort_argv = [] if target_effort is None else [target_effort]
             feedback = {
                 "mode": "raw_native",
                 "decision_id": None,
@@ -1185,14 +1191,14 @@ class Router:
                 "effort": target_effort,
                 "note": (
                     f"Host-affinity override (epsilon={epsilon}) executed native cell "
-                    f"{qualified_target_model} ({target_effort}) instead of {chosen_raw_model} ({chosen_effort})"
+                    f"{target_disp} instead of {chosen_disp}"
                 ),
                 "command_template": [
                     "howhard",
                     "observe",
                     "<TASK>",
                     qualified_target_model,
-                    target_effort,
+                    *effort_argv,
                     "<clean|loud|silent|interrupted>",
                     "--native",
                     "--id",
@@ -1216,6 +1222,7 @@ class Router:
             }
 
         if fallback is not None:
+            fallback_effort_argv = [] if target_effort is None else [target_effort]
             fallback["feedback"] = {
                 "mode": "raw_native",
                 "decision_id": None,
@@ -1223,7 +1230,7 @@ class Router:
                 "model": qualified_target_model,
                 "effort": target_effort,
                 "command_template": [
-                    "howhard", "observe", "<TASK>", qualified_target_model, target_effort,
+                    "howhard", "observe", "<TASK>", qualified_target_model, *fallback_effort_argv,
                     "<clean|loud|silent|interrupted>", "--native", "--id", "<EXECUTION_ID>",
                     "--text-file", "<ORIGINAL_TASK_FILE>",
                     "--project-context", "<ORIGINAL_CONTEXT_JSON>", "--json",
@@ -1403,6 +1410,7 @@ class Router:
         superseded_by=None,
         switched_to=None,
         effort=None,
+        no_effort=False,
         tokens=None,
         seconds=None,
         credit_usd=None,
@@ -1418,6 +1426,7 @@ class Router:
             superseded_by=superseded_by,
             switched_to=switched_to,
             effort=effort,
+            no_effort=no_effort,
             tokens=tokens,
             seconds=seconds,
             credit_usd=credit_usd,

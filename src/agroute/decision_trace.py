@@ -236,7 +236,11 @@ NAME_WIDTH = 44
 
 def _option_label(row: dict, width: int | None = None) -> str:
     """``agent/model / effort``; a long model name is shortened so the effort always shows."""
-    model, agent, effort = str(row.get("model", "?")), row.get("agent"), str(row.get("effort", "?"))
+    model, agent = str(row.get("model", "?")), row.get("agent")
+    if "effort" in row:
+        effort = "—" if row["effort"] is None else str(row["effort"])
+    else:
+        effort = "?"
     if agent and not model.startswith(f"{agent}/"):
         model = f"{agent}/{model}"
     label = f"{model} / {effort}"

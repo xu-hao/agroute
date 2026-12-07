@@ -157,11 +157,14 @@ agr config set-plan codex promax --json
 - `exclude_quota_groups = []`: list of quota-group labels (for example `["3p"]` under
   `[agents.agy]`) to exclude while keeping dynamic model discovery active for remaining groups.
   See {ref}`remaining credit budgets <remaining-credit-budgets>`.
-- Optional per-candidate `supports_effort = false` on configured `native_candidates` /
-  `cli_candidates` entries omits the CLI `--effort` / `-c model_reasoning_effort=...` flag
-  (and native effort parameter on `claude`/`codex`) while keeping the cell's `effort` label
-  for `howhard` routing and feedback. Discovered Antigravity models whose `agy models` entry
-  declares no effort level automatically set `supports_effort = false`.
+- Omitting `effort` on a configured `native_candidates` / `cli_candidates` entry records
+  `effort = null` (since TOML has no `null` literal) and omits CLI/native effort flags; setting
+  `supports_effort = true` with an omitted `effort` is refused. Discovered fixed-effort models
+  (Antigravity `agy models` entries with no effort level such as `gemini-pro-orchestrator*`, or
+  Codex/Claude catalog entries with an empty effort list) automatically emit `effort = null` and
+  `supports_effort = false`. Optional `supports_effort = false` on a configured candidate that
+  keeps an explicit string `effort` continues to omit CLI/native effort flags while retaining that
+  label.
 
 (credit-reserves)=
 ## Credit reserves

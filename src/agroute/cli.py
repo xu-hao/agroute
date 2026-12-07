@@ -279,7 +279,9 @@ def _build_parser():
         default=None,
         help="Target <agent>/<model> (spawns a live routed continuation route when switching without a second agr plan)",
     )
-    p_close.add_argument("--effort", default=None, help="Reasoning effort for --switched-to continuation route")
+    effort_group = p_close.add_mutually_exclusive_group()
+    effort_group.add_argument("--effort", default=None, help="Reasoning effort for --switched-to continuation route")
+    effort_group.add_argument("--no-effort", action="store_true", help="Record null effort for a fixed-effort --switched-to continuation route")
     p_close.add_argument("--tokens", type=int, default=None, help="Measured token count on unscored route completion")
     p_close.add_argument("--seconds", type=float, default=None, help="Measured wall-clock seconds on unscored route completion")
     p_close.add_argument("--credit-usd", type=float, default=None, help="Measured quota credit USD consumed on unscored route completion")
@@ -573,9 +575,10 @@ def main(argv=None):
                         ag_lbl = tui._agent_label(r)[:11]
                         rt_lbl = tui._row_route_label(r)[:8]
                         out_lbl = tui._row_outcome_label(r)[:11]
+                        eff_lbl = tui._effort_label(r["effort"])[:7]
                         lines.append(
                             f"{rt_lbl:<8} {out_lbl:<11} {r['execution_mode']:<6} {repo_lbl:<12} {ag_lbl:<11} "
-                            f"{r['model'][:22]:<22} {r['effort'][:7]:<7} {r['route_id']:<18} {r['label'][:44]}"
+                            f"{r['model'][:22]:<22} {eff_lbl:<7} {r['route_id']:<18} {r['label'][:44]}"
                         )
                     _emit("\n".join(lines), as_json=False)
             return 0
@@ -589,6 +592,7 @@ def main(argv=None):
                 superseded_by=args.superseded_by,
                 switched_to=args.switched_to,
                 effort=args.effort,
+                no_effort=args.no_effort,
                 tokens=args.tokens,
                 seconds=args.seconds,
                 credit_usd=args.credit_usd,

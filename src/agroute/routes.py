@@ -34,7 +34,7 @@ from .route_store import (
 from .state import claim
 from .usage import _now_utc, _usage_locked, reconcile_reservation_on_close_locked
 from .adapters import get_adapter
-from .validation import AgRouteError, format_timestamp, number, registered_agents, text
+from .validation import AgRouteError, effort_id, format_timestamp, number, registered_agents, text
 
 SNAPSHOT_FORMAT = "agroute-snapshot-v1"
 REPOS_FORMAT = "agroute-repositories-v1"
@@ -241,10 +241,10 @@ def mint_route_id(
     host_agent: str,
     target_agent: str,
     model: str,
-    effort: str,
+    effort: str | None,
 ) -> str:
     """Compute the deterministic `route-<12hex>` ID for a planned or switched route."""
-    seed = f"{evaluated_at}:{decision_id or 'switched'}:{host_agent}:{target_agent}:{model}:{effort}"
+    seed = f"{evaluated_at}:{decision_id or 'switched'}:{host_agent}:{target_agent}:{model}:{'' if effort is None else effort}"
     return "route-" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:12]
 
 
@@ -368,7 +368,7 @@ def _chosen_selection_cell(decision_doc: dict | None, chosen: dict | None) -> di
         return None
     target_model = chosen.get("model")
     target_effort = chosen.get("effort")
-    if not isinstance(target_model, str) or not isinstance(target_effort, str):
+    if not isinstance(target_model, str) or (target_effort is not None and not isinstance(target_effort, str)):
         return None
     selection = decision_doc.get("selection")
     panels = []
@@ -396,6 +396,8 @@ def _summarize_decision(document: dict) -> dict:
     def cell_summary(cell):
         result = {key: cell[key] for key in scalar_fields
                   if isinstance(cell.get(key), (str, int, float, bool))}
+        if "effort" in cell and cell["effort"] is None:
+            result["effort"] = None
         for key in ("P_clean", "P_loud", "P_silent", "credit_budget"):
             value = cell.get(key)
             if isinstance(value, dict):
@@ -695,6 +697,7 @@ def close_plan_route(
     superseded_by: str | None = None,
     switched_to: str | None = None,
     effort: str | None = None,
+    no_effort: bool = False,
     tokens: int | None = None,
     seconds: float | None = None,
     credit_usd: float | None = None,
@@ -763,6 +766,9 @@ def close_plan_route(
                 linked_obs_credit = float(matched_raw[k])
                 break
 
+    if no_effort and effort is not None:
+        raise AgRouteError("close: --effort cannot be combined with --no-effort")
+
     continuation_record: dict | None = None
     continuation_route_id: str | None = None
     price_warning: str | None = None
@@ -777,11 +783,17 @@ def close_plan_route(
         else:
             cont_agent, cont_model = infer_agent_from_model(raw_sw)
         prev_target = target_rec.get("resolved_target") or {}
-        cont_effort = (
-            text(effort, "effort", label=True, max_length=32)
-            if effort is not None
-            else str(prev_target.get("effort") or "high")
-        )
+        if no_effort:
+            cont_effort: str | None = None
+        elif effort is not None:
+            cont_effort = effort_id(effort, "effort")
+        elif "effort" in prev_target and (
+            prev_target["effort"] is None
+            or (isinstance(prev_target["effort"], str) and prev_target["effort"].strip())
+        ):
+            cont_effort = prev_target["effort"]
+        else:
+            cont_effort = "high"
         host_agent = str(target_rec.get("host_agent") or "agy")
         cont_mode = "native" if cont_agent == host_agent else "cli"
         continuation_route_id = mint_route_id(
@@ -985,7 +997,10 @@ def load_repository_routes(capture_root: Path, state_root: Path, repository_id: 
         host_agent = str(rec.get("host_agent") or "agy")
         target_agent = str(rec.get("target_agent") or resolved.get("agent") or host_agent)
         model = str(resolved.get("model") or "unknown")
-        effort = str(resolved.get("effort") or "standard")
+        if "effort" in resolved and resolved["effort"] is None:
+            effort: str | None = None
+        else:
+            effort = str(resolved.get("effort") or "standard")
         qualified = str((rec.get("howhard_cell") or {}).get("model") or f"{target_agent}/{model}")
         needs_review = bool(rec.get("needs_review", False))
         cap_met = rec.get("cap_met")
@@ -1152,11 +1167,12 @@ def load_repository_routes(capture_root: Path, state_root: Path, repository_id: 
             or (obs or {}).get("model")
             or "unknown"
         )
-        effort = str(
-            (chosen or {}).get("effort")
-            or (obs or {}).get("effort")
-            or "standard"
-        )
+        if isinstance(chosen, dict) and "effort" in chosen:
+            effort = None if chosen["effort"] is None else str(chosen["effort"] or "standard")
+        elif isinstance(obs, dict) and "effort" in obs:
+            effort = None if obs["effort"] is None else str(obs["effort"] or "standard")
+        else:
+            effort = "standard"
         target_agent, bare_model = infer_agent_from_model(raw_model)
         outcome = obs.get("outcome") if isinstance(obs, dict) and obs.get("outcome") in OBSERVED_STATUSES else None
         needs_review = bool(_decision_selection_flag(dec_doc, "needs_review", False))
@@ -1232,7 +1248,7 @@ def load_repository_routes(capture_root: Path, state_root: Path, repository_id: 
         if not obs_id or obs_id in linked_raw_ids:
             continue
         raw_model = str(obs.get("model") or "unknown")
-        effort = str(obs.get("effort") or "standard")
+        effort = None if ("effort" in obs and obs["effort"] is None) else str(obs.get("effort") or "standard")
         target_agent, bare_model = infer_agent_from_model(raw_model)
         outcome = str(obs.get("outcome")) if obs.get("outcome") in OBSERVED_STATUSES else "routed"
         task_text = obs.get("task_text") if isinstance(obs.get("task_text"), str) else None

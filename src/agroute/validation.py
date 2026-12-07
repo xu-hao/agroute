@@ -93,6 +93,8 @@ def agent_id(value, where="agent"):
 
 
 def effort_id(value, where="effort"):
+    if value is None:
+        return None
     text(value, where, label=True, max_length=64)
     if value.lower() in ("model_default", "none", "null"):
         raise AgRouteError(f"{where}: '{value}' is not an enforceable native effort/control identifier")

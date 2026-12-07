@@ -142,8 +142,8 @@ def _validate_candidate_list(items, where, *, agent, separator="/"):
         entry_where = f"{where}[{index}]"
         keys(
             raw,
-            ["model", "effort"],
-            ["tier", "usd_per_mtok", "rate_card", "supports_effort"],
+            ["model"],
+            ["effort", "tier", "usd_per_mtok", "rate_card", "supports_effort"],
             where=entry_where,
         )
         model = text(raw["model"], f"{entry_where}.model", max_length=200)
@@ -151,7 +151,7 @@ def _validate_candidate_list(items, where, *, agent, separator="/"):
             raise AgRouteError(
                 f"{entry_where}.model: configure bare native model ID '{model}' without agent prefix"
             )
-        effort = effort_id(raw["effort"], f"{entry_where}.effort")
+        effort = effort_id(raw.get("effort"), f"{entry_where}.effort")
         if where.endswith("native_candidates"):
             get_adapter(agent).validate_native_candidate(model, f"{entry_where}.model")
         pair = (model, effort)
@@ -164,7 +164,10 @@ def _validate_candidate_list(items, where, *, agent, separator="/"):
         if raw.get("tier") is not None:
             cell["tier"] = text(raw["tier"], f"{entry_where}.tier", label=True, max_length=64)
         if "supports_effort" in raw and raw["supports_effort"] is not None:
-            cell["supports_effort"] = boolean(raw["supports_effort"], f"{entry_where}.supports_effort")
+            supports_effort = boolean(raw["supports_effort"], f"{entry_where}.supports_effort")
+            if effort is None and supports_effort:
+                raise AgRouteError(f"{entry_where}.supports_effort: cannot be true when effort is null/omitted")
+            cell["supports_effort"] = supports_effort
         if raw.get("usd_per_mtok") is not None:
             cell["usd_per_mtok"] = number(raw["usd_per_mtok"], f"{entry_where}.usd_per_mtok", positive=True)
         if raw.get("rate_card") is not None:

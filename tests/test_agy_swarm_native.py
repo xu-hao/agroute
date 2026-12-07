@@ -197,7 +197,7 @@ def test_fixed_effort_agy_models_omit_effort_flag_in_cli_and_fallback(tmp_path):
     by_model = {c["model"]: c for c in parsed}
     assert by_model["gemini-4-neon-low"]["supports_effort"] is True
     for slug in ("gemini-pro-orchestrator", "gemini-pro-orchestrator-neon", "gemini-pro-orchestrator-argon"):
-        assert by_model[slug]["effort"] == "medium"
+        assert by_model[slug]["effort"] is None
         assert by_model[slug]["supports_effort"] is False
 
     (Path(os.environ["AGROUTE_SPOOL_DIR"]) / "agy_models_cache.json").write_text(
@@ -205,13 +205,16 @@ def test_fixed_effort_agy_models_omit_effort_flag_in_cli_and_fallback(tmp_path):
         encoding="utf-8",
     )
 
-    # Native agy host -> fallback CLI omits --effort for fixed-effort orchestrator, keeps effort in feedback/resolved_target.
-    native_plan = plan(tmp_path, "agy/gemini-pro-orchestrator-argon", "medium", prompt="review PR")
+    # Native agy host -> fallback CLI omits --effort for fixed-effort orchestrator and records effort=None.
+    native_plan = plan(tmp_path, "agy/gemini-pro-orchestrator-argon", None, prompt="review PR")
     assert native_plan["execution_mode"] == "native"
-    assert native_plan["resolved_target"]["effort"] == "medium"
-    assert native_plan["howhard_cell"]["effort"] == "medium"
-    assert native_plan["feedback"]["effort"] == "medium"
-    assert native_plan["fallback"]["feedback"]["effort"] == "medium"
+    assert native_plan["resolved_target"]["effort"] is None
+    assert native_plan["howhard_cell"]["effort"] is None
+    assert native_plan["feedback"]["effort"] is None
+    assert native_plan["fallback"]["feedback"]["effort"] is None
+    assert native_plan["fallback"]["feedback"]["command_template"][:5] == [
+        "howhard", "observe", "<TASK>", "agy/gemini-pro-orchestrator-argon", "<clean|loud|silent|interrupted>",
+    ]
     assert native_plan["fallback"]["worker_argv"] == [
         "agy", "--output-format", "stream-json", "--model", "gemini-pro-orchestrator-argon", "-p", "review PR",
     ]
@@ -220,16 +223,20 @@ def test_fixed_effort_agy_models_omit_effort_flag_in_cli_and_fallback(tmp_path):
     # supports_effort must never leak into howhard candidate cells.
     cands_out = Router(project=tmp_path, state_directory=tmp_path / "state", include_user_config=False).candidates("agy")
     assert all("supports_effort" not in cell for cell in cands_out["candidates"])
+    orch_cands = [c for c in cands_out["candidates"] if "orchestrator" in c["model"]]
+    assert len(orch_cands) == 3
+    assert all(c["effort"] is None for c in orch_cands)
 
     # Cross-agent claude -> agy CLI omits --effort for fixed-effort orchestrator, keeps --effort for effort-variant slug.
     router = Router(project=tmp_path, state_directory=tmp_path / "state", include_user_config=False)
     cli_orch = router.plan(
         "claude",
-        {"decision_id": "dec-orch", "chosen": {"model": "agy/gemini-pro-orchestrator", "effort": "medium"},
+        {"decision_id": "dec-orch", "chosen": {"model": "agy/gemini-pro-orchestrator", "effort": None},
          "cap_met": True, "needs_review": False},
         prompt="audit",
     )
     assert cli_orch["execution_mode"] == "cli"
+    assert cli_orch["resolved_target"]["effort"] is None
     assert cli_orch["invocation"]["worker_argv"] == [
         "agy", "--output-format", "stream-json", "--model", "gemini-pro-orchestrator", "-p", "audit",
     ]
@@ -255,7 +262,8 @@ def test_legacy_agy_cache_without_supports_effort_still_omits_effort_for_fixed_e
         json.dumps({"format": "agroute-agy-models-cache-v1", "fetched_at": time.time(), "candidates": legacy}),
         encoding="utf-8",
     )
-    orch = plan(tmp_path, "agy/gemini-pro-orchestrator-argon", "medium", prompt="audit")
+    orch = plan(tmp_path, "agy/gemini-pro-orchestrator-argon", None, prompt="audit")
+    assert orch["resolved_target"]["effort"] is None
     assert "--effort" not in orch["fallback"]["worker_argv"]
     neon = plan(tmp_path, "agy/gemini-4-neon-low", "low", prompt="audit")
     assert "--effort" in neon["fallback"]["worker_argv"]
