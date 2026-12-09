@@ -51,12 +51,12 @@ def setup(tmp_path, monkeypatch):
     return router, cfg, plan
 
 
-def _event(agent_id, event, *, route_id=None, source="hook:SubagentStart", host="claude"):
+def _event(agent_id, event, *, route_id=None, source="hook:SubagentStart", host="claude", at="2026-11-30T10:02:00Z"):
     return {
         "format": "agroute-agent-event-v1", "host": host, "agent_id": agent_id,
         "owner_session_id": "s1", "event": event,
         "reason": "completed" if event == "ended" else None,
-        "source": source, "at": "2026-11-30T10:02:00Z", "route_id": route_id, "model": "opus",
+        "source": source, "at": at, "route_id": route_id, "model": "opus",
     }
 
 
@@ -215,17 +215,41 @@ def test_planned_route_reports_model_evidence(setup):
     assert (r["run_state"], r["run_evidence"]) == ("planned", "model")
 
 
-def test_ended_event_is_final_even_if_started_repeats_later(setup):
-    router, _, plan = setup
-    rid = plan("final")
-    append_route_records(router.config.state_root, [
-        _event("ag-1", "started", route_id=rid),
-        _event("ag-1", "ended", route_id=rid),
-        _event("ag-1", "started", route_id=rid),
-    ])
+def _state_after(router, plan, events):
+    rid = plan("ordering")
+    append_route_records(router.config.state_root, [dict(e, route_id=rid) for e in events])
     snap = router.snapshot(all_repos=False)
+    return snap, _route(snap, rid)
+
+
+def test_later_started_after_ended_means_the_agent_resumed(setup):
+    router, _, plan = setup
+    snap, r = _state_after(router, plan, [
+        _event("ag-1", "started", at="2026-11-30T10:02:00Z"),
+        _event("ag-1", "ended", at="2026-11-30T10:03:00Z"),
+        _event("ag-1", "started", at="2026-11-30T10:04:00Z", source="state:swarm"),
+    ])
+    assert (r["run_state"], r["run_source"]) == ("running", "state:swarm")
+    assert snap["running_verified_count"] == 1
+
+
+def test_older_or_duplicate_started_does_not_revive_an_ended_agent(setup):
+    router, _, plan = setup
+    snap, r = _state_after(router, plan, [
+        _event("ag-1", "ended", at="2026-11-30T10:03:00Z"),
+        _event("ag-1", "started", at="2026-11-30T10:02:00Z"),
+        _event("ag-1", "started", at="2026-11-30T10:02:00Z"),
+    ])
+    assert r["run_state"] == "ended"
     assert snap["running_verified_count"] == 0
-    assert _route(snap, rid)["run_state"] == "ended"
+
+
+def test_equal_at_tie_resolves_to_ended_in_either_order(setup):
+    router, _, plan = setup
+    for n, order in enumerate((("started", "ended"), ("ended", "started"))):
+        snap, r = _state_after(router, plan, [_event(f"tie-{n}", e) for e in order])
+        assert r["run_state"] == "ended", order
+        assert snap["running_verified_count"] == 0
 
 
 def test_wrapped_worker_with_ended_record_is_ended_even_if_process_alive(setup, capsys):
@@ -279,3 +303,55 @@ def test_unrouted_agents_are_deduplicated_across_repositories(setup, tmp_path):
     assert len(snap["routes"]) == 2
     assert snap["running_verified_count"] == 1
     assert [a["agent_id"] for a in snap["unrouted_agents"]] == ["shared-1"]
+
+
+def test_mounted_tui_route_detail_shows_running_line_unclipped(setup):
+    pytest.importorskip("textual")
+    import asyncio
+    from agroute.tui import build_app
+    from textual.widgets import Static
+
+    router, _, plan = setup
+    rid = plan("visible")
+    append_route_records(router.config.state_root, [
+        _event("ag-1", "started", route_id=rid, source="hook:SubagentStart"),
+    ])
+
+    async def run():
+        app = build_app(lambda: router.snapshot(all_repos=False), refresh_interval=3600, probe_factory=None)
+        async with app.run_test(size=(220, 60)) as pilot:
+            await pilot.pause(0.3)
+            detail = app.query_one("#route-detail", Static)
+            content = str(detail.render())
+            return content, detail.region.height
+
+    content, height = asyncio.run(run())
+    assert "running: running · verified · via hook:SubagentStart" in content
+    assert height >= len(content.splitlines())
+
+
+def test_modal_detail_includes_run_fields(setup):
+    from agroute.tui import _modal_detail
+    router, _, plan = setup
+    rid = plan("modal")
+    append_route_records(router.config.state_root, [_event("ag-1", "started", route_id=rid)])
+    text = _modal_detail(_route(router.snapshot(all_repos=False), rid))
+    assert "Run state: running" in text
+    assert "Run evidence: deterministic" in text
+    assert "Run source: hook:SubagentStart" in text
+
+
+def test_direct_howhard_receipt_rows_carry_unknown_run_defaults(setup):
+    from conftest import write_howhard_payload_decision
+    router, _, _ = setup
+    hh_dir = router.config.capture_root / ".git" / "howhard"
+    write_howhard_payload_decision(
+        hh_dir, "7" * 64,
+        {"decision_id": "7" * 64, "chosen": {"model": "claude/claude-opus-5-5", "effort": "high"},
+         "context": {"task_text": "direct receipt"}},
+        created_at="2026-11-30T10:01:00+00:00",
+    )
+    rows = [r for r in router.snapshot(all_repos=False)["routes"] if r["route_id"].startswith("hh-")]
+    assert rows
+    for r in rows:
+        assert (r["run_state"], r["run_evidence"], r["run_source"]) == ("unknown", None, None)

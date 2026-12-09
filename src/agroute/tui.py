@@ -394,6 +394,9 @@ def _modal_detail(row: dict) -> str:
         f"Owner session: {_owner_session_summary(row) or '—'}",
         f"Owner PID: {_owner_pid_summary(row) or '—'}",
         f"Worker PID: {_worker_pid_summary(row) or '—'}",
+        f"Run state: {row.get('run_state') or '—'}",
+        f"Run evidence: {row.get('run_evidence') or '—'}",
+        f"Run source: {row.get('run_source') or '—'}",
         f"Outcome: {outcome_disp}",
         f"Outcome source: {row.get('outcome_source') or '—'}",
         f"Cause: {row.get('cause') or '—'}",
@@ -1429,7 +1432,7 @@ def build_app(
         TITLE = "AGRoute"
         CSS = frame.CSS + """
         #routes, #quotas { min-height: 4; height: 1fr; }
-        #route-detail { height: 6; }
+        #route-detail { height: 8; }
         #filter-picker { width: 76%; max-width: 96; height: 70%; max-height: 24;
                          padding: 0 1; background: #ffffff; color: #111111;
                          border: double #111111; }

@@ -906,8 +906,22 @@ def close_plan_route(
     return result
 
 
+def _event_time(raw) -> datetime:
+    if isinstance(raw, str):
+        try:
+            parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+            return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    return datetime.min.replace(tzinfo=timezone.utc)
+
+
 def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
-    """Collapse idempotent agent events to one state per (host, agent_id); `ended` is terminal."""
+    """Collapse agent events to one state per (host, agent_id).
+
+    The state is the event with the latest `at`; on equal `at`, `ended` wins, so repeated or
+    older records never change it and a later `started` means the agent resumed.
+    """
     states: dict[tuple[str, str], dict] = {}
     for rec in records:
         if rec.get("format") != AGENT_EVENT_FORMAT:
@@ -925,12 +939,15 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
             states[key] = current
         if current["route_id"] is None:
             current["route_id"] = route_id
-        if event == "ended" or current["state"] is None:
-            if current["state"] != "ended":
-                current["state"] = "ended" if event == "ended" else "running"
-                current["source"] = str(rec.get("source") or "")
-                current["at"] = rec.get("at")
-                current["reason"] = rec.get("reason")
+        rank = (_event_time(rec.get("at")), event == "ended")
+        if current["state"] is None or rank > current["_rank"]:
+            current["state"] = "ended" if event == "ended" else "running"
+            current["_rank"] = rank
+            current["source"] = str(rec.get("source") or "")
+            current["at"] = rec.get("at")
+            current["reason"] = rec.get("reason")
+    for state in states.values():
+        state.pop("_rank", None)
     return states
 
 
@@ -1354,6 +1371,9 @@ def load_repository_routes(
             "forecasts": _extract_forecasts(dec_doc),
             "note": str(obs.get("note")) if isinstance(obs, dict) and obs.get("note") else None,
             "task_text": task_text[:4000] if isinstance(task_text, str) else None,
+            "run_state": "unknown",
+            "run_evidence": None,
+            "run_source": None,
         }
         chosen_cell = _chosen_selection_cell(dec_doc, chosen)
         if isinstance(chosen_cell, dict):
