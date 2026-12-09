@@ -410,3 +410,32 @@ def test_codex_output_schema_is_sent_and_unreadable_schema_fails(harness, monkey
     errors = [e["message"] for e in _events(bad) if e.get("type") == "error"]
     assert errors and "--output-schema" in errors[0] and "missing.json" in errors[0]
     assert len(harness.entries("turn_params")) == 1
+
+
+def test_claude_input_closes_when_no_followup_turn_starts(harness, monkeypatch):
+    # A background task ends but Claude starts no follow-up turn: the input closes after the grace period.
+    monkeypatch.setenv("FAKE_STEPS", "1")
+    monkeypatch.setenv("FAKE_BG_S", "0.5")
+    monkeypatch.setenv("FAKE_BG_FOLLOWUP", "0")
+    monkeypatch.setenv("AGROUTE_EXEC_FOLLOWUP_GRACE_S", "1")
+    rid = harness.plan("claude", "claude-opus-5-5", "high")
+    out = harness.tmp / "claude.out"
+    proc = harness.exec(rid, "--output-file", str(out))
+    assert proc.wait(timeout=20) == 0
+    assert harness.entries("stdin_eof")
+    assert [e.get("result") for e in _events(out) if e.get("type") == "result"] == ["first task"]
+    assert harness.router.show_route(rid, all_repos=False)["route_status"] == "done"
+    assert harness.ended(rid) == [0]
+
+
+def test_codex_interrupt_ack_after_turn_completes_is_awaited(harness, monkeypatch):
+    # Codex reports the interrupted turn before answering `turn/interrupt`: keep input open for the reply.
+    monkeypatch.setenv("FAKE_STEPS", "60")
+    monkeypatch.setenv("FAKE_ORDER", "interrupt_completed_first")
+    rid = harness.plan("codex", "gpt-6.2-sol", "high")
+    proc = harness.exec(rid, "--output-file", str(harness.tmp / "codex.out"))
+    _wait(lambda: harness.entries("turn_started"), what="codex turn")
+    rc, payload, err = harness.cli("interrupt", rid)
+    assert rc == 0, err
+    assert payload["delivery"] == "turn/interrupt"
+    assert proc.wait(timeout=20) == 1

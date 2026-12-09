@@ -37,6 +37,20 @@ _MAX_REQUEST_BYTES = 1 << 20
 _RESPONSE_TIMEOUT_S = 15.0
 _SOCKET_PATH_LIMIT = 100
 _STDIN_PROMPT_WAIT_S = 3.0
+# After Claude's background tasks end, how long to wait for the follow-up turn it starts before
+# closing the input anyway. Measured live (Claude Code 2.1.340): the follow-up `system/init`
+# arrived about 10 ms after the tasks reached zero. `AGROUTE_EXEC_FOLLOWUP_GRACE_S` overrides it.
+CLAUDE_FOLLOWUP_GRACE_S = 30.0
+_CLOSE_POLL_S = 0.2
+
+
+def _followup_grace_s() -> float:
+    raw = os.environ.get("AGROUTE_EXEC_FOLLOWUP_GRACE_S")
+    try:
+        value = float(raw) if raw is not None else CLAUDE_FOLLOWUP_GRACE_S
+    except ValueError:
+        value = CLAUDE_FOLLOWUP_GRACE_S
+    return value if value >= 0 else CLAUDE_FOLLOWUP_GRACE_S
 
 
 class WorkerChannel:
@@ -150,6 +164,7 @@ class ClaudeChannel(WorkerChannel):
         self.consumed = 0
         self.background: int = 0
         self.awaiting_followup = False
+        self.followup_deadline: float | None = None
         self.after_result = False
         self.results = 0
         self._next_request = 0
@@ -198,9 +213,12 @@ class ClaudeChannel(WorkerChannel):
                 self.after_result = False
             elif typ == "system" and ev.get("subtype") == "init":
                 self.after_result = False
+                self.followup_deadline = None
             elif typ == "system" and ev.get("subtype") == "background_tasks_changed":
                 tasks = ev.get("tasks")
                 self.background = len(tasks) if isinstance(tasks, list) else self.background
+                if self.background == 0 and self.after_result and self.awaiting_followup:
+                    self.followup_deadline = time.monotonic() + _followup_grace_s()
             elif typ == "control_response":
                 resp = ev.get("response") if isinstance(ev.get("response"), dict) else {}
                 rid = resp.get("request_id")
@@ -211,6 +229,7 @@ class ClaudeChannel(WorkerChannel):
                 self.after_result = True
                 # Claude starts a follow-up turn when a background task it left running ends.
                 self.awaiting_followup = self.background > 0
+                self.followup_deadline = None
             self.cond.notify_all()
         return raw
 
@@ -235,8 +254,12 @@ class ClaudeChannel(WorkerChannel):
             return {"delivery": "control_request", "protocol": "claude-stream-json"}
 
     def ready_to_close(self):
-        return (self.after_result and self.consumed >= self.sent and self.background == 0
-                and not self.awaiting_followup)
+        if not (self.after_result and self.consumed >= self.sent and self.background == 0):
+            return False
+        if not self.awaiting_followup:
+            return True
+        # Background tasks ended; close if the follow-up turn has not started within the grace period.
+        return self.followup_deadline is not None and time.monotonic() >= self.followup_deadline
 
 
 class AgyChannel(WorkerChannel):
@@ -820,6 +843,9 @@ class ExecSupervisor:
     def start(self) -> None:
         reader = threading.Thread(target=self._read_loop, name="agr-exec-reader", daemon=True)
         self._threads.append(reader)
+        ticker = threading.Thread(target=self._tick_loop, name="agr-exec-close-timer", daemon=True)
+        self._threads.append(ticker)
+        ticker.start()
         if self._server is not None:
             serve = threading.Thread(target=self._serve_loop, name="agr-exec-control", daemon=True)
             self._threads.append(serve)
@@ -845,6 +871,13 @@ class ExecSupervisor:
         self.channel.on_eof()
         with self.channel.cond:
             self._close_input()
+
+    def _tick_loop(self) -> None:
+        # Close conditions with a deadline (Claude's follow-up grace) need a check without new output.
+        while not self._stop.wait(_CLOSE_POLL_S) and not self.channel.eof:
+            with self.channel.cond:
+                if not self.channel.input_closed and self.channel.can_close():
+                    self._close_input()
 
     def _serve_loop(self) -> None:
         while not self._stop.is_set():

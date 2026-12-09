@@ -781,8 +781,14 @@ socket answers is refused.
 message sent has been consumed and the event stream reports no running background task:
 
 - Claude: every sent message has come back as a replayed user message and the latest
-  `system`/`background_tasks_changed` event lists no tasks. A background task that finishes
-  starts a new turn, whose result is awaited.
+  `system`/`background_tasks_changed` event lists no tasks. When a turn ends while a
+  background task still runs, `agr exec` waits for the follow-up turn Claude starts once the
+  task ends and closes after its result. Verified live with Claude Code 2.1.340 (`haiku`,
+  2026-12-09): after a `run_in_background` Bash task ended, `background_tasks_changed` listed no
+  tasks and the follow-up `system`/`init` arrived about 10 ms later, followed by its `result`.
+  The wait is bounded: if no follow-up turn starts within `CLAUDE_FOLLOWUP_GRACE_S` (default
+  30 seconds; `AGROUTE_EXEC_FOLLOWUP_GRACE_S` overrides it) after the tasks reach zero,
+  `agr exec` closes the input anyway, so the worker exits and the route still ends.
 - Codex: no turn is open and no `turn/start` or `turn/steer` request is pending.
 - Antigravity: one `result` has arrived for each message sent.
 

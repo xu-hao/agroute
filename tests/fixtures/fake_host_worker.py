@@ -24,6 +24,8 @@ LOG = os.environ.get("FAKE_LOG")
 # `result_first` (Claude reports the interrupted result before its interrupt acknowledgement).
 ORDER = os.environ.get("FAKE_ORDER", "")
 TURN_START_ERROR = os.environ.get("FAKE_TURN_START_ERROR") == "1"
+# `FAKE_BG_FOLLOWUP=0`: a background task ends but no follow-up turn starts.
+BG_FOLLOWUP = os.environ.get("FAKE_BG_FOLLOWUP", "1") == "1"
 _out_lock = threading.Lock()
 stdin_closed = threading.Event()
 
@@ -133,7 +135,7 @@ def claude() -> int:
                     return
                 out({"type": "system", "subtype": "background_tasks_changed", "session_id": session, "tasks": []})
                 # Like Claude, start the follow-up turn shortly after the task ends, if input is open.
-                if stdin_closed.wait(0.5):
+                if stdin_closed.wait(0.5) or not BG_FOLLOWUP:
                     return
                 log("bg_followup", None)
                 out({"type": "system", "subtype": "init", "session_id": session})
@@ -213,7 +215,10 @@ def codex() -> int:
                         out(reply)
                     break
                 if extra.get("method") == "turn/interrupt":
-                    out({"id": extra["id"], "result": {}})
+                    if ORDER == "interrupt_completed_first":
+                        pending_reply = {"id": extra["id"], "result": {}}
+                    else:
+                        out({"id": extra["id"], "result": {}})
                     status = "interrupted"
                     break
             if status == "completed":
@@ -228,7 +233,9 @@ def codex() -> int:
                 "id": turn_id, "items": [], "status": status,
                 "error": {"message": "interrupted by agr"} if status != "completed" else None}}})
             if pending_reply is not None:
-                time.sleep(0.3)
+                # Answer late, and never after the input has closed.
+                if stdin_closed.wait(0.3):
+                    return 0
                 out(pending_reply)
                 pending_reply = None
         elif method == "turn/steer":
