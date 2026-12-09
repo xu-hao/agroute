@@ -1,0 +1,384 @@
+"""Deterministic tracking of Antigravity native subagents from runtime-written state.
+
+Antigravity writes, for every conversation tree it runs, state that no model authors:
+
+- `conversation_summaries.db`: one row per conversation with `status`
+  (`CASCADE_RUN_STATUS_RUNNING` / `CASCADE_RUN_STATUS_IDLE`), `not_fully_idle`, `killed`,
+  `parent_conversation_id` and `last_modified_time`;
+- `brain/<parent>/.system_generated/subagents/<child>.json`: `state` `SUBAGENT_STATE_ALIVE` or
+  `SUBAGENT_STATE_KILLED` for each `invoke_subagent` child and swarm worker;
+- `brain/<coordinator>/.system_generated/swarm/members.json`: swarm roster name -> `conversation_id`,
+  `phase`, `killed` and `applied_model`;
+- `presence/<root conversation>.lock`: `flock`ed by the live `agy` process that owns the tree and
+  released when it exits (read through `/proc/locks`, never by taking the lock);
+- `brain/<child>/.system_generated/logs/transcript.jsonl`: the launch prompt (route token) and the
+  model the host ran.
+
+A child is running when it is not killed, its row says `RUNNING` or `not_fully_idle` (a child waiting
+on a background task is `IDLE` with `not_fully_idle` set), and its root conversation's owning process
+still holds the presence lock; the row alone goes stale when that process exits. Anything unreadable
+or unrecognized yields no event (state `unknown`).
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+from typing import Iterable
+
+from .routes import AGENT_EVENT_FORMAT
+
+STATE_DIR_ENV = "AGROUTE_AGY_STATE_DIR"
+
+_STATUS_RUNNING = "CASCADE_RUN_STATUS_RUNNING"
+_STATUS_IDLE = "CASCADE_RUN_STATUS_IDLE"
+_SUBAGENT_KILLED = "SUBAGENT_STATE_KILLED"
+_SUBAGENT_ALIVE = "SUBAGENT_STATE_ALIVE"
+_REQUIRED_COLUMNS = frozenset(
+    {"conversation_id", "status", "parent_conversation_id", "killed", "not_fully_idle", "last_modified_time"}
+)
+_CONVERSATION_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9-]{0,127}$")
+_ROUTE_TOKEN_RE = re.compile(r"agroute-route:\s*(route-[0-9a-f]{12})\b")
+_ROUTE_ID_RE = re.compile(r"\b(route-[0-9a-f]{12})\b")
+_DB_TIME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})?$")
+_MAX_PARENT_DEPTH = 32
+_MIN_REAL_YEAR = 2000
+_TRANSCRIPT_HEAD_LINES = 16
+_TRANSCRIPT_HEAD_BYTES = 1 << 20
+
+
+def default_state_dir() -> Path:
+    """The Antigravity CLI state directory (`$AGROUTE_AGY_STATE_DIR`, else `~/.gemini/antigravity-cli`)."""
+    override = os.environ.get(STATE_DIR_ENV)
+    if override:
+        return Path(override)
+    return Path.home() / ".gemini" / "antigravity-cli"
+
+
+def valid_conversation_id(value: object) -> bool:
+    return isinstance(value, str) and bool(_CONVERSATION_ID_RE.match(value))
+
+
+def route_token(text: object) -> str | None:
+    """The `agroute-route: route-<12 hex>` token in a launch prompt, if exactly one route is named."""
+    if not isinstance(text, str):
+        return None
+    found = set(_ROUTE_TOKEN_RE.findall(text))
+    return found.pop() if len(found) == 1 else None
+
+
+def roster_route_id(name: object) -> str | None:
+    """The route id embedded in a swarm roster name, if any."""
+    if not isinstance(name, str):
+        return None
+    match = _ROUTE_ID_RE.search(name)
+    return match.group(1) if match else None
+
+
+def agent_event(
+    *,
+    agent_id: str,
+    owner_session_id: str,
+    event: str,
+    source: str,
+    at: str | None,
+    reason: str | None = None,
+    route_id: str | None = None,
+    model: str | None = None,
+) -> dict:
+    """One `agroute-agent-event-v1` record for an Antigravity agent."""
+    return {
+        "format": AGENT_EVENT_FORMAT,
+        "host": "agy",
+        "agent_id": agent_id,
+        "owner_session_id": owner_session_id,
+        "event": event,
+        "reason": reason if event == "ended" else None,
+        "source": source,
+        "at": at,
+        "route_id": route_id,
+        "model": model,
+    }
+
+
+def _iso_from_db(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    match = _DB_TIME_RE.match(value.strip())
+    if not match:
+        return None
+    day, clock, frac, zone = match.groups()
+    micro = (frac or "0")[:6].ljust(6, "0")
+    offset = "+00:00" if zone in (None, "Z") else zone
+    try:
+        parsed = datetime.fromisoformat(f"{day}T{clock}.{micro}{offset}")
+    except ValueError:
+        return None
+    parsed = parsed.astimezone(timezone.utc)
+    if parsed.year < _MIN_REAL_YEAR:
+        # Antigravity leaves Go's zero time (`0001-01-01 00:00:00`) on some rows: no real timestamp.
+        return None
+    return _iso(parsed)
+
+
+def _iso(value: datetime) -> str:
+    return value.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+
+
+def _read_json(path: Path) -> dict | None:
+    try:
+        if path.is_symlink() or not path.is_file():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, UnicodeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _held_lock_keys(proc_root: Path) -> tuple[set[tuple[int, int, int]], set[int]] | None:
+    """`(major, minor, inode)` and bare inodes of every lock in `<proc_root>/locks`, or `None` if unreadable."""
+    try:
+        text = (proc_root / "locks").read_text(encoding="ascii", errors="replace")
+    except OSError:
+        return None
+    keys: set[tuple[int, int, int]] = set()
+    inodes: set[int] = set()
+    for line in text.splitlines():
+        for field in line.split():
+            parts = field.split(":")
+            if len(parts) != 3:
+                continue
+            try:
+                key = (int(parts[0], 16), int(parts[1], 16), int(parts[2]))
+            except ValueError:
+                continue
+            keys.add(key)
+            inodes.add(key[2])
+            break
+    return keys, inodes
+
+
+class AgyNativeTracker:
+    """Derive `agroute-agent-event-v1` records for Antigravity subagents from runtime state."""
+
+    def __init__(self, state_dir: Path | None = None, *, proc_root: Path | None = None) -> None:
+        self.state_dir = Path(state_dir) if state_dir is not None else default_state_dir()
+        self.proc_root = Path(proc_root) if proc_root is not None else Path("/proc")
+
+    # -- runtime state readers -------------------------------------------------
+
+    def _summaries(self) -> dict[str, dict] | None:
+        db_path = self.state_dir / "conversation_summaries.db"
+        if db_path.is_symlink() or not db_path.is_file():
+            return None
+        try:
+            db = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
+        except sqlite3.Error:
+            return None
+        try:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(conversation_summaries)")}
+            if not _REQUIRED_COLUMNS <= columns:
+                return None
+            rows = db.execute(
+                "SELECT conversation_id, status, parent_conversation_id, killed, not_fully_idle, "
+                "last_modified_time FROM conversation_summaries"
+            ).fetchall()
+        except sqlite3.Error:
+            return None
+        finally:
+            db.close()
+        return {
+            str(cid): {
+                "status": status,
+                "parent": parent or "",
+                "killed": bool(killed),
+                "not_fully_idle": bool(nfi),
+                "at": _iso_from_db(modified),
+            }
+            for cid, status, parent, killed, nfi, modified in rows
+            if isinstance(cid, str)
+        }
+
+    def _system_dir(self, conversation_id: str) -> Path:
+        return self.state_dir / "brain" / conversation_id / ".system_generated"
+
+    def subagent_states(self, owner: str) -> dict[str, str]:
+        """Child conversation id -> runtime subagent state for one owning conversation."""
+        out: dict[str, str] = {}
+        directory = self._system_dir(owner) / "subagents"
+        try:
+            entries = sorted(directory.iterdir()) if directory.is_dir() and not directory.is_symlink() else []
+        except OSError:
+            return out
+        for path in entries:
+            if path.suffix != ".json":
+                continue
+            data = _read_json(path)
+            if data is None:
+                continue
+            cid = data.get("conversationId")
+            state = data.get("state")
+            if valid_conversation_id(cid) and state in (_SUBAGENT_ALIVE, _SUBAGENT_KILLED):
+                out[cid] = state
+        return out
+
+    def finished_children(self, owner: str) -> set[str]:
+        """Children of `owner` whose rows say they had finished (`IDLE`, nothing pending, not killed)."""
+        summaries = self._summaries() or {}
+        return {
+            cid
+            for cid, row in summaries.items()
+            if row["parent"] == owner
+            and row["status"] == _STATUS_IDLE
+            and not row["not_fully_idle"]
+            and not row["killed"]
+        }
+
+    def swarm_members(self, owner: str) -> dict[str, dict]:
+        """Worker conversation id -> `{name, killed, model}` from a coordinator's swarm roster."""
+        data = _read_json(self._system_dir(owner) / "swarm" / "members.json")
+        members = data.get("members") if isinstance(data, dict) else None
+        out: dict[str, dict] = {}
+        if not isinstance(members, dict):
+            return out
+        for name, member in members.items():
+            if not isinstance(member, dict) or member.get("role") == "coordinator":
+                continue
+            cid = member.get("conversation_id")
+            if not valid_conversation_id(cid) or cid == owner:
+                continue
+            model = member.get("applied_model") or member.get("model")
+            out[cid] = {
+                "name": name,
+                "killed": member.get("killed") is True or member.get("phase") == "KILLED",
+                "model": model if isinstance(model, str) and model else None,
+            }
+        return out
+
+    def _transcript_head(self, conversation_id: str) -> tuple[str | None, str | None]:
+        """`(route_id, model)` from the first transcript steps: launch prompt token and first model reply."""
+        path = self._system_dir(conversation_id) / "logs" / "transcript.jsonl"
+        route_id: str | None = None
+        model: str | None = None
+        try:
+            if path.is_symlink() or not path.is_file():
+                return None, None
+            with path.open("r", encoding="utf-8", errors="replace") as handle:
+                consumed = 0
+                for index, line in enumerate(handle):
+                    consumed += len(line)
+                    if index >= _TRANSCRIPT_HEAD_LINES or consumed > _TRANSCRIPT_HEAD_BYTES:
+                        break
+                    try:
+                        step = json.loads(line)
+                    except ValueError:
+                        continue
+                    if not isinstance(step, dict):
+                        continue
+                    if index == 0:
+                        route_id = route_token(step.get("content"))
+                    if model is None and step.get("type") == "PLANNER_RESPONSE":
+                        candidate = step.get("model")
+                        model = candidate if isinstance(candidate, str) and candidate else None
+        except OSError:
+            return route_id, model
+        return route_id, model
+
+    def _root_of(self, conversation_id: str, summaries: dict[str, dict]) -> str | None:
+        current = conversation_id
+        for _ in range(_MAX_PARENT_DEPTH):
+            row = summaries.get(current)
+            if row is None:
+                return current
+            parent = row["parent"]
+            if not parent:
+                return current
+            current = parent
+        return None
+
+    def _owner_alive(self, root: str, locks: tuple[set, set]) -> bool:
+        lock_path = self.state_dir / "presence" / f"{root}.lock"
+        try:
+            st = lock_path.stat()
+        except OSError:
+            return False
+        keys, inodes = locks
+        if (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino) in keys:
+            return True
+        # Some filesystems (btrfs subvolumes) report a different device in `stat` than in `/proc/locks`.
+        same_device = any((k[0], k[1]) == (os.major(st.st_dev), os.minor(st.st_dev)) for k in keys)
+        return not same_device and st.st_ino in inodes
+
+    # -- public API -------------------------------------------------------------
+
+    def scan(self, owner_sessions: Iterable[str], *, now: datetime | None = None) -> list[dict]:
+        """Agent events for every native child of each owning Antigravity conversation.
+
+        Each child yields one event describing its current state: `started` while it runs, or
+        `ended` with reason `killed`, `owner_gone` or `completed`. `at` is the runtime's own
+        timestamp for that state, so a swarm worker woken after idling reports a later `started`;
+        a row without a real timestamp (Antigravity's zero time) reports the scan time (`now`).
+        Children whose state cannot be read or is not recognized yield nothing.
+        """
+        owners = [o for o in dict.fromkeys(owner_sessions) if valid_conversation_id(o)]
+        if not owners:
+            return []
+        scan_at = _iso(now if now is not None else datetime.now(timezone.utc))
+        summaries = self._summaries()
+        locks = _held_lock_keys(self.proc_root)
+        if summaries is None:
+            return []
+        events: list[dict] = []
+        for owner in owners:
+            subagents = self.subagent_states(owner)
+            members = self.swarm_members(owner)
+            children = {cid for cid, row in summaries.items() if row["parent"] == owner}
+            children |= set(subagents) | set(members)
+            children.discard(owner)
+            root = self._root_of(owner, summaries)
+            alive = self._owner_alive(root, locks) if root is not None and locks is not None else None
+            for child in sorted(children):
+                row = summaries.get(child)
+                member = members.get(child)
+                token_route, transcript_model = self._transcript_head(child)
+                route_id = roster_route_id(member["name"]) if member else None
+                route_id = route_id or token_route
+                model = (member or {}).get("model") or transcript_model
+                at = (row["at"] if row else None) or scan_at
+
+                def emit(event: str, source: str, reason: str | None = None) -> None:
+                    events.append(
+                        agent_event(
+                            agent_id=child,
+                            owner_session_id=owner,
+                            event=event,
+                            reason=reason,
+                            source=source,
+                            at=at,
+                            route_id=route_id,
+                            model=model,
+                        )
+                    )
+
+                if subagents.get(child) == _SUBAGENT_KILLED:
+                    emit("ended", "state:subagents", "killed")
+                elif member is not None and member["killed"]:
+                    emit("ended", "state:swarm-members", "killed")
+                elif row is not None and row["killed"]:
+                    emit("ended", "state:conversation_summaries", "killed")
+                elif row is None or row["status"] not in (_STATUS_RUNNING, _STATUS_IDLE):
+                    continue
+                elif row["status"] == _STATUS_IDLE and not row["not_fully_idle"]:
+                    emit("ended", "state:conversation_summaries", "completed")
+                elif alive is None:
+                    continue
+                elif not alive:
+                    # The row still says active, but the process that ran it is gone.
+                    emit("ended", "state:presence-lock", "owner_gone")
+                else:
+                    emit("started", "state:conversation_summaries")
+        return events

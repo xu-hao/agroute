@@ -199,6 +199,13 @@ class AgentAdapter(abc.ABC):
         """Map post-tool completion tool names to `(expected_launch_tool, ended_reason)`."""
         return {}
 
+    def native_agent_tracker(self) -> Any | None:
+        """A tracker whose `scan(owner_sessions)` returns agent events from runtime state, or `None`.
+
+        `None` means the host offers no deterministic instrumentation for its native agents.
+        """
+        return None
+
     @property
     def uses_idle_stop_protocol(self) -> bool:
         """Whether this host's Stop hook uses `fullyIdle`/`terminationReason` idle signaling."""
@@ -346,6 +353,10 @@ class AgyAdapter(AgentAdapter):
 
     def handles_stop_payload(self, payload: dict) -> bool:
         return any(k in payload for k in ("fullyIdle", "executionNum", "terminationReason", "continuationActive"))
+
+    def native_agent_tracker(self) -> Any:
+        from .native_agy import AgyNativeTracker
+        return AgyNativeTracker()
 
     def migrate_usage_state(self, state: dict, raw: dict) -> None:
         from .usage import _migrate_legacy_agy_epoch_windows
