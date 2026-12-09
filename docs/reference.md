@@ -865,6 +865,7 @@ interface and dynamic dispatch registry (`agroute.adapters`). Each supported age
 - `probe_usage`: performs zero-token or RPC rate-limit probing.
 - `resolve_quota_group` & `resolve_quota_pools`: resolves model-specific or multi-provider quota buckets (such as `3p` and `gemini` pools).
 - `rate_card_key`: resolves a candidate cell to its exact built-in {ref}`rate-card <built-in-rate-cards>` catalog key, or `None`.
+- `native_agent_tracker`: `None` when the host has no deterministic instrumentation for its native agents, or a tracker whose `scan(owner_sessions)` returns `agroute-agent-event-v1` records derived from runtime state. Antigravity returns one; see {ref}`antigravity-native-agent-tracking`.
 - Optional default-implemented backend hooks (`plan_presets`, `plan_aliases`, `pool_group_alias`, `uses_top_level_fallback_for_pool`, `default_pool_order`, `cli_binary`, `session_env_vars`, `session_payload_keys`, `matches_cli_worker_argv`, `matches_cli_command`, `matches_host_payload`, `native_completion_tools`, `uses_idle_stop_protocol`, `handles_stop_payload`, `migrate_usage_state`, and `matches_model_hint`) that decouple configuration plans, calibration/TUI pool ordering, OS/session liveness, lifecycle hooks, legacy usage store migration, and bare-model inference from hardcoded agent lists.
 
 New agent integrations or mock adapters can be registered dynamically via `register_adapter(adapter)`
@@ -1036,6 +1037,67 @@ hours or days until observed, closed, or ended with its owning conversation or p
   (`superseded_by = <new_route_id>`, `switched_from = <old_route_id>`) while releasing its
   reservation once the new plan succeeds. If the replacement plan is refused, the original
   route and its reservation remain unchanged.
+
+(antigravity-native-agent-tracking)=
+### Antigravity native agent tracking
+
+Antigravity writes deterministic runtime state for its native subagents, so `agroute` tracks
+`invoke_subagent` children and `swarm` workers from that state and from runtime hook events.
+It never relies on model-authored text for this. Both sources emit `agroute-agent-event-v1`
+records (`host = "agy"`, `agent_id` = the child's conversation ID, `owner_session_id` = the
+launching conversation).
+
+**Runtime state read.** `AgyAdapter.native_agent_tracker()` returns an `AgyNativeTracker`
+that reads the Antigravity CLI state directory (`$AGROUTE_AGY_STATE_DIR`, default
+`~/.gemini/antigravity-cli`) read-only. It never takes a lock or writes a file:
+
+| Source | What it gives |
+| --- | --- |
+| `conversation_summaries.db` (`conversation_summaries` table) | per conversation: `status` (`CASCADE_RUN_STATUS_RUNNING` / `_IDLE`), `not_fully_idle`, `killed`, `parent_conversation_id`, `last_modified_time` |
+| `brain/<parent>/.system_generated/subagents/<child>.json` | `state`: `SUBAGENT_STATE_ALIVE` (not killed) or `SUBAGENT_STATE_KILLED`, for `invoke_subagent` children and swarm workers |
+| `brain/<coordinator>/.system_generated/swarm/members.json` | swarm roster name → `conversation_id`, `phase`, `killed`, `applied_model` |
+| `presence/<root conversation>.lock` | `flock`ed by the live `agy` process that owns the conversation tree and released when it exits. It is read through `/proc/locks`. |
+| `brain/<child>/.system_generated/logs/transcript.jsonl` (first steps only) | the launch prompt, which holds the route token, and the model the host ran |
+
+`scan(owner_sessions)` returns one event per child of each owning conversation. A child
+appears if a summary row names that conversation as its parent, or if the conversation's
+`subagents/` directory or swarm roster lists it:
+
+| Child state | Event | `reason` | `source` |
+| --- | --- | --- | --- |
+| subagent `SUBAGENT_STATE_KILLED`, roster `phase = KILLED` / `killed`, or row `killed` | `ended` | `killed` | `state:subagents`, `state:swarm-members` or `state:conversation_summaries` |
+| row `IDLE` with `not_fully_idle` unset (finished, or a swarm worker parked after its turn) | `ended` | `completed` | `state:conversation_summaries` |
+| row `RUNNING`, or `IDLE` with `not_fully_idle` set (waiting on a background task), and the root's presence lock is held | `started` | — | `state:conversation_summaries` |
+| the same, but no process holds the root's presence lock | `ended` | `owner_gone` | `state:presence-lock` |
+| no row yet, an unrecognized `status`, an unreadable or unrecognized database, or no readable `/proc/locks` for an active row | none (state `unknown`) | | |
+
+`at` is the row's `last_modified_time`, which the runtime writes. A swarm worker that a later
+message wakes therefore reports a newer `started`, so the record with the latest `at` wins.
+Nested children resolve liveness through their root conversation, because only root
+conversations hold presence locks. The database alone cannot show that the owner has exited:
+in a live probe, a child row kept `not_fully_idle` set for about 100 s after its owning
+process exited. `route_id` comes from an `agroute-route: route-<12 hex>` token in the
+child's launch prompt, or from a route ID embedded in the swarm roster name. Otherwise it is
+`null`.
+
+**Hook events.** `agr hook post-tool --host agy` appends the same records as they happen.
+The `source` is `hook:PostToolUse:<tool>` and `at` is the hook time:
+
+- `invoke_subagent` → `started` for each returned child `conversationId`. If the call
+  launched exactly one child, the record takes its `route_id` from the route token in the
+  tool input.
+- `swarm` `action = "add"` with result `status = "added"` → `started` for the result's
+  `conversation_id`, using the result's `model` and the route ID in the roster name.
+- `swarm` `action = "kill"` → `ended` / `killed` for the named worker. The worker's
+  conversation is resolved from the coordinator's `swarm/members.json`.
+- `manage_subagents` `Action = "kill"` → `ended` / `killed` for each listed ID. `"kill_all"`
+  does the same for every child in the conversation's `subagents/` directory.
+
+Failed tool calls and malformed IDs record nothing. Records go to the stores that hold
+routes owned by the conversation, or to the configured store when there are none. Agent
+events never become routes. Hooks fire inside child conversations with the child's own
+`conversationId`. The tracker does not depend on Stop hooks for children, because no Stop
+hook for a child was observed directly.
 
 ### Route storage, migration, and display bounds
 

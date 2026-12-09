@@ -42,6 +42,7 @@ ROUTE_CLOSE_FORMAT = "agroute-route-close-v1"
 ROUTE_ATTACH_FORMAT = "agroute-route-attach-v1"
 ROUTE_ENDED_FORMAT = "agroute-route-ended-v1"
 ROUTE_STALE_FORMAT = "agroute-route-stale-v1"
+AGENT_EVENT_FORMAT = "agroute-agent-event-v1"
 OBSERVED_STATUSES = frozenset({"clean", "loud", "silent", "interrupted"})
 CLOSE_STATUSES = ("done", "switched", "cancelled")
 TERMINAL_ROUTE_STATUSES = frozenset(CLOSE_STATUSES)
@@ -954,6 +955,8 @@ def load_repository_routes(capture_root: Path, state_root: Path, repository_id: 
             rid = item.get("route_id")
             if isinstance(rid, str) and rid:
                 stale_by_route[rid] = item
+        elif fmt == AGENT_EVENT_FORMAT:
+            continue
         else:
             plan_records.append(item)
 

@@ -1,0 +1,336 @@
+"""Antigravity native subagents tracked from runtime-written state and PostToolUse hooks (#199)."""
+
+from __future__ import annotations
+
+import fcntl
+import io
+import json
+import os
+from pathlib import Path
+import sqlite3
+
+import pytest
+
+from agroute import Router
+from agroute.adapters import get_adapter
+from agroute.cli import main
+from agroute.route_store import read_route_records
+
+pytestmark = pytest.mark.skipif(not Path("/proc/locks").is_file(), reason="needs Linux /proc/locks")
+
+ROOT = "11111111-0000-4000-8000-000000000001"
+DEAD_ROOT = "11111111-0000-4000-8000-000000000002"
+RUNNING = "22222222-0000-4000-8000-000000000001"
+BACKGROUND = "22222222-0000-4000-8000-000000000002"
+FINISHED = "22222222-0000-4000-8000-000000000003"
+KILLED = "22222222-0000-4000-8000-000000000004"
+PARKED = "22222222-0000-4000-8000-000000000005"
+SWARM_KILLED = "22222222-0000-4000-8000-000000000006"
+GRANDCHILD = "22222222-0000-4000-8000-000000000007"
+UNKNOWN_STATUS = "22222222-0000-4000-8000-000000000008"
+NOT_YET_IN_DB = "22222222-0000-4000-8000-000000000009"
+ORPHAN = "22222222-0000-4000-8000-00000000000a"
+TOKEN_ROUTE = "route-0123456789ab"
+ROSTER_ROUTE = "route-abcdef012345"
+
+SCHEMA = (
+    "CREATE TABLE `conversation_summaries` (`conversation_id` text,`title` text NOT NULL DEFAULT \"\","
+    "`step_count` integer NOT NULL DEFAULT 0,`last_modified_time` datetime NOT NULL,"
+    "`status` text NOT NULL DEFAULT \"\",`agent_name` text NOT NULL DEFAULT \"\","
+    "`parent_conversation_id` text NOT NULL DEFAULT \"\",`nesting_depth` integer NOT NULL DEFAULT 0,"
+    "`not_fully_idle` numeric NOT NULL DEFAULT false,`killed` numeric NOT NULL DEFAULT false,"
+    "PRIMARY KEY (`conversation_id`))"
+)
+IDLE, RUN = "CASCADE_RUN_STATUS_IDLE", "CASCADE_RUN_STATUS_RUNNING"
+
+
+class AgyState:
+    """A fixture Antigravity state directory, with presence locks held by this test process."""
+
+    def __init__(self, root: Path) -> None:
+        self.root = root
+        root.mkdir(parents=True, exist_ok=True)
+        (root / "presence").mkdir(exist_ok=True)
+        self.db = root / "conversation_summaries.db"
+        with sqlite3.connect(self.db) as db:
+            db.execute(SCHEMA)
+        self._locks: dict[str, int] = {}
+
+    def conversation(self, cid, *, status=IDLE, parent="", killed=False, not_fully_idle=False, agent_name="",
+                     modified="2026-12-09 18:10:17.274296959+00:00"):
+        with sqlite3.connect(self.db) as db:
+            db.execute(
+                "INSERT OR REPLACE INTO conversation_summaries (conversation_id, last_modified_time, status, "
+                "agent_name, parent_conversation_id, nesting_depth, not_fully_idle, killed) VALUES (?,?,?,?,?,?,?,?)",
+                (cid, modified, status, agent_name, parent, 1 if parent else 0, int(not_fully_idle), int(killed)),
+            )
+
+    def system(self, cid) -> Path:
+        path = self.root / "brain" / cid / ".system_generated"
+        path.mkdir(parents=True, exist_ok=True)
+        return path
+
+    def subagent(self, parent, child, state="SUBAGENT_STATE_ALIVE", type_name="self"):
+        d = self.system(parent) / "subagents"
+        d.mkdir(exist_ok=True)
+        (d / f"{child}.json").write_text(json.dumps({
+            "conversationId": child, "subagentDescriptor": {"typeName": type_name, "role": "Probe"},
+            "state": state, "spawnStepIndex": 2}), encoding="utf-8")
+
+    def swarm(self, coordinator, members: dict):
+        d = self.system(coordinator) / "swarm"
+        d.mkdir(exist_ok=True)
+        roster = {"coordinator": {"conversation_id": coordinator, "role": "coordinator", "phase": "RUNNING",
+                                  "killed": False}}
+        roster.update(members)
+        (d / "members.json").write_text(json.dumps({"title": "", "members": roster}), encoding="utf-8")
+
+    def transcript(self, cid, prompt, model):
+        d = self.system(cid) / "logs"
+        d.mkdir(parents=True, exist_ok=True)
+        steps = [
+            {"step_index": 0, "source": "SYSTEM", "type": "SYSTEM_MESSAGE", "content": f"<SYSTEM_MESSAGE>\n[Message] content={prompt}\n</SYSTEM_MESSAGE>"},
+            {"step_index": 1, "source": "MODEL", "type": "PLANNER_RESPONSE", "model": model, "content": "ok"},
+        ]
+        (d / "transcript.jsonl").write_text("".join(json.dumps(s) + "\n" for s in steps), encoding="utf-8")
+
+    def hold(self, cid):
+        fd = os.open(self.root / "presence" / f"{cid}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        self._locks[cid] = fd
+
+    def release(self, cid):
+        fd = self._locks.pop(cid)
+        fcntl.flock(fd, fcntl.LOCK_UN)
+        os.close(fd)
+
+    def close(self):
+        for cid in list(self._locks):
+            self.release(cid)
+
+
+@pytest.fixture
+def agy_state():
+    state = AgyState(Path(os.environ["AGROUTE_AGY_STATE_DIR"]))
+    yield state
+    state.close()
+
+
+def _by_agent(events):
+    out = {}
+    for ev in events:
+        assert ev["format"] == "agroute-agent-event-v1" and ev["host"] == "agy"
+        assert ev["agent_id"] not in out, "one current-state event per agent"
+        out[ev["agent_id"]] = ev
+    return out
+
+
+def _seed(state: AgyState):
+    state.conversation(ROOT, status=RUN, not_fully_idle=True)
+    state.hold(ROOT)
+    # invoke_subagent children of ROOT
+    state.conversation(RUNNING, status=RUN, parent=ROOT, agent_name="self")
+    state.subagent(ROOT, RUNNING)
+    state.transcript(RUNNING, f"Fix the parser.\nagroute-route: {TOKEN_ROUTE}", "gemini-3.5-flash-lite")
+    state.conversation(BACKGROUND, status=IDLE, not_fully_idle=True, parent=ROOT, agent_name="self")
+    state.subagent(ROOT, BACKGROUND)
+    state.conversation(FINISHED, status=IDLE, parent=ROOT, agent_name="research",
+                       modified="2026-12-09 17:24:56.2+00:00")
+    state.subagent(ROOT, FINISHED, type_name="research")
+    state.conversation(KILLED, status=RUN, parent=ROOT, agent_name="self")
+    state.subagent(ROOT, KILLED, state="SUBAGENT_STATE_KILLED")
+    state.conversation(UNKNOWN_STATUS, status="CASCADE_RUN_STATUS_SOMETHING_NEW", parent=ROOT)
+    state.subagent(ROOT, NOT_YET_IN_DB)
+    # swarm workers of ROOT
+    state.conversation(PARKED, status=IDLE, parent=ROOT, agent_name=f"w-{ROSTER_ROUTE}")
+    state.conversation(SWARM_KILLED, status=IDLE, parent=ROOT, agent_name="worker-b")
+    state.swarm(ROOT, {
+        f"w-{ROSTER_ROUTE}": {"conversation_id": PARKED, "role": "worker", "phase": "RUNNING", "killed": False,
+                              "applied_model": "gemini-4-hydrogen-medium"},
+        "worker-b": {"conversation_id": SWARM_KILLED, "role": "worker", "phase": "KILLED", "killed": True,
+                     "applied_model": "claude-opus-5-5-high"},
+    })
+    # a grandchild, owned by the RUNNING child, inside ROOT's live process
+    state.conversation(GRANDCHILD, status=RUN, parent=RUNNING)
+    # a tree whose owning process is gone
+    state.conversation(DEAD_ROOT, status=RUN, not_fully_idle=True)
+    state.conversation(ORPHAN, status=RUN, parent=DEAD_ROOT, not_fully_idle=True)
+
+
+def test_agy_tracker_classifies_children_from_runtime_state(agy_state):
+    _seed(agy_state)
+    tracker = get_adapter("agy").native_agent_tracker()
+    assert tracker is not None
+
+    events = _by_agent(tracker.scan([ROOT, RUNNING, DEAD_ROOT]))
+
+    running = events[RUNNING]
+    assert (running["event"], running["reason"], running["source"]) == ("started", None, "state:conversation_summaries")
+    assert running["owner_session_id"] == ROOT
+    assert running["route_id"] == TOKEN_ROUTE
+    assert running["model"] == "gemini-3.5-flash-lite"
+    assert running["at"] == "2026-12-09T18:10:17Z"
+    # IDLE while a background task runs (`not_fully_idle`) is still running.
+    assert events[BACKGROUND]["event"] == "started"
+    finished = events[FINISHED]
+    assert (finished["event"], finished["reason"], finished["at"]) == ("ended", "completed", "2026-12-09T17:24:56Z")
+    assert finished["route_id"] is None and finished["model"] is None
+    assert (events[KILLED]["event"], events[KILLED]["reason"], events[KILLED]["source"]) == (
+        "ended", "killed", "state:subagents")
+    parked = events[PARKED]
+    assert (parked["event"], parked["reason"]) == ("ended", "completed")
+    assert parked["route_id"] == ROSTER_ROUTE and parked["model"] == "gemini-4-hydrogen-medium"
+    assert (events[SWARM_KILLED]["reason"], events[SWARM_KILLED]["source"]) == ("killed", "state:swarm-members")
+    # Nested children resolve liveness through the root conversation's process.
+    assert events[GRANDCHILD]["event"] == "started" and events[GRANDCHILD]["owner_session_id"] == RUNNING
+    orphan = events[ORPHAN]
+    assert (orphan["event"], orphan["reason"], orphan["source"]) == ("ended", "owner_gone", "state:presence-lock")
+    # Unrecognized or not-yet-written state yields no event, never a guess.
+    assert UNKNOWN_STATUS not in events and NOT_YET_IN_DB not in events
+    assert ROOT not in events and DEAD_ROOT not in events
+
+
+def test_agy_tracker_reports_owner_gone_once_the_process_releases_its_lock(agy_state):
+    _seed(agy_state)
+    tracker = get_adapter("agy").native_agent_tracker()
+    assert _by_agent(tracker.scan([ROOT]))[RUNNING]["event"] == "started"
+
+    agy_state.release(ROOT)
+
+    events = _by_agent(tracker.scan([ROOT]))
+    assert (events[RUNNING]["event"], events[RUNNING]["reason"]) == ("ended", "owner_gone")
+    assert (events[BACKGROUND]["event"], events[BACKGROUND]["reason"]) == ("ended", "owner_gone")
+    # Killed stays killed, and finished stays completed, regardless of the owner.
+    assert events[KILLED]["reason"] == "killed"
+    assert (events[FINISHED]["reason"], events[PARKED]["reason"]) == ("completed", "completed")
+
+
+def test_agy_tracker_yields_nothing_for_unreadable_or_unrecognized_state(agy_state, tmp_path):
+    _seed(agy_state)
+    from agroute.native_agy import AgyNativeTracker
+
+    # No /proc/locks: owner liveness is unknown, so active children are not claimed either way,
+    # while finished and killed children still are.
+    fake_proc = tmp_path / "fake-proc"
+    fake_proc.mkdir()
+    events = _by_agent(AgyNativeTracker(agy_state.root, proc_root=fake_proc).scan([ROOT]))
+    assert RUNNING not in events and BACKGROUND not in events
+    assert events[FINISHED]["reason"] == "completed" and events[KILLED]["reason"] == "killed"
+    # Missing state directory.
+    assert AgyNativeTracker(tmp_path / "missing").scan([ROOT]) == []
+    # Unsafe owner ids are never used as paths.
+    assert AgyNativeTracker(agy_state.root).scan(["../../etc", ""]) == []
+    # A runtime database in an unrecognized format.
+    other = tmp_path / "other-agy"
+    other.mkdir()
+    with sqlite3.connect(other / "conversation_summaries.db") as db:
+        db.execute("CREATE TABLE conversation_summaries (conversation_id text, status text)")
+        db.execute("INSERT INTO conversation_summaries VALUES (?, ?)", (RUNNING, RUN))
+    assert AgyNativeTracker(other).scan([ROOT]) == []
+
+
+# -- PostToolUse hooks ----------------------------------------------------------------------------
+
+
+def _seed_repo(root: Path) -> tuple[Path, Path]:
+    repo = root / "repo"
+    repo.mkdir()
+    cfg = repo / "agroute.toml"
+    cfg.write_text(
+        '[agents.agy]\nplan = "ultra-200"\n'
+        '[[agents.agy.native_candidates]]\nmodel = "gemini-4-carbon-high"\neffort = "high"\n'
+        '[[agents.agy.cli_candidates]]\nmodel = "gemini-4-carbon-high"\neffort = "high"\n',
+        encoding="utf-8",
+    )
+    return repo, cfg
+
+
+def _hook(monkeypatch, capsys, cfg, payload):
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    rc = main(["hook", "post-tool", "--host", "agy", "--config", str(cfg), "--no-user-config",
+               "--now", "2026-12-09T18:00:00Z"])
+    out = capsys.readouterr().out.strip()
+    assert rc == 0 and (json.loads(out) if out else {}) == {}
+
+
+def _agent_events(router):
+    return [r for r in read_route_records(router.config.state_root) if r.get("format") == "agroute-agent-event-v1"]
+
+
+@pytest.fixture
+def owned_repo(tmp_path, monkeypatch):
+    repo, cfg = _seed_repo(tmp_path)
+    router = Router(cfg, project=repo, include_user_config=False)
+    router.usage_set("agy", session_used_pct=10.0, session_reset_at="2026-12-09T23:00:00Z",
+                     weekly_used_pct=10.0, weekly_reset_at="2026-12-14T00:00:00Z", now="2026-12-09T17:58:30Z")
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", ROOT)
+    route = router.plan(
+        "agy",
+        {"decision_id": "a" * 64, "chosen": {"model": "agy/gemini-4-carbon-high", "effort": "high"}},
+        prompt="Fix the parser",
+        now="2026-12-09T17:59:00Z",
+    )
+    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID")
+    return repo, cfg, router, route
+
+
+def test_agy_post_tool_hooks_record_native_launches_and_kills(owned_repo, agy_state, monkeypatch, capsys):
+    repo, cfg, router, route = owned_repo
+    routes_before = router.snapshot(all_repos=False)["routed_count"]
+    base = {"conversationId": ROOT, "workspacePaths": [str(repo)], "cwd": str(repo)}
+
+    _hook(monkeypatch, capsys, cfg, {
+        **base,
+        "toolCall": {"name": "invoke_subagent", "args": {
+            "TypeName": "self", "Model": "flash", "Role": "Parser",
+            "Prompt": f"Fix the parser.\nagroute-route: {route['route_id']}"}},
+        "toolResult": {"conversationId": RUNNING},
+    })
+    _hook(monkeypatch, capsys, cfg, {
+        **base,
+        "toolCall": {"name": "swarm", "args": {"action": "add", "name": f"w-{ROSTER_ROUTE}",
+                                               "model": "gemini-4-hydrogen-medium"}},
+        "toolResult": "Created At: 2026-12-09T18:00:00Z\n" + json.dumps({
+            "status": "added", "name": f"w-{ROSTER_ROUTE}", "model": "gemini-4-hydrogen-medium",
+            "conversation_id": PARKED}),
+    })
+    agy_state.swarm(ROOT, {f"w-{ROSTER_ROUTE}": {"conversation_id": PARKED, "role": "worker", "phase": "KILLED",
+                                                 "killed": True, "applied_model": "gemini-4-hydrogen-medium"}})
+    _hook(monkeypatch, capsys, cfg, {
+        **base, "toolCall": {"name": "swarm", "args": {"action": "kill", "name": f"w-{ROSTER_ROUTE}"}},
+    })
+    agy_state.subagent(ROOT, BACKGROUND)
+    agy_state.subagent(ROOT, FINISHED)
+    _hook(monkeypatch, capsys, cfg, {
+        **base, "toolCall": {"name": "manage_subagents", "args": {"Action": "kill_all"}},
+    })
+    _hook(monkeypatch, capsys, cfg, {
+        **base, "toolCall": {"name": "manage_subagents", "args": {"Action": "kill", "ConversationIds": [KILLED]}},
+    })
+
+    events = [(e["agent_id"], e["event"], e["reason"], e["source"], e["route_id"], e["model"])
+              for e in _agent_events(router)]
+    assert events == [
+        (RUNNING, "started", None, "hook:PostToolUse:invoke_subagent", route["route_id"], None),
+        (PARKED, "started", None, "hook:PostToolUse:swarm", ROSTER_ROUTE, "gemini-4-hydrogen-medium"),
+        (PARKED, "ended", "killed", "hook:PostToolUse:swarm", ROSTER_ROUTE, "gemini-4-hydrogen-medium"),
+        (BACKGROUND, "ended", "killed", "hook:PostToolUse:manage_subagents", None, None),
+        (FINISHED, "ended", "killed", "hook:PostToolUse:manage_subagents", None, None),
+        (KILLED, "ended", "killed", "hook:PostToolUse:manage_subagents", None, None),
+    ]
+    for e in _agent_events(router):
+        assert e["host"] == "agy" and e["owner_session_id"] == ROOT and e["at"] == "2026-12-09T18:00:00Z"
+    # Agent events never become routes of their own, even when they name one.
+    assert router.snapshot(all_repos=False)["routed_count"] == routes_before
+
+
+def test_agy_post_tool_hook_ignores_failed_or_foreign_tool_calls(owned_repo, agy_state, monkeypatch, capsys):
+    repo, cfg, router, _ = owned_repo
+    base = {"conversationId": ROOT, "workspacePaths": [str(repo)], "cwd": str(repo)}
+    _hook(monkeypatch, capsys, cfg, {**base, "toolCall": {"name": "invoke_subagent", "args": {}},
+                                     "toolResult": {"conversationId": RUNNING}, "toolResultIsError": True})
+    _hook(monkeypatch, capsys, cfg, {**base, "toolCall": {"name": "swarm", "args": {"action": "add", "name": "x"}},
+                                     "toolResult": {"status": "rejected"}})
+    _hook(monkeypatch, capsys, cfg, {**base, "toolCall": {"name": "invoke_subagent", "args": {}},
+                                     "toolResult": {"conversationId": "../escape"}})
+    assert _agent_events(router) == []
