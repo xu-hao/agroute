@@ -879,7 +879,8 @@ correlates these records with `.git/howhard/` (`payloads.sqlite3`, `decision-eve
 `outcomes.jsonl`, and `pending.jsonl`, including `amends` chains). Automatic receipt linking
 uses only `decision_id`; keep howhard's `--id` as a human-readable execution ID.
 
-The `ROUTE` column belongs to agroute: `routed` and `review` are active; `stale` marks an
+The `ROUTE` column belongs to agroute: `routed` and `review` are open (see "Running state"
+below for which open routes are actually running); `stale` marks an
 unobserved, unclosed route whose owning conversation (`owner_session`) ended or whose
 recorded owning OS process (`owner_process`) has exited;
   `done`, `switched`, and `cancelled` are terminal (a route whose worker execution has
@@ -897,6 +898,31 @@ explicitly closed as `done` via `agr close` without an observation displays `uns
 not create a howhard capability observation. JSON exposes `route_status`, `outcome`,
 `outcome_source`, `owner_session`, `owner_process`, `owner_alive`, `worker_process`, `worker_alive`, and `subagent_id`; linked receipts use
 `matched_receipt` and explicitly linked raw observations use `linked_raw`.
+
+### Running state: verified and model-reported counts
+
+`routed_count` (routes still `routed` or `review`) is not a count of running agents: a native
+route stays open until it is observed or closed. Every route therefore also carries a derived
+running state, and snapshots (`agr list --json`, `agr tui`) count running agents separately:
+
+- `run_state`: `running`, `ended`, `planned` (no launch linked) or `unknown`.
+- `run_evidence`: `deterministic` when the state comes from process identity or runtime-emitted
+  host instrumentation (`agroute-agent-event-v1` records linked by `route_id`, or adapter
+  tracker scans of runtime state); `model` when it rests only on model-performed steps (a
+  recorded `subagent_id` or worker name, an `ended` marker, or `agr close`); `null` otherwise.
+- `run_source`: the source behind `run_state` (`process`, `hook:<event>[:<tool>]`,
+  `state:<what was read>`, `agr close`, `agr attach`, or `hook`).
+- `running_verified_count`: live wrapped (`agr exec`) workers plus native agents whose latest
+  event is `started` with no `ended`, including agents that no route links.
+- `running_reported_count`: open routes whose running state is model-reported only.
+- `unrouted_agents`: the running native agents no route links (`host`, `agent_id`, `source`, `at`).
+
+An agent's `ended` event is final and repeated `(host, agent_id, event)` records are harmless.
+Model-reported state is never presented as verified: `agr list` marks it `running?` (verified is
+`running`), `agr tui` headlines `N running · M reported · K need outcome` (`K` counts open routes
+that are not running), and the route detail prints `run_state · verified|model-reported · via
+<source>`. `agr list --state` also accepts `run_state` values, and `agr list` prints the two
+counts and each unrouted agent below the table.
 
 - `agr tui [--repo NAME] [--agent AGENT] [--current-repo] [--limit N | --all] [--refresh-interval SEC] [--no-probe]`:
   interactive Textual terminal dashboard with two full-height `DataTable` views toggled with `u`

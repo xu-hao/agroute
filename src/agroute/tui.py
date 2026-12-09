@@ -184,6 +184,29 @@ def _row_outcome_label(row: dict) -> str:
     return "—"
 
 
+def _run_label(row: dict) -> str:
+    """Short running-state label; model-reported state is never shown as verified."""
+    state = row.get("run_state")
+    if state is None or state == "unknown":
+        return "—"
+    if state == "running":
+        return "running" if row.get("run_evidence") == "deterministic" else "running?"
+    return str(state)
+
+
+def _run_detail(row: dict) -> str:
+    state = row.get("run_state")
+    if state is None:
+        return "—"
+    evidence = {"deterministic": "verified", "model": "model-reported"}.get(row.get("run_evidence"))
+    parts = [str(state)]
+    if evidence:
+        parts.append(evidence)
+    if row.get("run_source"):
+        parts.append(f"via {row['run_source']}")
+    return " · ".join(parts)
+
+
 def _is_active_row(row: dict) -> bool:
     rs = _row_route_status(row)
     return rs in ("routed", "review")
@@ -196,6 +219,7 @@ def _row_matches_state(row: dict, needle: str) -> bool:
         rs,
         _row_route_label(row),
         row.get("outcome"),
+        row.get("run_state"),
         None if out == "—" else out,
         row.get("status"),
     )
@@ -338,7 +362,8 @@ def _detail_text(row: dict) -> str:
         f"selection: session_cost_usd={session_cost} · needed_credit_usd={needed_credit} · available_credit_usd={available_credit}\n"
         f"outcome: {outcome_text} · exec_id: {exec_id} · tokens: {tokens} · duration: {dur} · observed cost: {cost}\n"
         f"label: {row['label']}\n"
-        f"routed: {row['created_at']} · observed: {row.get('observed_at') or '—'}{sess_suffix}{pid_suffix}{worker_suffix}"
+        f"routed: {row['created_at']} · observed: {row.get('observed_at') or '—'}{sess_suffix}{pid_suffix}{worker_suffix}\n"
+        f"running: {_run_detail(row)}"
     )
 
 
@@ -1813,6 +1838,11 @@ def build_app(
         def _update_subject_and_status(self, snapshot: dict) -> None:
             all_rows = list(snapshot.get("routes") or [])
             routed_count = snapshot.get("routed_count", 0)
+            running_verified = snapshot.get("running_verified_count", 0)
+            running_reported = snapshot.get("running_reported_count", 0)
+            need_outcome = sum(
+                1 for row in all_rows if _is_active_row(row) and row.get("run_state") != "running"
+            )
             observed_count = snapshot.get("observed_count", 0)
             history = "shown · h hide" if self._show_history else "hidden · h show"
             repository = "all repos"
@@ -1838,7 +1868,8 @@ def build_app(
             else:
                 self.query_one("#route-subject", Static).update(
                     f"MACHINE │ AGROUTE │ [ROUTES] · quotas (u) │ "
-                    f"{routed_count} routed · {observed_count} observed · "
+                    f"{running_verified} running · {running_reported} reported · "
+                    f"{need_outcome} need outcome · {routed_count} routed · {observed_count} observed · "
                     f"{repository} · {agent} · {model} · {state} · observed {history}"
                 )
             agent_summary = _agent_status_summary(snapshot.get("agents") or {})

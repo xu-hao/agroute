@@ -1,5 +1,14 @@
 # Changelog
 
+## Unreleased
+
+- **Show verified and model-reported running counts separately (#196).** Routes gain
+  `run_state`, `run_evidence` and `run_source`; snapshots and `agr list --json` gain
+  `running_verified_count`, `running_reported_count` and `unrouted_agents` (from
+  `agroute-agent-event-v1` records and adapter tracker scans, with `routed_count` unchanged).
+  `agr list` adds a `RUN` column, a counts line and unrouted agents, `--state` accepts
+  `run_state` values, and `agr tui` shows `N running · M reported · K need outcome`.
+
 ## 0.10.0 — 2026-12-07
 
 - **Accept and emit `null` effort for fixed-effort models (#186).** Discovered fixed-effort
