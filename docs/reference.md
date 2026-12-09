@@ -795,6 +795,13 @@ message sent has been consumed and the event stream reports no running backgroun
 The input also stays open while an `agr send` or `agr interrupt` request still awaits the
 worker's acknowledgement, and the close condition is re-checked once it arrives.
 
+If the worker has already closed its stdin when the first prompt is written (a broken pipe),
+`agr exec` drains its output and waits up to `INPUT_DRAIN_GRACE_S` (default 5 seconds;
+`AGROUTE_EXEC_DRAIN_GRACE_S` overrides it) for it to exit, then returns the worker's own exit
+code. A worker still running after that never received its prompt: `agr exec` terminates it,
+records the exit, and fails with the broken-pipe error. Any other error while writing the
+first prompt fails `agr exec` at once, and the worker is terminated.
+
 The worker then exits, `agr exec` writes `agroute-route-ended-v1`, and the route becomes `done`
 as before. Process identity, attach, and ended records are unchanged.
 

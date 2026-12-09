@@ -45,14 +45,32 @@ CLAUDE_FOLLOWUP_GRACE_S = 30.0
 _CLOSE_POLL_S = 0.2
 
 
-def _followup_grace_s() -> float:
-    raw = os.environ.get("AGROUTE_EXEC_FOLLOWUP_GRACE_S")
+# When the worker's stdin is already closed as the first prompt is written (a broken pipe), how
+# long to drain its output and wait for it to exit before failing the exec and terminating it.
+# `AGROUTE_EXEC_DRAIN_GRACE_S` overrides it.
+INPUT_DRAIN_GRACE_S = 5.0
+
+
+def _grace_from_env(name: str, default: float) -> float:
+    raw = os.environ.get(name)
     try:
-        value = float(raw) if raw is not None else CLAUDE_FOLLOWUP_GRACE_S
+        value = float(raw) if raw is not None else default
     except ValueError:
-        value = CLAUDE_FOLLOWUP_GRACE_S
+        value = default
     # An infinite, NaN, or negative override would unbound or break the wait; use the default.
-    return value if math.isfinite(value) and value >= 0 else CLAUDE_FOLLOWUP_GRACE_S
+    return value if math.isfinite(value) and value >= 0 else default
+
+
+def _followup_grace_s() -> float:
+    return _grace_from_env("AGROUTE_EXEC_FOLLOWUP_GRACE_S", CLAUDE_FOLLOWUP_GRACE_S)
+
+
+def _drain_grace_s() -> float:
+    return _grace_from_env("AGROUTE_EXEC_DRAIN_GRACE_S", INPUT_DRAIN_GRACE_S)
+
+
+class WorkerInputBroken(AgRouteError):
+    """Writing to the worker's stdin failed because the worker closed it (EPIPE)."""
 
 
 class WorkerChannel:
@@ -794,7 +812,9 @@ class ExecSupervisor:
         try:
             self.proc.stdin.write(data)
             self.proc.stdin.flush()
-        except (BrokenPipeError, ValueError, OSError) as exc:
+        except BrokenPipeError as exc:
+            raise WorkerInputBroken(f"worker input is closed: {exc}") from exc
+        except (ValueError, OSError) as exc:
             raise AgRouteError(f"worker input is closed: {exc}") from exc
 
     def _close_input(self) -> None:
@@ -851,12 +871,19 @@ class ExecSupervisor:
             serve.start()
         try:
             self.channel.start()
-        except AgRouteError:
-            # The worker exited or closed stdin before reading its prompt; its own exit code and
-            # output still tell the story, so drain them instead of failing the exec.
+        except WorkerInputBroken as broken:
+            # The worker closed stdin before its first prompt arrived. If it is exiting, its own
+            # exit code and output tell the story: drain them. If it stays alive past the grace,
+            # its prompt was never delivered, so fail the exec (the caller terminates it).
             with self.channel.cond:
                 self._close_input()
-        reader.start()
+            reader.start()
+            try:
+                self.proc.wait(timeout=_drain_grace_s())
+            except subprocess.TimeoutExpired:
+                raise broken from None
+        else:
+            reader.start()
         # Only once the first prompt is out may the close timer act.
         ticker = threading.Thread(target=self._tick_loop, name="agr-exec-close-timer", daemon=True)
         self._threads.append(ticker)

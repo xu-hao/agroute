@@ -496,3 +496,111 @@ def test_worker_that_exits_without_reading_its_prompt_keeps_its_exit_and_output(
     assert proc.returncode == 3, stderr.decode()
     assert stdout.decode().strip() == "stub worker"
     assert harness.ended(rid) == [3]
+
+
+def _exec_in_process(harness, rid, *extra):
+    rc = main(["exec", rid, *harness.flags, *extra])
+    return rc, harness.capsys.readouterr()
+
+
+def test_non_epipe_error_on_first_prompt_write_fails_the_exec(harness, monkeypatch):
+    # Only a broken pipe means "the worker left"; EIO and the like must fail `agr exec`.
+    import errno
+
+    import agroute.routes as routes_mod
+
+    real_popen = subprocess.Popen
+
+    class FailingStdin:
+        def __init__(self, inner):
+            self.inner = inner
+
+        def write(self, data):
+            raise OSError(errno.EIO, "Input/output error")
+
+        def flush(self):
+            pass
+
+        def close(self):
+            self.inner.close()
+
+    def popen(*args, **kwargs):
+        proc = real_popen(*args, **kwargs)
+        if kwargs.get("stdin") == subprocess.PIPE:
+            proc.stdin = FailingStdin(proc.stdin)
+        return proc
+
+    monkeypatch.setattr(routes_mod.subprocess, "Popen", popen)
+    monkeypatch.setenv("FAKE_STEPS", "1")
+    rid = harness.plan("claude", "claude-opus-5-5", "high")
+    rc, captured = _exec_in_process(harness, rid, "--output-file", str(harness.tmp / "eio.out"))
+    assert rc == 1, captured.err
+    assert "Input/output error" in captured.err
+    assert harness.entries("turn_started") == []
+    ended = harness.ended(rid)
+    assert len(ended) == 1 and ended[0] != 0
+
+
+def test_unrelated_channel_start_error_propagates(harness, monkeypatch):
+    from agroute.exec_channel import ClaudeChannel
+    from agroute.validation import AgRouteError
+
+    def boom(self):
+        raise AgRouteError("channel start exploded")
+
+    monkeypatch.setattr(ClaudeChannel, "start", boom)
+    monkeypatch.setenv("FAKE_STEPS", "1")
+    rid = harness.plan("claude", "claude-opus-5-5", "high")
+    rc, captured = _exec_in_process(harness, rid, "--output-file", str(harness.tmp / "boom.out"))
+    assert rc == 1 and "channel start exploded" in captured.err
+    ended = harness.ended(rid)
+    assert len(ended) == 1 and ended[0] != 0
+
+
+def test_live_worker_that_closes_stdin_is_terminated_after_the_drain_grace(harness, monkeypatch, tmp_path):
+    # The prompt never reached the worker and it does not exit: fail within the bound, not hang.
+    quick = tmp_path / "quick-bin"
+    quick.mkdir()
+    stub = quick / "claude"
+    stub.write_text("#!/bin/sh\nexec 0<&-\nexec sleep 60\n", encoding="utf-8")
+    stub.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{quick}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("AGROUTE_EXEC_DRAIN_GRACE_S", "1")
+    rid = harness.plan("claude", "claude-opus-5-5", "high")
+    started = time.monotonic()
+    proc = harness.exec(rid)
+    _, stderr = proc.communicate(timeout=20)
+    assert time.monotonic() - started < 15
+    assert proc.returncode != 0 and "Broken pipe" in stderr.decode()
+    ended = harness.ended(rid)
+    assert len(ended) == 1 and ended[0] != 0
+    worker = next(r["worker_process"] for r in read_route_records(harness.router.config.state_root)
+                  if r.get("route_id") == rid and r.get("worker_process"))
+    assert not is_process_alive(worker)
+
+
+def test_worker_that_closes_stdin_and_writes_200kb_drains_fully(harness, monkeypatch, tmp_path):
+    quick = tmp_path / "quick-bin"
+    quick.mkdir()
+    stub = quick / "claude"
+    stub.write_text("#!/bin/sh\nexec 0<&-\nhead -c 200000 /dev/zero | tr '\\0' x\necho\nexit 3\n",
+                    encoding="utf-8")
+    stub.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{quick}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("AGROUTE_EXEC_DRAIN_GRACE_S", "1")
+    rid = harness.plan("claude", "claude-opus-5-5", "high")
+    proc = harness.exec(rid)
+    stdout, stderr = proc.communicate(timeout=20)
+    assert proc.returncode == 3, stderr.decode()
+    assert len(stdout) == 200001
+    assert harness.ended(rid) == [3]
+
+
+@pytest.mark.parametrize("raw", ["inf", "nan", "-2", "later"])
+def test_drain_grace_rejects_unbounded_or_invalid_overrides(monkeypatch, raw):
+    from agroute import exec_channel
+
+    monkeypatch.setenv("AGROUTE_EXEC_DRAIN_GRACE_S", raw)
+    assert exec_channel._drain_grace_s() == exec_channel.INPUT_DRAIN_GRACE_S
+    monkeypatch.setenv("AGROUTE_EXEC_DRAIN_GRACE_S", "0.5")
+    assert exec_channel._drain_grace_s() == 0.5
