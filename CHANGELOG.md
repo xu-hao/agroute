@@ -12,6 +12,11 @@
   `agr hook post-tool --host agy` appends `agroute-agent-event-v1` records for
   `invoke_subagent`, `swarm add` / `kill`, and `manage_subagents kill` / `kill_all`. See
   "Antigravity native agent tracking" in `docs/reference.md`.
+- **Scope CLI worker discovery to the owner's process tree (#207).** The `post-tool` hook no
+  longer binds another session's live `codex exec` / `claude -p` / `agy -p` process to a route;
+  only descendants of the route's live `owner_process` qualify, and with none the route ends
+  as `cli_exit`. The related tests now read an injected process root instead of the host's
+  real process table.
 
 ## 0.10.0 — 2026-12-07
 
