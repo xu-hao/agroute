@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Track Antigravity native subagents from runtime state (#199).** `invoke_subagent`
+  children and `swarm` workers are now classified from state the Antigravity runtime writes:
+  conversation status and `not_fully_idle` in `conversation_summaries.db`, subagent and
+  swarm-roster kill state, and the owning process's presence lock. A finished or parked worker
+  reads as `ended` (`completed`). A killed one reads as `ended` (`killed`). A worker whose
+  `agy` process has exited reads as `ended` (`owner_gone`). Before this change, all of these
+  stayed open until `swarm kill`. `AgyAdapter.native_agent_tracker()` exposes the scan, and
+  `agr hook post-tool --host agy` appends `agroute-agent-event-v1` records for
+  `invoke_subagent`, `swarm add` / `kill`, and `manage_subagents kill` / `kill_all`. See
+  "Antigravity native agent tracking" in `docs/reference.md`.
 - **Scope CLI worker discovery to the owner's process tree (#207).** The `post-tool` hook no
   longer binds another session's live `codex exec` / `claude -p` / `agy -p` process to a route;
   only descendants of the route's live `owner_process` qualify, and with none the route ends
