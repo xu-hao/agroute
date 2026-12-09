@@ -1,5 +1,24 @@
 # Changelog
 
+## Unreleased
+
+- **Make the model-based route protocol for native agents robust and documented (#200).**
+  `agr plan` now emits native launch calls the host tool accepts: the Claude Code `Agent`
+  `model` is `opus`, `sonnet`, `haiku` or `fable` (the route keeps the resolved model, and an
+  unmappable model plans with a warning), and adapters normalize alias and full id for
+  comparison (`normalize_model`). Every native invocation carries the route token
+  `agroute-route: route-<id>` (`invocation.route_token`, ending the prompt; an Antigravity
+  `swarm` worker is named with the route ID), and `agr close --switched-to` continuation routes
+  now carry a stored invocation, returned as `continuation_invocation`. The new
+  `agroute.hooks.link_native_launch` helper links a launch to a route by token, else only when
+  exactly one open route matches the owner session, host tool and normalized model, and never by
+  newest route; the `post-tool` hook uses it for `invoke_subagent`, `swarm` and synchronous
+  `Agent` / `close_agent` completion instead of picking the newest route. The `Stop` reminder
+  lists the coordinator's open routes, marks those with no linked launch, and gives the exact
+  `howhard observe` or `agr close` commands. `docs/reference.md` documents which steps are
+  model-performed, each failure mode and how it shows, and what coordinators must do; the
+  `agroute` skill instructs coordinators accordingly.
+
 ## 0.10.0 — 2026-12-07
 
 - **Accept and emit `null` effort for fixed-effort models (#186).** Discovered fixed-effort

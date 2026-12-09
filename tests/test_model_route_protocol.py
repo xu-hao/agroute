@@ -1,0 +1,412 @@
+"""Model-based route protocol for native agents: launchable plans, route tokens, linking, reminders (#200)."""
+
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+import re
+
+import pytest
+
+from agroute import Router
+from agroute.adapters import get_adapter
+from agroute.cli import main
+from agroute.hooks import link_native_launch
+from agroute.route_store import append_route_records, read_route_records
+
+TOKEN_RE = re.compile(r"^agroute-route: (route-[0-9a-f]{12})$", re.M)
+CLAUDE_ALIASES = {"opus", "sonnet", "haiku", "fable"}
+SESSION = "coordinator-session"
+
+
+def _repo(root: Path) -> Path:
+    repo = root / "repo"
+    (repo / ".git" / "howhard").mkdir(parents=True)
+    (repo / "agroute.toml").write_text(
+        '[agents.agy]\nplan = "ultra-200"\n'
+        '[[agents.agy.native_candidates]]\nmodel = "gemini-4-carbon-medium"\neffort = "medium"\n'
+        '[[agents.agy.native_candidates]]\nmodel = "pro"\neffort = "standard"\n'
+        '[[agents.agy.cli_candidates]]\nmodel = "gemini-4-carbon-medium"\neffort = "medium"\n\n'
+        '[agents.codex]\nplan = "plus-20"\n'
+        '[[agents.codex.native_candidates]]\nmodel = "gpt-6.2-sol"\neffort = "high"\n'
+        '[[agents.codex.cli_candidates]]\nmodel = "gpt-6.2-sol"\neffort = "high"\n\n'
+        '[agents.claude]\nplan = "max_20x"\n'
+        '[[agents.claude.native_candidates]]\nmodel = "claude-opus-5-5"\neffort = "high"\n'
+        '[[agents.claude.native_candidates]]\nmodel = "claude-sonnet-5-5"\neffort = "high"\n'
+        '[[agents.claude.cli_candidates]]\nmodel = "claude-opus-5-5"\neffort = "high"\n',
+        encoding="utf-8",
+    )
+    return repo
+
+
+@pytest.fixture
+def env(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(tmp_path / "spool"))
+    (tmp_path / "spool").mkdir()
+    repo = _repo(tmp_path)
+    cfg = repo / "agroute.toml"
+    router = Router(cfg, project=repo, include_user_config=False)
+    for agent in ("agy", "codex", "claude"):
+        router.usage_set(
+            agent,
+            session_used_pct=10.0,
+            session_reset_at="2026-12-01T05:00:00Z",
+            weekly_used_pct=10.0,
+            weekly_reset_at="2026-12-07T00:00:00Z",
+            now="2026-12-01T00:00:00Z",
+        )
+    router.counter = 0
+    return router, repo, cfg
+
+
+def _plan(router, host, model, effort, minute, *, prompt="do the work", role="Task Worker", session=SESSION):
+    router.counter += 1
+    return router.plan(
+        host,
+        {
+            "decision_id": f"{router.counter:064x}",
+            "chosen": {"model": f"{host}/{model}", "effort": effort},
+            "cap_met": True,
+            "needs_review": False,
+        },
+        prompt=prompt,
+        role=role,
+        session_id=session,
+        now=f"2026-12-01T00:{minute:02d}:00Z",
+    )
+
+
+def _hook(monkeypatch, capsys, cfg, event, host, payload):
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    argv = ["hook", event, "--host", host, "--config", str(cfg), "--no-user-config",
+            "--now", "2026-12-01T01:00:00Z"]
+    assert main(argv) == 0
+    out = capsys.readouterr().out.strip()
+    return json.loads(out) if out else {}
+
+
+def _claude_payload(repo, tool_input, tool_name="Agent"):
+    return {"session_id": SESSION, "cwd": str(repo), "tool_name": tool_name, "tool_input": tool_input}
+
+
+def _status(router, route_id):
+    return router.show_route(route_id, all_repos=False, now="2026-12-01T01:30:00Z")["route_status"]
+
+
+# --- Launchable invocations -------------------------------------------------------------------
+
+
+def test_claude_plan_emits_an_alias_the_agent_tool_accepts_and_keeps_the_resolved_model(env):
+    router, _, _ = env
+    plan = _plan(router, "claude", "claude-opus-5-5", "high", 1)
+    params = plan["invocation"]["parameters"]
+    assert params["model"] in CLAUDE_ALIASES
+    assert params["model"] == "opus"
+    assert plan["resolved_target"]["model"] == "claude-opus-5-5"
+    assert plan["howhard_cell"]["model"] == "claude/claude-opus-5-5"
+    # The recorded route keeps the resolved model, not the alias.
+    assert router.show_route(plan["route_id"], all_repos=False)["model"] == "claude-opus-5-5"
+    # The CLI fallback is not the Agent tool, so it keeps the full model id.
+    assert "claude-opus-5-5" in plan["fallback"]["worker_argv"]
+
+
+def test_claude_plan_over_the_cli_emits_the_alias(env, capsys, tmp_path):
+    router, repo, cfg = env
+    decision = tmp_path / "decision.json"
+    decision.write_text(json.dumps({
+        "decision_id": "d" * 64,
+        "chosen": {"model": "claude/claude-sonnet-5-5", "effort": "high"},
+        "cap_met": True,
+        "needs_review": False,
+    }), encoding="utf-8")
+    rc = main(["plan", "--host", "claude", "--decision", str(decision), "--prompt", "review it",
+               "--config", str(cfg), "--no-user-config", "--session-id", SESSION,
+               "--now", "2026-12-01T00:05:00Z", "--json"])
+    assert rc == 0
+    plan = json.loads(capsys.readouterr().out)
+    assert plan["invocation"]["parameters"]["model"] == "sonnet"
+    assert plan["resolved_target"]["model"] == "claude-sonnet-5-5"
+
+
+def test_adapters_normalize_alias_and_full_model_id_for_comparison():
+    claude = get_adapter("claude")
+    assert claude.normalize_model("opus") == claude.normalize_model("claude-opus-5-5")
+    assert claude.normalize_model("claude/claude-opus-5-5") == claude.normalize_model("OPUS")
+    assert claude.normalize_model("sonnet") != claude.normalize_model("claude-opus-5-5")
+    assert claude.native_launch_model("claude-haiku-4-5") == "haiku"
+    # Antigravity and Codex model ids are compared as given.
+    assert get_adapter("codex").normalize_model("gpt-6.2-sol") == "gpt-6.2-sol"
+    assert get_adapter("agy").normalize_model("flash") == "flash"
+    assert get_adapter("agy").native_launch_model("gemini-4-carbon-medium") == "gemini-4-carbon-medium"
+
+
+# --- Route token -------------------------------------------------------------------------------
+
+
+def test_every_native_invocation_carries_the_route_token(env):
+    router, _, _ = env
+    claude = _plan(router, "claude", "claude-opus-5-5", "high", 1, prompt="audit the module")
+    codex = _plan(router, "codex", "gpt-6.2-sol", "high", 2, prompt="fix the test")
+    sub = _plan(router, "agy", "pro", "standard", 3, prompt="survey the repo")
+    swarm = _plan(router, "agy", "gemini-4-carbon-medium", "medium", 4, prompt="write the docs")
+
+    for plan, key in ((claude, "prompt"), (codex, "prompt"), (sub, "Prompt"), (swarm, "brief")):
+        invocation = plan["invocation"]
+        line = f"agroute-route: {plan['route_id']}"
+        assert invocation["route_token"] == line
+        text = invocation["parameters"][key]
+        assert TOKEN_RE.findall(text) == [plan["route_id"]]
+        assert text.rstrip().endswith(line)
+        assert invocation["route_token_embedded"] is True
+    assert claude["invocation"]["parameters"]["prompt"].startswith("audit the module")
+    # An Antigravity swarm worker's roster name is the route id itself.
+    assert swarm["invocation"]["parameters"]["name"] == swarm["route_id"]
+
+
+def test_invocation_without_a_prompt_still_reports_the_token_to_append(env):
+    router, _, _ = env
+    claude = _plan(router, "claude", "claude-opus-5-5", "high", 1, prompt=None)
+    invocation = claude["invocation"]
+    assert "prompt" not in invocation["parameters"]
+    assert invocation["route_token"] == f"agroute-route: {claude['route_id']}"
+    assert invocation["route_token_embedded"] is False
+    swarm = _plan(router, "agy", "gemini-4-carbon-medium", "medium", 2, prompt=None)
+    assert swarm["invocation"]["route_token_embedded"] is True
+    assert swarm["invocation"]["parameters"]["name"] == swarm["route_id"]
+
+
+def test_switched_continuation_routes_carry_an_invocation_with_a_token(env, capsys):
+    router, _, cfg = env
+    first = _plan(router, "claude", "claude-opus-5-5", "high", 1)
+    rc = main(["close", first["route_id"], "--switched-to", "claude/claude-sonnet-5-5", "--effort", "high",
+               "--config", str(cfg), "--no-user-config", "--now", "2026-12-01T00:10:00Z", "--json"])
+    assert rc == 0
+    closed = json.loads(capsys.readouterr().out)
+    cont_id = closed["continuation_route_id"]
+    invocation = closed["continuation_invocation"]
+    assert invocation["kind"] == "native_tool" and invocation["tool_name"] == "Agent"
+    assert invocation["parameters"]["model"] == "sonnet"
+    assert invocation["route_token"] == f"agroute-route: {cont_id}"
+    assert invocation["route_token_embedded"] is False  # the coordinator writes the continuation prompt
+    stored = router.show_route(cont_id, all_repos=False)
+    assert stored["invocation"] == invocation
+
+    swarm = _plan(router, "agy", "gemini-4-carbon-medium", "medium", 2)
+    cli_cont = router.close_route(swarm["route_id"], switched_to="codex/gpt-6.2-sol", effort="high",
+                                  now="2026-12-01T00:11:00Z")
+    cli_invocation = cli_cont["continuation_invocation"]
+    assert cli_invocation["kind"] == "cli_command"
+    assert cli_invocation["argv"][:2] == ["agr", "exec"] and cli_cont["continuation_route_id"] in cli_invocation["argv"]
+
+    swarm2 = _plan(router, "agy", "pro", "standard", 3)
+    sw_cont = router.close_route(swarm2["route_id"], switched_to="agy/gemini-4-carbon-medium", effort="medium",
+                                 now="2026-12-01T00:12:00Z")
+    sw_invocation = sw_cont["continuation_invocation"]
+    assert sw_invocation["tool_name"] == "swarm"
+    assert sw_invocation["parameters"]["name"] == sw_cont["continuation_route_id"]
+
+
+# --- Linking helper ----------------------------------------------------------------------------
+
+
+def _link(router, repo, **kwargs):
+    kwargs.setdefault("host", "claude")
+    kwargs.setdefault("tool", "Agent")
+    return link_native_launch(
+        router.config, {"session_id": SESSION, "cwd": str(repo)}, session_id=SESSION, **kwargs
+    )
+
+
+def test_link_by_token_picks_the_tokened_route_not_the_newest(env):
+    router, repo, _ = env
+    older = _plan(router, "claude", "claude-opus-5-5", "high", 1)
+    newer = _plan(router, "claude", "claude-opus-5-5", "high", 2)
+    link = _link(router, repo, model="opus", launch_input=older["invocation"]["parameters"])
+    assert (link.route_id, link.method) == (older["route_id"], "token")
+    assert link.route_id != newer["route_id"]
+
+
+def test_link_without_token_requires_exactly_one_matching_open_route(env):
+    router, repo, _ = env
+    only = _plan(router, "claude", "claude-opus-5-5", "high", 1)
+    _plan(router, "claude", "claude-sonnet-5-5", "high", 2)
+    other_session = _plan(router, "claude", "claude-opus-5-5", "high", 3, session="another-session")
+    link = _link(router, repo, model="opus", launch_input={"prompt": "no token here"})
+    assert (link.route_id, link.method) == (only["route_id"], "unique")
+    assert other_session["route_id"] not in link.candidates
+    # The alias and the full id name the same model.
+    assert _link(router, repo, model="claude-opus-5-5").route_id == only["route_id"]
+    # A different host tool never matches.
+    assert _link(router, repo, model="opus", host="codex", tool="spawn_agent").route_id is None
+
+
+def test_ambiguous_launch_stays_unlinked_and_lists_candidates(env):
+    router, repo, _ = env
+    a = _plan(router, "claude", "claude-opus-5-5", "high", 1)
+    b = _plan(router, "claude", "claude-opus-5-5", "high", 2)
+    link = _link(router, repo, model="opus", launch_input={"prompt": "no token"})
+    assert link.route_id is None and link.method == "ambiguous"
+    assert set(link.candidates) == {a["route_id"], b["route_id"]}
+
+
+def test_unresolvable_token_never_falls_back_to_a_guess(env):
+    router, repo, _ = env
+    _plan(router, "claude", "claude-opus-5-5", "high", 1)
+    link = _link(router, repo, model="opus", launch_input={"prompt": "x\nagroute-route: route-ffffffffffff"})
+    assert link.route_id is None and link.method == "none"
+    # Two different tokens in one launch are contradictory.
+    two = _link(router, repo, model="opus",
+                launch_input={"prompt": "agroute-route: route-aaaaaaaaaaaa\nagroute-route: route-bbbbbbbbbbbb"})
+    assert two.route_id is None
+
+
+def test_already_linked_routes_are_not_matched_again(env):
+    router, repo, cfg = env
+    first = _plan(router, "claude", "claude-opus-5-5", "high", 1)
+    second = _plan(router, "claude", "claude-opus-5-5", "high", 2)
+    append_route_records(router.config.state_root, [{
+        "format": "agroute-agent-event-v1", "host": "claude", "agent_id": "agent-1",
+        "owner_session_id": SESSION, "event": "started", "reason": None,
+        "source": "hook:PostToolUse:Agent", "at": "2026-12-01T00:03:00Z",
+        "route_id": first["route_id"], "model": "opus",
+    }])
+    link = _link(router, repo, model="opus", launch_input={"prompt": "no token"})
+    assert (link.route_id, link.method) == (second["route_id"], "unique")
+
+
+# --- Hooks use the linking helper --------------------------------------------------------------
+
+
+def test_agent_completion_ends_the_route_matched_by_alias(env, monkeypatch, capsys):
+    router, repo, cfg = env
+    rid = _plan(router, "claude", "claude-opus-5-5", "high", 1)["route_id"]
+    _hook(monkeypatch, capsys, cfg, "post-tool", "claude",
+          _claude_payload(repo, {"model": "opus", "prompt": "unrelated"}))
+    assert _status(router, rid) == "done"
+
+
+def test_agent_completion_with_token_ends_that_route_not_the_newest(env, monkeypatch, capsys):
+    router, repo, cfg = env
+    older = _plan(router, "claude", "claude-opus-5-5", "high", 1)
+    newer = _plan(router, "claude", "claude-opus-5-5", "high", 2)
+    _hook(monkeypatch, capsys, cfg, "post-tool", "claude",
+          _claude_payload(repo, older["invocation"]["parameters"]))
+    assert _status(router, older["route_id"]) == "done"
+    assert _status(router, newer["route_id"]) == "routed"
+
+
+def test_agent_completion_ambiguity_leaves_every_route_open(env, monkeypatch, capsys):
+    router, repo, cfg = env
+    a = _plan(router, "claude", "claude-opus-5-5", "high", 1)
+    b = _plan(router, "claude", "claude-opus-5-5", "high", 2)
+    _hook(monkeypatch, capsys, cfg, "post-tool", "claude", _claude_payload(repo, {"model": "opus", "prompt": "p"}))
+    assert _status(router, a["route_id"]) == "routed"
+    assert _status(router, b["route_id"]) == "routed"
+
+
+def test_invoke_subagent_attaches_the_tokened_route_not_the_newest(env, monkeypatch, capsys):
+    router, repo, cfg = env
+    older = _plan(router, "agy", "pro", "standard", 1)
+    newer = _plan(router, "agy", "pro", "standard", 2)
+    payload = {
+        "conversationId": SESSION, "workspacePaths": [str(repo)], "cwd": str(repo),
+        "toolCall": {"name": "invoke_subagent", "args": older["invocation"]["parameters"]},
+        "toolResult": '{"conversationId": "child-1"}',
+    }
+    _hook(monkeypatch, capsys, cfg, "post-tool", "agy", payload)
+    assert router.show_route(older["route_id"], all_repos=False)["subagent_id"] == "child-1"
+    assert router.show_route(newer["route_id"], all_repos=False)["subagent_id"] is None
+
+
+def test_invoke_subagent_ambiguity_attaches_nothing(env, monkeypatch, capsys):
+    router, repo, cfg = env
+    a = _plan(router, "agy", "pro", "standard", 1)
+    b = _plan(router, "agy", "pro", "standard", 2)
+    payload = {
+        "conversationId": SESSION, "workspacePaths": [str(repo)], "cwd": str(repo),
+        "toolCall": {"name": "invoke_subagent", "args": {"Model": "pro", "Prompt": "no token"}},
+        "toolResult": '{"conversationId": "child-1"}',
+    }
+    _hook(monkeypatch, capsys, cfg, "post-tool", "agy", payload)
+    assert router.show_route(a["route_id"], all_repos=False)["subagent_id"] is None
+    assert router.show_route(b["route_id"], all_repos=False)["subagent_id"] is None
+
+
+def test_swarm_add_with_route_named_worker_links_by_name(env, monkeypatch, capsys):
+    router, repo, cfg = env
+    older = _plan(router, "agy", "gemini-4-carbon-medium", "medium", 1)
+    newer = _plan(router, "agy", "gemini-4-carbon-medium", "medium", 2)
+    payload = {
+        "conversationId": SESSION, "workspacePaths": [str(repo)], "cwd": str(repo),
+        "toolCall": {"name": "swarm", "args": older["invocation"]["parameters"]},
+    }
+    _hook(monkeypatch, capsys, cfg, "post-tool", "agy", payload)
+    payload["toolCall"] = {"name": "swarm", "args": {"action": "kill", "name": older["route_id"]}}
+    _hook(monkeypatch, capsys, cfg, "post-tool", "agy", payload)
+    assert _status(router, older["route_id"]) == "done"
+    assert _status(router, newer["route_id"]) == "routed"
+
+
+# --- Stop reconciliation -----------------------------------------------------------------------
+
+
+def test_stop_reminder_lists_open_routes_flags_unlinked_launches_and_gives_commands(env, monkeypatch, capsys):
+    router, repo, cfg = env
+    linked = _plan(router, "claude", "claude-opus-5-5", "high", 1)
+    unlinked = _plan(router, "claude", "claude-sonnet-5-5", "high", 2)
+    append_route_records(router.config.state_root, [{
+        "format": "agroute-agent-event-v1", "host": "claude", "agent_id": "agent-1",
+        "owner_session_id": SESSION, "event": "started", "reason": None,
+        "source": "hook:PostToolUse:Agent", "at": "2026-12-01T00:03:00Z",
+        "route_id": linked["route_id"], "model": "opus",
+    }])
+    response = _hook(monkeypatch, capsys, cfg, "stop", "claude",
+                     {"session_id": SESSION, "cwd": str(repo), "stop_hook_active": False})
+    assert response["decision"] == "block"
+    reason = response["reason"]
+    for route in (linked, unlinked):
+        assert route["route_id"] in reason
+        assert f"howhard observe {route['decision_id']} <clean|loud|silent|interrupted>" in reason
+        assert f"agr close {route['route_id']} --status cancelled" in reason
+    lines = {line for line in reason.splitlines() if linked["route_id"] in line or unlinked["route_id"] in line}
+    unlinked_line = next(line for line in lines if unlinked["route_id"] in line and "no linked launch" in line)
+    assert "agroute-route" in reason
+    assert not any(linked["route_id"] in line and "no linked launch" in line for line in lines)
+    assert unlinked_line
+
+
+def test_stop_reminder_on_antigravity_uses_the_same_reconciliation(env, monkeypatch, capsys):
+    router, repo, cfg = env
+    plan = _plan(router, "agy", "pro", "standard", 1)
+    response = _hook(monkeypatch, capsys, cfg, "stop", "agy", {
+        "conversationId": SESSION, "workspacePaths": [str(repo)], "cwd": str(repo),
+        "fullyIdle": True, "terminationReason": "NO_TOOL_CALL",
+    })
+    assert response["decision"] == "continue"
+    assert plan["route_id"] in response["reason"]
+    assert "no linked launch" in response["reason"]
+    assert f"agr close {plan['route_id']} --status cancelled" in response["reason"]
+
+
+def test_stop_reminder_names_the_close_command_for_a_raw_native_route(env, monkeypatch, capsys):
+    router, repo, cfg = env
+    first = _plan(router, "claude", "claude-opus-5-5", "high", 1)
+    cont = router.close_route(first["route_id"], switched_to="claude/claude-sonnet-5-5", effort="high",
+                              now="2026-12-01T00:10:00Z")["continuation_route_id"]
+    response = _hook(monkeypatch, capsys, cfg, "stop", "claude",
+                     {"session_id": SESSION, "cwd": str(repo), "stop_hook_active": False})
+    reason = response["reason"]
+    assert cont in reason
+    assert f"agr close {cont} --tokens <N> --seconds <SEC> --credit-usd <USD>" in reason
+
+
+def test_stop_reminder_bounds_a_long_route_list(env, monkeypatch, capsys):
+    router, repo, cfg = env
+    ids = [_plan(router, "claude", "claude-opus-5-5", "high", minute)["route_id"] for minute in range(1, 13)]
+    response = _hook(monkeypatch, capsys, cfg, "stop", "claude",
+                     {"session_id": SESSION, "cwd": str(repo), "stop_hook_active": False})
+    reason = response["reason"]
+    assert sum(rid in reason for rid in ids) == 8
+    assert "4 more" in reason
+    assert reason.count("\n") < 40

@@ -700,18 +700,33 @@ eligible candidate pool and emits an `agroute-execution-plan-v1` object:
 - **`execution_mode = "native"` (`target_agent == host_agent`)**:
   - `agy`, concrete model slug (for example `claude-opus-5-5-high`): `tool_name = "swarm"`
     with `action = "add"`, `name`, `model` (the slug, which already names its effort),
-    `workspace`, and optional `brief` (the prompt). `name` is the `--role` reduced to a
-    lowercase roster slug matching `[a-z0-9]+(-[a-z0-9]+)*` and clamped to at most 24
-    characters without trailing hyphens, for example `Parser Builder`
-    becomes `parser-builder`. An empty result or a reserved roster name (`all`,
-    `coordinator`) becomes `task-worker`.
+    `workspace`, and optional `brief` (the prompt). `name` is the route ID, so the worker
+    can be linked back to its route and addressed by `swarm` `action = "kill"` (see
+    {ref}`native-route-protocol`). `AgentAdapter.build_native_invocation` alone builds the
+    role slug instead: `--role` reduced to a lowercase roster slug matching
+    `[a-z0-9]+(-[a-z0-9]+)*`, clamped to at most 24 characters without trailing hyphens
+    (`Parser Builder` becomes `parser-builder`; an empty result or a reserved roster name
+    (`all`, `coordinator`) becomes `task-worker`).
   - `agy`, configured `invoke_subagent` tier (`inherit`, `flash_lite`, `flash`, `pro`):
     `tool_name = "invoke_subagent"` with `TypeName`, `Model`, `Role`, `Workspace`, and
     optional `Prompt`.
   - `claude`: `tool_name = "Agent"` with `subagent_type`, `description`, `model`, `effort`,
-    and optional `prompt`.
+    and optional `prompt`. The `Agent` tool accepts only `opus`, `sonnet`, `haiku` or `fable`
+    for `model`, so `model` is that alias (`claude-opus-5-5` becomes `opus`). The route keeps
+    the resolved model: `resolved_target.model`, `howhard_cell.model` and the route's `model`
+    stay `claude-opus-5-5`, and `fallback.worker_argv` keeps the full id because `claude -p
+    --model` accepts it. A model that names none of the four aliases is emitted unchanged
+    with a `plan:` warning, since the tool may refuse it.
   - `codex`: `tool_name = "spawn_agent"` with `model`, `reasoning_effort`, optional
     `agent_type`, and optional `prompt`.
+- **Route token on every native invocation.** `invocation.route_token` is the exact line
+  `agroute-route: <route_id>`. When the plan has a prompt, the token ends that prompt
+  parameter (`prompt`, `Prompt` or `brief`) as its own line and `invocation.route_token_embedded`
+  is `true`. A `swarm` invocation embeds the token in `name` instead. Without `--prompt`
+  there is no prompt parameter, `route_token_embedded` is `false`, and the coordinator ends
+  the prompt it writes with the `route_token` line. A native `agr close --switched-to`
+  continuation route gets the same kind of invocation (see
+  {ref}`native-route-protocol`).
 - **`execution_mode = "cli"` (`target_agent != host_agent`)**:
   - `invocation.argv` runs `agr exec <route_id> -- <worker_argv...>`; `worker_argv`
     preserves the target command for inspection. The wrapper carries explicit config,
@@ -859,13 +874,13 @@ interface and dynamic dispatch registry (`agroute.adapters`). Each supported age
 - `capture_adapter`: CLI stream output capture protocol name (`agy-print-v1`, `claude-sdk-v1`, `codex-exec-v1`).
 - `validate_native_candidate`: agent-specific constraints on native subagent model parameters (in Antigravity, a concrete model slug or an `invoke_subagent` tier).
 - `discover_candidates`: surface-aware local model discovery (`native` vs `cli`).
-- `build_native_invocation`: formats the native tool call directive (`swarm` or `invoke_subagent`, `Agent`, `spawn_agent`).
+- `build_native_invocation`: formats the native tool call directive (`swarm` or `invoke_subagent`, `Agent`, `spawn_agent`). `native_launch_model` and `native_launch_warning` give the model value the launch tool accepts (the Claude `Agent` alias) and flag one it may refuse; `native_prompt_params` and `tag_native_invocation` name the prompt parameter and add the {ref}`route token <native-route-protocol>`; `normalize_model` makes an alias and its full id compare equal.
 - `build_cli_invocation`: constructs the non-interactive CLI argv and prompt delivery mechanism.
 - `discover_live_usage_patch`: discovers rate-limit telemetry from local session files and probe caches.
 - `probe_usage`: performs zero-token or RPC rate-limit probing.
 - `resolve_quota_group` & `resolve_quota_pools`: resolves model-specific or multi-provider quota buckets (such as `3p` and `gemini` pools).
 - `rate_card_key`: resolves a candidate cell to its exact built-in {ref}`rate-card <built-in-rate-cards>` catalog key, or `None`.
-- Optional default-implemented backend hooks (`plan_presets`, `plan_aliases`, `pool_group_alias`, `uses_top_level_fallback_for_pool`, `default_pool_order`, `cli_binary`, `session_env_vars`, `session_payload_keys`, `matches_cli_worker_argv`, `matches_cli_command`, `matches_host_payload`, `native_completion_tools`, `uses_idle_stop_protocol`, `handles_stop_payload`, `migrate_usage_state`, and `matches_model_hint`) that decouple configuration plans, calibration/TUI pool ordering, OS/session liveness, lifecycle hooks, legacy usage store migration, and bare-model inference from hardcoded agent lists.
+- Optional default-implemented backend hooks (`plan_presets`, `plan_aliases`, `pool_group_alias`, `uses_top_level_fallback_for_pool`, `default_pool_order`, `cli_binary`, `session_env_vars`, `session_payload_keys`, `matches_cli_worker_argv`, `matches_cli_command`, `matches_host_payload`, `native_completion_tools`, `normalize_model`, `native_launch_model`, `native_launch_warning`, `native_prompt_params`, `tag_native_invocation`, `uses_idle_stop_protocol`, `handles_stop_payload`, `migrate_usage_state`, and `matches_model_hint`) that decouple configuration plans, calibration/TUI pool ordering, OS/session liveness, lifecycle hooks, legacy usage store migration, and bare-model inference from hardcoded agent lists.
 
 New agent integrations or mock adapters can be registered dynamically via `register_adapter(adapter)`
 and queried with `get_adapter(name)` (with `registered_agents()` exposing every registered backend across validation, config loading, usage stores, hooks, liveness, TUI, and routing without core edits).
@@ -986,13 +1001,16 @@ hours or days until observed, closed, or ended with its owning conversation or p
   - `post-tool` (`run_command|swarm|invoke_subagent|manage_subagents` in Antigravity,
     `Bash|Agent|close_agent` in Claude Code / Codex) backfills `owner_session` strictly from new route IDs emitted in `agr plan` or
     `agr close --switched-to` outputs (never from `agr list`, `agr show`, or input arguments),
-    rebinds default `"task-worker"` swarm roster names on `swarm` `action = "add"`, records
+    links a `swarm` `action = "add"` worker to its route by route-ID name or, failing that,
+    by the one open matching route (never the newest; see {ref}`native-route-protocol`), records
     non-close `agroute-route-ended-v1` events on `swarm` `action = "kill"`,
     `manage_subagents` `Action = "kill"` / `"kill_all"`, synchronous Claude `Agent`
     completion, Codex `close_agent`, or raw synchronous CLI worker completion, and attaches
     live background CLI `worker_process` identities (`{pid, start_token, boot_id}`) so
     `routed_count` tracks active workers and resumes cleanly across `codex exec resume` turns.
-    `invoke_subagent` binds its returned `conversationId` as `subagent_id` for targeted kills.
+    `invoke_subagent` binds its returned `conversationId` as `subagent_id` for targeted kills,
+    on the route its `Prompt` token names or the one open matching route; a synchronous
+    `Agent` completion or `close_agent` ends a route only when exactly one resolves.
     `agr exec` writes its own exact CLI lifecycle events; the command-string hook remains a
     fallback for direct worker CLI calls.
   - `stop` requires explicit `fullyIdle == true` on Antigravity (ignoring `protojson`-omitted
@@ -1001,7 +1019,9 @@ hours or days until observed, closed, or ended with its owning conversation or p
     that conversation across any registered repository, `stop` nudges once
     (`{"decision": "continue", ...}` on Antigravity `NO_TOOL_CALL` with
     `not continuationActive` and `executionNum == 0`, `{"decision": "block", ...}` on
-    Claude/Codex) so forgotten observations/closures complete cleanly; on `USER_CANCELED`,
+    Claude/Codex) so forgotten observations/closures complete cleanly. The reminder lists the
+    open routes with whether each has a linked launch and the exact `howhard observe` or
+    `agr close` commands (see {ref}`native-route-protocol`); on `USER_CANCELED`,
     `ERROR`, budget/invocation limits, or repeated Antigravity idle stop, it appends
     `agroute-route-stale-v1` events and releases unspent reservations.
   - `session-end` appends `agroute-route-stale-v1` events and releases unspent reservations
@@ -1036,6 +1056,93 @@ hours or days until observed, closed, or ended with its owning conversation or p
   (`superseded_by = <new_route_id>`, `switched_from = <old_route_id>`) while releasing its
   reservation once the new plan succeeds. If the replacement plan is refused, the original
   route and its reservation remain unchanged.
+
+(native-route-protocol)=
+### Native route protocol: the model-based fallback
+
+A native agent (an `Agent`, `spawn_agent`, `invoke_subagent` or `swarm` launch inside the
+coordinating session) is not an `agr exec` process, so `agroute` cannot watch it start or
+end. Wherever a host provides deterministic signals (runtime hook events or runtime-written
+state), its agents are tracked from those, and their routes show
+`run_evidence = deterministic`. For every route that no such signal covers, tracking rests on
+steps the model performs. This section is the contract for those steps and for how they fail.
+
+Which steps are which:
+
+| Step | Performed by | Evidence |
+| --- | --- | --- |
+| Run `agr plan` and read the plan | Model | The route record exists, so `run_state` is at least `planned`. |
+| Copy `invocation.parameters` into the host's launch tool unchanged | Model | None: a copied call is indistinguishable from a retyped one. |
+| Record the owner session on the route | Deterministic: `agr plan` reads the host session variables, and the `post-tool` hook backfills it from the `agr plan` output | Process or hook. |
+| Link a launch to its route | Deterministic: a host tracker or the `post-tool` hook calls the linking helper below, which links only by route token or by one unambiguous match | A hook saw the launch. A launch that is not linked leaves `run_state = planned`. |
+| Record `howhard observe` or `agr close` | Model | `run_evidence = model`. |
+| End of a native agent | Deterministic where the host reports it; otherwise the model, through the observation or close | `run_evidence = model` until then. |
+
+**Launch calls.** The plan's `invocation.parameters` is a call the host tool accepts: the
+Claude `Agent` `model` is one of `opus`, `sonnet`, `haiku` or `fable` (the route keeps the full
+resolved id), and every native invocation carries the route token described under
+{ref}`plan resolution <plan-route-token>`. The coordinator copies `parameters` as given and,
+when `route_token_embedded` is `false`, ends its prompt with the `route_token` line.
+
+(plan-route-token)=
+**The route token** is `agroute-route: route-<12 hex>`, one line at the end of the prompt (an
+Antigravity `swarm` worker is named with the route ID instead). Hooks read it from the launch
+tool input. It is a linking aid: counting never requires it, and a launch without it is still
+counted wherever a host tracker sees it. Several different tokens in one launch input
+contradict each other and name no route.
+
+**Linking a launch to a route** (`agroute.hooks.link_native_launch(config, payload, *, host,
+tool, model=None, launch_input=None, session_id=None, include_linked=False)`, returning a
+`LaunchLink` with `route_id`, `method`, `candidates`, `state_root` and `capture_root`). The
+per-host trackers and the `post-tool` hook call it; it only reads the route store.
+
+1. **By token.** When the launch input names exactly one route, the launch links to it if it is
+   open, native on `host`, and owned by `session_id` or by no session. `method = "token"`.
+   A token naming no such route links nothing and does not fall back to step 2.
+2. **Else only when exactly one open route matches.** The same owner session, the same
+   launch tool, the same model after `AgentAdapter.normalize_model` (so `opus` equals
+   `claude-opus-5-5`; a launch that reports no model matches any), and no launch linked to it
+   yet (a route with an agent event, a bound subagent or a bound worker name is linked).
+   `method = "unique"`.
+3. **Never by recency.** When several routes match, `method = "ambiguous"`, `route_id` stays
+   `None` and `candidates` lists them; nothing is linked or ended. No match is
+   `method = "none"`.
+
+The `post-tool` hook uses it to bind an `invoke_subagent` child and a `swarm` worker name to
+their routes, and to end the route a synchronous `Agent` (Claude Code) or `close_agent`
+(Codex) call finished. A hook that cannot resolve one route changes nothing.
+
+**Stop reconciliation.** `agr hook stop` (a `block` on Claude Code and Codex when
+`stop_hook_active` is false, a `continue` on Antigravity when idle) lists the coordinator's open
+routes, at most eight with a count of the rest. Each entry says whether its launch is linked
+(`launch linked`, or `no linked launch`), and gives the exact commands: `howhard observe
+<decision_id> <clean|loud|silent|interrupted> --id <EXECUTION_ID> --json` for a matched
+receipt (the host-affinity `--native` form and its `agr close ROUTE_ID --obs <EXECUTION_ID>`
+follow for a raw native route, and `agr close ROUTE_ID --tokens <N> --seconds <SEC> --credit-usd <USD>`
+for a continuation route), and `agr close ROUTE_ID --status cancelled` for a route that was
+abandoned or never launched.
+
+Failure modes and how they show (`agr list`, `agr tui`, snapshots):
+
+| Failure | What it looks like | What to do |
+| --- | --- | --- |
+| The model plans but never launches | `run_state = planned`, `run_evidence = model`; the Stop reminder says `no linked launch` | `agr close ROUTE_ID --status cancelled` |
+| The launch call was retyped, so the token is gone, and several routes match | The route stays unlinked (`planned`); the launch is not counted against any route | Launch once per route with the plan's call unchanged; close the stray route |
+| The launch used a different model than planned | No match by model; the route stays `planned` | Re-plan (`agr plan --replaces ROUTE_ID`) or close the route with `--status cancelled` |
+| The token names a route that is closed or another session's | Nothing links; no guess is made | Plan a fresh route for the launch |
+| The agent finished but the coordinator never records it | `run_evidence = model`: the route stays open and counts only as model-reported, never as verified running | `howhard observe` or `agr close` |
+| The coordinator's session ends or is canceled first | The route turns `stale` (`session-end`, or `stop` on a cancel) | A late `howhard observe` or `agr close` still settles it |
+| The host rejects the native call (slot limit or HTTP 429) | The route stays `planned` | Use `fallback.argv`, or re-plan with `--replaces`, as the skill describes |
+
+A route resting on these steps is reported as model-reported; displays never present it as
+verified.
+
+Coordinators must: copy the plan's `invocation.parameters` unchanged (and the `route_token`
+line when `route_token_embedded` is `false`); launch exactly one agent per route; and record
+`howhard observe` or `agr close` for every route, including abandoned (`--status cancelled`) and
+switched (`--switched-to`) ones. A `--switched-to` continuation route is launched with its own
+`continuation_invocation` (also stored as the route's `invocation`), whose prompt the
+coordinator writes and ends with that route's token.
 
 ### Route storage, migration, and display bounds
 

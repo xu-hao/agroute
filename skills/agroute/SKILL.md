@@ -69,7 +69,18 @@ while `howhard` owns model/effort selection, execution accounting, and writable 
    - When `execution_mode == "native"` (`target_agent == host_agent`), invoke the host's own
      native delegation tool (`swarm` or `invoke_subagent` in Antigravity, as named by
      `invocation.tool_name`; `Agent` in Claude Code; or `spawn_agent` in Codex) using the exact
-     `invocation.parameters`.
+     `invocation.parameters`. Launch exactly one agent per route, and do not retype or
+     rewrite the call: its `model` is already the alias the tool accepts (Claude `Agent`:
+     `opus`, `sonnet`, `haiku` or `fable`) and its prompt (or, for `swarm`, its `name`) carries
+     the route token `agroute-route: ROUTE_ID` that links the launch to its route. When
+     `invocation.route_token_embedded` is `false` (no `--prompt` was given), end the prompt you
+     write with the `invocation.route_token` line.
+     - Hooks cannot see most native agents finish, so you are the record of it. Every route
+       needs a `howhard observe` or `agr close` (use `--status cancelled` for one you never
+       launched or abandoned). The `Stop` hook lists your open routes, marks any with
+       `no linked launch`, and prints the exact commands; follow them. The failure modes
+       (`run_state = planned`, `run_evidence = model`) are in the "Native route protocol"
+       section of the `agroute` reference documentation.
      - **Native launch failure / host 429 recovery**: If native delegation fails at launch
        (for example, host subagent concurrency or slot limit reached), execute the
        non-interactive CLI command in `fallback.argv` instead. If a worker is refused or
@@ -115,8 +126,9 @@ while `howhard` owns model/effort selection, execution accounting, and writable 
    `howhard` receipts display `—`. After an in-place
    model switch, score only the first model's interruption (`--cause usage_limit`), use
    `agr close ROUTE_ID --switched-to AGENT/MODEL --effort EFFORT` to create a continuation,
-   and close its returned `continuation_route_id` with measured `--tokens`, `--seconds`,
-   and `--credit-usd` after completion. The continuation remains howhard-unscored
+   launch the continuation with the returned `continuation_invocation` (it needs its own
+   prompt, ending with its `route_token` line), and close its returned `continuation_route_id`
+   with measured `--tokens`, `--seconds`, and `--credit-usd` after completion. The continuation remains howhard-unscored
    (`OUTCOME=unscored` on `done`). Use `agr plan --replaces ROUTE_ID` (or `agr close` with
    `--from` / `--superseded-by`) when superseding a route, or `--status cancelled` to abandon a
    plan and release its reservation.

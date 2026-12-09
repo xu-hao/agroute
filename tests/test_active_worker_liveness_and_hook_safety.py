@@ -449,14 +449,14 @@ async def test_swarm_kill_and_subagent_kill_all_drop_routed_count_immediately_wh
         now="2026-12-01T00:00:00Z",
     )
 
-    # Plan 1: active swarm worker with default role, renamed at `swarm add` time to `impl-alpha`.
+    # Plan 1: active swarm worker named after its route, renamed at `swarm add` time to `impl-alpha`.
     r_alpha = router.plan(
         "agy",
         {"decision_id": "a" * 64, "chosen": {"model": "agy/gemini-4-carbon-medium", "effort": "medium"}},
         prompt="Implement alpha",
         now="2026-12-01T00:01:00Z",
     )
-    assert r_alpha["invocation"]["parameters"]["name"] == "task-worker"
+    assert r_alpha["invocation"]["parameters"]["name"] == r_alpha["route_id"]
     _run_hook(
         monkeypatch,
         capsys,
@@ -503,7 +503,7 @@ async def test_swarm_kill_and_subagent_kill_all_drop_routed_count_immediately_wh
 
     assert router.snapshot(all_repos=False, now="2026-12-01T00:04:00Z")["routed_count"] == 3
 
-    # Coordinator permanently kills `rev-beta` via `swarm` `action="kill"` (deferring `howhard observe`).
+    # Coordinator permanently kills `rev-beta` (named by its route ID) via `swarm` `action="kill"`.
     rc_kill, _ = _run_hook(
         monkeypatch,
         capsys,
@@ -512,7 +512,10 @@ async def test_swarm_kill_and_subagent_kill_all_drop_routed_count_immediately_wh
             "conversationId": "conv-swarm-coord",
             "workspacePaths": [str(repo)],
             "cwd": str(repo),
-            "toolCall": {"name": "swarm", "args": {"action": "kill", "name": "rev-beta"}},
+            "toolCall": {
+                "name": "swarm",
+                "args": {"action": "kill", "name": r_beta["invocation"]["parameters"]["name"]},
+            },
         },
     )
     assert rc_kill == 0

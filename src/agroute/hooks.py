@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from dataclasses import dataclass
 import json
 import os
 from pathlib import Path
@@ -10,7 +11,8 @@ import re
 from .adapters import get_adapter
 from .config import load_config
 from .liveness import discover_live_cli_worker_process
-from .route_store import append_route_records, writable_store
+from .route_store import append_route_records, read_route_records, writable_store
+from .route_token import route_tokens_in
 from .routes import (
     ROUTE_ATTACH_FORMAT,
     ROUTE_ENDED_FORMAT,
@@ -28,6 +30,8 @@ _AGR_BIN_RE = re.compile(r"(?:^|[\s/\"'])ag(?:r|route)\b")
 _AGR_PLAN_RE = re.compile(r"\bplan\b")
 _MODEL_FLAG_RE = re.compile(r"(?:--model(?:=|\s+)|-m\s+)['\"]?([A-Za-z0-9._:/-]+)['\"]?")
 _AGR_EXEC_RE = re.compile(r"(?:^|[\s/\"'])ag(?:r|route)\s+exec\b")
+AGENT_EVENT_FORMAT = "agroute-agent-event-v1"
+_REMINDER_MAX_ROUTES = 8
 _CONVERSATION_ID_RE = re.compile(r'"conversationId"\s*:\s*"([^"\\]+)"')
 
 
@@ -131,6 +135,120 @@ def _open_routes_for_session(config, payload: dict, session_id: str) -> list[tup
             if isinstance(sess, dict) and sess.get("session_id") == session_id:
                 matched.append((cr, sr, r))
     return matched
+
+
+@dataclass(frozen=True)
+class LaunchLink:
+    """The outcome of linking one native agent launch to a planned route.
+
+    `method` is `token` (the launch names the route), `unique` (exactly one open route matches
+    the owner session, host tool and model), `ambiguous` (several match: `route_id` stays
+    `None` and `candidates` lists them) or `none` (nothing matches, or the token names no
+    open route). A launch is never linked by recency.
+    """
+
+    route_id: str | None
+    method: str
+    candidates: tuple[str, ...] = ()
+    state_root: Path | None = None
+    capture_root: Path | None = None
+
+
+def _linked_route_ids(state_root: Path) -> set[str]:
+    """Route IDs that already have a launch linked: an agent event with a route, a bound subagent or worker name."""
+    linked: set[str] = set()
+    for rec in read_route_records(state_root):
+        rid = rec.get("route_id")
+        if not isinstance(rid, str) or not rid:
+            continue
+        fmt = rec.get("format")
+        if fmt == AGENT_EVENT_FORMAT:
+            linked.add(rid)
+        elif fmt == ROUTE_ATTACH_FORMAT and (rec.get("subagent_id") or rec.get("worker_name")):
+            linked.add(rid)
+    return linked
+
+
+def link_native_launch(
+    config,
+    payload: dict,
+    *,
+    host: str,
+    tool: str,
+    model: str | None = None,
+    launch_input: object = None,
+    session_id: str | None = None,
+    include_linked: bool = False,
+) -> LaunchLink:
+    """Link a native agent launch to the open route it carries out; never guess by recency.
+
+    The host trackers call this with the launch tool's name (`Agent`, `spawn_agent`,
+    `invoke_subagent` or `swarm`), the model the launch reports (`None` when unknown),
+    and the launch tool input (a dict or text) that may carry the route token.
+
+    1. A launch whose input names exactly one route (`agroute-route: route-<id>` or a
+       worker name embedding the id) links to that route when it is open and native on
+       `host`, and owned by `session_id` or by no session. A token naming no such route, or
+       two different routes, links nothing and never falls back to step 2.
+    2. Otherwise the launch links only when exactly one open native route on `host` has the
+       same owner session, launch tool and normalized model (`AgentAdapter.normalize_model`,
+       so `opus` equals `claude-opus-5-5`), and no launch linked yet unless `include_linked`.
+       More than one match is `ambiguous`.
+
+    The caller records the link (an agent event with the returned `route_id`, a route attach)
+    in `state_root`; this function only reads.
+    """
+    sid = session_id or _extract_session_id(payload)
+    try:
+        adapter = get_adapter(host)
+    except AgRouteError:
+        return LaunchLink(None, "none")
+    tokens = route_tokens_in(launch_input)
+    wanted = adapter.normalize_model(model) if isinstance(model, str) and model.strip() else None
+
+    open_routes: list[tuple[Path, Path, dict]] = []
+    for repo in _candidate_repositories(config, payload):
+        cr, sr = Path(repo["capture_root"]), Path(repo["state_root"])
+        for route in load_repository_routes(cr, sr, str(repo["repository_id"])):
+            if (
+                route.get("route_status") in ("routed", "review")
+                and route.get("execution_mode") == "native"
+                and route.get("host_agent") == host
+            ):
+                open_routes.append((cr, sr, route))
+
+    def owner(route: dict) -> str | None:
+        sess = route.get("owner_session")
+        return sess.get("session_id") if isinstance(sess, dict) else None
+
+    if tokens:
+        if len(tokens) == 1:
+            token = next(iter(tokens))
+            for cr, sr, route in open_routes:
+                if route["route_id"] == token and (sid is None or owner(route) in (None, sid)):
+                    return LaunchLink(token, "token", (token,), sr, cr)
+        return LaunchLink(None, "none")
+
+    if sid is None:
+        return LaunchLink(None, "none")
+    linked_by_root: dict[Path, set[str]] = {}
+    matches: list[tuple[Path, Path, dict]] = []
+    for cr, sr, route in open_routes:
+        if owner(route) != sid or (route.get("invocation") or {}).get("tool_name") != tool:
+            continue
+        if wanted is not None and adapter.normalize_model(str(route.get("model") or "")) != wanted:
+            continue
+        if not include_linked:
+            if sr not in linked_by_root:
+                linked_by_root[sr] = _linked_route_ids(sr)
+            if route["route_id"] in linked_by_root[sr] or route.get("subagent_id"):
+                continue
+        matches.append((cr, sr, route))
+    ids = tuple(route["route_id"] for _, _, route in matches)
+    if len(matches) == 1:
+        cr, sr, route = matches[0]
+        return LaunchLink(route["route_id"], "unique", ids, sr, cr)
+    return LaunchLink(None, "ambiguous" if matches else "none", ids)
 
 
 def _repo_config_for(config, cr: Path, sr: Path):
@@ -297,19 +415,18 @@ def _handle_post_tool(config, host: str, payload: dict, now_dt) -> dict:
             child_id = match.group(1) if match else None
         if not isinstance(child_id, str) or not child_id.strip():
             return {}
-        candidates = []
-        for repo in _candidate_repositories(config, payload):
-            cr, sr = Path(repo["capture_root"]), Path(repo["state_root"])
-            for route in load_repository_routes(cr, sr, str(repo["repository_id"])):
-                if (route.get("route_status") in ("routed", "review")
-                    and (route.get("invocation") or {}).get("tool_name") == "invoke_subagent"
-                    and (route.get("owner_session") or {}).get("session_id") == sid
-                    and route.get("subagent_id") is None):
-                    candidates.append((cr, sr, route))
-        if candidates:
-            cr, sr, route = max(candidates, key=lambda item: item[2]["created_at"])
-            _append_records_by_state_root(config, {sr: (cr, [{
-                "format": ROUTE_ATTACH_FORMAT, "route_id": route["route_id"],
+        link = link_native_launch(
+            config,
+            payload,
+            host=host,
+            tool="invoke_subagent",
+            model=str(tool_args.get("Model") or "").strip() or None,
+            launch_input=tool_args,
+            session_id=sid,
+        )
+        if link.route_id is not None and link.state_root is not None:
+            _append_records_by_state_root(config, {link.state_root: (link.capture_root, [{
+                "format": ROUTE_ATTACH_FORMAT, "route_id": link.route_id,
                 "attached_at": now_iso, "subagent_id": child_id.strip(),
             }])})
         return {}
@@ -324,21 +441,19 @@ def _handle_post_tool(config, host: str, payload: dict, now_dt) -> dict:
         if tool_name == "Agent" and bool(tool_args.get("run_in_background")):
             return {}
         requested_model = str(tool_args.get("model") or "").strip() if tool_name == "Agent" else ""
-        candidates = []
-        for repo in _candidate_repositories(config, payload):
-            cr, sr = Path(repo["capture_root"]), Path(repo["state_root"])
-            for route in load_repository_routes(cr, sr, str(repo["repository_id"])):
-                if (route.get("route_status") in ("routed", "review")
-                    and route.get("execution_mode") == "native"
-                    and route.get("host_agent") == expected_host
-                    and (route.get("invocation") or {}).get("tool_name") == expected_tool
-                    and _session_matches_or_unowned(route, sid)
-                    and (not requested_model or route.get("model") == requested_model)):
-                    candidates.append((cr, sr, route))
-        if candidates:
-            cr, sr, route = max(candidates, key=lambda item: item[2]["created_at"])
-            _append_records_by_state_root(config, {sr: (cr, [{
-                "format": ROUTE_ENDED_FORMAT, "route_id": route["route_id"],
+        link = link_native_launch(
+            config,
+            payload,
+            host=expected_host,
+            tool=expected_tool,
+            model=requested_model or None,
+            launch_input=tool_args,
+            session_id=sid,
+            include_linked=True,
+        )
+        if link.route_id is not None and link.state_root is not None:
+            _append_records_by_state_root(config, {link.state_root: (link.capture_root, [{
+                "format": ROUTE_ENDED_FORMAT, "route_id": link.route_id,
                 "ended_at": now_iso,
                 "reason": ended_reason,
             }])})
@@ -350,11 +465,10 @@ def _handle_post_tool(config, host: str, payload: dict, now_dt) -> dict:
         if not name or action not in ("add", "kill"):
             return {}
         by_sr: dict[Path, tuple[Path, list[dict]]] = {}
-        for repo in _candidate_repositories(config, payload):
-            cr, sr = Path(repo["capture_root"]), Path(repo["state_root"])
-            routes = load_repository_routes(cr, sr, str(repo["repository_id"]))
-            if action == "kill":
-                for r in routes:
+        if action == "kill":
+            for repo in _candidate_repositories(config, payload):
+                cr, sr = Path(repo["capture_root"]), Path(repo["state_root"])
+                for r in load_repository_routes(cr, sr, str(repo["repository_id"])):
                     if r.get("route_status") not in ("routed", "review"):
                         continue
                     if (r.get("invocation") or {}).get("tool_name") != "swarm":
@@ -368,35 +482,25 @@ def _handle_post_tool(config, host: str, payload: dict, now_dt) -> dict:
                                 "reason": "swarm_kill",
                             }
                         )
-            elif action == "add":
-                already_named = any(
-                    r.get("route_status") in ("routed", "review")
-                    and (r.get("invocation") or {}).get("tool_name") == "swarm"
-                    and _swarm_roster_name(r) == name
-                    and _session_matches_or_unowned(r, sid)
-                    for r in routes
+        else:
+            link = link_native_launch(
+                config,
+                payload,
+                host=host,
+                tool="swarm",
+                model=str(tool_args.get("model") or "").strip() or None,
+                launch_input=tool_args,
+                session_id=sid,
+            )
+            if link.route_id is not None and link.state_root is not None:
+                by_sr.setdefault(link.state_root, (link.capture_root, []))[1].append(
+                    {
+                        "format": ROUTE_ATTACH_FORMAT,
+                        "route_id": link.route_id,
+                        "attached_at": now_iso,
+                        "worker_name": name,
+                    }
                 )
-                if not already_named:
-                    req_model = str(tool_args.get("model") or "").strip()
-                    candidates = [
-                        r
-                        for r in routes
-                        if r.get("route_status") in ("routed", "review")
-                        and (r.get("invocation") or {}).get("tool_name") == "swarm"
-                        and _swarm_roster_name(r) == "task-worker"
-                        and (r.get("owner_session") or {}).get("session_id") == sid
-                        and (not req_model or r.get("model") == req_model)
-                    ]
-                    if candidates:
-                        candidates.sort(key=lambda r: r["created_at"], reverse=True)
-                        by_sr.setdefault(sr, (cr, []))[1].append(
-                            {
-                                "format": ROUTE_ATTACH_FORMAT,
-                                "route_id": candidates[0]["route_id"],
-                                "attached_at": now_iso,
-                                "worker_name": name,
-                            }
-                        )
         _append_records_by_state_root(config, by_sr)
         return {}
 
@@ -537,6 +641,55 @@ def _handle_post_tool(config, host: str, payload: dict, now_dt) -> dict:
     return {}
 
 
+def _observe_command(route: dict) -> str:
+    """The exact command that records a finished route's result, per its plan feedback mode."""
+    rid, decision_id = route["route_id"], route.get("decision_id")
+    if not decision_id:
+        return f"agr close {rid} --tokens <N> --seconds <SEC> --credit-usd <USD>"
+    if route.get("host_affinity_applied"):
+        effort = route.get("effort")
+        cell = f"{route.get('qualified_model')}" + (f" {effort}" if effort else "")
+        return (
+            f"howhard observe <TASK> {cell} <clean|loud|silent|interrupted> --native --id <EXECUTION_ID> "
+            f"--text-file <ORIGINAL_TASK_FILE> --project-context <ORIGINAL_CONTEXT_JSON> --json, "
+            f"then agr close {rid} --obs <EXECUTION_ID> --json"
+        )
+    return f"howhard observe {decision_id} <clean|loud|silent|interrupted> --id <EXECUTION_ID> --json"
+
+
+def _stop_reminder(open_items: list[tuple[Path, Path, dict]], *, closing: str) -> str:
+    """Reconcile the coordinator's open routes: what is open, whether a launch is linked, what to run."""
+    linked_by_root: dict[Path, set[str]] = {}
+    lines = [
+        f"{len(open_items)} agroute route(s) from this conversation have no howhard observation or "
+        f"agr close yet. Whether these agents finished rests on what you report, so record each result:"
+    ]
+    for cr, sr, route in open_items[:_REMINDER_MAX_ROUTES]:
+        rid = route["route_id"]
+        if route.get("execution_mode") == "native":
+            if sr not in linked_by_root:
+                linked_by_root[sr] = _linked_route_ids(sr)
+            if rid in linked_by_root[sr] or route.get("subagent_id"):
+                state = "launch linked"
+            else:
+                state = (
+                    f"no linked launch (never launched, or the launch call did not end with "
+                    f"`agroute-route: {rid}`)"
+                )
+        else:
+            state = "wrapped agr exec worker"
+        lines.append(f"- {rid} ({route.get('target_agent')}/{route.get('model')}, {route.get('execution_mode')}): {state}")
+        lines.append(f"    finished: {_observe_command(route)}")
+        lines.append(f"    abandoned or never launched: agr close {rid} --status cancelled")
+    if len(open_items) > _REMINDER_MAX_ROUTES:
+        lines.append(
+            f"- ...and {len(open_items) - _REMINDER_MAX_ROUTES} more open route(s); "
+            f"agr list --state routed shows them."
+        )
+    lines.append(closing)
+    return "\n".join(lines)
+
+
 def _handle_stop(config, host: str, payload: dict, now_dt) -> dict:
     sid = _extract_session_id(payload)
     if not sid:
@@ -558,13 +711,11 @@ def _handle_stop(config, host: str, payload: dict, now_dt) -> dict:
         term_reason = str(payload.get("terminationReason") or "NO_TOOL_CALL")
         cont_active = bool(payload.get("continuationActive", False)) or _nonneg_int(payload.get("executionNum")) > 0
         if term_reason == "NO_TOOL_CALL" and not cont_active:
-            ids = ", ".join(r["route_id"] for _, _, r in open_items[:6])
             return {
                 "decision": "continue",
-                "reason": (
-                    f"Open agroute route(s) ({ids}) in this conversation have no howhard observation or "
-                    f"agr close yet. Record howhard observe (or agr close --status cancelled if abandoned) "
-                    f"before ending the turn."
+                "reason": _stop_reminder(
+                    open_items,
+                    closing="Record the howhard observation or agr close for each before ending the turn.",
                 ),
             }
         _mark_routes_stale(
@@ -576,13 +727,14 @@ def _handle_stop(config, host: str, payload: dict, now_dt) -> dict:
     if not open_items:
         return {}
     if not bool(payload.get("stop_hook_active", False)):
-        ids = ", ".join(r["route_id"] for _, _, r in open_items[:6])
         return {
             "decision": "block",
-            "reason": (
-                f"Open agroute route(s) ({ids}) in this session have no howhard observation or agr close yet. "
-                f"If their workflow is finished or abandoned, record howhard observe or agr close now; if "
-                f"background work is still running, state that briefly and stop."
+            "reason": _stop_reminder(
+                open_items,
+                closing=(
+                    "If their workflow is finished or abandoned, record howhard observe or agr close now; "
+                    "if background work is still running, state that briefly and stop."
+                ),
             ),
         }
     return {}
