@@ -325,7 +325,12 @@ def _record_claude_agent_events(
 ) -> None:
     """Append `build(sr)` events for a Claude agent to its owning repository (that saw it launched, if required)."""
     by_sr: dict[Path, tuple[Path, list[dict]]] = {}
-    for repo in _owning_repositories(config, payload, route_id):
+    if require_launched:
+        # `SubagentStop` and `TaskStop` carry no route token: the owner is whichever store recorded `started`.
+        repos = _candidate_repositories(config, payload)
+    else:
+        repos = _owning_repositories(config, payload, route_id)
+    for repo in repos:
         cr, sr = Path(repo["capture_root"]), Path(repo["state_root"])
         if require_launched and agent_id not in _launched_claude_agents(sr):
             continue

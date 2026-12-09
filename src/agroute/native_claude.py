@@ -27,16 +27,13 @@ from .liveness import _binary_base, _list_live_entries
 from .routes import AGENT_EVENT_FORMAT
 from .validation import format_timestamp
 
-TRACKER_STATE_FORMAT = "agroute-claude-native-tracker-v2"
+TRACKER_STATE_FORMAT = "agroute-claude-native-tracker-v3"
 TRACKER_STATE_FILE = "claude-native-tracker.json"
 SOURCE_META = "state:subagent-meta"
 SOURCE_NOTIFICATION = "state:task-notification"
 SOURCE_PROCESS = "process"
 
 _ROUTE_TOKEN_RE = re.compile(r"^[ \t]*agroute-route:[ \t]*(route-[0-9a-f]{12})[ \t]*$", re.MULTILINE)
-_NOTIFICATION_RE = re.compile(
-    r"<task-notification>(?P<body>(?:(?!</task-notification>).)*)</task-notification>", re.DOTALL
-)
 _TASK_ID_RE = re.compile(r"<task-id>([^<]+)</task-id>")
 _TOOL_USE_ID_RE = re.compile(r"<tool-use-id>([^<]+)</tool-use-id>")
 _STATUS_RE = re.compile(r"<status>(completed|killed|failed)</status>")
@@ -225,7 +222,7 @@ class ClaudeNativeTracker:
             list(proc.iterdir())  # an unreadable proc root is unknown, never "no process"
         except OSError:
             return None
-        root = os.path.normpath(str(self.tasks_root))
+        roots = {os.path.normpath(str(self.tasks_root)), os.path.realpath(self.tasks_root)}
         live: set[str] = set()
         for pid, entry in _list_live_entries(proc).items():
             if _binary_base(entry) != "claude":
@@ -239,11 +236,12 @@ class ClaudeNativeTracker:
                     target = os.path.normpath(os.readlink(link))
                 except OSError:
                     continue
-                if not target.startswith(root + os.sep):
-                    continue
-                parts = target[len(root) + 1 :].split(os.sep)
-                if len(parts) >= 3 and parts[2] == "tasks":
-                    live.add(parts[1])
+                for root in roots:
+                    if not target.startswith(root + os.sep):
+                        continue
+                    parts = target[len(root) + 1 :].split(os.sep)
+                    if len(parts) >= 3 and parts[2] == "tasks":
+                        live.add(parts[1])
         return live
 
     # -- scan ------------------------------------------------------------------------------
@@ -305,7 +303,10 @@ def _mtime_iso(path: Path) -> str | None:
 
 
 def _record_time(record: dict) -> str | None:
-    stamp = record.get("timestamp")
+    attachment = record.get("attachment")
+    stamp = attachment.get("timestamp") if isinstance(attachment, dict) else None
+    if not isinstance(stamp, str):
+        stamp = record.get("timestamp")
     if not isinstance(stamp, str):
         return None
     try:
@@ -315,26 +316,42 @@ def _record_time(record: dict) -> str | None:
 
 
 def _runtime_notifications(record: object) -> list[tuple[str, str]]:
-    """`(id, status)` pairs from one transcript record, only if the runtime itself wrote it."""
-    if not isinstance(record, dict) or record.get("type") != "user":
+    """`(id, status)` pairs from one transcript record, only if the runtime itself wrote it.
+
+    The runtime writes a notification as a `user` record (dequeued between turns) or as an
+    `attachment` record (`queued_command`, absorbed mid-turn), both with the origin
+    `{kind: task-notification, producer: session-task}`. Only the envelope header is read: the
+    text before `<summary>` or `<result>`. A subagent's own reply sits inside `<result>`.
+    """
+    if not isinstance(record, dict):
         return []
-    origin = record.get("origin")
+    content: object = None
+    if record.get("type") == "user":
+        message = record.get("message")
+        if isinstance(message, dict) and message.get("role") == "user":
+            content = message.get("content")
+        origin = record.get("origin")
+    elif record.get("type") == "attachment":
+        attachment = record.get("attachment")
+        if not isinstance(attachment, dict) or attachment.get("type") != "queued_command":
+            return []
+        if attachment.get("commandMode") != "task-notification":
+            return []
+        content = attachment.get("prompt")
+        origin = attachment.get("origin")
+    else:
+        return []
     if not isinstance(origin, dict) or origin.get("kind") != "task-notification" or origin.get("producer") != "session-task":
         return []
-    message = record.get("message")
-    content = message.get("content") if isinstance(message, dict) else None
-    if not isinstance(message, dict) or message.get("role") != "user" or not isinstance(content, str):
+    if not isinstance(content, str) or not content.lstrip().startswith("<task-notification>"):
         return []
-    if not content.lstrip().startswith("<task-notification>"):
+    header = re.split(r"<summary>|<result>", content, maxsplit=1)[0]
+    status = _STATUS_RE.search(header)
+    if status is None:
         return []
     out: list[tuple[str, str]] = []
-    for block in _NOTIFICATION_RE.finditer(content):
-        body = block.group("body")
-        status = _STATUS_RE.search(body)
-        if status is None:
-            continue
-        for pattern in (_TASK_ID_RE, _TOOL_USE_ID_RE):
-            ident = pattern.search(body)
-            if ident is not None:
-                out.append((ident.group(1), status.group(1)))
+    for pattern in (_TASK_ID_RE, _TOOL_USE_ID_RE):
+        ident = pattern.search(header)
+        if ident is not None:
+            out.append((ident.group(1), status.group(1)))
     return out
