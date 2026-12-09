@@ -13,6 +13,7 @@ Process tracking (attach/ended records) stays in `routes.exec_plan_route`.
 
 from __future__ import annotations
 
+import contextlib
 import fcntl
 import hashlib
 import json
@@ -53,6 +54,7 @@ class WorkerChannel:
         self.session_id: str | None = None
         self.input_closed = False
         self.eof = False
+        self.holds = 0
         self._write = None
 
     # -- wiring -------------------------------------------------------------------------------
@@ -91,6 +93,19 @@ class WorkerChannel:
 
     def ready_to_close(self) -> bool:
         return False
+
+    def can_close(self) -> bool:
+        """Whether to close the input now: the protocol is idle and no control request awaits a reply."""
+        return self.holds == 0 and self.ready_to_close()
+
+    @contextlib.contextmanager
+    def hold(self):
+        """Keep the input open while a control request waits for the worker's acknowledgement."""
+        self.holds += 1
+        try:
+            yield
+        finally:
+            self.holds -= 1
 
     def exit_code(self, returncode: int) -> int:
         return returncode
@@ -134,6 +149,7 @@ class ClaudeChannel(WorkerChannel):
         self.sent = 0
         self.consumed = 0
         self.background: int = 0
+        self.awaiting_followup = False
         self.after_result = False
         self.results = 0
         self._next_request = 0
@@ -193,6 +209,8 @@ class ClaudeChannel(WorkerChannel):
             elif typ == "result":
                 self.results += 1
                 self.after_result = True
+                # Claude starts a follow-up turn when a background task it left running ends.
+                self.awaiting_followup = self.background > 0
             self.cond.notify_all()
         return raw
 
@@ -208,15 +226,17 @@ class ClaudeChannel(WorkerChannel):
                 raise AgRouteError("claude worker has no running turn to interrupt")
             self._next_request += 1
             rid = f"agroute-interrupt-{self._next_request}"
-            self.emit({"type": "control_request", "request_id": rid, "request": {"subtype": "interrupt"}})
-            self.wait_for(lambda: rid in self._control, "the interrupt request")
-            resp = self._control.pop(rid)
+            with self.hold():
+                self.emit({"type": "control_request", "request_id": rid, "request": {"subtype": "interrupt"}})
+                self.wait_for(lambda: rid in self._control, "the interrupt request")
+                resp = self._control.pop(rid)
             if resp.get("subtype") != "success":
                 raise AgRouteError(f"claude refused the interrupt: {resp.get('error') or resp.get('subtype')}")
             return {"delivery": "control_request", "protocol": "claude-stream-json"}
 
     def ready_to_close(self):
-        return self.after_result and self.consumed >= self.sent and self.background == 0
+        return (self.after_result and self.consumed >= self.sent and self.background == 0
+                and not self.awaiting_followup)
 
 
 class AgyChannel(WorkerChannel):
@@ -437,7 +457,10 @@ class CodexChannel(WorkerChannel):
         if not isinstance(thread.get("id"), str):
             return self._fail(f"codex app-server could not open a thread: {msg.get('error')}")
         self.thread_id = self.session_id = thread["id"]
-        self._start_turn(self.prompt)
+        try:
+            self._start_turn(self.prompt)
+        except AgRouteError as exc:
+            return self._out({"type": "thread.started", "thread_id": self.thread_id}) + self._fail(str(exc))
         self.ready = True
         return self._out({"type": "thread.started", "thread_id": self.thread_id})
 
@@ -447,11 +470,12 @@ class CodexChannel(WorkerChannel):
         if schema_path:
             try:
                 params["outputSchema"] = json.loads(self._worker_path(schema_path).read_text(encoding="utf-8"))
-            except (OSError, ValueError):
-                pass
+            except (OSError, ValueError) as exc:
+                raise AgRouteError(f"cannot read --output-schema {schema_path}: {exc}") from exc
         return params
 
     def _start_turn(self, text: str) -> int:
+        params = self._turn_params(text)
         self.inflight += 1
 
         def on_started(msg):
@@ -462,10 +486,11 @@ class CodexChannel(WorkerChannel):
                 if turn.get("status") == "inProgress":
                     self.active_turn = turn["id"]
             if "error" in msg:
+                self.failed = True
                 return self._out({"type": "error", "message": f"codex turn/start failed: {msg['error']}"})
             return None
 
-        return self._request("turn/start", self._turn_params(text), on_started)
+        return self._request("turn/start", params, on_started)
 
     def handle_line(self, raw):
         msg = _event(raw)
@@ -577,8 +602,9 @@ class CodexChannel(WorkerChannel):
             self.wait_for(lambda: self.ready and self.inflight == 0, "its pending start request")
             if self.active_turn is None or self.thread_id is None:
                 raise AgRouteError("codex worker has no running turn to interrupt")
-            rid = self._request("turn/interrupt", {"threadId": self.thread_id, "turnId": self.active_turn})
-            resp = self._await(rid, "turn/interrupt")
+            with self.hold():
+                rid = self._request("turn/interrupt", {"threadId": self.thread_id, "turnId": self.active_turn})
+                resp = self._await(rid, "turn/interrupt")
             if "error" in resp:
                 raise AgRouteError(f"codex refused turn/interrupt: {resp['error']}")
             return {"delivery": "turn/interrupt", "protocol": "codex-app-server"}
@@ -809,7 +835,7 @@ class ExecSupervisor:
                 except AgRouteError:
                     out = raw
                 session = self.channel.session_id
-                if self.channel.ready_to_close():
+                if self.channel.can_close():
                     self._close_input()
             if out:
                 self._write_output(out)
@@ -868,6 +894,11 @@ class ExecSupervisor:
                     return {"ok": True, "host": self.channel.host, **self.channel.interrupt()}
             except AgRouteError as exc:
                 return {"ok": False, "error": str(exc)}
+            finally:
+                # The worker may have finished while this request awaited its reply; the reader
+                # only re-checks on new output, so re-check here once the request is settled.
+                if self.channel.can_close():
+                    self._close_input()
         return {"ok": False, "error": f"unknown control op {op!r}"}
 
     def wait(self) -> int:

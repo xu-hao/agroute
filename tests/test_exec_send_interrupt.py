@@ -104,6 +104,16 @@ class Harness:
             payload = None
         return rc, payload, captured.err
 
+    def kinds(self) -> list:
+        if not self.log.exists():
+            return []
+        return [json.loads(line)["kind"] for line in self.log.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+    def wait_resumed(self, route_id: str, resumed: dict, turns: int) -> None:
+        identity = {"pid": resumed["exec_pid"]}
+        _wait(lambda: len(self.ended(route_id)) == turns, timeout=20, what="resumed turn to end")
+        _wait(lambda: not is_process_alive(identity), what="resumed agr exec to exit")
+
     def ended(self, route_id: str) -> list:
         return [r.get("exit_code") for r in read_route_records(self.router.config.state_root)
                 if r.get("route_id") == route_id and r.get("reason") == "cli_exit"]
@@ -214,6 +224,9 @@ def test_claude_input_stays_open_while_background_tasks_run(harness, monkeypatch
     assert proc.wait(timeout=20) == 0
     results = [e.get("result") for e in _events(out) if e.get("type") == "result"]
     assert results == ["first task", "background done"]
+    # stdin stays open through the task's end and the follow-up turn, and closes only after it.
+    kinds = harness.kinds()
+    assert "bg_followup" in kinds and kinds.index("bg_followup") < kinds.index("stdin_eof")
 
 
 def test_codex_exec_runs_on_app_server_and_takes_steer_and_interrupt(harness, monkeypatch):
@@ -221,7 +234,6 @@ def test_codex_exec_runs_on_app_server_and_takes_steer_and_interrupt(harness, mo
     rid = harness.plan("codex", "gpt-6.2-sol", "high")
     out = harness.tmp / "codex.out"
     last = harness.tmp / "last.txt"
-    worker = harness.router.show_route(rid, all_repos=False)
     proc = harness.exec(rid, "--output-file", str(out), "--", "codex", "exec", "--json", "--model", "gpt-6.2-sol",
                         "-c", "model_reasoning_effort=high", "-o", str(last), "--", "first task")
     _wait(lambda: harness.entries("turn_started") == ["first task"], what="codex turn")
@@ -241,7 +253,7 @@ def test_codex_exec_runs_on_app_server_and_takes_steer_and_interrupt(harness, mo
     assert events[4]["usage"] == {"input_tokens": 11, "cached_input_tokens": 2, "output_tokens": 5,
                                   "reasoning_output_tokens": 1}
     assert last.read_text(encoding="utf-8") == "first task | steer here"
-    assert worker["route_status"] in ("routed", "review")
+    assert harness.router.show_route(rid, all_repos=False)["route_status"] == "done"
     assert harness.ended(rid) == [0]
 
     proc = harness.exec(rid, "--output-file", str(out), "--", "codex", "exec", "--json", "--", "second task")
@@ -306,3 +318,95 @@ def test_send_reads_message_from_stdin(harness, monkeypatch):
     assert rc == 0, err
     assert proc.wait(timeout=20) == 0
     assert [e["result"] for e in _events(out) if e.get("type") == "result"] == ["first task | piped message"]
+
+
+def test_codex_steer_answered_after_turn_completes_still_closes(harness, monkeypatch):
+    # The steer reply arrives after `turn/completed`: the input must close once the reply lands.
+    monkeypatch.setenv("FAKE_STEPS", "40")
+    monkeypatch.setenv("FAKE_ORDER", "completed_first")
+    rid = harness.plan("codex", "gpt-6.2-sol", "high")
+    out = harness.tmp / "codex.out"
+    proc = harness.exec(rid, "--output-file", str(out))
+    _wait(lambda: harness.entries("turn_started"), what="codex turn")
+    rc, sent, err = harness.cli("send", rid, "steer here")
+    assert rc == 0, err
+    assert sent["delivery"] == "turn/steer"
+    assert proc.wait(timeout=20) == 0
+    assert harness.entries("stdin_eof")
+
+
+def test_claude_interrupt_ack_after_result_is_awaited(harness, monkeypatch):
+    # The worker reports the interrupted result before acknowledging: keep input open for the ack.
+    monkeypatch.setenv("FAKE_STEPS", "60")
+    monkeypatch.setenv("FAKE_ORDER", "result_first")
+    rid = harness.plan("claude", "claude-opus-5-5", "high")
+    proc = harness.exec(rid, "--output-file", str(harness.tmp / "claude.out"))
+    _wait(lambda: harness.entries("turn_started"), what="first turn")
+    rc, payload, err = harness.cli("interrupt", rid)
+    assert rc == 0, err
+    assert payload["delivery"] == "control_request"
+    assert proc.wait(timeout=20) == 1
+
+
+def test_codex_send_resumes_finished_thread(harness, monkeypatch):
+    monkeypatch.setenv("FAKE_STEPS", "1")
+    rid = harness.plan("codex", "gpt-6.2-sol", "high")
+    out = harness.tmp / "codex.out"
+    assert harness.exec(rid, "--output-file", str(out)).wait(timeout=20) == 0
+    thread_id = _events(out)[0]["thread_id"]
+    rc, resumed, err = harness.cli("send", rid, "follow-up question")
+    assert rc == 0, err
+    assert resumed["mode"] == "resumed" and resumed["session_id"] == thread_id
+    harness.wait_resumed(rid, resumed, 2)
+    opened = [e for e in harness.entries("stdin") if e.get("method") in ("thread/start", "thread/resume")]
+    assert [e["method"] for e in opened] == ["thread/start", "thread/resume"]
+    assert opened[1]["params"]["threadId"] == thread_id
+    texts = [e["item"]["text"] for e in _events(out) if e.get("type") == "item.completed"]
+    assert texts == ["first task", "follow-up question"]
+    assert harness.ended(rid) == [0, 0]
+
+
+def test_agy_send_resumes_finished_conversation(harness, monkeypatch):
+    monkeypatch.setenv("FAKE_STEPS", "1")
+    rid = harness.plan("agy", "gemini-4-carbon-medium", "medium", host="claude")
+    out = harness.tmp / "agy.out"
+    assert harness.exec(rid, "--output-file", str(out)).wait(timeout=20) == 0
+    conversation = _events(out)[0]["conversation_id"]
+    rc, resumed, err = harness.cli("send", rid, "follow-up question")
+    assert rc == 0, err
+    assert resumed["mode"] == "resumed" and resumed["session_id"] == conversation
+    harness.wait_resumed(rid, resumed, 2)
+    argv = harness.entries("argv")[-1]
+    assert argv[argv.index("--conversation") + 1] == conversation
+    assert "-p" not in argv
+    responses = [e["result"]["response"] for e in _events(out) if e.get("event") == "result"]
+    assert responses == ["first task", "follow-up question"]
+
+
+def test_codex_turn_start_error_fails_the_exec(harness, monkeypatch):
+    monkeypatch.setenv("FAKE_TURN_START_ERROR", "1")
+    rid = harness.plan("codex", "gpt-6.2-sol", "high")
+    out = harness.tmp / "codex.out"
+    assert harness.exec(rid, "--output-file", str(out)).wait(timeout=20) == 1
+    assert any(e.get("type") == "error" and "turn rejected" in e.get("message", "") for e in _events(out))
+    assert harness.ended(rid) == [1]
+
+
+def test_codex_output_schema_is_sent_and_unreadable_schema_fails(harness, monkeypatch):
+    monkeypatch.setenv("FAKE_STEPS", "1")
+    rid = harness.plan("codex", "gpt-6.2-sol", "high")
+    schema = harness.repo / "schema.json"
+    schema.write_text('{"type": "object"}', encoding="utf-8")
+    out = harness.tmp / "codex.out"
+    proc = harness.exec(rid, "--output-file", str(out), "--", "codex", "exec", "--json",
+                        "--output-schema", "schema.json", "--", "task")
+    assert proc.wait(timeout=20) == 0
+    assert harness.entries("turn_params")[-1]["outputSchema"] == {"type": "object"}
+
+    bad = harness.tmp / "bad.out"
+    proc = harness.exec(rid, "--output-file", str(bad), "--", "codex", "exec", "--json",
+                        "--output-schema", "missing.json", "--", "task")
+    assert proc.wait(timeout=20) == 1
+    errors = [e["message"] for e in _events(bad) if e.get("type") == "error"]
+    assert errors and "--output-schema" in errors[0] and "missing.json" in errors[0]
+    assert len(harness.entries("turn_params")) == 1

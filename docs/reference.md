@@ -764,7 +764,8 @@ piped stdin. Claude output keeps its stream-json events; replayed user messages 
 events (`thread.started`, `turn.started`, `item.started`, `item.completed` with snake_case
 item fields, `turn.completed` with `usage`, `turn.failed`, `error`); server requests such as
 approvals are answered with an error, as in unattended `codex exec`. `agr exec` returns 1 when
-a Codex turn fails or is interrupted. A worker argv the adapter does not recognize, any other
+a Codex turn fails or is interrupted, when `turn/start` is rejected, or when the
+`--output-schema` file cannot be read (reported as an `error` event). A worker argv the adapter does not recognize, any other
 executable, and `--no-channel` keep the previous behaviour: the argv runs unchanged with
 inherited stdin, and the route takes no messages.
 
@@ -784,6 +785,9 @@ message sent has been consumed and the event stream reports no running backgroun
   starts a new turn, whose result is awaited.
 - Codex: no turn is open and no `turn/start` or `turn/steer` request is pending.
 - Antigravity: one `result` has arrived for each message sent.
+
+The input also stays open while an `agr send` or `agr interrupt` request still awaits the
+worker's acknowledgement, and the close condition is re-checked once it arrives.
 
 The worker then exits, `agr exec` writes `agroute-route-ended-v1`, and the route becomes `done`
 as before. Process identity, attach, and ended records are unchanged.

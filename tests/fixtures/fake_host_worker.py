@@ -20,7 +20,12 @@ STEPS = int(os.environ.get("FAKE_STEPS", "4"))
 STEP_S = float(os.environ.get("FAKE_STEP_S", "0.3"))
 BG_S = float(os.environ.get("FAKE_BG_S", "0"))
 LOG = os.environ.get("FAKE_LOG")
+# Test-only orderings: `completed_first` (Codex answers a steer after the turn completes),
+# `result_first` (Claude reports the interrupted result before its interrupt acknowledgement).
+ORDER = os.environ.get("FAKE_ORDER", "")
+TURN_START_ERROR = os.environ.get("FAKE_TURN_START_ERROR") == "1"
 _out_lock = threading.Lock()
+stdin_closed = threading.Event()
 
 
 def log(kind: str, value) -> None:
@@ -45,6 +50,7 @@ def reader() -> "queue.Queue":
                 log("stdin", json.loads(line))
                 inbox.put(json.loads(line))
         log("stdin_eof", None)
+        stdin_closed.set()
         inbox.put(None)
 
     threading.Thread(target=pump, daemon=True).start()
@@ -80,6 +86,7 @@ def claude() -> int:
         log("turn_started", _text(msg))
         texts = [_text(msg)]
         interrupted = False
+        reported = False
         for _ in range(STEPS):
             time.sleep(STEP_S)
             try:
@@ -90,13 +97,26 @@ def claude() -> int:
                 backlog.append(None)
                 break
             if extra.get("type") == "control_request":
-                out({"type": "control_response",
-                     "response": {"subtype": "success", "request_id": extra["request_id"], "response": {}}})
+                ack = {"type": "control_response",
+                       "response": {"subtype": "success", "request_id": extra["request_id"], "response": {}}}
+                if ORDER == "result_first":
+                    out({"type": "result", "subtype": "error_during_execution", "is_error": True,
+                         "session_id": session})
+                    # A worker whose input closes now exits without acknowledging.
+                    if stdin_closed.wait(0.5):
+                        return 1
+                    out(ack)
+                    reported = True
+                    break
+                out(ack)
                 interrupted = True
                 break
             out({**extra, "isReplay": True, "session_id": session})
             texts.append(_text(extra))
             break
+        if reported:
+            exit_code = 1
+            continue
         if interrupted:
             out({"type": "result", "subtype": "error_during_execution", "is_error": True,
                  "session_id": session})
@@ -109,7 +129,13 @@ def claude() -> int:
 
             def finish_bg():
                 time.sleep(BG_S)
+                if stdin_closed.is_set():
+                    return
                 out({"type": "system", "subtype": "background_tasks_changed", "session_id": session, "tasks": []})
+                # Like Claude, start the follow-up turn shortly after the task ends, if input is open.
+                if stdin_closed.wait(0.5):
+                    return
+                log("bg_followup", None)
                 out({"type": "system", "subtype": "init", "session_id": session})
                 out({"type": "result", "subtype": "success", "is_error": False, "result": "background done",
                      "session_id": session})
@@ -145,6 +171,7 @@ def codex() -> int:
     inbox = reader()
     thread_id = None
     turn_no = 0
+    pending_reply = None
     while True:
         msg = inbox.get()
         if msg is None:
@@ -156,12 +183,15 @@ def codex() -> int:
             thread_id = params.get("threadId") or f"thread-{os.getpid()}"
             out({"id": rid, "result": {"thread": {"id": thread_id}, "model": params.get("model")}})
             out({"method": "thread/started", "params": {"thread": {"id": thread_id}}})
+        elif method == "turn/start" and TURN_START_ERROR:
+            out({"id": rid, "error": {"code": -32600, "message": "turn rejected"}})
         elif method == "turn/start":
             turn_no += 1
             turn_id = f"turn-{turn_no}"
             out({"id": rid, "result": {"turn": {"id": turn_id, "items": [], "status": "inProgress"}}})
             out({"method": "turn/started", "params": {"threadId": thread_id, "turn": {"id": turn_id}}})
             log("turn_started", params["input"][0]["text"])
+            log("turn_params", params)
             texts = [params["input"][0]["text"]]
             status = "completed"
             for _ in range(STEPS):
@@ -174,9 +204,13 @@ def codex() -> int:
                     break
                 if extra.get("method") == "turn/steer":
                     ok = extra["params"].get("expectedTurnId") == turn_id
-                    out({"id": extra["id"], "result": {"turnId": turn_id}} if ok else
-                        {"id": extra["id"], "error": {"code": -32600, "message": "no active turn"}})
+                    reply = ({"id": extra["id"], "result": {"turnId": turn_id}} if ok else
+                             {"id": extra["id"], "error": {"code": -32600, "message": "no active turn"}})
                     texts.append(extra["params"]["input"][0]["text"])
+                    if ORDER == "completed_first":
+                        pending_reply = reply
+                    else:
+                        out(reply)
                     break
                 if extra.get("method") == "turn/interrupt":
                     out({"id": extra["id"], "result": {}})
@@ -193,6 +227,10 @@ def codex() -> int:
             out({"method": "turn/completed", "params": {"threadId": thread_id, "turn": {
                 "id": turn_id, "items": [], "status": status,
                 "error": {"message": "interrupted by agr"} if status != "completed" else None}}})
+            if pending_reply is not None:
+                time.sleep(0.3)
+                out(pending_reply)
+                pending_reply = None
         elif method == "turn/steer":
             out({"id": rid, "error": {"code": -32600, "message": "no active turn"}})
 
