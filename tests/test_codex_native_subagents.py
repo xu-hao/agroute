@@ -461,6 +461,108 @@ def test_codex_spawn_agent_rejects_ambiguous_or_bad_tokens_and_supports_v2_task_
     assert router.show_route(r1, all_repos=False)["route_status"] == "done"
 
 
+def test_codex_close_agent_does_not_fallback_when_closed_id_linked_to_ended_route(
+    tmp_path, monkeypatch, capsys
+):
+    _isolate_homes(monkeypatch, tmp_path)
+    repo, _, _ = _seed_repo(tmp_path)
+    cfg = repo / "agroute.toml"
+    router = Router(cfg, project=repo, include_user_config=False)
+    _seed_usage(router)
+
+    def plan(decision: str, when: str) -> str:
+        return router.plan(
+            "codex",
+            {"decision_id": decision * 64, "chosen": {"model": "codex/gpt-6.2-sol", "effort": "high"}},
+            prompt="codex worker",
+            session_id="thread-ended-guard",
+            now=when,
+        )["route_id"]
+
+    hook_args = ["post-tool", "--host", "codex", "--config", str(cfg), "--no-user-config"]
+
+    # 1. r_done is linked via spawn_agent to agent-ended-1 and ended once via close_agent.
+    r_done = plan("a", "2026-12-01T00:01:00Z")
+    assert _run_hook(
+        monkeypatch,
+        capsys,
+        hook_args,
+        {
+            "session_id": "thread-ended-guard",
+            "cwd": str(repo),
+            "tool_name": "spawn_agent",
+            "tool_input": {"message": f"task 1\n\nagroute-route: {r_done}"},
+            "tool_response": {"agent_id": "agent-ended-1"},
+        },
+    ) == (0, {})
+    assert _run_hook(
+        monkeypatch,
+        capsys,
+        hook_args,
+        {
+            "session_id": "thread-ended-guard",
+            "cwd": str(repo),
+            "tool_name": "close_agent",
+            "tool_input": {"id": "agent-ended-1"},
+        },
+    ) == (0, {})
+    assert router.show_route(r_done, all_repos=False)["route_status"] == "done"
+
+    # 2. r_cancelled is linked to agent-cancelled-3 and explicitly closed as cancelled.
+    r_cancelled = plan("b", "2026-12-01T00:02:00Z")
+    assert _run_hook(
+        monkeypatch,
+        capsys,
+        hook_args,
+        {
+            "session_id": "thread-ended-guard",
+            "cwd": str(repo),
+            "tool_name": "spawn_agent",
+            "tool_input": {"message": f"task 2\n\nagroute-route: {r_cancelled}"},
+            "tool_response": {"agent_id": "agent-cancelled-3"},
+        },
+    ) == (0, {})
+    router.close_route(r_cancelled, status="cancelled", now="2026-12-01T00:02:30Z")
+    assert router.show_route(r_cancelled, all_repos=False)["route_status"] == "cancelled"
+
+    # 3. r_unrelated is planned and open with no linked subagent_id.
+    r_unrelated = plan("c", "2026-12-01T00:03:00Z")
+    assert router.show_route(r_unrelated, all_repos=False)["subagent_id"] is None
+    before_count = len(read_route_records(router.config.state_root))
+
+    # Closing agent-ended-1 (done) or agent-cancelled-3 (cancelled) must NOT fall back to r_unrelated.
+    for stale_id in ("agent-ended-1", "agent-cancelled-3"):
+        assert _run_hook(
+            monkeypatch,
+            capsys,
+            hook_args,
+            {
+                "session_id": "thread-ended-guard",
+                "cwd": str(repo),
+                "tool_name": "close_agent",
+                "tool_input": {"id": stale_id},
+            },
+        ) == (0, {})
+
+    assert router.show_route(r_unrelated, all_repos=False)["route_status"] == "routed"
+    assert router.show_route(r_cancelled, all_repos=False)["route_status"] == "cancelled"
+    assert len(read_route_records(router.config.state_root)) == before_count
+
+    # Closing an unlinked agent id still falls back cleanly to the single unlinked open candidate.
+    assert _run_hook(
+        monkeypatch,
+        capsys,
+        hook_args,
+        {
+            "session_id": "thread-ended-guard",
+            "cwd": str(repo),
+            "tool_name": "close_agent",
+            "tool_input": {"id": "agent-unlinked-fresh"},
+        },
+    ) == (0, {})
+    assert router.show_route(r_unrelated, all_repos=False)["route_status"] == "done"
+
+
 def test_codex_hooks_manifest_covers_spawn_and_close_agent():
     hooks_json = json.loads(
         (Path(__file__).resolve().parents[1] / "hooks" / "hooks.json").read_text(encoding="utf-8")

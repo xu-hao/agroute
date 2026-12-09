@@ -312,13 +312,13 @@ def _first_nonempty_str(mapping: dict, keys: tuple[str, ...]) -> str | None:
     return None
 
 
-def _codex_open_spawn_routes(config, payload: dict) -> list[tuple[Path, Path, dict]]:
+def _codex_open_spawn_routes(config, payload: dict, *, open_only: bool = True) -> list[tuple[Path, Path, dict]]:
     out: list[tuple[Path, Path, dict]] = []
     for repo in _candidate_repositories(config, payload):
         cr, sr = Path(repo["capture_root"]), Path(repo["state_root"])
         for route in load_repository_routes(cr, sr, str(repo["repository_id"])):
             if (
-                route.get("route_status") in ("routed", "review")
+                (not open_only or route.get("route_status") in ("routed", "review"))
                 and route.get("execution_mode") == "native"
                 and route.get("host_agent") == "codex"
                 and (route.get("invocation") or {}).get("tool_name") == "spawn_agent"
@@ -388,26 +388,29 @@ def _handle_codex_spawn_agent(config, payload: dict, tool_args: dict, sid: str, 
 
 
 def _handle_codex_close_agent(config, payload: dict, tool_args: dict, sid: str, now_iso: str) -> None:
-    """End only the Codex route linked to the closed agent id, or a single unlinked candidate; never newest."""
-    routes = [
-        item for item in _codex_open_spawn_routes(config, payload) if _session_matches_or_unowned(item[2], sid)
+    """End only the Codex route linked to `closed_id`, or a single unlinked route when `closed_id` has no link."""
+    all_routes = [
+        item
+        for item in _codex_open_spawn_routes(config, payload, open_only=False)
+        if _session_matches_or_unowned(item[2], sid)
     ]
-    if not routes:
+    open_routes = [item for item in all_routes if item[2].get("route_status") in ("routed", "review")]
+    if not open_routes:
         return
     tokens = _codex_route_tokens(tool_args)
     if tokens:
-        chosen = _codex_select_single_route(routes, sid=sid, tokens=tokens, require_owner=False, unlinked_only=False)
+        chosen = _codex_select_single_route(open_routes, sid=sid, tokens=tokens, require_owner=False, unlinked_only=False)
         targets = [chosen] if chosen is not None else []
     else:
         closed_id = _first_nonempty_str(tool_args, ("id", "agent_id", "agentId", "target", "subagent_id"))
         if closed_id is None:
             closed_id = _first_nonempty_str(_codex_tool_response_dict(payload), ("agent_id", "agentId", "id", "target"))
-        linked = [item for item in routes if closed_id is not None and item[2].get("subagent_id") == closed_id]
-        if linked:
-            targets = linked
+        linked_any = [item for item in all_routes if closed_id is not None and item[2].get("subagent_id") == closed_id]
+        if linked_any:
+            targets = [item for item in linked_any if item[2].get("route_status") in ("routed", "review")]
         else:
             single = _codex_select_single_route(
-                routes, sid=sid, tokens=set(), require_owner=False, unlinked_only=True
+                open_routes, sid=sid, tokens=set(), require_owner=False, unlinked_only=True
             )
             targets = [single] if single is not None else []
 

@@ -989,7 +989,8 @@ hours or days until observed, closed, or ended with its owning conversation or p
     rebinds default `"task-worker"` swarm roster names on `swarm` `action = "add"`, links
     `spawn_agent` to a single token-matched or unique open Codex route when dispatched via
     `ROUTE_ATTACH_FORMAT` (`subagent_id`), ends `close_agent` strictly by closed `agent_id`
-    (or a single unlinked Codex candidate, never newest-wins), records
+    (or a single unlinked Codex candidate when no open or ended route is linked to that
+    agent ID, never newest-wins), records
     non-close `agroute-route-ended-v1` events on `swarm` `action = "kill"`,
     `manage_subagents` `Action = "kill"` / `"kill_all"`, synchronous Claude `Agent`
     completion, or raw synchronous CLI worker completion, and attaches
@@ -1077,9 +1078,11 @@ Tool IDs, hook linking, and failure modes:
   returns `agent_id` and `nickname`, while `close_agent` takes `id`; `multi_agent_v2` `spawn_agent`
   returns `{"task_name": "<path>"}` and keeps child UUIDs only in `threads.id` / `SubAgentActivity`.
 - **`close_agent` (`agr hook post-tool`)**: matches `id` (`agent_id` / `target` / `subagent_id`)
-  against routes carrying `subagent_id` and ends only the matching route (`reason = "agent_close"`).
-  When no route carries that agent ID, `close_agent` ends an unlinked open Codex `spawn_agent`
-  route only when **exactly one** candidate matches, never picking the newest ambiguous route.
+  against routes carrying `subagent_id` and ends only the matching open route
+  (`reason = "agent_close"`). If the closed agent ID already matches an ended or closed route,
+  `close_agent` changes nothing. Only when no route (open or ended) carries that agent ID does
+  `close_agent` fall back to ending an unlinked open Codex `spawn_agent` route, and only when
+  **exactly one** candidate matches, never picking the newest ambiguous route.
 - **`spawn_agent` (`agr hook post-tool`)**: if delivered (for example via updated runtime hooks or
   test harnesses; `hooks/hooks.json` registers `Bash|Agent|spawn_agent|close_agent`), attaches
   `subagent_id` via `agroute-route-attach-v1` only when a single `agroute-route: route-<12 hex>`
