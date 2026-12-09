@@ -849,7 +849,13 @@ class ExecSupervisor:
             serve = threading.Thread(target=self._serve_loop, name="agr-exec-control", daemon=True)
             self._threads.append(serve)
             serve.start()
-        self.channel.start()
+        try:
+            self.channel.start()
+        except AgRouteError:
+            # The worker exited or closed stdin before reading its prompt; its own exit code and
+            # output still tell the story, so drain them instead of failing the exec.
+            with self.channel.cond:
+                self._close_input()
         reader.start()
         # Only once the first prompt is out may the close timer act.
         ticker = threading.Thread(target=self._tick_loop, name="agr-exec-close-timer", daemon=True)

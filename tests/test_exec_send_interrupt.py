@@ -479,3 +479,20 @@ def test_close_timer_never_closes_input_before_the_first_prompt(harness, monkeyp
             proc.stdout.close()
     assert harness.entries("turn_started") == ["first task"]
     assert [e["result"]["response"] for e in _events(out_path) if e.get("event") == "result"] == ["first task"]
+
+
+def test_worker_that_exits_without_reading_its_prompt_keeps_its_exit_and_output(harness, monkeypatch, tmp_path):
+    # A worker may exit before reading stdin (a stub or a startup failure): agr exec reports the
+    # worker's own exit code and output instead of failing on the broken input pipe.
+    quick = tmp_path / "quick-bin"
+    quick.mkdir()
+    stub = quick / "claude"
+    stub.write_text("#!/bin/sh\nexec 0<&-\necho 'stub worker'\nexit 3\n", encoding="utf-8")
+    stub.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{quick}{os.pathsep}{os.environ['PATH']}")
+    rid = harness.plan("claude", "claude-opus-5-5", "high")
+    proc = harness.exec(rid)
+    stdout, stderr = proc.communicate(timeout=20)
+    assert proc.returncode == 3, stderr.decode()
+    assert stdout.decode().strip() == "stub worker"
+    assert harness.ended(rid) == [3]
