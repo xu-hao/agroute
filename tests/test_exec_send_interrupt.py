@@ -1,0 +1,308 @@
+"""`agr send` / `agr interrupt` reach running `agr exec` workers through their input channel (#195).
+
+The workers are fake executables named `claude`, `codex` and `agy` that speak each host's input
+protocol (tests/fixtures/fake_host_worker.py); no real CLI, network or user directory is touched.
+"""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import time
+
+import pytest
+
+from agroute import Router
+from agroute.cli import main
+from agroute.exec_channel import load_channel_meta
+from agroute.liveness import is_process_alive
+from agroute.route_store import read_route_records
+
+FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def _wait(predicate, timeout=15.0, what="condition"):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if predicate():
+            return
+        time.sleep(0.02)
+    raise AssertionError(f"timed out waiting for {what}")
+
+
+class Harness:
+    def __init__(self, tmp_path: Path, monkeypatch, capsys):
+        self.tmp = tmp_path
+        self.capsys = capsys
+        self.repo = tmp_path / "repo"
+        (self.repo / ".git" / "howhard").mkdir(parents=True)
+        self.cfg = self.repo / "agroute.toml"
+        self.cfg.write_text(
+            '[agents.agy]\nplan = "ultra-200"\n'
+            '[[agents.agy.cli_candidates]]\nmodel = "gemini-4-carbon-medium"\neffort = "medium"\n\n'
+            '[agents.codex]\nplan = "plus-20"\n'
+            '[[agents.codex.cli_candidates]]\nmodel = "gpt-6.2-sol"\neffort = "high"\n\n'
+            '[agents.claude]\nplan = "max_20x"\n'
+            '[[agents.claude.cli_candidates]]\nmodel = "claude-opus-5-5"\neffort = "high"\n',
+            encoding="utf-8",
+        )
+        monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(tmp_path / "spool"))
+        self.router = Router(self.cfg, project=self.repo, include_user_config=False)
+        for agent in ("agy", "codex", "claude"):
+            self.router.usage_set(agent, session_used_pct=10.0, session_reset_at="2026-12-01T05:00:00Z",
+                                  weekly_used_pct=10.0, weekly_reset_at="2026-12-07T00:00:00Z",
+                                  now="2026-12-01T00:00:00Z")
+        self.bin = tmp_path / "bin"
+        self.bin.mkdir()
+        for host in ("claude", "codex", "agy"):
+            exe = self.bin / host
+            exe.write_text(
+                f"#!{sys.executable}\nimport sys\nsys.path.insert(0, {str(FIXTURES)!r})\n"
+                f"import fake_host_worker\nraise SystemExit(fake_host_worker.main({host!r}))\n",
+                encoding="utf-8",
+            )
+            exe.chmod(0o755)
+        self.log = tmp_path / "worker.jsonl"
+        monkeypatch.setenv("PATH", f"{self.bin}{os.pathsep}{os.environ.get('PATH', '')}")
+        monkeypatch.setenv("FAKE_LOG", str(self.log))
+        self.flags = ["--config", str(self.cfg), "--no-user-config"]
+        self.procs: list[subprocess.Popen] = []
+        self._decision = 0
+
+    def plan(self, target: str, model: str, effort: str, host: str = "agy") -> str:
+        self._decision += 1
+        return self.router.plan(host, {
+            "decision_id": f"{self._decision:x}" * 64 if self._decision < 16 else "f" * 64,
+            "chosen": {"model": f"{target}/{model}", "effort": effort},
+        }, prompt="first task", now=f"2026-12-01T00:0{self._decision}:00Z")["route_id"]
+
+    def exec(self, route_id: str, *extra: str) -> subprocess.Popen:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "agroute", "exec", route_id, *self.flags, *extra],
+            cwd=self.repo, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        )
+        self.procs.append(proc)
+        return proc
+
+    def entries(self, kind: str) -> list:
+        if not self.log.exists():
+            return []
+        rows = [json.loads(line) for line in self.log.read_text(encoding="utf-8").splitlines() if line.strip()]
+        return [row["value"] for row in rows if row["kind"] == kind]
+
+    def cli(self, *argv: str) -> tuple[int, dict | None, str]:
+        rc = main([*argv, *self.flags])
+        captured = self.capsys.readouterr()
+        try:
+            payload = json.loads(captured.out) if captured.out.strip() else None
+        except ValueError:
+            payload = None
+        return rc, payload, captured.err
+
+    def ended(self, route_id: str) -> list:
+        return [r.get("exit_code") for r in read_route_records(self.router.config.state_root)
+                if r.get("route_id") == route_id and r.get("reason") == "cli_exit"]
+
+    def stop(self):
+        for proc in self.procs:
+            if proc.poll() is None:
+                proc.kill()
+            proc.communicate(timeout=10)
+
+
+@pytest.fixture
+def harness(tmp_path, monkeypatch, capsys):
+    h = Harness(tmp_path, monkeypatch, capsys)
+    try:
+        yield h
+    finally:
+        h.stop()
+
+
+def _events(path: Path) -> list[dict]:
+    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines() if line.strip()]
+
+
+def test_claude_send_lands_mid_turn_then_worker_closes_and_send_resumes(harness, monkeypatch):
+    monkeypatch.setenv("FAKE_STEPS", "40")
+    rid = harness.plan("claude", "claude-opus-5-5", "high")
+    out = harness.tmp / "claude.out"
+    proc = harness.exec(rid, "--output-file", str(out))
+    _wait(lambda: harness.entries("turn_started") == ["first task"], what="first turn")
+
+    # The prompt travels over stream-json stdin; the argv keeps the worker flags and output format.
+    argv = harness.entries("argv")[0]
+    assert argv[:7] == ["-p", "--verbose", "--output-format", "stream-json", "--model", "claude-opus-5-5", "--effort"]
+    assert "first task" not in argv
+    assert argv[argv.index("--input-format") + 1] == "stream-json" and "--replay-user-messages" in argv
+
+    # The control socket is owner-only.
+    meta = load_channel_meta(harness.router.config.state_root, rid)
+    sock = Path(meta["socket"])
+    assert stat.S_IMODE(sock.stat().st_mode) == 0o600
+    assert stat.S_IMODE(sock.parent.stat().st_mode) == 0o700
+
+    rc, sent, _ = harness.cli("send", rid, "change of plan")
+    assert rc == 0, sent
+    assert sent["mode"] == "live" and sent["host"] == "claude" and sent["delivery"] == "stdin"
+
+    # One turn absorbs the message; agr exec then closes stdin and the worker exits on its own.
+    assert proc.wait(timeout=20) == 0
+    events = _events(out)
+    results = [e for e in events if e.get("type") == "result"]
+    assert [r["result"] for r in results] == ["first task | change of plan"]
+    assert harness.entries("stdin_eof")
+    assert harness.router.show_route(rid, all_repos=False)["route_status"] == "done"
+    assert harness.ended(rid) == [0]
+    session = results[0]["session_id"]
+    assert load_channel_meta(harness.router.config.state_root, rid)["session_id"] == session
+
+    # A finished, unclosed route resumes its session as a new supervised exec turn.
+    monkeypatch.setenv("FAKE_STEPS", "1")
+    rc, resumed, _ = harness.cli("send", rid, "follow-up question")
+    assert rc == 0, resumed
+    assert resumed["mode"] == "resumed" and resumed["session_id"] == session
+    identity = {"pid": resumed["exec_pid"]}
+    _wait(lambda: len(harness.ended(rid)) == 2, timeout=20, what="resumed turn to end")
+    _wait(lambda: not is_process_alive(identity), what="resumed agr exec to exit")
+    resume_argv = harness.entries("argv")[-1]
+    assert resume_argv[resume_argv.index("--resume") + 1] == session
+    results = [e for e in _events(out) if e.get("type") == "result"]
+    assert [r["result"] for r in results] == ["first task | change of plan", "follow-up question"]
+    assert harness.ended(rid) == [0, 0]
+
+    # Closed routes refuse both commands.
+    assert harness.cli("close", rid)[0] == 0
+    rc, _, err = harness.cli("send", rid, "too late")
+    assert rc == 1 and "already closed" in err
+    rc, _, err = harness.cli("interrupt", rid)
+    assert rc == 1 and "already closed" in err
+
+
+def test_claude_interrupt_stops_the_running_turn(harness, monkeypatch):
+    monkeypatch.setenv("FAKE_STEPS", "60")
+    rid = harness.plan("claude", "claude-opus-5-5", "high")
+    out = harness.tmp / "claude.out"
+    proc = harness.exec(rid, "--output-file", str(out))
+    _wait(lambda: harness.entries("turn_started"), what="first turn")
+    rc, payload, err = harness.cli("interrupt", rid)
+    assert rc == 0, err
+    assert payload["mode"] == "live" and payload["delivery"] == "control_request"
+    assert proc.wait(timeout=20) == 1
+    requests = [e for e in harness.entries("stdin") if e.get("type") == "control_request"]
+    assert [r["request"] for r in requests] == [{"subtype": "interrupt"}]
+    results = [e for e in _events(out) if e.get("type") == "result"]
+    assert [r["subtype"] for r in results] == ["error_during_execution"]
+    assert harness.ended(rid) == [1]
+
+    # Nothing is running now: interrupt is refused.
+    rc, _, err = harness.cli("interrupt", rid)
+    assert rc == 1 and "no live agr exec" in err
+
+
+def test_claude_input_stays_open_while_background_tasks_run(harness, monkeypatch):
+    monkeypatch.setenv("FAKE_STEPS", "1")
+    monkeypatch.setenv("FAKE_BG_S", "1.0")
+    rid = harness.plan("claude", "claude-opus-5-5", "high")
+    out = harness.tmp / "claude.out"
+    proc = harness.exec(rid, "--output-file", str(out))
+    assert proc.wait(timeout=20) == 0
+    results = [e.get("result") for e in _events(out) if e.get("type") == "result"]
+    assert results == ["first task", "background done"]
+
+
+def test_codex_exec_runs_on_app_server_and_takes_steer_and_interrupt(harness, monkeypatch):
+    monkeypatch.setenv("FAKE_STEPS", "40")
+    rid = harness.plan("codex", "gpt-6.2-sol", "high")
+    out = harness.tmp / "codex.out"
+    last = harness.tmp / "last.txt"
+    worker = harness.router.show_route(rid, all_repos=False)
+    proc = harness.exec(rid, "--output-file", str(out), "--", "codex", "exec", "--json", "--model", "gpt-6.2-sol",
+                        "-c", "model_reasoning_effort=high", "-o", str(last), "--", "first task")
+    _wait(lambda: harness.entries("turn_started") == ["first task"], what="codex turn")
+    assert harness.entries("argv")[0] == ["app-server", "-c", "model_reasoning_effort=high"]
+    thread_start = next(e for e in harness.entries("stdin") if e.get("method") == "thread/start")
+    assert thread_start["params"]["model"] == "gpt-6.2-sol"
+
+    rc, sent, err = harness.cli("send", rid, "steer here")
+    assert rc == 0, err
+    assert sent["delivery"] == "turn/steer"
+    assert proc.wait(timeout=20) == 0
+    events = _events(out)
+    assert [e["type"] for e in events] == [
+        "thread.started", "turn.started", "item.started", "item.completed", "turn.completed",
+    ]
+    assert events[3]["item"] == {"id": "item-1", "type": "agent_message", "text": "first task | steer here"}
+    assert events[4]["usage"] == {"input_tokens": 11, "cached_input_tokens": 2, "output_tokens": 5,
+                                  "reasoning_output_tokens": 1}
+    assert last.read_text(encoding="utf-8") == "first task | steer here"
+    assert worker["route_status"] in ("routed", "review")
+    assert harness.ended(rid) == [0]
+
+    proc = harness.exec(rid, "--output-file", str(out), "--", "codex", "exec", "--json", "--", "second task")
+    _wait(lambda: harness.entries("turn_started")[-1:] == ["second task"], what="second codex turn")
+    rc, payload, err = harness.cli("interrupt", rid)
+    assert rc == 0, err
+    assert payload["delivery"] == "turn/interrupt"
+    assert proc.wait(timeout=20) == 1
+    assert _events(out)[-1] == {"type": "turn.failed", "error": {"message": "interrupted by agr"}}
+    assert harness.ended(rid) == [0, 1]
+
+
+def test_agy_send_queues_next_turn_and_interrupt_is_refused(harness, monkeypatch):
+    monkeypatch.setenv("FAKE_STEPS", "15")
+    rid = harness.plan("agy", "gemini-4-carbon-medium", "medium", host="claude")
+    out = harness.tmp / "agy.out"
+    proc = harness.exec(rid, "--output-file", str(out))
+    _wait(lambda: harness.entries("turn_started") == ["first task"], what="agy turn")
+    argv = harness.entries("argv")[0]
+    assert "-p" not in argv and "first task" not in argv
+    assert argv[argv.index("--input-format") + 1] == "stream-json"
+
+    rc, _, err = harness.cli("interrupt", rid)
+    assert rc == 1 and "no interrupt" in err
+    rc, sent, err = harness.cli("send", rid, "next step")
+    assert rc == 0, err
+    assert sent["delivery"] == "stdin" and sent["host"] == "agy"
+    assert proc.wait(timeout=30) == 0
+    responses = [e["result"]["response"] for e in _events(out) if e.get("event") == "result"]
+    assert responses == ["first task", "next step"]
+
+
+def test_send_and_interrupt_refuse_routes_without_a_live_channel(harness, monkeypatch):
+    rc, _, err = harness.cli("send", "route-000000000000", "hello")
+    assert rc == 1 and "unknown planned route" in err
+    rc, _, err = harness.cli("interrupt", "route-000000000000")
+    assert rc == 1 and "unknown planned route" in err
+
+    rid = harness.plan("claude", "claude-opus-5-5", "high")
+    rc, _, err = harness.cli("send", rid, "hello")
+    assert rc == 1 and "has no agr exec worker" in err
+    rc, _, err = harness.cli("interrupt", rid)
+    assert rc == 1 and "has no agr exec worker" in err
+
+    # --no-channel keeps the old pass-through behaviour: argv unchanged, no messages.
+    monkeypatch.setenv("FAKE_STEPS", "1")
+    proc = harness.exec(rid, "--no-channel", "--", sys.executable, "-c", "print('plain worker')")
+    stdout, _ = proc.communicate(timeout=20)
+    assert proc.returncode == 0 and stdout.decode().strip() == "plain worker"
+    rc, _, err = harness.cli("send", rid, "hello")
+    assert rc == 1 and "without an input channel" in err
+
+
+def test_send_reads_message_from_stdin(harness, monkeypatch):
+    monkeypatch.setenv("FAKE_STEPS", "40")
+    rid = harness.plan("claude", "claude-opus-5-5", "high")
+    out = harness.tmp / "claude.out"
+    proc = harness.exec(rid, "--output-file", str(out))
+    _wait(lambda: harness.entries("turn_started"), what="first turn")
+    monkeypatch.setattr("sys.stdin", io.StringIO("piped message"))
+    rc, sent, err = harness.cli("send", rid, "-")
+    assert rc == 0, err
+    assert proc.wait(timeout=20) == 0
+    assert [e["result"] for e in _events(out) if e.get("type") == "result"] == ["first task | piped message"]

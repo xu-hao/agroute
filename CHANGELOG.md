@@ -1,5 +1,18 @@
 # Changelog
 
+## Unreleased
+
+- **Message and interrupt running `agr exec` workers (#195).** `agr exec` now owns the input
+  channel of Claude Code, Codex, and Antigravity workers: Claude runs with stream-json input,
+  Codex runs on `codex app-server` (its notifications translated back into `codex exec --json`
+  events), and Antigravity runs with stream-json input. New `agr send ROUTE MESSAGE` delivers a
+  message to the running worker through an owner-only control socket, or resumes a finished
+  worker's session as a new supervised turn; new `agr interrupt ROUTE` stops the current turn
+  (Claude and Codex). `agr exec` closes the worker's input once its result arrives with nothing
+  queued and no background task running, so the route still ends as `done`. `--no-channel` keeps
+  the previous pass-through behaviour. Worker argv for Codex changes from `codex exec` to
+  `codex app-server`.
+
 ## 0.10.0 — 2026-12-07
 
 - **Accept and emit `null` effort for fixed-effort models (#186).** Discovered fixed-effort

@@ -1392,13 +1392,25 @@ class Router:
         )
 
     def exec_route(self, identifier, worker_argv=None, *, cwd=None, output_file=None,
-                   stderr_file=None, stdin=None, stdout=None, stderr=None, now=None):
+                   stderr_file=None, stdin=None, stdout=None, stderr=None, now=None,
+                   no_channel=False, resume=False):
         from .routes import exec_plan_route
 
         return exec_plan_route(
             self.config, identifier, worker_argv, cwd=cwd, output_file=output_file,
             stderr_file=stderr_file, stdin=stdin, stdout=stdout, stderr=stderr, now=now,
+            no_channel=no_channel, resume=resume,
         )
+
+    def send_route(self, identifier, message, *, exec_args=()):
+        from .routes import send_route_message
+
+        return send_route_message(self.config, identifier, message, exec_args=exec_args)
+
+    def interrupt_route(self, identifier):
+        from .routes import interrupt_route
+
+        return interrupt_route(self.config, identifier)
 
     def close_route(
         self,

@@ -1,0 +1,994 @@
+"""Input channels for `agr exec` workers: per-host protocol drivers, the control socket, and resume.
+
+`agr exec` owns a wrapped worker's input channel so a coordinator can message (`agr send`) or
+interrupt (`agr interrupt`) it mid-task. Each host speaks its own protocol:
+
+- Claude Code: `claude -p --input-format stream-json --replay-user-messages` on stdin/stdout.
+- Codex: `codex app-server` JSON-RPC over stdio (`thread/start`, `turn/start`, `turn/steer`,
+  `turn/interrupt`); its notifications are translated back into `codex exec --json` events.
+- Antigravity: `agy --input-format stream-json` (`{"event": "user", ...}` lines); no interrupt.
+
+Process tracking (attach/ended records) stays in `routes.exec_plan_route`.
+"""
+
+from __future__ import annotations
+
+import fcntl
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import select
+import socket
+import subprocess
+import sys
+import threading
+import time
+
+from .files import atomic_write
+from .liveness import capture_process_identity, is_process_alive
+from .validation import AgRouteError
+
+EXEC_CHANNEL_FORMAT = "agroute-exec-channel-v1"
+CONTROL_FORMAT = "agroute-exec-control-v1"
+_MAX_REQUEST_BYTES = 1 << 20
+_RESPONSE_TIMEOUT_S = 15.0
+_SOCKET_PATH_LIMIT = 100
+_STDIN_PROMPT_WAIT_S = 3.0
+
+
+class WorkerChannel:
+    """One worker's input protocol. All state changes happen under `self.cond`."""
+
+    host = ""
+    supports_interrupt = True
+
+    def __init__(self, argv: list[str], prompt: str, *, options=None, resume_session=None):
+        self.argv = argv
+        self.options = options or {}
+        self.resume_session = resume_session
+        self.prompt = prompt
+        self.cond = threading.Condition(threading.RLock())
+        self.session_id: str | None = None
+        self.input_closed = False
+        self.eof = False
+        self._write = None
+
+    # -- wiring -------------------------------------------------------------------------------
+    def bind(self, write) -> None:
+        self._write = write
+
+    def emit(self, obj: dict) -> None:
+        if self.input_closed:
+            raise AgRouteError("worker input is closed")
+        self._write(json.dumps(obj, separators=(",", ":")).encode("utf-8") + b"\n")
+
+    def on_eof(self) -> None:
+        with self.cond:
+            self.eof = True
+            self.cond.notify_all()
+
+    def wait_for(self, predicate, what: str):
+        if not self.cond.wait_for(lambda: predicate() or self.eof, timeout=_RESPONSE_TIMEOUT_S):
+            raise AgRouteError(f"worker did not answer {what} within {_RESPONSE_TIMEOUT_S:.0f}s")
+        if not predicate():
+            raise AgRouteError(f"worker exited before answering {what}")
+
+    # -- protocol -----------------------------------------------------------------------------
+    def start(self) -> None:
+        raise NotImplementedError
+
+    def handle_line(self, raw: bytes) -> bytes | None:
+        """Consume one worker stdout line; return the bytes to write to the captured output."""
+        return raw
+
+    def send(self, message: str) -> dict:
+        raise NotImplementedError
+
+    def interrupt(self) -> dict:
+        raise AgRouteError(f"{self.host} worker input has no interrupt request")
+
+    def ready_to_close(self) -> bool:
+        return False
+
+    def exit_code(self, returncode: int) -> int:
+        return returncode
+
+    def finish(self) -> None:
+        """Run once after the worker exits."""
+
+
+def _event(raw: bytes) -> dict | None:
+    try:
+        ev = json.loads(raw)
+    except (ValueError, UnicodeDecodeError):
+        return None
+    return ev if isinstance(ev, dict) else None
+
+
+def _option_value(argv: list[str], names: tuple[str, ...]) -> str | None:
+    for i, tok in enumerate(argv):
+        if tok in names and i + 1 < len(argv):
+            return argv[i + 1]
+        for name in names:
+            if name.startswith("--") and tok.startswith(name + "="):
+                return tok.split("=", 1)[1]
+    return None
+
+
+def _split_double_dash(argv: list[str]) -> tuple[list[str], list[str] | None]:
+    if "--" in argv:
+        i = argv.index("--")
+        return argv[:i], argv[i + 1:]
+    return argv, None
+
+
+class ClaudeChannel(WorkerChannel):
+    """Claude Code stream-json input with replayed user messages as the consumption signal."""
+
+    host = "claude"
+
+    def __init__(self, argv, prompt, **kwargs):
+        super().__init__(argv, prompt, **kwargs)
+        self.sent = 0
+        self.consumed = 0
+        self.background: int = 0
+        self.after_result = False
+        self.results = 0
+        self._next_request = 0
+        self._control: dict[str, dict] = {}
+
+    @classmethod
+    def build(cls, argv: list[str], *, resume_session: str | None = None):
+        head, tail = _split_double_dash(argv)
+        if "-p" not in head and "--print" not in head:
+            return None, "claude worker argv has no -p/--print"
+        if _option_value(head, ("--output-format",)) != "stream-json":
+            return None, "claude worker argv does not use --output-format stream-json"
+        if _option_value(head, ("--input-format",)) is not None:
+            return None, "claude worker argv already sets --input-format"
+        if tail is not None and len(tail) != 1:
+            return None, "claude worker argv must carry exactly one prompt after --"
+        out = list(head)
+        if resume_session is not None:
+            out = _drop_option(out, ("--session-id", "--resume", "-r"))
+            out = [t for t in out if t not in ("--continue", "-c")]
+            out += ["--resume", resume_session]
+        out += ["--input-format", "stream-json", "--replay-user-messages"]
+        if "--verbose" not in out:
+            out.append("--verbose")
+        return (out, tail[0] if tail else None, {}), None
+
+    def _user(self, text: str) -> dict:
+        return {"type": "user", "message": {"role": "user", "content": [{"type": "text", "text": text}]},
+                "parent_tool_use_id": None}
+
+    def start(self):
+        with self.cond:
+            self.emit(self._user(self.prompt))
+            self.sent += 1
+
+    def handle_line(self, raw):
+        ev = _event(raw)
+        if ev is None:
+            return raw
+        with self.cond:
+            typ = ev.get("type")
+            if isinstance(ev.get("session_id"), str) and ev["session_id"]:
+                self.session_id = ev["session_id"]
+            if typ == "user" and ev.get("isReplay") is True:
+                self.consumed += 1
+                self.after_result = False
+            elif typ == "system" and ev.get("subtype") == "init":
+                self.after_result = False
+            elif typ == "system" and ev.get("subtype") == "background_tasks_changed":
+                tasks = ev.get("tasks")
+                self.background = len(tasks) if isinstance(tasks, list) else self.background
+            elif typ == "control_response":
+                resp = ev.get("response") if isinstance(ev.get("response"), dict) else {}
+                rid = resp.get("request_id")
+                if isinstance(rid, str):
+                    self._control[rid] = resp
+            elif typ == "result":
+                self.results += 1
+                self.after_result = True
+            self.cond.notify_all()
+        return raw
+
+    def send(self, message):
+        with self.cond:
+            self.emit(self._user(message))
+            self.sent += 1
+            return {"delivery": "stdin", "protocol": "claude-stream-json"}
+
+    def interrupt(self):
+        with self.cond:
+            if self.after_result and self.sent == self.consumed:
+                raise AgRouteError("claude worker has no running turn to interrupt")
+            self._next_request += 1
+            rid = f"agroute-interrupt-{self._next_request}"
+            self.emit({"type": "control_request", "request_id": rid, "request": {"subtype": "interrupt"}})
+            self.wait_for(lambda: rid in self._control, "the interrupt request")
+            resp = self._control.pop(rid)
+            if resp.get("subtype") != "success":
+                raise AgRouteError(f"claude refused the interrupt: {resp.get('error') or resp.get('subtype')}")
+            return {"delivery": "control_request", "protocol": "claude-stream-json"}
+
+    def ready_to_close(self):
+        return self.after_result and self.consumed >= self.sent and self.background == 0
+
+
+class AgyChannel(WorkerChannel):
+    """Antigravity stream-json input: each message runs one turn; a mid-turn message waits for the next."""
+
+    host = "agy"
+    supports_interrupt = False
+    _PROMPT_FLAGS = ("-p", "--print", "--prompt")
+
+    def __init__(self, argv, prompt, **kwargs):
+        super().__init__(argv, prompt, **kwargs)
+        self.sent = 0
+        self.results = 0
+
+    @classmethod
+    def build(cls, argv: list[str], *, resume_session: str | None = None):
+        if _option_value(argv, ("--output-format",)) != "stream-json":
+            return None, "agy worker argv does not use --output-format stream-json"
+        if _option_value(argv, ("--input-format",)) is not None:
+            return None, "agy worker argv already sets --input-format"
+        out: list[str] = []
+        prompt: str | None = None
+        found = False
+        i = 0
+        while i < len(argv):
+            tok = argv[i]
+            if tok in cls._PROMPT_FLAGS:
+                found = True
+                if i + 1 < len(argv):
+                    prompt = argv[i + 1]
+                i += 2
+                continue
+            if any(tok.startswith(f + "=") for f in cls._PROMPT_FLAGS):
+                found = True
+                prompt = tok.split("=", 1)[1]
+                i += 1
+                continue
+            out.append(tok)
+            i += 1
+        if not found:
+            return None, "agy worker argv has no -p/--prompt"
+        if resume_session is not None:
+            out = _drop_option(out, ("--conversation", "--resume", "-r"))
+            out = [t for t in out if t not in ("--continue", "-c")]
+            out += ["--conversation", resume_session]
+        out += ["--input-format", "stream-json"]
+        return (out, prompt, {}), None
+
+    def _user(self, text):
+        return {"event": "user", "message": {"role": "user", "content": [{"type": "text", "text": text}]}}
+
+    def start(self):
+        with self.cond:
+            self.emit(self._user(self.prompt))
+            self.sent += 1
+
+    def handle_line(self, raw):
+        ev = _event(raw)
+        if ev is None:
+            return raw
+        with self.cond:
+            if ev.get("event") == "init" and isinstance(ev.get("conversation_id"), str):
+                self.session_id = ev["conversation_id"]
+            elif ev.get("event") == "result":
+                self.results += 1
+            self.cond.notify_all()
+        return raw
+
+    def send(self, message):
+        with self.cond:
+            self.emit(self._user(message))
+            self.sent += 1
+            return {"delivery": "stdin", "protocol": "agy-stream-json",
+                    "note": "Antigravity runs a message sent mid-turn as the next turn"}
+
+    def interrupt(self):
+        raise AgRouteError(
+            "Antigravity's stream-json input has no interrupt request; use agr send to redirect "
+            "the worker or stop the agr exec process"
+        )
+
+    def ready_to_close(self):
+        return self.results >= self.sent
+
+
+def _snake(name: str) -> str:
+    return re.sub(r"(?<=[a-z0-9])([A-Z])", r"_\1", name).lower()
+
+
+def _snake_keys(value):
+    if isinstance(value, dict):
+        return {_snake(k): _snake_keys(v) for k, v in value.items()}
+    if isinstance(value, list):
+        return [_snake_keys(v) for v in value]
+    return value
+
+
+class CodexChannel(WorkerChannel):
+    """Codex app-server JSON-RPC, translated back into `codex exec --json` events on the output."""
+
+    host = "codex"
+    _VALUE_FLAGS = {"--model": "model", "-m": "model", "--sandbox": "sandbox", "-s": "sandbox",
+                    "--cd": "cwd", "-C": "cwd", "--output-last-message": "last_message",
+                    "-o": "last_message", "--output-schema": "output_schema"}
+    _CONFIG_FLAGS = ("-c", "--config", "--enable")
+    _IGNORED = ("--json", "--skip-git-repo-check", "--experimental-json")
+
+    def __init__(self, argv, prompt, **kwargs):
+        super().__init__(argv, prompt, **kwargs)
+        self._ids = 0
+        self._handlers: dict[int, object] = {}
+        self._responses: dict[int, dict] = {}
+        self.thread_id: str | None = None
+        self.active_turn: str | None = None
+        self.open_turns: set[str] = set()
+        self.done_turns: set[str] = set()
+        self.inflight = 0
+        self.ready = False
+        self.failed = False
+        self.last_status: str | None = None
+        self.last_message: str | None = None
+        self.usage: dict[str, dict] = {}
+
+    @classmethod
+    def build(cls, argv: list[str], *, resume_session: str | None = None):
+        if len(argv) < 2 or argv[1] != "exec":
+            return None, "codex worker argv is not `codex exec`"
+        head, tail = _split_double_dash(argv[2:])
+        app_args: list[str] = []
+        options: dict = {"json": False}
+        positionals: list[str] = []
+        i = 0
+        while i < len(head):
+            tok = head[i]
+            name, eq, inline = tok.partition("=") if tok.startswith("--") else (tok, "", "")
+            if name in cls._VALUE_FLAGS or name in cls._CONFIG_FLAGS:
+                if eq:
+                    value = inline
+                    i += 1
+                elif i + 1 < len(head):
+                    value = head[i + 1]
+                    i += 2
+                else:
+                    return None, f"codex worker flag {name} has no value"
+                if name in cls._CONFIG_FLAGS:
+                    app_args += [name, value]
+                else:
+                    options[cls._VALUE_FLAGS[name]] = value
+                continue
+            if tok == "--json" or tok == "--experimental-json":
+                options["json"] = True
+            elif tok in cls._IGNORED:
+                pass
+            elif tok == "--full-auto":
+                options["sandbox"] = "workspace-write"
+            elif tok in ("--dangerously-bypass-approvals-and-sandbox", "--yolo"):
+                options["sandbox"] = "danger-full-access"
+            elif tok == "--ephemeral":
+                options["ephemeral"] = True
+            elif tok.startswith("-") and tok != "-":
+                return None, f"codex worker flag {tok} is not supported by the app-server channel"
+            else:
+                positionals.append(tok)
+            i += 1
+        if not options["json"]:
+            return None, "codex worker argv does not use --json"
+        if positionals and positionals[0] in ("resume", "review", "help"):
+            return None, f"codex exec {positionals[0]} is not supported by the app-server channel"
+        prompts = positionals + (tail or [])
+        if len(prompts) > 1:
+            return None, "codex worker argv must carry exactly one prompt"
+        prompt = prompts[0] if prompts and prompts[0] != "-" else None
+        return ([argv[0], "app-server", *app_args], prompt, options), None
+
+    # -- JSON-RPC ------------------------------------------------------------------------------
+    def _request(self, method: str, params: dict, handler=None) -> int:
+        self._ids += 1
+        rid = self._ids
+        if handler is not None:
+            self._handlers[rid] = handler
+        self.emit({"method": method, "id": rid, "params": params})
+        return rid
+
+    def _out(self, obj: dict) -> bytes:
+        return json.dumps(obj, separators=(",", ":")).encode("utf-8") + b"\n"
+
+    def start(self):
+        with self.cond:
+            from . import __version__
+
+            self._request("initialize", {"clientInfo": {"name": "agroute", "title": "agr exec",
+                                                         "version": __version__}}, self._on_initialized)
+
+    def _fail(self, message: str) -> bytes:
+        self.failed = True
+        self.ready = True
+        return self._out({"type": "error", "message": message})
+
+    def _on_initialized(self, msg):
+        if "error" in msg:
+            return self._fail(f"codex app-server initialize failed: {msg['error']}")
+        self.emit({"method": "initialized"})
+        params: dict = {"approvalPolicy": "never"}
+        for key in ("model", "sandbox", "cwd"):
+            if self.options.get(key):
+                params[key] = self.options[key]
+        if self.options.get("ephemeral"):
+            params["ephemeral"] = True
+        if self.resume_session:
+            params["threadId"] = self.resume_session
+            self._request("thread/resume", params, self._on_thread)
+        else:
+            self._request("thread/start", params, self._on_thread)
+        return None
+
+    def _on_thread(self, msg):
+        thread = ((msg.get("result") or {}).get("thread") or {}) if "error" not in msg else {}
+        if not isinstance(thread.get("id"), str):
+            return self._fail(f"codex app-server could not open a thread: {msg.get('error')}")
+        self.thread_id = self.session_id = thread["id"]
+        self._start_turn(self.prompt)
+        self.ready = True
+        return self._out({"type": "thread.started", "thread_id": self.thread_id})
+
+    def _turn_params(self, text: str) -> dict:
+        params: dict = {"threadId": self.thread_id, "input": [{"type": "text", "text": text}]}
+        schema_path = self.options.get("output_schema")
+        if schema_path:
+            try:
+                params["outputSchema"] = json.loads(self._worker_path(schema_path).read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                pass
+        return params
+
+    def _start_turn(self, text: str) -> int:
+        self.inflight += 1
+
+        def on_started(msg):
+            self.inflight -= 1
+            turn = (msg.get("result") or {}).get("turn") or {}
+            if isinstance(turn.get("id"), str) and turn["id"] not in self.done_turns:
+                self.open_turns.add(turn["id"])
+                if turn.get("status") == "inProgress":
+                    self.active_turn = turn["id"]
+            if "error" in msg:
+                return self._out({"type": "error", "message": f"codex turn/start failed: {msg['error']}"})
+            return None
+
+        return self._request("turn/start", self._turn_params(text), on_started)
+
+    def handle_line(self, raw):
+        msg = _event(raw)
+        if msg is None:
+            return raw
+        with self.cond:
+            try:
+                return self._dispatch(msg)
+            finally:
+                self.cond.notify_all()
+
+    def _dispatch(self, msg: dict) -> bytes | None:
+        if "id" in msg and "method" in msg:
+            # Server-initiated request (approvals, user input): agr exec runs unattended.
+            self.emit({"id": msg["id"], "error": {"code": -32601,
+                                                  "message": f"agr exec does not answer {msg['method']}"}})
+            return None
+        if "id" in msg:
+            rid = msg["id"]
+            handler = self._handlers.pop(rid, None)
+            if handler is not None:
+                return handler(msg)
+            self._responses[rid] = msg
+            return None
+        method = msg.get("method")
+        params = msg.get("params") if isinstance(msg.get("params"), dict) else {}
+        if method == "turn/started":
+            turn_id = (params.get("turn") or {}).get("id")
+            if isinstance(turn_id, str):
+                self.active_turn = turn_id
+                if turn_id not in self.done_turns:
+                    self.open_turns.add(turn_id)
+            return self._out({"type": "turn.started"})
+        if method == "turn/completed":
+            turn = params.get("turn") or {}
+            turn_id = turn.get("id")
+            if isinstance(turn_id, str):
+                self.open_turns.discard(turn_id)
+                self.done_turns.add(turn_id)
+            if self.active_turn == turn_id:
+                self.active_turn = None
+            self.last_status = turn.get("status")
+            if self.last_status == "completed":
+                u = self.usage.get(turn_id) or {}
+                return self._out({"type": "turn.completed", "usage": {
+                    "input_tokens": u.get("inputTokens", 0),
+                    "cached_input_tokens": u.get("cachedInputTokens", 0),
+                    "output_tokens": u.get("outputTokens", 0),
+                    "reasoning_output_tokens": u.get("reasoningOutputTokens", 0),
+                }})
+            err = turn.get("error") or {}
+            message = err.get("message") if isinstance(err, dict) else None
+            return self._out({"type": "turn.failed",
+                              "error": {"message": message or f"turn {self.last_status}"}})
+        if method == "thread/tokenUsage/updated":
+            last = (params.get("tokenUsage") or {}).get("last")
+            if isinstance(last, dict) and isinstance(params.get("turnId"), str):
+                self.usage[params["turnId"]] = last
+            return None
+        if method in ("item/started", "item/completed"):
+            item = params.get("item") or {}
+            if not isinstance(item, dict) or item.get("type") in ("userMessage", "hookPrompt"):
+                return None
+            out = _snake_keys(item)
+            out["type"] = _snake(str(item.get("type")))
+            if isinstance(out.get("status"), str):
+                out["status"] = _snake(out["status"])
+            if item.get("type") == "reasoning":
+                parts = item.get("summary") or item.get("content") or []
+                out = {"id": item.get("id"), "type": "reasoning",
+                       "text": "\n".join(p for p in parts if isinstance(p, str))}
+            if item.get("type") == "agentMessage" and method == "item/completed":
+                self.last_message = item.get("text")
+            kind = "item.started" if method == "item/started" else "item.completed"
+            return self._out({"type": kind, "item": out})
+        if method == "error" and not params.get("willRetry"):
+            err = params.get("error") or {}
+            return self._out({"type": "error", "message": err.get("message") if isinstance(err, dict) else str(err)})
+        return None
+
+    def _await(self, rid: int, what: str) -> dict:
+        self.wait_for(lambda: rid in self._responses, what)
+        return self._responses.pop(rid)
+
+    def send(self, message):
+        with self.cond:
+            # Let a pending thread or turn/start settle so the message steers the turn it started.
+            self.wait_for(lambda: self.ready and self.inflight == 0, "its pending start request")
+            if self.thread_id is None:
+                raise AgRouteError("codex worker has no open thread")
+            if self.active_turn is not None:
+                self.inflight += 1
+                try:
+                    rid = self._request("turn/steer", {"threadId": self.thread_id, "expectedTurnId": self.active_turn,
+                                                       "input": [{"type": "text", "text": message}]})
+                    resp = self._await(rid, "turn/steer")
+                    if "error" not in resp:
+                        return {"delivery": "turn/steer", "protocol": "codex-app-server"}
+                    # The turn ended before the steer landed: start a new turn instead.
+                    self._start_turn(message)
+                finally:
+                    self.inflight -= 1
+            else:
+                self._start_turn(message)
+            return {"delivery": "turn/start", "protocol": "codex-app-server"}
+
+    def interrupt(self):
+        with self.cond:
+            self.wait_for(lambda: self.ready and self.inflight == 0, "its pending start request")
+            if self.active_turn is None or self.thread_id is None:
+                raise AgRouteError("codex worker has no running turn to interrupt")
+            rid = self._request("turn/interrupt", {"threadId": self.thread_id, "turnId": self.active_turn})
+            resp = self._await(rid, "turn/interrupt")
+            if "error" in resp:
+                raise AgRouteError(f"codex refused turn/interrupt: {resp['error']}")
+            return {"delivery": "turn/interrupt", "protocol": "codex-app-server"}
+
+    def ready_to_close(self):
+        return self.ready and self.inflight == 0 and not self.open_turns and self.active_turn is None
+
+    def exit_code(self, returncode):
+        if returncode != 0:
+            return returncode
+        return 1 if self.failed or self.last_status in ("failed", "interrupted") else 0
+
+    def _worker_path(self, raw: str) -> Path:
+        # Relative paths resolve against the worker's working directory, as `codex exec` would.
+        return Path(self.options.get("base_dir") or ".") / raw
+
+    def finish(self):
+        path = self.options.get("last_message")
+        if path and self.last_message is not None:
+            atomic_write(self._worker_path(path), self.last_message)
+
+
+def _drop_option(argv: list[str], names: tuple[str, ...]) -> list[str]:
+    out: list[str] = []
+    skip = False
+    for tok in argv:
+        if skip:
+            skip = False
+            continue
+        if tok in names:
+            skip = True
+            continue
+        if any(n.startswith("--") and tok.startswith(n + "=") for n in names):
+            continue
+        out.append(tok)
+    return out
+
+
+NO_PROMPT = "worker has no prompt"
+
+
+def build_channel(channel_cls, argv: list[str], *, prompt: str | None, resume_session: str | None = None):
+    """Return `(channel, None)` or `(None, reason)` for one host's worker argv."""
+    built, reason = channel_cls.build(argv, resume_session=resume_session)
+    if built is None:
+        return None, reason
+    new_argv, argv_prompt, options = built
+    text = prompt if prompt is not None else argv_prompt
+    if not text:
+        return None, NO_PROMPT
+    return channel_cls(new_argv, text, options=options, resume_session=resume_session), None
+
+
+def read_stdin_prompt(stream=None, *, wait_s: float = _STDIN_PROMPT_WAIT_S) -> str | None:
+    """Read a piped prompt from stdin; `None` for a terminal or a pipe with nothing within `wait_s`."""
+    stream = stream if stream is not None else sys.stdin
+    try:
+        if stream is None or stream.isatty():
+            return None
+        fd = stream.fileno()
+    except (AttributeError, OSError, ValueError):
+        return None
+    try:
+        ready, _, _ = select.select([fd], [], [], wait_s)
+    except (OSError, ValueError):
+        return None
+    if not ready:
+        return None
+    chunks = []
+    while True:
+        chunk = os.read(fd, 65536)
+        if not chunk:
+            break
+        chunks.append(chunk)
+    text = b"".join(chunks).decode("utf-8", errors="replace")
+    return text if text.strip() else None
+
+
+# -- control socket and state ----------------------------------------------------------------
+
+def channel_paths(state_root: Path, route_id: str) -> tuple[Path, Path | None]:
+    """Return `(metadata_path, socket_path)`; the socket moves to `$XDG_RUNTIME_DIR` when too long."""
+    run_dir = Path(state_root) / "exec"
+    meta = run_dir / f"{route_id}.json"
+    sock = run_dir / f"{route_id}.sock"
+    if len(os.fsencode(str(sock))) < _SOCKET_PATH_LIMIT:
+        return meta, sock
+    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    if runtime:
+        digest = hashlib.sha256(str(Path(state_root).resolve()).encode("utf-8")).hexdigest()[:16]
+        alt = Path(runtime) / "agroute" / digest / f"{route_id}.sock"
+        if len(os.fsencode(str(alt))) < _SOCKET_PATH_LIMIT:
+            return meta, alt
+    return meta, None
+
+
+def _private_dir(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True, mode=0o700)
+    os.chmod(path, 0o700)
+
+
+def load_channel_meta(state_root: Path, route_id: str) -> dict | None:
+    meta_path, _ = channel_paths(state_root, route_id)
+    try:
+        doc = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    return doc if isinstance(doc, dict) and doc.get("format") == EXEC_CHANNEL_FORMAT else None
+
+
+def write_channel_meta(state_root: Path, route_id: str, meta: dict) -> None:
+    meta_path, _ = channel_paths(state_root, route_id)
+    _private_dir(meta_path.parent)
+    atomic_write(meta_path, json.dumps(meta, indent=2, sort_keys=True) + "\n")
+
+
+def control_request(socket_path: str | Path | None, request: dict, *, timeout: float = 30.0) -> dict | None:
+    """Send one control request; `None` when no live `agr exec` serves the socket."""
+    if not socket_path:
+        return None
+    client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+    client.settimeout(timeout)
+    try:
+        try:
+            client.connect(str(socket_path))
+        except (FileNotFoundError, ConnectionRefusedError, OSError):
+            return None
+        client.sendall(json.dumps({"format": CONTROL_FORMAT, **request}).encode("utf-8") + b"\n")
+        data = b""
+        while not data.endswith(b"\n"):
+            chunk = client.recv(65536)
+            if not chunk:
+                break
+            data += chunk
+    finally:
+        client.close()
+    try:
+        reply = json.loads(data)
+    except ValueError:
+        raise AgRouteError("agr exec returned an unreadable control response") from None
+    return reply if isinstance(reply, dict) else None
+
+
+class ExecSupervisor:
+    """Pump a worker's stdout through its channel and serve the route's control socket."""
+
+    def __init__(self, channel: WorkerChannel, proc: subprocess.Popen, output, socket_path: Path | None,
+                 on_session=None):
+        self.channel = channel
+        self.proc = proc
+        self.output = output
+        self.socket_path = socket_path
+        self.on_session = on_session
+        self._stop = threading.Event()
+        self._server: socket.socket | None = None
+        self._threads: list[threading.Thread] = []
+        self._out_lock = threading.Lock()
+        self._known_session: str | None = None
+        channel.bind(self._write_input)
+
+    def _write_input(self, data: bytes) -> None:
+        try:
+            self.proc.stdin.write(data)
+            self.proc.stdin.flush()
+        except (BrokenPipeError, ValueError, OSError) as exc:
+            raise AgRouteError(f"worker input is closed: {exc}") from exc
+
+    def _close_input(self) -> None:
+        if self.channel.input_closed:
+            return
+        self.channel.input_closed = True
+        try:
+            self.proc.stdin.close()
+        except OSError:
+            pass
+
+    def _write_output(self, data: bytes) -> None:
+        with self._out_lock:
+            target = self.output if self.output is not None else sys.stdout
+            buffer = getattr(target, "buffer", None)
+            try:
+                if buffer is not None:
+                    target.flush()
+                    buffer.write(data)
+                    buffer.flush()
+                else:
+                    target.write(data)
+                    target.flush()
+            except (OSError, ValueError):
+                pass
+
+    def bind_socket(self) -> None:
+        if self.socket_path is None:
+            return
+        _private_dir(self.socket_path.parent)
+        if control_request(self.socket_path, {"op": "ping"}, timeout=2.0) is not None:
+            raise AgRouteError("exec: this route already has a live agr exec")
+        try:
+            self.socket_path.unlink()
+        except FileNotFoundError:
+            pass
+        server = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        old = os.umask(0o177)
+        try:
+            server.bind(str(self.socket_path))
+        finally:
+            os.umask(old)
+        os.chmod(self.socket_path, 0o600)
+        server.listen(8)
+        server.settimeout(0.2)
+        self._server = server
+
+    def start(self) -> None:
+        reader = threading.Thread(target=self._read_loop, name="agr-exec-reader", daemon=True)
+        self._threads.append(reader)
+        if self._server is not None:
+            serve = threading.Thread(target=self._serve_loop, name="agr-exec-control", daemon=True)
+            self._threads.append(serve)
+            serve.start()
+        self.channel.start()
+        reader.start()
+
+    def _read_loop(self) -> None:
+        for raw in iter(self.proc.stdout.readline, b""):
+            with self.channel.cond:
+                try:
+                    out = self.channel.handle_line(raw)
+                except AgRouteError:
+                    out = raw
+                session = self.channel.session_id
+                if self.channel.ready_to_close():
+                    self._close_input()
+            if out:
+                self._write_output(out)
+            if session and session != self._known_session and self.on_session is not None:
+                self._known_session = session
+                self.on_session(session)
+        self.channel.on_eof()
+        with self.channel.cond:
+            self._close_input()
+
+    def _serve_loop(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._server.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            threading.Thread(target=self._handle_conn, args=(conn,), daemon=True).start()
+
+    def _handle_conn(self, conn: socket.socket) -> None:
+        with conn:
+            conn.settimeout(10.0)
+            try:
+                data = b""
+                while not data.endswith(b"\n") and len(data) < _MAX_REQUEST_BYTES:
+                    chunk = conn.recv(65536)
+                    if not chunk:
+                        break
+                    data += chunk
+                reply = self._dispatch(json.loads(data))
+            except (OSError, ValueError) as exc:
+                reply = {"ok": False, "error": f"bad control request: {exc}"}
+            try:
+                conn.sendall(json.dumps(reply).encode("utf-8") + b"\n")
+            except OSError:
+                pass
+
+    def _dispatch(self, request) -> dict:
+        if not isinstance(request, dict) or request.get("format") != CONTROL_FORMAT:
+            return {"ok": False, "error": "unknown control request format"}
+        op = request.get("op")
+        if op == "ping":
+            return {"ok": True, "host": self.channel.host}
+        with self.channel.cond:
+            if self.channel.input_closed:
+                return {"ok": False, "closing": True,
+                        "error": "the worker finished and its input is closed; it is exiting"}
+            try:
+                if op == "send":
+                    message = request.get("message")
+                    if not isinstance(message, str) or not message.strip():
+                        return {"ok": False, "error": "message must be non-empty text"}
+                    return {"ok": True, "host": self.channel.host, **self.channel.send(message)}
+                if op == "interrupt":
+                    return {"ok": True, "host": self.channel.host, **self.channel.interrupt()}
+            except AgRouteError as exc:
+                return {"ok": False, "error": str(exc)}
+        return {"ok": False, "error": f"unknown control op {op!r}"}
+
+    def wait(self) -> int:
+        self.proc.wait()
+        for thread in self._threads[:1]:
+            thread.join(timeout=10)
+        return self.channel.exit_code(self.proc.returncode)
+
+    def shutdown(self) -> None:
+        self._stop.set()
+        if self._server is not None:
+            try:
+                self._server.close()
+            except OSError:
+                pass
+            try:
+                if self.socket_path is not None:
+                    self.socket_path.unlink()
+            except OSError:
+                pass
+        for thread in self._threads[1:]:
+            thread.join(timeout=2)
+        try:
+            self.channel.finish()
+        except OSError:
+            pass
+
+
+def exec_meta_alive(meta: dict | None) -> bool:
+    proc = (meta or {}).get("exec_process")
+    return isinstance(proc, dict) and is_process_alive(proc)
+
+
+def new_channel_meta(route_id: str, host: str, worker_argv: list[str], *, cwd, output_file, stderr_file,
+                     socket_path: Path | None, steerable: bool, reason: str | None,
+                     session_id: str | None) -> dict:
+    return {
+        "format": EXEC_CHANNEL_FORMAT,
+        "route_id": route_id,
+        "host": host,
+        "worker_argv": list(worker_argv),
+        "cwd": str(Path(cwd).resolve()) if cwd else os.getcwd(),
+        "output_file": str(Path(output_file).resolve()) if output_file else None,
+        "stderr_file": str(Path(stderr_file).resolve()) if stderr_file else None,
+        "socket": str(socket_path) if socket_path is not None else None,
+        "steerable": steerable,
+        "reason": reason,
+        "session_id": session_id,
+        "exec_process": capture_process_identity(os.getpid()),
+    }
+
+
+def _route_lock(state_root: Path, route_id: str):
+    meta_path, _ = channel_paths(state_root, route_id)
+    _private_dir(meta_path.parent)
+    handle = open(meta_path.with_suffix(".lock"), "a+")
+    fcntl.flock(handle, fcntl.LOCK_EX)
+    return handle
+
+
+def deliver(config, target: dict, op: str, message: str | None, *, exec_command: list[str],
+            exec_args: list[str] = (), wait_s: float = 30.0) -> dict:
+    """Deliver `send`/`interrupt` to a route's live `agr exec`, resuming a finished worker for `send`."""
+    state_root = Path(config.state_root)
+    route_id = target["route_id"]
+    meta = load_channel_meta(state_root, route_id)
+    if meta is None:
+        raise AgRouteError(f"{op}: route '{route_id}' has no agr exec worker (only agr exec routes take messages)")
+    request = {"op": op}
+    if message is not None:
+        request["message"] = message
+    reply = control_request(meta.get("socket"), request)
+    if reply is not None and (reply.get("ok") or not reply.get("closing")):
+        if not reply.get("ok"):
+            raise AgRouteError(f"{op}: {reply.get('error')}")
+        return {"route_id": route_id, "action": op, "mode": "live", **{k: v for k, v in reply.items() if k != "ok"}}
+    if op == "interrupt":
+        raise AgRouteError(f"interrupt: route '{route_id}' has no live agr exec worker")
+    if not meta.get("steerable"):
+        raise AgRouteError(
+            f"send: route '{route_id}' ran an agr exec worker without an input channel ({meta.get('reason')})"
+        )
+    deadline = time.monotonic() + wait_s
+    while exec_meta_alive(meta) and time.monotonic() < deadline:
+        time.sleep(0.1)
+        meta = load_channel_meta(state_root, route_id) or meta
+    if exec_meta_alive(meta):
+        raise AgRouteError(f"send: route '{route_id}' agr exec is still finishing; retry")
+    with _route_lock(state_root, route_id):
+        meta = load_channel_meta(state_root, route_id) or meta
+        reply = control_request(meta.get("socket"), request)
+        if reply is not None and reply.get("ok"):
+            return {"route_id": route_id, "action": op, "mode": "live", **{k: v for k, v in reply.items() if k != "ok"}}
+        if not meta.get("session_id"):
+            raise AgRouteError(f"send: route '{route_id}' worker reported no session id to resume")
+        log = Path(meta_path_for(state_root, route_id)).with_suffix(".resume.log")
+        log_handle = open(log, "ab")
+        try:
+            child = subprocess.Popen(
+                [*exec_command, "exec", route_id, "--resume", "--state-dir", str(state_root), *exec_args],
+                stdin=subprocess.PIPE, stdout=log_handle, stderr=log_handle,
+                cwd=meta.get("cwd") or None, start_new_session=True,
+            )
+        finally:
+            log_handle.close()
+        child.stdin.write(message.encode("utf-8"))
+        child.stdin.close()
+        start_deadline = time.monotonic() + wait_s
+        while time.monotonic() < start_deadline:
+            fresh = load_channel_meta(state_root, route_id) or {}
+            if fresh.get("exec_process", {}).get("pid") == child.pid and control_request(
+                    fresh.get("socket"), {"op": "ping"}, timeout=2.0) is not None:
+                break
+            if child.poll() is not None:
+                break
+            time.sleep(0.05)
+        if child.poll() is not None and child.returncode != 0:
+            raise AgRouteError(f"send: resumed agr exec exited with code {child.returncode}; see {log}")
+    return {"route_id": route_id, "action": "send", "mode": "resumed", "host": meta.get("host"),
+            "session_id": meta.get("session_id"), "exec_pid": child.pid}
+
+
+def meta_path_for(state_root: Path, route_id: str) -> Path:
+    return channel_paths(state_root, route_id)[0]

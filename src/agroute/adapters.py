@@ -216,6 +216,14 @@ class AgentAdapter(abc.ABC):
         """Return True when an unqualified model ID should default to this backend."""
         return False
 
+    def exec_channel(self, argv: list[str], *, prompt: str | None = None,
+                     resume_session: str | None = None) -> tuple[Any, str | None]:
+        """Return `(channel, None)` when `agr exec` can own this worker's input, else `(None, reason)`.
+
+        `prompt` replaces the prompt carried in `argv`; `resume_session` resumes that host session.
+        """
+        return None, f"{self.display_name} workers have no agr exec input channel"
+
 
 # Antigravity `invoke_subagent` model enum: abstract tiers that name no concrete model.
 AGY_SUBAGENT_TIERS = ("inherit", "flash_lite", "flash", "pro")
@@ -449,6 +457,11 @@ class AgyAdapter(AgentAdapter):
             "prompt_delivery": "argv" if prompt is not None else "append_arg_or_stdin",
             "capture_adapter": self.capture_adapter,
         }
+
+    def exec_channel(self, argv, *, prompt=None, resume_session=None):
+        from .exec_channel import AgyChannel, build_channel
+
+        return build_channel(AgyChannel, argv, prompt=prompt, resume_session=resume_session)
 
     def discover_live_usage_patch(self) -> dict:
         from .usage import _read_shared_probe_cache
@@ -822,6 +835,11 @@ class ClaudeAdapter(AgentAdapter):
             "capture_adapter": self.capture_adapter,
         }
 
+    def exec_channel(self, argv, *, prompt=None, resume_session=None):
+        from .exec_channel import ClaudeChannel, build_channel
+
+        return build_channel(ClaudeChannel, argv, prompt=prompt, resume_session=resume_session)
+
     def discover_live_usage_patch(self) -> dict:
         from .usage import _discover_claude_live_patch, _read_shared_probe_cache
         patch = _discover_claude_live_patch()
@@ -1168,6 +1186,11 @@ class CodexAdapter(AgentAdapter):
             "prompt_delivery": "argv_after_double_dash" if prompt is not None else "append_arg_or_stdin",
             "capture_adapter": self.capture_adapter,
         }
+
+    def exec_channel(self, argv, *, prompt=None, resume_session=None):
+        from .exec_channel import CodexChannel, build_channel
+
+        return build_channel(CodexChannel, argv, prompt=prompt, resume_session=resume_session)
 
     def discover_live_usage_patch(self) -> dict:
         from .usage import _discover_codex_live_patch, _read_shared_probe_cache

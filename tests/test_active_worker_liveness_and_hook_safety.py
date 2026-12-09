@@ -99,7 +99,10 @@ def test_agr_exec_records_direct_subprocess_lifecycle_and_resume(tmp_path, monke
         while ready.exists() and router.show_route(rid, all_repos=False)["worker_alive"] is not True and time.monotonic() < deadline:
             time.sleep(0.02)
         assert ready.exists()
-        assert json.loads(ready.read_text()) == plan["invocation"]["worker_argv"][1:]
+        # `agr exec` owns the worker's input channel: `codex exec` runs as `codex app-server` (#195).
+        worker_argv = plan["invocation"]["worker_argv"]
+        assert worker_argv[1] == "exec"
+        assert json.loads(ready.read_text()) == ["app-server", "-c", "model_reasoning_effort=high"]
         running = router.show_route(rid, all_repos=False)
         assert running["worker_alive"] is True
         assert router.snapshot(all_repos=False)["routed_count"] == 1
@@ -645,6 +648,16 @@ def test_cli_worker_background_pid_and_sync_exit_update_routed_count_and_support
     monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(spool))
     _clear_session_env(monkeypatch, tmp_path)
     monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "conv-cli-coord")
+    # Discover only workers this test starts, never unrelated CLI workers live on the host (#203).
+    from agroute import liveness
+
+    real_entries = liveness._list_live_entries
+
+    def own_entries(proc_root=None):
+        entries = real_entries(proc_root)
+        return {pid: e for pid, e in entries.items() if liveness._is_descendant_of(pid, os.getpid(), entries.get)}
+
+    monkeypatch.setattr(liveness, "_list_live_entries", own_entries)
 
     repo, _, _ = _seed_repo(tmp_path)
     cfg = repo / "agroute.toml"

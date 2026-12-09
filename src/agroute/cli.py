@@ -219,7 +219,22 @@ def _build_parser():
     p_exec.add_argument("--cwd", default=None, help="Worker working directory")
     p_exec.add_argument("--output-file", default=None, help="Write worker stdout to a file")
     p_exec.add_argument("--stderr-file", default=None, help="Write worker stderr to a file")
+    p_exec.add_argument("--no-channel", action="store_true",
+                        help="Run the worker argv unchanged with inherited stdin (no agr send/interrupt)")
+    p_exec.add_argument("--resume", action="store_true",
+                        help="Resume the route's recorded worker session with the message read from stdin")
     _add_common_flags(p_exec)
+
+    # send
+    p_send = subparsers.add_parser("send", help="Send a message to a route's agr exec worker")
+    p_send.add_argument("route_id", help="Open route ID (or unique prefix) run by agr exec")
+    p_send.add_argument("message", help="Message text; '-' reads it from stdin")
+    _add_common_flags(p_send)
+
+    # interrupt
+    p_interrupt = subparsers.add_parser("interrupt", help="Stop the current turn of a route's agr exec worker")
+    p_interrupt.add_argument("route_id", help="Open route ID (or unique prefix) run by agr exec")
+    _add_common_flags(p_interrupt)
 
     # hook
     p_hook = subparsers.add_parser(
@@ -377,7 +392,19 @@ def main(argv=None):
             return router.exec_route(
                 args.route_id, worker_argv, cwd=args.cwd,
                 output_file=args.output_file, stderr_file=args.stderr_file, now=args.now,
+                no_channel=args.no_channel, resume=args.resume,
             )
+
+        if args.command == "send":
+            message = sys.stdin.read() if args.message == "-" else args.message
+            exec_args = (["--config", str(args.config)] if args.config else []) + (
+                ["--no-user-config"] if args.no_user_config else [])
+            _emit(router.send_route(args.route_id, message, exec_args=exec_args), as_json=True)
+            return 0
+
+        if args.command == "interrupt":
+            _emit(router.interrupt_route(args.route_id), as_json=True)
+            return 0
 
         if args.command == "config":
             sub = args.config_command or "show"

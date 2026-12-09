@@ -82,8 +82,10 @@ while `howhard` owns model/effort selection, execution accounting, and writable 
        (`howhard observe ... --native`) without attaching the unexecuted receipt.
    - When `execution_mode == "cli"` (`target_agent != host_agent`), run `invocation.argv`
      (`agr exec ROUTE_ID -- <worker_argv...>`). Capture output in a task-owned file if needed;
-     `agr exec` binds the worker PID and records its exit automatically. For a later turn,
-     use `agr exec ROUTE_ID -- codex exec resume ...` while the route remains open.
+     `agr exec` binds the worker PID and records its exit automatically. While the worker runs,
+     `agr send ROUTE_ID "MESSAGE"` steers it and `agr interrupt ROUTE_ID` stops its current turn
+     (Antigravity workers take messages but no interrupt). After it finishes, `agr send` on the
+     still-open route resumes its session as a new turn.
 5. After actual execution, record feedback in `howhard` following `feedback` in the resolved plan:
    - When `feedback.mode == "matched_receipt"`, record `howhard observe DECISION_ID OUTCOME --id EXECUTION_ID --json`.
      Record usage-limit, provider/host error, or cancellation aborts as `interrupted --cause usage_limit`
