@@ -287,7 +287,12 @@ def main() -> None:
         assert plan_native["invocation"]["tool_name"] == "swarm"
         assert plan_native["invocation"]["parameters"]["action"] == "add"
         assert plan_native["invocation"]["parameters"]["model"] == "gemini-2.5-pro"
-        assert plan_native["invocation"]["parameters"]["brief"] == "verify wheel"
+        native_route_id = plan_native["route_id"]
+        assert plan_native["invocation"]["parameters"]["brief"] == (
+            f"verify wheel\n\nagroute-route: {native_route_id}"
+        )
+        assert plan_native["invocation"]["parameters"]["name"] == native_route_id
+        assert plan_native["invocation"]["route_token"] == f"agroute-route: {native_route_id}"
 
         decision_cli = root / "decision-cli.json"
         decision_cli.write_text(
