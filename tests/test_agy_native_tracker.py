@@ -299,8 +299,11 @@ def test_agy_post_tool_hooks_record_native_launches_and_kills(owned_repo, agy_st
     _hook(monkeypatch, capsys, cfg, {
         **base, "toolCall": {"name": "swarm", "args": {"action": "kill", "name": f"w-{ROSTER_ROUTE}"}},
     })
-    agy_state.subagent(ROOT, BACKGROUND)
-    agy_state.subagent(ROOT, FINISHED)
+    # kill_all stops BACKGROUND (still working) but must not relabel FINISHED (already done) as killed.
+    agy_state.conversation(BACKGROUND, status=IDLE, not_fully_idle=True, parent=ROOT)
+    agy_state.subagent(ROOT, BACKGROUND, state="SUBAGENT_STATE_KILLED")
+    agy_state.conversation(FINISHED, status=IDLE, parent=ROOT)
+    agy_state.subagent(ROOT, FINISHED, state="SUBAGENT_STATE_KILLED")
     _hook(monkeypatch, capsys, cfg, {
         **base, "toolCall": {"name": "manage_subagents", "args": {"Action": "kill_all"}},
     })
@@ -315,7 +318,6 @@ def test_agy_post_tool_hooks_record_native_launches_and_kills(owned_repo, agy_st
         (PARKED, "started", None, "hook:PostToolUse:swarm", ROSTER_ROUTE, "gemini-4-hydrogen-medium"),
         (PARKED, "ended", "killed", "hook:PostToolUse:swarm", ROSTER_ROUTE, "gemini-4-hydrogen-medium"),
         (BACKGROUND, "ended", "killed", "hook:PostToolUse:manage_subagents", None, None),
-        (FINISHED, "ended", "killed", "hook:PostToolUse:manage_subagents", None, None),
         (KILLED, "ended", "killed", "hook:PostToolUse:manage_subagents", None, None),
     ]
     for e in _agent_events(router):
@@ -334,3 +336,24 @@ def test_agy_post_tool_hook_ignores_failed_or_foreign_tool_calls(owned_repo, agy
     _hook(monkeypatch, capsys, cfg, {**base, "toolCall": {"name": "invoke_subagent", "args": {}},
                                      "toolResult": {"conversationId": "../escape"}})
     assert _agent_events(router) == []
+
+
+def test_agy_tracker_treats_the_zero_modified_time_as_unknown_and_uses_scan_time(agy_state):
+    from datetime import datetime, timezone
+
+    from agroute.native_agy import AgyNativeTracker
+
+    # Antigravity leaves `last_modified_time` at Go's zero time on some rows, RUNNING ones included.
+    agy_state.conversation(ROOT, status=RUN)
+    agy_state.hold(ROOT)
+    agy_state.conversation(RUNNING, status=RUN, parent=ROOT, modified="0001-01-01 00:00:00+00:00")
+    agy_state.conversation(FINISHED, status=IDLE, parent=ROOT, modified="0001-01-01 00:00:00+00:00")
+    scan_time = datetime(2026, 12, 9, 19, 0, 0, tzinfo=timezone.utc)
+
+    events = _by_agent(AgyNativeTracker(agy_state.root).scan([ROOT], now=scan_time))
+
+    assert events[RUNNING]["event"] == "started" and events[RUNNING]["at"] == "2026-12-09T19:00:00Z"
+    assert events[FINISHED]["reason"] == "completed" and events[FINISHED]["at"] == "2026-12-09T19:00:00Z"
+    # Without an explicit time the scan uses the current time, never the zero time.
+    for ev in AgyNativeTracker(agy_state.root).scan([ROOT]):
+        assert ev["at"] is not None and not ev["at"].startswith("0001-")

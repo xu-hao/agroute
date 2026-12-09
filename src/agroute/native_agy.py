@@ -46,6 +46,7 @@ _ROUTE_TOKEN_RE = re.compile(r"agroute-route:\s*(route-[0-9a-f]{12})\b")
 _ROUTE_ID_RE = re.compile(r"\b(route-[0-9a-f]{12})\b")
 _DB_TIME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})?$")
 _MAX_PARENT_DEPTH = 32
+_MIN_REAL_YEAR = 2000
 _TRANSCRIPT_HEAD_LINES = 16
 _TRANSCRIPT_HEAD_BYTES = 1 << 20
 
@@ -117,7 +118,15 @@ def _iso_from_db(value: object) -> str | None:
         parsed = datetime.fromisoformat(f"{day}T{clock}.{micro}{offset}")
     except ValueError:
         return None
-    return parsed.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
+    parsed = parsed.astimezone(timezone.utc)
+    if parsed.year < _MIN_REAL_YEAR:
+        # Antigravity leaves Go's zero time (`0001-01-01 00:00:00`) on some rows: no real timestamp.
+        return None
+    return _iso(parsed)
+
+
+def _iso(value: datetime) -> str:
+    return value.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
 def _read_json(path: Path) -> dict | None:
@@ -217,6 +226,18 @@ class AgyNativeTracker:
                 out[cid] = state
         return out
 
+    def finished_children(self, owner: str) -> set[str]:
+        """Children of `owner` whose rows say they had finished (`IDLE`, nothing pending, not killed)."""
+        summaries = self._summaries() or {}
+        return {
+            cid
+            for cid, row in summaries.items()
+            if row["parent"] == owner
+            and row["status"] == _STATUS_IDLE
+            and not row["not_fully_idle"]
+            and not row["killed"]
+        }
+
     def swarm_members(self, owner: str) -> dict[str, dict]:
         """Worker conversation id -> `{name, killed, model}` from a coordinator's swarm roster."""
         data = _read_json(self._system_dir(owner) / "swarm" / "members.json")
@@ -294,17 +315,19 @@ class AgyNativeTracker:
 
     # -- public API -------------------------------------------------------------
 
-    def scan(self, owner_sessions: Iterable[str]) -> list[dict]:
+    def scan(self, owner_sessions: Iterable[str], *, now: datetime | None = None) -> list[dict]:
         """Agent events for every native child of each owning Antigravity conversation.
 
         Each child yields one event describing its current state: `started` while it runs, or
         `ended` with reason `killed`, `owner_gone` or `completed`. `at` is the runtime's own
-        timestamp for that state, so a swarm worker woken after idling reports a later `started`.
+        timestamp for that state, so a swarm worker woken after idling reports a later `started`;
+        a row without a real timestamp (Antigravity's zero time) reports the scan time (`now`).
         Children whose state cannot be read or is not recognized yield nothing.
         """
         owners = [o for o in dict.fromkeys(owner_sessions) if valid_conversation_id(o)]
         if not owners:
             return []
+        scan_at = _iso(now if now is not None else datetime.now(timezone.utc))
         summaries = self._summaries()
         locks = _held_lock_keys(self.proc_root)
         if summaries is None:
@@ -325,7 +348,7 @@ class AgyNativeTracker:
                 route_id = roster_route_id(member["name"]) if member else None
                 route_id = route_id or token_route
                 model = (member or {}).get("model") or transcript_model
-                at = row["at"] if row else None
+                at = (row["at"] if row else None) or scan_at
 
                 def emit(event: str, source: str, reason: str | None = None) -> None:
                     events.append(

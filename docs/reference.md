@@ -1073,6 +1073,9 @@ appears if a summary row names that conversation as its parent, or if the conver
 
 `at` is the row's `last_modified_time`, which the runtime writes. A swarm worker that a later
 message wakes therefore reports a newer `started`, so the record with the latest `at` wins.
+Antigravity leaves some rows, `RUNNING` ones included, at Go's zero time
+(`0001-01-01 00:00:00`). That value is not a real timestamp, so those rows report the scan
+time instead. Otherwise every hook event would outrank them.
 Nested children resolve liveness through their root conversation, because only root
 conversations hold presence locks. The database alone cannot show that the owner has exited:
 in a live probe, a child row kept `not_fully_idle` set for about 100 s after its owning
@@ -1091,7 +1094,9 @@ The `source` is `hook:PostToolUse:<tool>` and `at` is the hook time:
 - `swarm` `action = "kill"` → `ended` / `killed` for the named worker. The worker's
   conversation is resolved from the coordinator's `swarm/members.json`.
 - `manage_subagents` `Action = "kill"` → `ended` / `killed` for each listed ID. `"kill_all"`
-  does the same for every child in the conversation's `subagents/` directory.
+  does the same for each child in the conversation's `subagents/` directory that was still
+  working. A child whose row already says finished (`IDLE`, nothing pending) gets no new
+  event and keeps its `completed` state.
 
 Failed tool calls and malformed IDs record nothing. Records go to the stores that hold
 routes owned by the conversation, or to the configured store when there are none. Agent
