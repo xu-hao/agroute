@@ -193,26 +193,14 @@ def test_native_subagent_post_tool_completion_events(tmp_path, monkeypatch, caps
     assert _run_hook(monkeypatch, capsys, hook_args, payload)[0] == 0
     assert router.show_route(rid_agy, all_repos=False)["route_status"] == "done"
 
-    rid_claude = plan("claude", "claude-opus-5-5", "b", "2026-12-01T00:02:00Z")
-    claude_payload = {
-        "session_id": "owner-native", "cwd": str(repo),
-        "tool_name": "Agent", "tool_input": {"model": "claude-opus-5-5", "run_in_background": True},
-    }
-    claude_args = ["post-tool", "--host", "claude", "--config", str(cfg), "--no-user-config"]
-    _run_hook(monkeypatch, capsys, claude_args, claude_payload)
-    assert router.show_route(rid_claude, all_repos=False)["route_status"] == "routed"
-    claude_payload["tool_input"]["run_in_background"] = False
-    _run_hook(monkeypatch, capsys, claude_args, claude_payload)
-    assert router.show_route(rid_claude, all_repos=False)["route_status"] == "done"
-
     rid_codex = plan("codex", "gpt-6.2-sol", "c", "2026-12-01T00:03:00Z")
     _run_hook(monkeypatch, capsys, ["post-tool", "--host", "codex", "--config", str(cfg), "--no-user-config"],
               {"thread_id": "owner-native", "cwd": str(repo), "tool_name": "close_agent", "tool_input": {}})
     assert router.show_route(rid_codex, all_repos=False)["route_status"] == "done"
     events = read_route_records(router.config.state_root)
     assert {(e.get("route_id"), e.get("reason")) for e in events if e.get("reason") in
-            ("subagent_kill", "agent_complete", "agent_close")} == {
-                (rid_agy, "subagent_kill"), (rid_claude, "agent_complete"), (rid_codex, "agent_close")}
+            ("subagent_kill", "agent_close")} == {
+                (rid_agy, "subagent_kill"), (rid_codex, "agent_close")}
 
 
 def _clear_session_env(monkeypatch, tmp_path: Path | None = None) -> None:

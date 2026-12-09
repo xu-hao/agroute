@@ -979,12 +979,12 @@ hours or days until observed, closed, or ended with its owning conversation or p
   coordinating conversation's lifecycle inside multi-day host daemons (`agy -c`, `codex
   app-server`, long-lived `claude` sessions).
 - **Cross-host plugin lifecycle hooks (`hooks.json`, `hooks/hooks.json`, `agr hook`)**:
-  `agr hook {session-start,post-tool,stop,session-end} [--host {agy,claude,codex}]` reads
+  `agr hook {session-start,post-tool,stop,session-end,subagent-start,subagent-stop} [--host {agy,claude,codex}]` reads
   hook JSON on `stdin` and always fails open (`{}`) on invalid payloads:
   - `session-start` writes `export AGROUTE_SESSION_ID=<session_id>` to `$CLAUDE_ENV_FILE`
     when set so subsequent `Bash` commands (`agr plan`) inherit the Claude session ID.
   - `post-tool` (`run_command|swarm|invoke_subagent|manage_subagents` in Antigravity,
-    `Bash|Agent|close_agent` in Claude Code / Codex) backfills `owner_session` strictly from new route IDs emitted in `agr plan` or
+    `Bash|Agent|close_agent|TaskStop` in Claude Code / Codex) backfills `owner_session` strictly from new route IDs emitted in `agr plan` or
     `agr close --switched-to` outputs (never from `agr list`, `agr show`, or input arguments),
     rebinds default `"task-worker"` swarm roster names on `swarm` `action = "add"`, records
     non-close `agroute-route-ended-v1` events on `swarm` `action = "kill"`,
@@ -1036,6 +1036,44 @@ hours or days until observed, closed, or ended with its owning conversation or p
   (`superseded_by = <new_route_id>`, `switched_from = <old_route_id>`) while releasing its
   reservation once the new plan succeeds. If the replacement plan is refused, the original
   route and its reservation remain unchanged.
+
+### Claude Code native subagents (`Agent` tool)
+
+Claude Code `Agent` subagents are tracked from runtime-emitted hooks and runtime-written
+session state, never from model text. Every signal becomes an `agroute-agent-event-v1` record
+(`host = "claude"`, `agent_id`, `owner_session_id`, `event` = `started` or `ended`, `reason`
+= `completed`, `killed`, `failed` or `owner_gone`, `source`, `at`, `route_id`, `model`) in
+`<state_root>/routes.sqlite3`. Events are idempotent. The `Agent` hook no longer ends the newest
+route that matches the requested model; routes are linked only through the optional
+`agroute-route: route-<12 hex>` token in the launch prompt (`route_id`, a linking aid that
+counting never requires).
+
+| Signal | Documented | Event |
+| --- | --- | --- |
+| `PostToolUse` `Agent`: `tool_response.status` `async_launched` or `completed`, `agentId`, `resolvedModel` | Yes | `started` (`hook:PostToolUse:Agent`), plus `ended`/`completed` for `completed`. `model` is `resolvedModel`. |
+| `SubagentStart`: `agent_id`, `agent_type` | Yes | `started` (`hook:SubagentStart`) |
+| `SubagentStop`: `agent_id`, `agent_type` | Yes | `ended`/`completed` (`hook:SubagentStop`) for an agent seen launched. |
+| `PostToolUse` `TaskStop`: `tool_input.task_id` | Yes (hook); that the task id equals the subagent `agentId` is observed, not documented | `ended`/`killed` (`hook:PostToolUse:TaskStop`) for an agent seen launched. |
+| `SubagentStop` for internal side agents (empty `agent_type`) | Yes | Ignored. |
+| `SubagentStop` after `TaskStop` | Not documented | Not relied on; `TaskStop` ends the agent. |
+| `<projects>/<project>/<session>/subagents/agent-<id>.meta.json` with `toolUseId`, `model`, `finished` | No (measured on Claude Code 2.1.340) | Read by `scan`: `finished: true` is `ended`/`completed` (`state:subagent-meta`). |
+| `<task-notification>` blocks with `<task-id>` or `<tool-use-id>` and `<status>` in the parent transcript `<session>.jsonl` | No (same) | Read by `scan`: `completed`, `killed` or `failed` ends the agent (`state:task-notification`). |
+| Open handle on `$TMPDIR/claude-<uid>/<project>/<session>/tasks` per live `claude` process, read through `/proc/<pid>/fd` | No (same) | Read by `scan`: a session no live `claude` process holds ends its agents with `ended`/`owner_gone` (`process`). |
+
+Hooks ignore `SubagentStop` and `TaskStop` for agent ids never seen launched in the store and
+ignore `SubagentStop` with an empty `agent_type`. A killed agent never gets `finished` in its
+`meta.json`; its end comes from `TaskStop` or the task notification.
+
+`ClaudeAdapter.native_agent_tracker(*, projects_dir=None, tasks_root=None, proc_root=None,
+state_root=None)` returns a `ClaudeNativeTracker`; `scan(owner_sessions)` takes session ids (or
+`{host, session_id}` mappings) and returns the events above for those sessions' subagents. Paths
+default to `${CLAUDE_CONFIG_DIR:-~/.claude}/projects` and `${TMPDIR:-/tmp}/claude-<uid>`.
+Transcripts reach tens of megabytes, so `scan` reads each parent transcript incrementally from
+an offset kept (with the notifications found so far) in `<state_root>/claude-native-tracker.json`,
+consuming complete lines only and restarting when a transcript shrinks. `scan` fails closed: a
+`meta.json` without a string `toolUseId` (or with a non-boolean `finished`), an unknown
+notification status, or a `/proc` it cannot read yields no event for that agent and never
+`owner_gone`.
 
 ### Route storage, migration, and display bounds
 

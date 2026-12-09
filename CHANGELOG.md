@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- **Track Claude Code native subagents from runtime hooks and session state (#197).** `agr hook`
+  gains `subagent-start` and `subagent-stop`, and `hooks/hooks.json` registers `SubagentStart`,
+  `SubagentStop` and `PostToolUse` `TaskStop`. `Agent`, `SubagentStart`, `SubagentStop` and
+  `TaskStop` now append `agroute-agent-event-v1` records (started, completed, killed) instead of
+  ending the newest route that matches the requested model, which never matched. A new
+  `ClaudeAdapter.native_agent_tracker()` backstops missed hooks on read from `meta.json`
+  `finished`, runtime task notifications and the live-process owner check, reading transcripts
+  incrementally. See "Claude Code native subagents" in the reference.
+
 ## 0.10.0 — 2026-12-07
 
 - **Accept and emit `null` effort for fixed-effort models (#186).** Discovered fixed-effort

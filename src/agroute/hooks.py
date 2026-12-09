@@ -10,7 +10,8 @@ import re
 from .adapters import get_adapter
 from .config import load_config
 from .liveness import discover_live_cli_worker_process
-from .route_store import append_route_records, writable_store
+from .native_claude import AGENT_EVENT_FORMAT, agent_event, route_token
+from .route_store import append_route_records, read_route_records, writable_store
 from .routes import (
     ROUTE_ATTACH_FORMAT,
     ROUTE_ENDED_FORMAT,
@@ -277,6 +278,95 @@ def _swarm_roster_name(route: dict) -> str | None:
     return None
 
 
+def _launched_claude_agents(sr: Path) -> set[str]:
+    return {
+        r["agent_id"]
+        for r in read_route_records(sr)
+        if r.get("format") == AGENT_EVENT_FORMAT
+        and r.get("host") == "claude"
+        and r.get("event") == "started"
+        and isinstance(r.get("agent_id"), str)
+    }
+
+
+def _record_claude_agent_events(config, payload: dict, agent_id: str, build, *, require_launched: bool) -> None:
+    """Append `build(sr)` events for a Claude agent to each candidate store (that saw it launched, if required)."""
+    by_sr: dict[Path, tuple[Path, list[dict]]] = {}
+    for repo in _candidate_repositories(config, payload):
+        cr, sr = Path(repo["capture_root"]), Path(repo["state_root"])
+        if require_launched and agent_id not in _launched_claude_agents(sr):
+            continue
+        by_sr[sr] = (cr, build(sr))
+    _append_records_by_state_root(config, by_sr)
+
+
+def _handle_claude_agent_tool(config, payload: dict, tool_name: str, tool_args: dict, sid: str, now_iso: str) -> None:
+    """Translate `PostToolUse` `Agent` and `TaskStop` into agent events (never from model text)."""
+    resp = payload.get("tool_response")
+    if isinstance(resp, str):
+        try:
+            resp = json.loads(resp)
+        except ValueError:
+            resp = None
+    if not isinstance(resp, dict):
+        resp = {}
+    if tool_name == "TaskStop":
+        task_id = tool_args.get("task_id") or tool_args.get("taskId") or resp.get("task_id")
+        if isinstance(task_id, str) and task_id.strip():
+            task_id = task_id.strip()
+            _record_claude_agent_events(
+                config, payload, task_id,
+                lambda sr: [agent_event(
+                    agent_id=task_id, owner_session_id=sid, event="ended", reason="killed",
+                    source="hook:PostToolUse:TaskStop", at=now_iso,
+                )],
+                require_launched=True,
+            )
+        return
+    agent_id = resp.get("agentId")
+    status = resp.get("status")
+    if not isinstance(agent_id, str) or not agent_id.strip() or status not in ("async_launched", "completed"):
+        return
+    agent_id = agent_id.strip()
+    model = resp.get("resolvedModel") if isinstance(resp.get("resolvedModel"), str) else None
+    token = route_token(tool_args.get("prompt"), resp.get("prompt"))
+    source = "hook:PostToolUse:Agent"
+
+    def build(sr: Path) -> list[dict]:
+        common = {"agent_id": agent_id, "owner_session_id": sid, "source": source, "at": now_iso,
+                  "route_id": token, "model": model}
+        out = [agent_event(event="started", **common)]
+        if status == "completed":
+            out.append(agent_event(event="ended", reason="completed", **common))
+        return out
+
+    _record_claude_agent_events(config, payload, agent_id, build, require_launched=False)
+
+
+def _handle_subagent(config, payload: dict, event: str, now_dt) -> dict:
+    """`SubagentStart` / `SubagentStop`; side agents (empty `agent_type`) and unknown ids are ignored."""
+    sid = _extract_session_id(payload)
+    agent_id = payload.get("agent_id")
+    agent_type = payload.get("agent_type")
+    if not sid or not isinstance(agent_id, str) or not agent_id.strip():
+        return {}
+    if not isinstance(agent_type, str) or not agent_type.strip():
+        return {}
+    agent_id = agent_id.strip()
+    now_iso = format_timestamp(now_dt)
+    started = event == "subagent-start"
+    _record_claude_agent_events(
+        config, payload, agent_id,
+        lambda sr: [agent_event(
+            agent_id=agent_id, owner_session_id=sid, event="started" if started else "ended",
+            reason=None if started else "completed",
+            source="hook:SubagentStart" if started else "hook:SubagentStop", at=now_iso,
+        )],
+        require_launched=not started,
+    )
+    return {}
+
+
 def _handle_post_tool(config, host: str, payload: dict, now_dt) -> dict:
     sid = _extract_session_id(payload)
     if not sid:
@@ -286,6 +376,10 @@ def _handle_post_tool(config, host: str, payload: dict, now_dt) -> dict:
         return {}
 
     now_iso = format_timestamp(now_dt)
+
+    if host == "claude" and tool_name in ("Agent", "TaskStop"):
+        _handle_claude_agent_tool(config, payload, tool_name, tool_args, sid, now_iso)
+        return {}
 
     if tool_name == "invoke_subagent":
         raw_result = payload.get("toolResult") or payload.get("tool_response")
@@ -611,6 +705,8 @@ def run_hook(config, event: str, raw_stdin: str, *, host: str | None = None, now
             return _handle_session_start(parsed)
         if event == "post-tool":
             return _handle_post_tool(config, eff_host, parsed, now_dt)
+        if event in ("subagent-start", "subagent-stop"):
+            return _handle_subagent(config, parsed, event, now_dt)
         if event == "stop":
             return _handle_stop(config, eff_host, parsed, now_dt)
         if event == "session-end":

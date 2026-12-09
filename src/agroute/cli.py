@@ -227,7 +227,7 @@ def _build_parser():
     )
     p_hook.add_argument(
         "hook_event",
-        choices=("session-start", "post-tool", "stop", "session-end"),
+        choices=("session-start", "post-tool", "stop", "session-end", "subagent-start", "subagent-stop"),
         help="Lifecycle hook event type",
     )
     p_hook.add_argument("--host", default=None, help="Host agent (agy|claude|codex)")
