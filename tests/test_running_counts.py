@@ -355,3 +355,52 @@ def test_direct_howhard_receipt_rows_carry_unknown_run_defaults(setup):
     assert rows
     for r in rows:
         assert (r["run_state"], r["run_evidence"], r["run_source"]) == ("unknown", None, None)
+
+
+@pytest.mark.parametrize("size", [(80, 24), (100, 24), (120, 30), (140, 30)])
+def test_mounted_tui_painted_detail_shows_running_line_in_short_terminals(setup, size):
+    pytest.importorskip("textual")
+    import asyncio
+    from agroute.tui import build_app
+    from textual.widgets import Static
+
+    router, _, plan = setup
+    rid = plan("long " * 40)
+    append_route_records(router.config.state_root, [
+        _event("ag-1", "started", route_id=rid, source="hook:SubagentStart"),
+    ])
+
+    async def run():
+        app = build_app(lambda: router.snapshot(all_repos=False), refresh_interval=3600, probe_factory=None)
+        async with app.run_test(size=size) as pilot:
+            await pilot.pause(0.3)
+            detail = app.query_one("#route-detail", Static)
+            painted = [
+                "".join(seg.text for seg in detail.render_line(y))
+                for y in range(detail.region.height)
+            ]
+            return painted
+
+    painted = asyncio.run(run())
+    assert any("running: running · verified" in line for line in painted), painted
+
+
+def test_missing_or_unparseable_at_sorts_oldest(setup):
+    router, _, plan = setup
+    # [started@newer, ended@older] stays running; an undated ended never beats a dated started.
+    snap, r = _state_after(router, plan, [
+        _event("ooo-1", "started", at="2026-11-30T10:04:00Z"),
+        _event("ooo-1", "ended", at="2026-11-30T10:03:00Z"),
+    ])
+    assert r["run_state"] == "running"
+    snap, r = _state_after(router, plan, [
+        _event("bad-1", "started", at="2026-11-30T10:04:00Z"),
+        _event("bad-1", "ended", at="not-a-time"),
+        _event("bad-1", "ended", at=None),
+    ])
+    assert r["run_state"] == "running"
+    snap, r = _state_after(router, plan, [
+        _event("bad-2", "ended", at="2026-11-30T10:03:00Z"),
+        _event("bad-2", "started", at=None),
+    ])
+    assert r["run_state"] == "ended"

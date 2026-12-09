@@ -982,7 +982,8 @@ running state, and snapshots (`agr list --json`, `agr tui`) count running agents
 - `run_source`: the source behind `run_state` (`process`, `hook:<event>[:<tool>]`,
   `state:<what was read>`, `agr close`, `agr attach`, or `hook`).
 - `running_verified_count`: live wrapped (`agr exec`) workers plus native agents whose latest
-  event is `started` with no `ended`, including agents that no route links.
+  event (by `at`, `ended` winning a tie) is `started`, including agents that no route links. A
+  `started` later than an `ended` means the agent resumed and counts again.
 - `running_reported_count`: open routes whose running state is model-reported only.
 - `unrouted_agents`: the running native agents no route links (`host`, `agent_id`, `source`, `at`).
 
