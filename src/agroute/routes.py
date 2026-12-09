@@ -964,18 +964,18 @@ def _route_run_fields(
     """Derive run_state, run_evidence and run_source for one route."""
     if worker_proc is not None and worker_alive is not None:
         return {
-            "run_state": "running" if worker_alive and not closed else "ended",
+            "run_state": "running" if worker_alive and not closed and not ended else "ended",
             "run_evidence": "deterministic",
             "run_source": "process",
         }
     running = [a for a in agent_states if a["state"] == "running"]
     done = [a for a in agent_states if a["state"] == "ended"]
-    if closed:
-        return {"run_state": "ended", "run_evidence": "model", "run_source": "agr close"}
     if running:
         return {"run_state": "running", "run_evidence": "deterministic", "run_source": running[0].get("source") or None}
     if done:
         return {"run_state": "ended", "run_evidence": "deterministic", "run_source": done[0].get("source") or None}
+    if closed:
+        return {"run_state": "ended", "run_evidence": "model", "run_source": "agr close"}
     if stale:
         return {
             "run_state": "ended",
@@ -987,7 +987,7 @@ def _route_run_fields(
     if route_status in ("routed", "review") and launch_linked:
         return {"run_state": "running", "run_evidence": "model", "run_source": "agr attach"}
     if route_status in ("routed", "review"):
-        return {"run_state": "planned", "run_evidence": None, "run_source": None}
+        return {"run_state": "planned", "run_evidence": "model", "run_source": None}
     return {"run_state": "unknown", "run_evidence": None, "run_source": None}
 
 
@@ -1476,6 +1476,10 @@ def build_snapshot(router, *, all_repos: bool = True, now=None) -> dict:
         ),
         key=lambda a: (a["host"], a["agent_id"]),
     )
+    unrouted_agents = [
+        a for i, a in enumerate(unrouted_agents)
+        if (a["host"], a["agent_id"]) not in {(b["host"], b["agent_id"]) for b in unrouted_agents[:i]}
+    ]
     running_reported_count = sum(
         1
         for r in all_routes

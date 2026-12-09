@@ -184,3 +184,98 @@ def test_list_text_names_unrouted_agents_without_routes(setup, capsys):
     out = capsys.readouterr().out
     assert "unrouted agent: claude lone-1 running (verified via hook:SubagentStart)" in out
     assert "running: 1 verified, 0 model-reported" in out
+
+
+def test_closed_route_with_linked_events_stays_deterministic(setup):
+    router, _, plan = setup
+    rid = plan("closed")
+    append_route_records(router.config.state_root, [
+        _event("ag-1", "started", route_id=rid),
+        _event("ag-1", "ended", route_id=rid, source="hook:SubagentStop"),
+    ])
+    router.close_route(rid, status="done", now="2026-11-30T10:05:00Z")
+    r = _route(router.snapshot(all_repos=False), rid)
+    assert (r["run_state"], r["run_evidence"], r["run_source"]) == ("ended", "deterministic", "hook:SubagentStop")
+
+
+def test_closed_route_with_still_running_agent_reports_running(setup):
+    router, _, plan = setup
+    rid = plan("closed-running")
+    append_route_records(router.config.state_root, [_event("ag-1", "started", route_id=rid)])
+    router.close_route(rid, status="done", now="2026-11-30T10:05:00Z")
+    snap = router.snapshot(all_repos=False)
+    assert snap["running_verified_count"] == 1
+    assert _route(snap, rid)["run_state"] == "running"
+
+
+def test_planned_route_reports_model_evidence(setup):
+    router, _, plan = setup
+    rid = plan("p")
+    r = _route(router.snapshot(all_repos=False), rid)
+    assert (r["run_state"], r["run_evidence"]) == ("planned", "model")
+
+
+def test_ended_event_is_final_even_if_started_repeats_later(setup):
+    router, _, plan = setup
+    rid = plan("final")
+    append_route_records(router.config.state_root, [
+        _event("ag-1", "started", route_id=rid),
+        _event("ag-1", "ended", route_id=rid),
+        _event("ag-1", "started", route_id=rid),
+    ])
+    snap = router.snapshot(all_repos=False)
+    assert snap["running_verified_count"] == 0
+    assert _route(snap, rid)["run_state"] == "ended"
+
+
+def test_wrapped_worker_with_ended_record_is_ended_even_if_process_alive(setup, capsys):
+    from agroute.routes import ROUTE_ENDED_FORMAT
+    router, cfg, plan = setup
+    rid = plan("wrapped-ended")
+    worker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+    try:
+        assert main(["attach", rid, "--worker-pid", str(worker.pid), "--json", "--config", str(cfg),
+                     "--no-user-config", "--state-dir", str(router.config.state_root)]) == 0
+        capsys.readouterr()
+        append_route_records(router.config.state_root, [{"format": ROUTE_ENDED_FORMAT, "route_id": rid}])
+        snap = router.snapshot(all_repos=False)
+        assert _route(snap, rid)["run_state"] == "ended"
+        assert snap["running_verified_count"] == 0
+    finally:
+        worker.kill()
+        worker.wait()
+
+
+def test_route_detail_shows_run_state_evidence_and_source(setup):
+    from agroute.tui import _detail_text
+    router, _, plan = setup
+    rid, rid2 = plan("a"), plan("b")
+    append_route_records(router.config.state_root, [
+        _event("ag-1", "started", route_id=rid, source="hook:SubagentStart"),
+        {"format": ROUTE_ATTACH_FORMAT, "route_id": rid2, "attached_at": NOW, "subagent_id": "m1"},
+    ])
+    snap = router.snapshot(all_repos=False)
+    assert "running: running · verified · via hook:SubagentStart" in _detail_text(_route(snap, rid))
+    assert "running: running · model-reported · via agr attach" in _detail_text(_route(snap, rid2))
+
+
+def test_unrouted_agents_are_deduplicated_across_repositories(setup, tmp_path):
+    router, _, _ = setup
+    other = tmp_path / "other"
+    (other / ".git" / "howhard").mkdir(parents=True)
+    cfg2 = other / "agroute.toml"
+    cfg2.write_text((tmp_path / "repo" / "agroute.toml").read_text(), encoding="utf-8")
+    router1 = Router(tmp_path / "repo" / "agroute.toml", project=tmp_path / "repo", include_user_config=False)
+    router2 = Router(cfg2, project=other, include_user_config=False)
+    router2.usage_set(
+        "claude", session_used_pct=10.0, session_reset_at="2026-11-30T15:00:00Z",
+        weekly_used_pct=10.0, weekly_reset_at="2026-12-06T00:00:00Z", now="2026-11-30T10:00:00Z",
+    )
+    for n, r in enumerate((router1, router2)):
+        r.plan("claude", {"decision_id": f"{n + 14:x}" * 64, "chosen": {"model": "claude/claude-opus-5-5", "effort": "high"}},
+               prompt="x", now="2026-11-30T10:09:00Z")
+        append_route_records(r.config.state_root, [_event("shared-1", "started")])
+    snap = router1.snapshot(all_repos=True)
+    assert len(snap["routes"]) == 2
+    assert snap["running_verified_count"] == 1
+    assert [a["agent_id"] for a in snap["unrouted_agents"]] == ["shared-1"]

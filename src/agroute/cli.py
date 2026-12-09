@@ -247,7 +247,7 @@ def _build_parser():
     p_list.add_argument(
         "--state",
         default=None,
-        help="Filter by route lifecycle (routed|review|stale|done|switched|cancelled) or howhard outcome (clean|loud|silent|interrupted|unscored)",
+        help="Filter by route lifecycle (routed|review|stale|done|switched|cancelled) or howhard outcome (clean|loud|silent|interrupted|unscored) or running state (running|ended|planned|unknown)",
     )
     p_list.add_argument("--limit", type=int, default=50, help="Maximum routes to display (default: 50)")
     p_list.add_argument("--current-repo", action="store_true", help="Inspect only the current repository")
