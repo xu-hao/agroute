@@ -883,7 +883,7 @@ The `ROUTE` column belongs to agroute: `routed` and `review` are active; `stale`
 unobserved, unclosed route whose owning conversation (`owner_session`) ended or whose
 recorded owning OS process (`owner_process`) has exited;
   `done`, `switched`, and `cancelled` are terminal (a route whose worker execution has
-finished via `swarm` `kill`, `manage_subagents` `kill` / `kill_all`, `Agent` completion,
+finished via `swarm` `kill`, `manage_subagents` `kill` / `kill_all`,
 `close_agent`, `agr exec` CLI exit, or
 exited `worker_process` before `howhard observe` or `agr close` also displays `done` /
 `done*` with `OUTCOME = —`, removing finished workers from `routed_count` while keeping the
@@ -988,8 +988,8 @@ hours or days until observed, closed, or ended with its owning conversation or p
     `agr close --switched-to` outputs (never from `agr list`, `agr show`, or input arguments),
     rebinds default `"task-worker"` swarm roster names on `swarm` `action = "add"`, records
     non-close `agroute-route-ended-v1` events on `swarm` `action = "kill"`,
-    `manage_subagents` `Action = "kill"` / `"kill_all"`, synchronous Claude `Agent`
-    completion, Codex `close_agent`, or raw synchronous CLI worker completion, and attaches
+    `manage_subagents` `Action = "kill"` / `"kill_all"`,
+    Codex `close_agent`, or raw synchronous CLI worker completion, and attaches
     live background CLI `worker_process` identities (`{pid, start_token, boot_id}`) so
     `routed_count` tracks active workers and resumes cleanly across `codex exec resume` turns.
     `invoke_subagent` binds its returned `conversationId` as `subagent_id` for targeted kills.
@@ -1043,7 +1043,10 @@ Claude Code `Agent` subagents are tracked from runtime-emitted hooks and runtime
 session state, never from model text. Every signal becomes an `agroute-agent-event-v1` record
 (`host = "claude"`, `agent_id`, `owner_session_id`, `event` = `started` or `ended`, `reason`
 = `completed`, `killed`, `failed` or `owner_gone`, `source`, `at`, `route_id`, `model`) in
-`<state_root>/routes.sqlite3`. Events are idempotent. The `Agent` hook no longer ends the newest
+the owning repository's `<state_root>/routes.sqlite3` (the repository holding the `route_id`
+route, else the hook's configured or `cwd` repository; never other registered repositories).
+Events are idempotent and carry the time the host state changed in `at`. Agent event records
+are never loaded as planned routes. The `Agent` hook no longer ends the newest
 route that matches the requested model; routes are linked only through the optional
 `agroute-route: route-<12 hex>` token in the launch prompt (`route_id`, a linking aid that
 counting never requires).
@@ -1056,9 +1059,9 @@ counting never requires).
 | `PostToolUse` `TaskStop`: `tool_input.task_id` | Yes (hook); that the task id equals the subagent `agentId` is observed, not documented | `ended`/`killed` (`hook:PostToolUse:TaskStop`) for an agent seen launched. |
 | `SubagentStop` for internal side agents (empty `agent_type`) | Yes | Ignored. |
 | `SubagentStop` after `TaskStop` | Not documented | Not relied on; `TaskStop` ends the agent. |
-| `<projects>/<project>/<session>/subagents/agent-<id>.meta.json` with `toolUseId`, `model`, `finished` | No (measured on Claude Code 2.1.340) | Read by `scan`: `finished: true` is `ended`/`completed` (`state:subagent-meta`). |
-| `<task-notification>` blocks with `<task-id>` or `<tool-use-id>` and `<status>` in the parent transcript `<session>.jsonl` | No (same) | Read by `scan`: `completed`, `killed` or `failed` ends the agent (`state:task-notification`). |
-| Open handle on `$TMPDIR/claude-<uid>/<project>/<session>/tasks` per live `claude` process, read through `/proc/<pid>/fd` | No (same) | Read by `scan`: a session no live `claude` process holds ends its agents with `ended`/`owner_gone` (`process`). |
+| `<projects>/<project>/<session>/subagents/agent-<id>.meta.json` with `toolUseId`, `model`, `finished` | No (measured on Claude Code 2.1.340) | Read by `scan`: `finished: true` is `ended`/`completed` (`state:subagent-meta`, stamped with the file's modified time). |
+| The runtime's task-notification record in the parent transcript `<session>.jsonl`: a `user` record with `origin = {kind: "task-notification", producer: "session-task"}` whose string content holds `<task-notification>` with `<task-id>` or `<tool-use-id>` and `<status>` | No (same) | Read by `scan`: `completed`, `killed` or `failed` ends the agent at the record `timestamp` (`state:task-notification`). The same text in assistant messages, tool results, queue echoes or other user records is ignored. |
+| Open handle on `<tasks_root>/<project>/<session>/tasks` (default `$TMPDIR/claude-<uid>`) per live `claude` process, read through `/proc/<pid>/fd` | No (same) | Read by `scan`: a session no live `claude` process holds ends its agents with `ended`/`owner_gone` (`process`). |
 
 Hooks ignore `SubagentStop` and `TaskStop` for agent ids never seen launched in the store and
 ignore `SubagentStop` with an empty `agent_type`. A killed agent never gets `finished` in its
@@ -1070,10 +1073,14 @@ state_root=None)` returns a `ClaudeNativeTracker`; `scan(owner_sessions)` takes 
 default to `${CLAUDE_CONFIG_DIR:-~/.claude}/projects` and `${TMPDIR:-/tmp}/claude-<uid>`.
 Transcripts reach tens of megabytes, so `scan` reads each parent transcript incrementally from
 an offset kept (with the notifications found so far) in `<state_root>/claude-native-tracker.json`,
-consuming complete lines only and restarting when a transcript shrinks. `scan` fails closed: a
-`meta.json` without a string `toolUseId` (or with a non-boolean `finished`), an unknown
-notification status, or a `/proc` it cannot read yields no event for that agent and never
-`owner_gone`.
+consuming complete lines only and restarting when a transcript shrinks. `started` events carry
+the `meta.json` modified time, so a later scan cannot supersede an earlier `ended`; `owner_gone`
+carries the scan time because the runtime gives none. Unrecognized state yields no event for
+that agent: a `meta.json` without a string `toolUseId` (or with a non-boolean `finished`), an
+unknown notification status, or a notification outside the runtime's own record. An unreadable
+`/proc` (missing, or no permission on its root or a `claude` process's `fd`) gives no
+`owner_gone`. The tracker does not check which `agr` version wrote the state; it checks the
+shapes it reads.
 
 ### Route storage, migration, and display bounds
 

@@ -10,9 +10,10 @@ import re
 from .adapters import get_adapter
 from .config import load_config
 from .liveness import discover_live_cli_worker_process
-from .native_claude import AGENT_EVENT_FORMAT, agent_event, route_token
+from .native_claude import agent_event, route_token
 from .route_store import append_route_records, read_route_records, writable_store
 from .routes import (
+    AGENT_EVENT_FORMAT,
     ROUTE_ATTACH_FORMAT,
     ROUTE_ENDED_FORMAT,
     ROUTE_STALE_FORMAT,
@@ -289,10 +290,42 @@ def _launched_claude_agents(sr: Path) -> set[str]:
     }
 
 
-def _record_claude_agent_events(config, payload: dict, agent_id: str, build, *, require_launched: bool) -> None:
-    """Append `build(sr)` events for a Claude agent to each candidate store (that saw it launched, if required)."""
+def _owning_repositories(config, payload: dict, route_id: str | None) -> list[dict]:
+    """Candidate repositories that own a Claude agent: the one holding `route_id`, else the hook's own.
+
+    The hook's own repository is the configured one plus the one resolved from the payload `cwd`;
+    other registered repositories on the host never receive the event.
+    """
+    candidates = _candidate_repositories(config, payload)
+    if route_id:
+        holders = [
+            repo
+            for repo in candidates
+            if any(
+                r.get("route_id") == route_id
+                for r in load_repository_routes(
+                    Path(repo["capture_root"]), Path(repo["state_root"]), str(repo["repository_id"])
+                )
+            )
+        ]
+        if holders:
+            return holders
+    own = {str(config.state_root)}
+    cwd = payload.get("cwd")
+    if isinstance(cwd, str) and cwd.strip() and Path(cwd).is_dir() and not getattr(config, "explicit_state", False):
+        try:
+            own.add(str(load_config(None, project=Path(cwd), include_user_config=False).state_root))
+        except Exception:
+            pass
+    return [repo for repo in candidates if repo["state_root"] in own]
+
+
+def _record_claude_agent_events(
+    config, payload: dict, agent_id: str, build, *, require_launched: bool, route_id: str | None = None
+) -> None:
+    """Append `build(sr)` events for a Claude agent to its owning repository (that saw it launched, if required)."""
     by_sr: dict[Path, tuple[Path, list[dict]]] = {}
-    for repo in _candidate_repositories(config, payload):
+    for repo in _owning_repositories(config, payload, route_id):
         cr, sr = Path(repo["capture_root"]), Path(repo["state_root"])
         if require_launched and agent_id not in _launched_claude_agents(sr):
             continue
@@ -310,6 +343,8 @@ def _handle_claude_agent_tool(config, payload: dict, tool_name: str, tool_args: 
             resp = None
     if not isinstance(resp, dict):
         resp = {}
+    if resp.get("is_error"):
+        return
     if tool_name == "TaskStop":
         task_id = tool_args.get("task_id") or tool_args.get("taskId") or resp.get("task_id")
         if isinstance(task_id, str) and task_id.strip():
@@ -340,7 +375,7 @@ def _handle_claude_agent_tool(config, payload: dict, tool_name: str, tool_args: 
             out.append(agent_event(event="ended", reason="completed", **common))
         return out
 
-    _record_claude_agent_events(config, payload, agent_id, build, require_launched=False)
+    _record_claude_agent_events(config, payload, agent_id, build, require_launched=False, route_id=token)
 
 
 def _handle_subagent(config, payload: dict, event: str, now_dt) -> dict:

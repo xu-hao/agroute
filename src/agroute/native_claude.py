@@ -16,6 +16,7 @@ recognize yields no events.
 from __future__ import annotations
 
 from collections.abc import Iterable
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
@@ -23,10 +24,10 @@ import re
 import tempfile
 
 from .liveness import _binary_base, _list_live_entries
+from .routes import AGENT_EVENT_FORMAT
 from .validation import format_timestamp
 
-AGENT_EVENT_FORMAT = "agroute-agent-event-v1"
-TRACKER_STATE_FORMAT = "agroute-claude-native-tracker-v1"
+TRACKER_STATE_FORMAT = "agroute-claude-native-tracker-v2"
 TRACKER_STATE_FILE = "claude-native-tracker.json"
 SOURCE_META = "state:subagent-meta"
 SOURCE_NOTIFICATION = "state:task-notification"
@@ -36,11 +37,10 @@ _ROUTE_TOKEN_RE = re.compile(r"^[ \t]*agroute-route:[ \t]*(route-[0-9a-f]{12})[ 
 _NOTIFICATION_RE = re.compile(
     r"<task-notification>(?P<body>(?:(?!</task-notification>).)*)</task-notification>", re.DOTALL
 )
-_TASK_ID_RE = re.compile(r"<task-id>([^<\\]+)</task-id>")
-_TOOL_USE_ID_RE = re.compile(r"<tool-use-id>([^<\\]+)</tool-use-id>")
+_TASK_ID_RE = re.compile(r"<task-id>([^<]+)</task-id>")
+_TOOL_USE_ID_RE = re.compile(r"<tool-use-id>([^<]+)</tool-use-id>")
 _STATUS_RE = re.compile(r"<status>(completed|killed|failed)</status>")
 _META_NAME_RE = re.compile(r"^agent-([A-Za-z0-9_-]+)\.meta\.json$")
-_TASKS_LINK_RE = re.compile(r"/claude-\d+/(?P<project>[^/]+)/(?P<session>[^/]+)/tasks(?:/|$)")
 _SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _STATUS_REASONS = {"completed": "completed", "killed": "killed", "failed": "failed"}
 
@@ -167,13 +167,19 @@ class ClaudeNativeTracker:
         except OSError:
             pass
 
-    def _notifications(self, transcript: Path) -> dict[str, str]:
-        """Return `{task-id or tool-use-id: status}` read incrementally from `transcript`."""
+    def _notifications(self, transcript: Path) -> dict[str, tuple[str, str | None]]:
+        """Return `{task-id or tool-use-id: (status, record time)}` read incrementally from `transcript`.
+
+        Only the runtime's own notification record counts: a `user` record whose `origin` is
+        `{kind: task-notification, producer: session-task}` and whose message content is the
+        notification text. The same text inside assistant messages, tool results, queue echoes or
+        human input is model- or user-controlled and is ignored.
+        """
         entry = self._load()["transcripts"].setdefault(str(transcript), {"offset": 0, "notifications": {}})
         try:
             size = transcript.stat().st_size
         except OSError:
-            return dict(entry.get("notifications", {}))
+            return self._found(entry)
         offset = entry.get("offset", 0)
         if not isinstance(offset, int) or offset < 0 or offset > size:
             offset = 0
@@ -184,30 +190,42 @@ class ClaudeNativeTracker:
                     handle.seek(offset)
                     chunk = handle.read(size - offset)
             except OSError:
-                return dict(entry.get("notifications", {}))
+                return self._found(entry)
             # Only consume complete lines; a partial trailing line is read again next time.
             end = chunk.rfind(b"\n") + 1
-            text = chunk[:end].decode("utf-8", "replace")
             found = entry.setdefault("notifications", {})
-            for block in _NOTIFICATION_RE.finditer(text):
-                body = block.group("body")
-                status = _STATUS_RE.search(body)
-                if status is None:
+            for raw in chunk[:end].splitlines():
+                if b"<task-notification>" not in raw:
                     continue
-                for pattern in (_TASK_ID_RE, _TOOL_USE_ID_RE):
-                    ident = pattern.search(body)
-                    if ident is not None:
-                        found[ident.group(1)] = status.group(1)
+                try:
+                    record = json.loads(raw)
+                except ValueError:
+                    continue
+                for ident, status in _runtime_notifications(record):
+                    found[ident] = [status, _record_time(record)]
             entry["offset"] = offset + end
-        return dict(entry.get("notifications", {}))
+        return self._found(entry)
+
+    @staticmethod
+    def _found(entry: dict) -> dict[str, tuple[str, str | None]]:
+        out: dict[str, tuple[str, str | None]] = {}
+        for ident, value in (entry.get("notifications") or {}).items():
+            if isinstance(value, list) and len(value) == 2 and isinstance(value[0], str):
+                out[ident] = (value[0], value[1] if isinstance(value[1], str) else None)
+        return out
 
     # -- live claude processes -------------------------------------------------------------
 
     def _live_sessions(self) -> set[str] | None:
         """Session ids held open by live `claude` processes, or `None` when that is unknowable."""
         proc = self.proc_root if self.proc_root is not None else Path("/proc")
-        if not proc.is_dir():
+        try:
+            if not proc.is_dir():
+                return None
+            list(proc.iterdir())  # an unreadable proc root is unknown, never "no process"
+        except OSError:
             return None
+        root = os.path.normpath(str(self.tasks_root))
         live: set[str] = set()
         for pid, entry in _list_live_entries(proc).items():
             if _binary_base(entry) != "claude":
@@ -218,12 +236,14 @@ class ClaudeNativeTracker:
                 return None  # cannot prove which session this process owns
             for link in links:
                 try:
-                    target = os.readlink(link)
+                    target = os.path.normpath(os.readlink(link))
                 except OSError:
                     continue
-                match = _TASKS_LINK_RE.search(target)
-                if match:
-                    live.add(match.group("session"))
+                if not target.startswith(root + os.sep):
+                    continue
+                parts = target[len(root) + 1 :].split(os.sep)
+                if len(parts) >= 3 and parts[2] == "tasks":
+                    live.add(parts[1])
         return live
 
     # -- scan ------------------------------------------------------------------------------
@@ -250,29 +270,71 @@ class ClaudeNativeTracker:
                         continue
                     agent_id = name.group(1)
                     model = meta.get("model") if isinstance(meta.get("model"), str) else None
-                    ended: tuple[str, str] | None = None
+                    meta_at = _mtime_iso(meta_path) or at
+                    ended: tuple[str, str, str] | None = None
                     if meta.get("finished") is True:
-                        ended = ("completed", SOURCE_META)
+                        ended = ("completed", SOURCE_META, meta_at)
                     else:
-                        status = notes.get(agent_id) or notes.get(meta["toolUseId"])
+                        status, note_at = notes.get(agent_id) or notes.get(meta["toolUseId"]) or (None, None)
                         if status in _STATUS_REASONS:
-                            ended = (_STATUS_REASONS[status], SOURCE_NOTIFICATION)
+                            ended = (_STATUS_REASONS[status], SOURCE_NOTIFICATION, note_at or at)
                     if ended is None:
                         if not live_loaded:
                             live, live_loaded = self._live_sessions(), True
                         if live is not None and session not in live:
-                            ended = ("owner_gone", SOURCE_PROCESS)
-                    common = {"agent_id": agent_id, "owner_session_id": session, "at": at, "model": model}
-                    events.append(agent_event(event="started", source=SOURCE_META, **common))
+                            ended = ("owner_gone", SOURCE_PROCESS, at)  # the runtime gives no time
+                    common = {"agent_id": agent_id, "owner_session_id": session, "model": model}
+                    events.append(agent_event(event="started", source=SOURCE_META, at=meta_at, **common))
                     if ended is not None:
                         events.append(
-                            agent_event(event="ended", reason=ended[0], source=ended[1], **common)
+                            agent_event(event="ended", reason=ended[0], source=ended[1], at=ended[2], **common)
                         )
         self._save()
         return events
 
 
 def _utc_now_iso() -> str:
-    from datetime import datetime, timezone
-
     return format_timestamp(datetime.now(timezone.utc))
+
+
+def _mtime_iso(path: Path) -> str | None:
+    try:
+        return format_timestamp(datetime.fromtimestamp(path.stat().st_mtime, timezone.utc))
+    except (OSError, ValueError, OverflowError):
+        return None
+
+
+def _record_time(record: dict) -> str | None:
+    stamp = record.get("timestamp")
+    if not isinstance(stamp, str):
+        return None
+    try:
+        return format_timestamp(stamp.replace("Z", "+00:00") if stamp.endswith("Z") else stamp)
+    except (ValueError, TypeError):
+        return None
+
+
+def _runtime_notifications(record: object) -> list[tuple[str, str]]:
+    """`(id, status)` pairs from one transcript record, only if the runtime itself wrote it."""
+    if not isinstance(record, dict) or record.get("type") != "user":
+        return []
+    origin = record.get("origin")
+    if not isinstance(origin, dict) or origin.get("kind") != "task-notification" or origin.get("producer") != "session-task":
+        return []
+    message = record.get("message")
+    content = message.get("content") if isinstance(message, dict) else None
+    if not isinstance(message, dict) or message.get("role") != "user" or not isinstance(content, str):
+        return []
+    if not content.lstrip().startswith("<task-notification>"):
+        return []
+    out: list[tuple[str, str]] = []
+    for block in _NOTIFICATION_RE.finditer(content):
+        body = block.group("body")
+        status = _STATUS_RE.search(body)
+        if status is None:
+            continue
+        for pattern in (_TASK_ID_RE, _TOOL_USE_ID_RE):
+            ident = pattern.search(body)
+            if ident is not None:
+                out.append((ident.group(1), status.group(1)))
+    return out

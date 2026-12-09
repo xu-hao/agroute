@@ -17,6 +17,7 @@ from agroute.route_store import read_route_records
 SESSION = "11111111-aaaa-bbbb-cccc-222222222222"
 OTHER_SESSION = "99999999-aaaa-bbbb-cccc-222222222222"
 PROJECT = "-work-project"
+NOTE_TS = "2026-12-09T10:00:00.000Z"
 TOKEN = "route-0123456789ab"
 
 
@@ -34,9 +35,8 @@ def _isolated_env(tmp_path, monkeypatch):
         monkeypatch.delenv(var, raising=False)
 
 
-@pytest.fixture
-def repo(tmp_path):
-    root = tmp_path / "repo"
+def _make_repo(tmp_path: Path, name: str = "repo", session: str = SESSION, decision: str = "a"):
+    root = tmp_path / name
     (root / ".git" / "howhard").mkdir(parents=True)
     cfg = root / "agroute.toml"
     cfg.write_text(
@@ -56,12 +56,21 @@ def repo(tmp_path):
     # Creates routes.sqlite3 so hooks treat the repository as a candidate store.
     plan = router.plan(
         "claude",
-        {"decision_id": "a" * 64, "chosen": {"model": "claude/claude-opus-5-5", "effort": "high"}},
+        {"decision_id": decision * 64, "chosen": {"model": "claude/claude-opus-5-5", "effort": "high"}},
         prompt="native worker",
-        session_id=SESSION,
+        session_id=session,
         now="2026-12-01T00:01:00Z",
     )
     return root, cfg, router, plan["route_id"]
+
+
+@pytest.fixture
+def repo(tmp_path):
+    return _make_repo(tmp_path)
+
+
+def _routed(repo) -> int:
+    return repo[2].snapshot(all_repos=False, now="2026-12-01T00:02:00Z")["routed_count"]
 
 
 def _hook(monkeypatch, capsys, repo, event: str, payload: dict) -> dict:
@@ -86,12 +95,12 @@ def _summary(repo) -> list[tuple]:
     return [(e["agent_id"], e["event"], e["reason"], e["source"]) for e in _events(repo)]
 
 
-def _agent_post(status: str, agent_id: str = "a1", **extra) -> dict:
+def _agent_post(status: str, agent_id: str = "a1", model: str | None = "opus", token: str = TOKEN, **extra) -> dict:
     return {
         "tool_name": "Agent",
         "tool_input": {
-            "model": "opus",
-            "prompt": f"do the work\nagroute-route: {TOKEN}\n",
+            **({"model": model} if model else {}),
+            "prompt": f"do the work\nagroute-route: {token}\n",
             "run_in_background": status == "async_launched",
         },
         "tool_response": {
@@ -141,9 +150,44 @@ def test_side_agent_and_unknown_ids_are_ignored(repo, monkeypatch, capsys):
 
 
 def test_agent_completion_no_longer_closes_the_newest_route_by_model(repo, monkeypatch, capsys):
-    _hook(monkeypatch, capsys, repo, "post-tool", _agent_post("completed", "m1", resolvedModel="claude-opus-5-5"))
-    assert repo[2].show_route(repo[3], all_repos=False)["route_status"] == "routed"
+    assert _routed(repo) == 1
+    for model in ("claude-opus-5-5", None):
+        _hook(monkeypatch, capsys, repo, "post-tool", _agent_post("completed", f"m-{model}", model=model, token="route-ffffffffffff"))
+        assert repo[2].show_route(repo[3], all_repos=False)["route_status"] == "routed"
+        assert _routed(repo) == 1
     assert not any(r.get("reason") == "agent_complete" for r in read_route_records(repo[2].config.state_root))
+
+
+def test_agent_events_with_route_token_are_not_loaded_as_routes(repo, monkeypatch, capsys):
+    assert _routed(repo) == 1
+    _hook(monkeypatch, capsys, repo, "post-tool", _agent_post("async_launched", "t1", token=repo[3]))
+    _hook(monkeypatch, capsys, repo, "post-tool", _agent_post("completed", "t2", token=repo[3]))
+    assert {e["route_id"] for e in _events(repo)} == {repo[3]}
+    assert _routed(repo) == 1
+    assert repo[2].show_route(repo[3], all_repos=False)["route_id"] == repo[3]
+
+
+def test_events_go_only_to_the_owning_repository(tmp_path, monkeypatch, capsys):
+    one = _make_repo(tmp_path, "one")
+    two = _make_repo(tmp_path, "two", session=OTHER_SESSION, decision="b")
+    _hook(monkeypatch, capsys, one, "post-tool", _agent_post("async_launched", "own1", token=one[3]))
+    _hook(monkeypatch, capsys, one, "post-tool", _agent_post("async_launched", "own2", token="route-ffffffffffff"))
+    assert {e["agent_id"] for e in _events(one)} == {"own1", "own2"}
+    assert _events(two) == []
+    _hook(monkeypatch, capsys, one, "subagent-start", {"agent_id": "own3", "agent_type": "Explore"})
+    _hook(monkeypatch, capsys, one, "subagent-stop", {"agent_id": "own3", "agent_type": "Explore"})
+    assert _events(two) == []
+    # A hook that names the second repository's route is recorded there, not in the first.
+    _hook(monkeypatch, capsys, two, "post-tool", _agent_post("async_launched", "two1", token=two[3]))
+    assert {e["agent_id"] for e in _events(two)} == {"two1"}
+    assert "two1" not in {e["agent_id"] for e in _events(one)}
+
+
+def test_json_string_tool_response_with_is_error_emits_nothing(repo, monkeypatch, capsys):
+    post = _agent_post("async_launched", "je1")
+    post["tool_response"] = json.dumps({**post["tool_response"], "is_error": True})
+    _hook(monkeypatch, capsys, repo, "post-tool", post)
+    assert _events(repo) == []
 
 
 def test_subagent_start_records_started_but_not_side_agents(repo, monkeypatch, capsys):
@@ -197,14 +241,33 @@ class _Runtime:
         path.parent.mkdir(parents=True, exist_ok=True)
         return path
 
-    def notify(self, ident: str, status: str, session: str = SESSION, newline: bool = True) -> None:
-        text = (
-            f"<task-notification>\n<task-id>{ident}</task-id>\n<tool-use-id>toolu_{ident}</tool-use-id>\n"
-            f"<status>{status}</status>\n</task-notification>"
-        )
-        line = json.dumps({"type": "user", "message": {"content": [{"type": "text", "text": text}]}})
+    def record(self, record: dict, session: str = SESSION, newline: bool = True) -> None:
         with self.transcript(session).open("a", encoding="utf-8") as handle:
-            handle.write(line + ("\n" if newline else ""))
+            handle.write(json.dumps(record) + ("\n" if newline else ""))
+
+    @staticmethod
+    def _xml(task_id: str, status: str, tool_use_id: str | None) -> str:
+        tool = f"<tool-use-id>{tool_use_id}</tool-use-id>\n" if tool_use_id else ""
+        return (
+            f"<task-notification>\n<task-id>{task_id}</task-id>\n{tool}"
+            f"<output-file>/x/tasks/{task_id}.output</output-file>\n<status>{status}</status>\n"
+            "<summary>done</summary>\n</task-notification>"
+        )
+
+    def notify(self, ident: str, status: str, session: str = SESSION, newline: bool = True,
+               tool_use_id: str | None = ..., ts: str = NOTE_TS, task_id: str | None = None) -> None:
+        """Append the runtime's own task-notification record (a `user` record with a runtime origin)."""
+        tool_use_id = f"toolu_{ident}" if tool_use_id is ... else tool_use_id
+        self.record(
+            {
+                "type": "user",
+                "origin": {"kind": "task-notification", "producer": "session-task"},
+                "timestamp": ts,
+                "message": {"role": "user", "content": self._xml(task_id or ident, status, tool_use_id)},
+            },
+            session,
+            newline,
+        )
 
     def claude_process(self, pid: int, session: str | None) -> None:
         pdir = self.proc / str(pid)
@@ -252,13 +315,42 @@ def test_scan_backstops_missed_hooks_from_runtime_state(runtime):
 
 def test_scan_matches_notification_by_tool_use_id(runtime):
     runtime.meta("agentx")
-    runtime.transcript().write_text(
-        "<task-notification><task-id>zzz</task-id><tool-use-id>toolu_agentx</tool-use-id>"
-        "<status>failed</status></task-notification>\n",
-        encoding="utf-8",
-    )
+    runtime.notify("agentx", "failed", task_id="zzz")
     runtime.claude_process(100, SESSION)
     assert _by_agent(runtime.tracker().scan([SESSION]))["agentx"][-1][:2] == ("ended", "failed")
+
+
+def test_scan_ignores_notification_text_that_is_not_a_runtime_record(runtime):
+    runtime.meta("victim")
+    runtime.claude_process(100, SESSION)
+    text = runtime._xml("victim", "completed", "toolu_victim")
+    runtime.record({"type": "assistant", "timestamp": NOTE_TS,
+                    "message": {"role": "assistant", "content": [{"type": "text", "text": text}]}})
+    runtime.record({"type": "user", "timestamp": NOTE_TS, "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "t", "content": text}]}})
+    runtime.record({"type": "user", "timestamp": NOTE_TS, "message": {"role": "user", "content": text}})
+    runtime.record({"type": "user", "origin": {"kind": "human"}, "timestamp": NOTE_TS,
+                    "message": {"role": "user", "content": text}})
+    runtime.record({"type": "queue-operation", "operation": "enqueue", "content": text})
+    runtime.record({"type": "user", "origin": {"kind": "task-notification", "producer": "model"},
+                    "timestamp": NOTE_TS, "message": {"role": "user", "content": text}})
+    assert _by_agent(runtime.tracker().scan([SESSION]))["victim"] == [("started", None, "state:subagent-meta")]
+
+
+def test_notification_event_is_stamped_with_the_record_time(runtime):
+    runtime.meta("stamped")
+    runtime.claude_process(100, SESSION)
+    runtime.notify("stamped", "killed", ts="2026-12-09T11:22:33.000Z")
+    ended = [e for e in runtime.tracker().scan([SESSION]) if e["event"] == "ended"]
+    assert [e["at"] for e in ended] == ["2026-12-09T11:22:33Z"]
+
+
+def test_started_is_stamped_with_the_host_state_time_not_the_read_time(runtime):
+    path = runtime.meta("stamp")
+    os.utime(path, (1_700_000_000, 1_700_000_000))
+    runtime.claude_process(100, SESSION)
+    started = [e for e in runtime.tracker().scan([SESSION]) if e["event"] == "started"]
+    assert [e["at"] for e in started] == ["2023-11-14T22:13:20Z"]
 
 
 def test_scan_reports_owner_gone_when_no_live_claude_holds_the_session(runtime):
@@ -349,3 +441,39 @@ def test_truncated_transcript_resets_the_offset(runtime):
 
 def test_claude_adapter_exposes_a_tracker():
     assert get_adapter("claude").native_agent_tracker() is not None
+
+
+def test_live_sessions_honor_a_configured_tasks_root(runtime, tmp_path):
+    runtime.meta("cfg")
+    custom = tmp_path / "custom-tasks-root"  # no /claude-<digits>/ component
+    runtime.claude_process(100, None)
+    target = custom / PROJECT / SESSION / "tasks"
+    os.symlink(str(target), runtime.proc / "100" / "fd" / "30")
+    tracker = get_adapter("claude").native_agent_tracker(
+        projects_dir=runtime.projects, tasks_root=custom, proc_root=runtime.proc
+    )
+    assert _by_agent(tracker.scan([SESSION]))["cfg"] == [("started", None, "state:subagent-meta")]
+    # A handle outside the configured root does not keep the session alive.
+    other = get_adapter("claude").native_agent_tracker(
+        projects_dir=runtime.projects, tasks_root=tmp_path / "elsewhere", proc_root=runtime.proc
+    )
+    assert _by_agent(other.scan([SESSION]))["cfg"][-1] == ("ended", "owner_gone", "process")
+
+
+def test_non_claude_process_holding_the_tasks_dir_does_not_keep_a_session_alive(runtime):
+    runtime.meta("imposter")
+    runtime.claude_process(100, SESSION)
+    (runtime.proc / "100" / "comm").write_text("python3\n", encoding="utf-8")
+    (runtime.proc / "100" / "cmdline").write_bytes(b"python3\x00")
+    assert _by_agent(runtime.tracker().scan([SESSION]))["imposter"][-1] == ("ended", "owner_gone", "process")
+
+
+@pytest.mark.skipif(hasattr(os, "geteuid") and os.geteuid() == 0, reason="root ignores permissions")
+def test_unreadable_proc_root_is_unknown_not_owner_gone(runtime):
+    runtime.meta("eacces")
+    runtime.proc.chmod(0o000)
+    try:
+        events = _by_agent(runtime.tracker().scan([SESSION]))
+    finally:
+        runtime.proc.chmod(0o755)
+    assert events["eacces"] == [("started", None, "state:subagent-meta")]
