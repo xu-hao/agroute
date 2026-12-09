@@ -919,7 +919,7 @@ running state, and snapshots (`agr list --json`, `agr tui`) count running agents
 
 An agent's `ended` event is final and repeated `(host, agent_id, event)` records are harmless.
 Model-reported state is never presented as verified: `agr list` marks it `running?` (verified is
-`running`), `agr tui` headlines `N running · M reported · K need outcome` (`K` counts open routes
+`running`), `agr tui` headlines `N routed · V running · M reported · K need outcome` (`K` counts open routes
 that are not running), and the route detail prints `run_state · verified|model-reported · via
 <source>`. `agr list --state` also accepts `run_state` values, and `agr list` prints the two
 counts and each unrouted agent below the table.

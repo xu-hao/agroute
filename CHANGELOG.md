@@ -7,7 +7,7 @@
   `running_verified_count`, `running_reported_count` and `unrouted_agents` (from
   `agroute-agent-event-v1` records and adapter tracker scans, with `routed_count` unchanged).
   `agr list` adds a `RUN` column, a counts line and unrouted agents, `--state` accepts
-  `run_state` values, and `agr tui` shows `N running · M reported · K need outcome`.
+  `run_state` values, and `agr tui` shows `N routed · V running · M reported · K need outcome`.
 
 ## 0.10.0 — 2026-12-07
 

@@ -1868,8 +1868,8 @@ def build_app(
             else:
                 self.query_one("#route-subject", Static).update(
                     f"MACHINE │ AGROUTE │ [ROUTES] · quotas (u) │ "
-                    f"{running_verified} running · {running_reported} reported · "
-                    f"{need_outcome} need outcome · {routed_count} routed · {observed_count} observed · "
+                    f"{routed_count} routed · {running_verified} running · {running_reported} reported · "
+                    f"{need_outcome} need outcome · {observed_count} observed · "
                     f"{repository} · {agent} · {model} · {state} · observed {history}"
                 )
             agent_summary = _agent_status_summary(snapshot.get("agents") or {})

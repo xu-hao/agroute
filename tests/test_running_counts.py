@@ -173,7 +173,7 @@ def test_tui_status_line_separates_counts(setup):
             return str(app.query_one("#route-subject", Static).render())
 
     text = asyncio.run(run())
-    assert "1 running · 1 reported · 0 need outcome" in text
+    assert "2 routed · 1 running · 1 reported · 0 need outcome" in text
 
 
 def test_list_text_names_unrouted_agents_without_routes(setup, capsys):
