@@ -648,16 +648,6 @@ def test_cli_worker_background_pid_and_sync_exit_update_routed_count_and_support
     monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(spool))
     _clear_session_env(monkeypatch, tmp_path)
     monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "conv-cli-coord")
-    # Discover only workers this test starts, never unrelated CLI workers live on the host (#203).
-    from agroute import liveness
-
-    real_entries = liveness._list_live_entries
-
-    def own_entries(proc_root=None):
-        entries = real_entries(proc_root)
-        return {pid: e for pid, e in entries.items() if liveness._is_descendant_of(pid, os.getpid(), entries.get)}
-
-    monkeypatch.setattr(liveness, "_list_live_entries", own_entries)
 
     repo, _, _ = _seed_repo(tmp_path)
     cfg = repo / "agroute.toml"
