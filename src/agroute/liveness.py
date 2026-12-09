@@ -439,10 +439,16 @@ def discover_live_cli_worker_process(
     exclude_pids: set[int] | None = None,
     proc_root: Path | None = None,
 ) -> dict | None:
-    """Find a live non-daemon CLI worker OS process for `(target_agent, model)`, if running."""
+    """Find a live non-daemon CLI worker for `(target_agent, model)` inside the `owner_pid` process tree.
+
+    Only descendants of `owner_pid` qualify, so another session's worker is never bound. Without a
+    known owner nothing is returned.
+    """
+    if not isinstance(owner_pid, int) or owner_pid <= 0:
+        return None
     excluded = exclude_pids or set()
     entries = _list_live_entries(proc_root=proc_root)
-    candidates: list[tuple[int, int, int, dict]] = []
+    candidates: list[tuple[int, int, dict]] = []
     for pid, entry in entries.items():
         if pid in excluded:
             continue
@@ -454,12 +460,13 @@ def discover_live_cli_worker_process(
             continue
         if model and proc_model and proc_model != model:
             continue
-        desc = 1 if (isinstance(owner_pid, int) and owner_pid > 0 and _is_descendant_of(pid, owner_pid, entries.get)) else 0
+        if pid == owner_pid or not _is_descendant_of(pid, owner_pid, entries.get):
+            continue
         raw_start = entry.get("start_token")
         start_rank = int(raw_start) if isinstance(raw_start, str) and raw_start.isdigit() else 0
-        candidates.append((desc, start_rank, pid, entry))
+        candidates.append((start_rank, pid, entry))
 
     if not candidates:
         return None
-    candidates.sort(key=lambda item: (item[0], item[1], item[2]), reverse=True)
-    return _to_identity(candidates[0][3])
+    candidates.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return _to_identity(candidates[0][2])
