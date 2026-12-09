@@ -365,7 +365,7 @@ def test_mounted_tui_painted_detail_shows_running_line_in_short_terminals(setup,
     from textual.widgets import Static
 
     router, _, plan = setup
-    rid = plan("long " * 40)
+    rid = plan("long " * 40 + "end")
     append_route_records(router.config.state_root, [
         _event("ag-1", "started", route_id=rid, source="hook:SubagentStart"),
     ])

@@ -10,7 +10,6 @@
   `run_state` values, and `agr tui` shows `N routed · V running · M reported · K need outcome` with
   the run state, evidence and source in the route detail and its modal. An agent's state is its
   latest event by `at` (`ended` wins a tie), so a later `started` means it resumed.
-
 - **Scope CLI worker discovery to the owner's process tree (#207).** The `post-tool` hook no
   longer binds another session's live `codex exec` / `claude -p` / `agy -p` process to a route;
   only descendants of the route's live `owner_process` qualify, and with none the route ends
