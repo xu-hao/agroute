@@ -18,6 +18,11 @@
   `howhard observe` or `agr close` commands. `docs/reference.md` documents which steps are
   model-performed, each failure mode and how it shows, and what coordinators must do; the
   `agroute` skill instructs coordinators accordingly.
+  Token links are documented as model-reported (the token is text the model copies): a token
+  links only a route planned for the same launch tool and, when the hook knows no session, only a
+  route no session owns; a synchronous `Agent` call with neither token nor model leaves its route
+  open; the Stop reminder names background `Agent` launches (tracked by #197) as a reason for
+  `no linked launch`; and the route loader skips `agroute-agent-event-v1` records.
 - **Scope CLI worker discovery to the owner's process tree (#207).** The `post-tool` hook no
   longer binds another session's live `codex exec` / `claude -p` / `agy -p` process to a route;
   only descendants of the route's live `owner_process` qualify, and with none the route ends

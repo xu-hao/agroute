@@ -14,6 +14,7 @@ from .liveness import discover_live_cli_worker_process
 from .route_store import append_route_records, read_route_records, writable_store
 from .route_token import route_tokens_in
 from .routes import (
+    AGENT_EVENT_FORMAT,
     ROUTE_ATTACH_FORMAT,
     ROUTE_ENDED_FORMAT,
     ROUTE_STALE_FORMAT,
@@ -30,7 +31,6 @@ _AGR_BIN_RE = re.compile(r"(?:^|[\s/\"'])ag(?:r|route)\b")
 _AGR_PLAN_RE = re.compile(r"\bplan\b")
 _MODEL_FLAG_RE = re.compile(r"(?:--model(?:=|\s+)|-m\s+)['\"]?([A-Za-z0-9._:/-]+)['\"]?")
 _AGR_EXEC_RE = re.compile(r"(?:^|[\s/\"'])ag(?:r|route)\s+exec\b")
-AGENT_EVENT_FORMAT = "agroute-agent-event-v1"
 _REMINDER_MAX_ROUTES = 8
 _CONVERSATION_ID_RE = re.compile(r'"conversationId"\s*:\s*"([^"\\]+)"')
 
@@ -188,8 +188,10 @@ def link_native_launch(
 
     1. A launch whose input names exactly one route (`agroute-route: route-<id>` or a
        worker name embedding the id) links to that route when it is open and native on
-       `host`, and owned by `session_id` or by no session. A token naming no such route, or
-       two different routes, links nothing and never falls back to step 2.
+       `host`, planned for the launch `tool`, and owned by `session_id` (an unknown
+       `session_id` links only a route no session owns). The token is text the model copied,
+       so a link by token is model-reported. A token naming no such route, or two different
+       routes, links nothing and never falls back to step 2.
     2. Otherwise the launch links only when exactly one open native route on `host` has the
        same owner session, launch tool and normalized model (`AgentAdapter.normalize_model`,
        so `opus` equals `claude-opus-5-5`), and no launch linked yet unless `include_linked`.
@@ -225,7 +227,14 @@ def link_native_launch(
         if len(tokens) == 1:
             token = next(iter(tokens))
             for cr, sr, route in open_routes:
-                if route["route_id"] == token and (sid is None or owner(route) in (None, sid)):
+                # The token is text the model copied, so it must also agree with what the hook
+                # knows: the launch tool, and the owner session (an unknown session links only
+                # a route no session owns).
+                if (
+                    route["route_id"] == token
+                    and (route.get("invocation") or {}).get("tool_name") == tool
+                    and owner(route) in (None, sid)
+                ):
                     return LaunchLink(token, "token", (token,), sr, cr)
         return LaunchLink(None, "none")
 
@@ -441,6 +450,11 @@ def _handle_post_tool(config, host: str, payload: dict, now_dt) -> dict:
         if tool_name == "Agent" and bool(tool_args.get("run_in_background")):
             return {}
         requested_model = str(tool_args.get("model") or "").strip() if tool_name == "Agent" else ""
+        if tool_name == "Agent" and not requested_model and not route_tokens_in(tool_args):
+            # A synchronous `Agent` call is its own launch and completion, so no earlier
+            # linked launch can be required. Without a token or a model, nothing says this
+            # call is the planned route's agent rather than an unrelated one: leave it open.
+            return {}
         link = link_native_launch(
             config,
             payload,
@@ -673,8 +687,8 @@ def _stop_reminder(open_items: list[tuple[Path, Path, dict]], *, closing: str) -
                 state = "launch linked"
             else:
                 state = (
-                    f"no linked launch (never launched, or the launch call did not end with "
-                    f"`agroute-route: {rid}`)"
+                    f"no linked launch (never launched; launched in the background, which is not "
+                    f"linked; or the launch call did not end with `agroute-route: {rid}`)"
                 )
         else:
             state = "wrapped agr exec worker"

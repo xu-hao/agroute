@@ -72,7 +72,8 @@ while `howhard` owns model/effort selection, execution accounting, and writable 
      `invocation.parameters`. Launch exactly one agent per route, and do not retype or
      rewrite the call: its `model` is already the alias the tool accepts (Claude `Agent`:
      `opus`, `sonnet`, `haiku` or `fable`) and its prompt (or, for `swarm`, its `name`) carries
-     the route token `agroute-route: ROUTE_ID` that links the launch to its route. When
+     the route token `agroute-route: ROUTE_ID` that links the launch to its route (a copied token
+     is model-reported: one copied from another route links to that route). When
      `invocation.route_token_embedded` is `false` (no `--prompt` was given), end the prompt you
      write with the `invocation.route_token` line.
      - Hooks cannot see most native agents finish, so you are the record of it. Every route

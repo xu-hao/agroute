@@ -410,3 +410,78 @@ def test_stop_reminder_bounds_a_long_route_list(env, monkeypatch, capsys):
     assert sum(rid in reason for rid in ids) == 8
     assert "4 more" in reason
     assert reason.count("\n") < 40
+
+
+# --- Review findings on the first head (#200) --------------------------------------------------
+
+
+def test_agent_event_records_are_not_loaded_as_route_plans(env):
+    router, repo, _ = env
+    plan = _plan(router, "claude", "claude-opus-5-5", "high", 1)
+    append_route_records(router.config.state_root, [{
+        "format": "agroute-agent-event-v1", "host": "claude", "agent_id": "agent-1",
+        "owner_session_id": SESSION, "event": "started", "reason": None,
+        "source": "hook:PostToolUse:Agent", "at": "2026-12-01T00:03:00Z",
+        "route_id": "route-ffffffffffff", "model": "opus",
+    }])
+    routes = router.list_routes(all_repos=False, now="2026-12-01T01:30:00Z")
+    ids = {route["route_id"] for route in routes["routes"]} if isinstance(routes, dict) else {
+        route["route_id"] for route in routes
+    }
+    assert ids == {plan["route_id"]}
+
+
+def test_a_token_links_only_to_a_route_planned_for_the_launch_tool(env):
+    router, repo, _ = env
+    swarm = _plan(router, "agy", "gemini-4-carbon-medium", "medium", 1)
+    sub = _plan(router, "agy", "pro", "standard", 2)
+    assert swarm["invocation"]["tool_name"] == "swarm"
+    assert sub["invocation"]["tool_name"] == "invoke_subagent"
+    wrong = _link(router, repo, host="agy", tool="invoke_subagent",
+                  launch_input={"Prompt": f"go\n\nagroute-route: {swarm['route_id']}"})
+    assert wrong.route_id is None and wrong.method == "none"
+    right = _link(router, repo, host="agy", tool="swarm", launch_input=swarm["invocation"]["parameters"])
+    assert (right.route_id, right.method) == (swarm["route_id"], "token")
+
+
+def test_a_token_with_an_unknown_session_never_links_a_route_owned_by_a_known_session(env):
+    router, repo, _ = env
+    owned = _plan(router, "claude", "claude-opus-5-5", "high", 1)
+    unowned = _plan(router, "claude", "claude-opus-5-5", "high", 2, session=None)
+    link = link_native_launch(router.config, {"cwd": str(repo)}, host="claude", tool="Agent", session_id=None,
+                              launch_input=owned["invocation"]["parameters"])
+    assert link.route_id is None
+    # A route that no session owns may still be linked by its token.
+    free = link_native_launch(router.config, {"cwd": str(repo)}, host="claude", tool="Agent", session_id=None,
+                              launch_input=unowned["invocation"]["parameters"])
+    assert free.route_id == unowned["route_id"]
+
+
+def test_synchronous_agent_without_a_model_leaves_a_unique_open_route_open(env, monkeypatch, capsys):
+    router, repo, cfg = env
+    rid = _plan(router, "claude", "claude-opus-5-5", "high", 1)["route_id"]
+    _hook(monkeypatch, capsys, cfg, "post-tool", "claude", _claude_payload(repo, {"prompt": "unrelated"}))
+    assert _status(router, rid) == "routed"
+
+
+def test_stop_reminder_does_not_blame_the_model_for_a_background_agent(env, monkeypatch, capsys):
+    router, repo, cfg = env
+    plan = _plan(router, "claude", "claude-opus-5-5", "high", 1)
+    _hook(monkeypatch, capsys, cfg, "post-tool", "claude",
+          _claude_payload(repo, {**plan["invocation"]["parameters"], "run_in_background": True}))
+    response = _hook(monkeypatch, capsys, cfg, "stop", "claude",
+                     {"session_id": SESSION, "cwd": str(repo), "stop_hook_active": False})
+    line = next(line for line in response["reason"].splitlines() if plan["route_id"] in line)
+    assert "no linked launch" in line
+    assert "background" in line
+
+
+def test_claude_adapter_warns_for_a_model_the_agent_tool_cannot_take(env):
+    router, _, _ = env
+    claude = get_adapter("claude")
+    assert claude.native_launch_warning("claude-opus-5-5") is None
+    for model in ("gpt-5", "claude-mythic-1"):
+        warning = claude.native_launch_warning(model)
+        assert warning is not None and model in warning and "opus" in warning
+    # The default adapter hook never warns.
+    assert get_adapter("codex").native_launch_warning("gpt-6.2-sol") is None

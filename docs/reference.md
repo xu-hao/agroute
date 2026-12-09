@@ -1080,7 +1080,7 @@ Which steps are which:
 | Run `agr plan` and read the plan | Model | The route record exists, so `run_state` is at least `planned`. |
 | Copy `invocation.parameters` into the host's launch tool unchanged | Model | None: a copied call is indistinguishable from a retyped one. |
 | Record the owner session on the route | Deterministic: `agr plan` reads the host session variables, and the `post-tool` hook backfills it from the `agr plan` output | Process or hook. |
-| Link a launch to its route | Deterministic: a host tracker or the `post-tool` hook calls the linking helper below, which links only by route token or by one unambiguous match | A hook saw the launch. A launch that is not linked leaves `run_state = planned`. |
+| Link a launch to its route | The `post-tool` hook matches deterministically, but its input is model-written: a token the model copied into the launch, or the launch's own tool and model. A link by token is only as good as the copied token, so it is model-reported | `run_evidence = model`. A launch that is not linked leaves `run_state = planned`. |
 | Record `howhard observe` or `agr close` | Model | `run_evidence = model`. |
 | End of a native agent | Deterministic where the host reports it; otherwise the model, through the observation or close | `run_evidence = model` until then. |
 
@@ -1100,11 +1100,16 @@ contradict each other and name no route.
 **Linking a launch to a route** (`agroute.hooks.link_native_launch(config, payload, *, host,
 tool, model=None, launch_input=None, session_id=None, include_linked=False)`, returning a
 `LaunchLink` with `route_id`, `method`, `candidates`, `state_root` and `capture_root`). The
-per-host trackers and the `post-tool` hook call it; it only reads the route store.
+`post-tool` hook calls it; it only reads the route store. No host tracker calls it yet: trackers
+that read runtime state arrive with the per-host tracking work (#197 for Claude Code, #198 for
+Codex and #199 for Antigravity).
 
 1. **By token.** When the launch input names exactly one route, the launch links to it if it is
-   open, native on `host`, and owned by `session_id` or by no session. `method = "token"`.
-   A token naming no such route links nothing and does not fall back to step 2.
+   open, native on `host`, planned for the same launch tool, and owned by `session_id` (when the
+   hook knows no session, only a route that no session owns). `method = "token"`. The matching
+   is deterministic, but the token is text the model copied into the launch, so the link is
+   model-reported: a token copied from another open route in the same session links to that
+   route. A token naming no such route links nothing and does not fall back to step 2.
 2. **Else only when exactly one open route matches.** The same owner session, the same
    launch tool, the same model after `AgentAdapter.normalize_model` (so `opus` equals
    `claude-opus-5-5`; a launch that reports no model matches any), and no launch linked to it
@@ -1117,6 +1122,15 @@ per-host trackers and the `post-tool` hook call it; it only reads the route stor
 The `post-tool` hook uses it to bind an `invoke_subagent` child and a `swarm` worker name to
 their routes, and to end the route a synchronous `Agent` (Claude Code) or `close_agent`
 (Codex) call finished. A hook that cannot resolve one route changes nothing.
+
+A synchronous `Agent` call is its own launch and completion, so the hook cannot require an
+earlier linked launch. Without a token it ends a route only when the call reports a model and
+exactly one open route in the session has that model and launch tool; a call that reports no
+model leaves every route open. Even then an unrelated synchronous `Agent` of the same model
+ends a planned route that was never launched, so such an end is model-reported. A background
+`Agent` launch (`run_in_background`) is never linked or ended by the hook: it returns before
+the agent runs, and tracking it needs the Claude Code tracker (#197). Its route shows `no
+linked launch` until then.
 
 **Stop reconciliation.** `agr hook stop` (a `block` on Claude Code and Codex when
 `stop_hook_active` is false, a `continue` on Antigravity when idle) lists the coordinator's open
@@ -1133,6 +1147,8 @@ Failure modes and how they show (`agr list`, `agr tui`, snapshots):
 | Failure | What it looks like | What to do |
 | --- | --- | --- |
 | The model plans but never launches | `run_state = planned`, `run_evidence = model`; the Stop reminder says `no linked launch` | `agr close ROUTE_ID --status cancelled` |
+| The agent runs in the background (`run_in_background`) | The hook links nothing, so the route stays `planned` and the Stop reminder says `no linked launch` although the agent runs (the reminder names this case) | `howhard observe` or `agr close` when it finishes; runtime tracking is #197 |
+| The token was copied from another open route | The launch links to that other route, not the planned one | Launch once per route, with that route's own call |
 | The launch call was retyped, so the token is gone, and several routes match | The route stays unlinked (`planned`); the launch is not counted against any route | Launch once per route with the plan's call unchanged; close the stray route |
 | The launch used a different model than planned | No match by model; the route stays `planned` | Re-plan (`agr plan --replaces ROUTE_ID`) or close the route with `--status cancelled` |
 | The token names a route that is closed or another session's | Nothing links; no guess is made | Plan a fresh route for the launch |
