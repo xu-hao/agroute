@@ -992,6 +992,10 @@ hours or days until observed, closed, or ended with its owning conversation or p
     completion, Codex `close_agent`, or raw synchronous CLI worker completion, and attaches
     live background CLI `worker_process` identities (`{pid, start_token, boot_id}`) so
     `routed_count` tracks active workers and resumes cleanly across `codex exec resume` turns.
+    Discovery binds only a live worker (matching agent and model) that is a descendant of the
+    route's live `owner_process`; a worker from another session is never bound. With no known
+    owner, or no descendant, nothing is bound and the hook records the synchronous
+    `cli_exit` ended event as before.
     `invoke_subagent` binds its returned `conversationId` as `subagent_id` for targeted kills.
     `agr exec` writes its own exact CLI lifecycle events; the command-string hook remains a
     fallback for direct worker CLI calls.
@@ -1024,6 +1028,8 @@ hours or days until observed, closed, or ended with its owning conversation or p
   - On its own, `--pid` binds the worker if the PID is a recognized CLI worker invocation
     (`codex exec`, `claude -p`, or `agy -p`) or, for a CLI route, a distinct descendant of
     the current live owner. Otherwise it binds the owner.
+    An explicit recognized CLI worker PID binds even outside the owner's process tree, because
+    the operator named it; hook discovery never does.
   - `--session-id` binds `owner_session`. `--host` selects the session's host agent.
 - **Non-terminal `stale` status**: when an unclosed, unobserved route receives an
   `agroute-route-stale-v1` event or its `owner_process` is no longer running, `route_status`

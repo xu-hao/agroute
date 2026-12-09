@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **Scope CLI worker discovery to the owner's process tree (#207).** The `post-tool` hook no
+  longer binds another session's live `codex exec` / `claude -p` / `agy -p` process to a route;
+  only descendants of the route's live `owner_process` qualify, and with none the route ends
+  as `cli_exit`. The related tests now read an injected process root instead of the host's
+  real process table.
+
 ## 0.10.0 — 2026-12-07
 
 - **Accept and emit `null` effort for fixed-effort models (#186).** Discovered fixed-effort
