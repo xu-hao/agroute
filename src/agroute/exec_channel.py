@@ -17,6 +17,7 @@ import contextlib
 import fcntl
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -50,7 +51,8 @@ def _followup_grace_s() -> float:
         value = float(raw) if raw is not None else CLAUDE_FOLLOWUP_GRACE_S
     except ValueError:
         value = CLAUDE_FOLLOWUP_GRACE_S
-    return value if value >= 0 else CLAUDE_FOLLOWUP_GRACE_S
+    # An infinite, NaN, or negative override would unbound or break the wait; use the default.
+    return value if math.isfinite(value) and value >= 0 else CLAUDE_FOLLOWUP_GRACE_S
 
 
 class WorkerChannel:
@@ -342,7 +344,7 @@ class AgyChannel(WorkerChannel):
         )
 
     def ready_to_close(self):
-        return self.results >= self.sent
+        return self.sent > 0 and self.results >= self.sent
 
 
 def _snake(name: str) -> str:
@@ -843,15 +845,16 @@ class ExecSupervisor:
     def start(self) -> None:
         reader = threading.Thread(target=self._read_loop, name="agr-exec-reader", daemon=True)
         self._threads.append(reader)
-        ticker = threading.Thread(target=self._tick_loop, name="agr-exec-close-timer", daemon=True)
-        self._threads.append(ticker)
-        ticker.start()
         if self._server is not None:
             serve = threading.Thread(target=self._serve_loop, name="agr-exec-control", daemon=True)
             self._threads.append(serve)
             serve.start()
         self.channel.start()
         reader.start()
+        # Only once the first prompt is out may the close timer act.
+        ticker = threading.Thread(target=self._tick_loop, name="agr-exec-close-timer", daemon=True)
+        self._threads.append(ticker)
+        ticker.start()
 
     def _read_loop(self) -> None:
         for raw in iter(self.proc.stdout.readline, b""):

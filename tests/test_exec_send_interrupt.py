@@ -439,3 +439,43 @@ def test_codex_interrupt_ack_after_turn_completes_is_awaited(harness, monkeypatc
     assert rc == 0, err
     assert payload["delivery"] == "turn/interrupt"
     assert proc.wait(timeout=20) == 1
+
+
+@pytest.mark.parametrize("raw", ["inf", "infinity", "-inf", "nan", "-1", "soon"])
+def test_followup_grace_rejects_unbounded_or_invalid_overrides(monkeypatch, raw):
+    from agroute.exec_channel import CLAUDE_FOLLOWUP_GRACE_S, _followup_grace_s
+
+    monkeypatch.setenv("AGROUTE_EXEC_FOLLOWUP_GRACE_S", raw)
+    assert _followup_grace_s() == CLAUDE_FOLLOWUP_GRACE_S
+    monkeypatch.setenv("AGROUTE_EXEC_FOLLOWUP_GRACE_S", "2.5")
+    assert _followup_grace_s() == 2.5
+
+
+def test_close_timer_never_closes_input_before_the_first_prompt(harness, monkeypatch, tmp_path):
+    # A channel whose start runs past one close-timer tick must still deliver its first prompt.
+    from agroute.exec_channel import AgyChannel, ExecSupervisor, build_channel
+
+    class SlowStartAgy(AgyChannel):
+        def start(self):
+            time.sleep(0.6)
+            super().start()
+
+    monkeypatch.setenv("FAKE_STEPS", "1")
+    channel, reason = build_channel(SlowStartAgy, ["agy", "--output-format", "stream-json", "-p", "first task"],
+                                    prompt=None)
+    assert reason is None
+    proc = subprocess.Popen(channel.argv, stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    out_path = tmp_path / "slow.out"
+    with out_path.open("wb") as out:
+        supervisor = ExecSupervisor(channel, proc, out, None)
+        try:
+            supervisor.start()
+            assert supervisor.wait() == 0
+        finally:
+            supervisor.shutdown()
+            if proc.poll() is None:
+                proc.kill()
+            proc.wait(timeout=10)
+            proc.stdout.close()
+    assert harness.entries("turn_started") == ["first task"]
+    assert [e["result"]["response"] for e in _events(out_path) if e.get("event") == "result"] == ["first task"]
