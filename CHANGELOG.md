@@ -1,5 +1,19 @@
 # Changelog
 
+## Unreleased
+
+- **Classify Codex native subagents (`spawn_agent`) and fix `close_agent` route ending (#198).**
+  Probed local `codex-cli 0.174.0` state and confirmed Codex provides no deterministic subagent
+  lifecycle instrumentation (runtime hooks do not dispatch `SubagentStart`/`SubagentStop` or
+  `spawn_agent`/`close_agent`, `thread_spawn_edges.status` remains `open`, and abruptly exited
+  child rollouts can lack completion markers). `CodexAdapter.native_agent_tracker()` returns `None`
+  so Codex native routes stay on the model-based protocol without emitting `agroute-agent-event-v1`
+  records, `agr hook post-tool` links `spawn_agent` (`subagent_id` via `agroute-route-attach-v1`
+  only on an exact route token or unique open match), `close_agent` ends only the linked route or a
+  single unlinked candidate (never the newest ambiguous route), `hooks/hooks.json` adds
+  `spawn_agent` to its `PostToolUse` matcher, and `docs/reference.md` documents the findings and
+  failure modes.
+
 ## 0.10.0 — 2026-12-07
 
 - **Accept and emit `null` effort for fixed-effort models (#186).** Discovered fixed-effort

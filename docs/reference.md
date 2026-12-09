@@ -984,12 +984,15 @@ hours or days until observed, closed, or ended with its owning conversation or p
   - `session-start` writes `export AGROUTE_SESSION_ID=<session_id>` to `$CLAUDE_ENV_FILE`
     when set so subsequent `Bash` commands (`agr plan`) inherit the Claude session ID.
   - `post-tool` (`run_command|swarm|invoke_subagent|manage_subagents` in Antigravity,
-    `Bash|Agent|close_agent` in Claude Code / Codex) backfills `owner_session` strictly from new route IDs emitted in `agr plan` or
+    `Bash|Agent|spawn_agent|close_agent` in Claude Code / Codex) backfills `owner_session` strictly from new route IDs emitted in `agr plan` or
     `agr close --switched-to` outputs (never from `agr list`, `agr show`, or input arguments),
-    rebinds default `"task-worker"` swarm roster names on `swarm` `action = "add"`, records
+    rebinds default `"task-worker"` swarm roster names on `swarm` `action = "add"`, links
+    `spawn_agent` to a single token-matched or unique open Codex route when dispatched via
+    `ROUTE_ATTACH_FORMAT` (`subagent_id`), ends `close_agent` strictly by closed `agent_id`
+    (or a single unlinked Codex candidate, never newest-wins), records
     non-close `agroute-route-ended-v1` events on `swarm` `action = "kill"`,
     `manage_subagents` `Action = "kill"` / `"kill_all"`, synchronous Claude `Agent`
-    completion, Codex `close_agent`, or raw synchronous CLI worker completion, and attaches
+    completion, or raw synchronous CLI worker completion, and attaches
     live background CLI `worker_process` identities (`{pid, start_token, boot_id}`) so
     `routed_count` tracks active workers and resumes cleanly across `codex exec resume` turns.
     `invoke_subagent` binds its returned `conversationId` as `subagent_id` for targeted kills.
@@ -1036,6 +1039,56 @@ hours or days until observed, closed, or ended with its owning conversation or p
   (`superseded_by = <new_route_id>`, `switched_from = <old_route_id>`) while releasing its
   reservation once the new plan succeeds. If the replacement plan is refused, the original
   route and its reservation remain unchanged.
+
+### Codex native subagents (`spawn_agent`)
+
+Codex native subagents (`spawn_agent`) stay on the model-based protocol rather than deterministic
+runtime tracking: `CodexAdapter.native_agent_tracker()` returns `None`, `spawn_agent` /
+`close_agent` hooks never emit `agroute-agent-event-v1` records, and open Codex native routes
+remain `run_evidence = "model"`.
+
+Observed runtime behavior (`codex-cli 0.174.0`):
+
+- **Hooks are missing for subagent lifecycle.** `hooks/list` and generated app-server schemas accept
+  `SubagentStart` and `SubagentStop` in config (with plugin `hooks/hooks.json` loaded as
+  `trustStatus = "untrusted"` until trusted), but the Codex binary only compiles runtime event
+  handlers for session, prompt, permission, model request, compact, interrupt, `Bash`/MCP
+  `PostToolUse`, `Stop`, and `SessionEnd` — no `SubagentStart` or `SubagentStop` dispatcher exists,
+  and `PostToolUse` never fires for `spawn_agent` or `close_agent`. Furthermore, `close_agent` is
+  optional (`0` calls across `6,487` recorded session rollouts) and experimental `multi_agent_v2`
+  replaces it with `stop_agent`.
+- **On-disk state lacks a reliable end signal without guessing.** `state_5.sqlite` (`threads` +
+  `thread_spawn_edges`) records child creation reliably (`source` carrying
+  `subagent.thread_spawn.parent_thread_id`, `rollout_path`, `model`, `reasoning_effort`), but
+  `thread_spawn_edges.status` stayed `'open'` on `1,142 / 1,142` edges and `archived` stayed `0` on
+  `1,136 / 1,142` children. Child rollouts usually end turns with `task_complete` (`1,135 / 1,142`)
+  or killed-turn `turn_aborted` (`2 / 1,142`), yet multi-turn children repeat `task_started` ->
+  `task_complete` per turn and `5 / 1,142` abrupt daemon/parent-crash or `codex exec resume`
+  interruptions left open child turns with neither `task_complete` nor `turn_aborted` (even while
+  the resumed parent ran for hours afterward). `thread-writer-locks/*.lock` holds `flock` for all
+  loaded `app-server` threads including multi-day idle tabs, so locks do not distinguish active
+  subagents from idle loaded sessions, and app-server `thread/closed` / `turn/completed` events are
+  transient RPC notifications only.
+
+Tool IDs, hook linking, and failure modes:
+
+- **IDs observed:** Codex `PostToolUse` schemas deliver `session_id` (plus `turn_id`, `tool_name`,
+  `tool_input`, `tool_response`, `transcript_path`, `model`, `cwd`). `multi_agent` v1 `spawn_agent`
+  returns `agent_id` and `nickname`, while `close_agent` takes `id`; `multi_agent_v2` `spawn_agent`
+  returns `{"task_name": "<path>"}` and keeps child UUIDs only in `threads.id` / `SubAgentActivity`.
+- **`close_agent` (`agr hook post-tool`)**: matches `id` (`agent_id` / `target` / `subagent_id`)
+  against routes carrying `subagent_id` and ends only the matching route (`reason = "agent_close"`).
+  When no route carries that agent ID, `close_agent` ends an unlinked open Codex `spawn_agent`
+  route only when **exactly one** candidate matches, never picking the newest ambiguous route.
+- **`spawn_agent` (`agr hook post-tool`)**: if delivered (for example via updated runtime hooks or
+  test harnesses; `hooks/hooks.json` registers `Bash|Agent|spawn_agent|close_agent`), attaches
+  `subagent_id` via `agroute-route-attach-v1` only when a single `agroute-route: route-<12 hex>`
+  token in `tool_input` (`prompt` or `message`) or a unique unlinked open Codex route matches.
+- **Failure modes:** because `codex-cli 0.174.0` does not fire `PostToolUse` on `spawn_agent` or
+  `close_agent` and `close_agent` is rarely invoked, multi-agent `subagent_id` linking and route
+  closure rely on the coordinator recording `howhard observe` or `agr close` (enforced once on `Stop`
+  when `stop_hook_active` is false); otherwise open Codex routes remain `model`-reported until
+  observed, closed, or marked `stale` at `SessionEnd`.
 
 ### Route storage, migration, and display bounds
 

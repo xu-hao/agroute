@@ -199,6 +199,10 @@ class AgentAdapter(abc.ABC):
         """Map post-tool completion tool names to `(expected_launch_tool, ended_reason)`."""
         return {}
 
+    def native_agent_tracker(self):
+        """Return a tracker whose `scan(owner_sessions)` derives agent events from runtime state, or `None`."""
+        return None
+
     @property
     def uses_idle_stop_protocol(self) -> bool:
         """Whether this host's Stop hook uses `fullyIdle`/`terminationReason` idle signaling."""
@@ -1105,6 +1109,10 @@ class CodexAdapter(AgentAdapter):
 
     def native_completion_tools(self) -> dict[str, tuple[str, str]]:
         return {"close_agent": ("spawn_agent", "agent_close")}
+
+    def native_agent_tracker(self):
+        """Codex has no deterministic subagent instrumentation; stay on the model-based protocol."""
+        return None
 
     def migrate_usage_state(self, state: dict, raw: dict) -> None:
         from .usage import _migrate_codex_limit

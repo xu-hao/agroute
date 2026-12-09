@@ -1,0 +1,472 @@
+"""Behavioral tests for Codex native subagent classification and hook safety (#198)."""
+
+from __future__ import annotations
+
+import io
+import json
+from pathlib import Path
+import re
+import sqlite3
+
+import pytest
+
+from agroute import Router, get_adapter
+from agroute.adapters import CodexAdapter
+from agroute.cli import main
+from agroute.route_store import append_route_records, read_route_records
+from agroute.routes import ROUTE_ATTACH_FORMAT
+
+
+def _isolate_homes(monkeypatch, tmp_path: Path) -> Path:
+    fake_home = tmp_path / "home"
+    codex_home = fake_home / ".codex"
+    codex_home.mkdir(parents=True)
+    monkeypatch.setenv("HOME", str(fake_home))
+    monkeypatch.setenv("USERPROFILE", str(fake_home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(fake_home / ".config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(fake_home / ".local" / "share"))
+    monkeypatch.setenv("XDG_STATE_HOME", str(fake_home / ".local" / "state"))
+    monkeypatch.setenv("XDG_CACHE_HOME", str(fake_home / ".cache"))
+    monkeypatch.setenv("CODEX_HOME", str(codex_home))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(fake_home / ".claude"))
+    monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(tmp_path / "spool"))
+    for var in (
+        "AGROUTE_SESSION_ID",
+        "ANTIGRAVITY_CONVERSATION_ID",
+        "CODEX_THREAD_ID",
+        "CODEX_SESSION_ID",
+        "CLAUDE_SESSION_ID",
+    ):
+        monkeypatch.delenv(var, raising=False)
+    return codex_home
+
+
+def _seed_repo(root: Path, name: str = "repo") -> tuple[Path, Path, Path]:
+    repo = root / name
+    hh_dir = repo / ".git" / "howhard"
+    hh_dir.mkdir(parents=True)
+    state_dir = repo / ".git" / "agroute"
+    cfg = repo / "agroute.toml"
+    cfg.write_text(
+        '[agents.codex]\nplan = "plus-20"\n'
+        "[agents.codex.credit]\nsession_5h_credit_usd = 10.0\nweekly_7d_credit_usd = 50.0\n"
+        '[[agents.codex.native_candidates]]\nmodel = "gpt-6.2-sol"\neffort = "high"\n'
+        '[[agents.codex.cli_candidates]]\nmodel = "gpt-6.2-sol"\neffort = "high"\n',
+        encoding="utf-8",
+    )
+    return repo, hh_dir, state_dir
+
+
+def _seed_usage(router: Router, now: str = "2026-12-01T00:00:00Z") -> None:
+    router.usage_set(
+        "codex",
+        session_used_pct=15.0,
+        session_reset_at="2026-12-01T05:00:00Z",
+        weekly_used_pct=20.0,
+        weekly_reset_at="2026-12-07T00:00:00Z",
+        now=now,
+    )
+
+
+def _seed_codex_fixture(codex_home: Path) -> None:
+    """Populate synthetic Codex state_*.sqlite, rollouts, and writer locks under tmp_path."""
+    rollouts = codex_home / "sessions" / "2026" / "12" / "01"
+    rollouts.mkdir(parents=True)
+    locks = codex_home / "thread-writer-locks"
+    locks.mkdir(parents=True)
+
+    parent_rp = rollouts / "rollout-parent-1.jsonl"
+    parent_rp.write_text(
+        json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}}) + "\n",
+        encoding="utf-8",
+    )
+    child_done_rp = rollouts / "rollout-child-done.jsonl"
+    child_done_rp.write_text(
+        json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "c1"}})
+        + "\n"
+        + json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "c1"}})
+        + "\n",
+        encoding="utf-8",
+    )
+    child_killed_rp = rollouts / "rollout-child-killed.jsonl"
+    child_killed_rp.write_text(
+        json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "c2"}})
+        + "\n"
+        + json.dumps(
+            {
+                "type": "event_msg",
+                "payload": {"type": "turn_aborted", "turn_id": "c2", "reason": "interrupted"},
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    child_orphan_rp = rollouts / "rollout-child-orphan.jsonl"
+    child_orphan_rp.write_text(
+        json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "c3"}}) + "\n",
+        encoding="utf-8",
+    )
+
+    for tid in ("parent-1", "child-done", "child-killed", "child-orphan"):
+        (locks / f"{tid}.lock").write_text("", encoding="utf-8")
+
+    con = sqlite3.connect(codex_home / "state_5.sqlite")
+    con.executescript(
+        """
+        CREATE TABLE threads (
+            id TEXT PRIMARY KEY,
+            rollout_path TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            source TEXT NOT NULL,
+            model TEXT,
+            reasoning_effort TEXT,
+            archived INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE thread_spawn_edges (
+            parent_thread_id TEXT NOT NULL,
+            child_thread_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            PRIMARY KEY (parent_thread_id, child_thread_id)
+        );
+        """
+    )
+    src = json.dumps({"subagent": {"thread_spawn": {"parent_thread_id": "parent-1", "depth": 1}}})
+    con.executemany(
+        "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            ("parent-1", str(parent_rp), 100, 200, "cli", "gpt-6.2-sol", "high", 0),
+            ("child-done", str(child_done_rp), 101, 110, src, "gpt-6.2-sol", "high", 0),
+            ("child-killed", str(child_killed_rp), 102, 112, src, "gpt-6.2-sol", "high", 0),
+            ("child-orphan", str(child_orphan_rp), 103, 113, src, "gpt-6.2-sol", "high", 0),
+        ],
+    )
+    con.executemany(
+        "INSERT INTO thread_spawn_edges VALUES (?, ?, ?)",
+        [
+            ("parent-1", "child-done", "open"),
+            ("parent-1", "child-killed", "open"),
+            ("parent-1", "child-orphan", "open"),
+        ],
+    )
+    con.commit()
+    con.close()
+
+
+def _run_hook(monkeypatch, capsys, argv: list[str], payload: object) -> tuple[int, dict]:
+    raw = payload if isinstance(payload, str) else json.dumps(payload)
+    monkeypatch.setattr("sys.stdin", io.StringIO(raw))
+    rc = main(["hook", *argv])
+    out = capsys.readouterr().out.strip()
+    return rc, json.loads(out) if out else {}
+
+
+def test_codex_adapter_uses_model_protocol_not_deterministic_tracker(tmp_path, monkeypatch):
+    codex_home = _isolate_homes(monkeypatch, tmp_path)
+    _seed_codex_fixture(codex_home)
+    repo, _, _ = _seed_repo(tmp_path)
+    router = Router(repo / "agroute.toml", project=repo, include_user_config=False)
+    _seed_usage(router)
+    router.plan(
+        "codex",
+        {"decision_id": "a" * 64, "chosen": {"model": "codex/gpt-6.2-sol", "effort": "high"}},
+        prompt="check",
+        session_id="parent-1",
+        now="2026-12-01T00:05:00Z",
+    )
+
+    adapter = get_adapter("codex")
+    assert isinstance(adapter, CodexAdapter)
+    assert adapter.native_agent_tracker() is None
+    assert not any(
+        rec.get("format") == "agroute-agent-event-v1" for rec in read_route_records(router.config.state_root)
+    )
+
+
+def test_codex_close_agent_ends_only_linked_route_ignoring_newest(tmp_path, monkeypatch, capsys):
+    _isolate_homes(monkeypatch, tmp_path)
+    repo, _, _ = _seed_repo(tmp_path)
+    cfg = repo / "agroute.toml"
+    router = Router(cfg, project=repo, include_user_config=False)
+    _seed_usage(router)
+
+    def plan(decision: str, when: str) -> str:
+        return router.plan(
+            "codex",
+            {"decision_id": decision * 64, "chosen": {"model": "codex/gpt-6.2-sol", "effort": "high"}},
+            prompt="codex worker",
+            session_id="thread-parent-1",
+            now=when,
+        )["route_id"]
+
+    r1 = plan("1", "2026-12-01T00:01:00Z")
+    r2 = plan("2", "2026-12-01T00:02:00Z")
+    r3 = plan("3", "2026-12-01T00:03:00Z")
+
+    # Shared hooks/hooks.json invokes `--host claude`; spawn_agent may put token in `prompt` or `message`.
+    hook_args = ["post-tool", "--host", "claude", "--config", str(cfg), "--no-user-config"]
+    assert _run_hook(
+        monkeypatch,
+        capsys,
+        hook_args,
+        {
+            "session_id": "thread-parent-1",
+            "cwd": str(repo),
+            "tool_name": "spawn_agent",
+            "tool_input": {"prompt": f"Inspect module\n\nagroute-route: {r1}", "model": "gpt-6.2-sol"},
+            "tool_response": {"agent_id": "agent-uuid-1", "nickname": "hawk"},
+        },
+    ) == (0, {})
+    assert _run_hook(
+        monkeypatch,
+        capsys,
+        hook_args,
+        {
+            "thread_id": "thread-parent-1",
+            "cwd": str(repo),
+            "tool_name": "spawn_agent",
+            "tool_input": {"message": f"Audit diffs\n\nagroute-route: {r2}", "model": "gpt-6.2-sol"},
+            "tool_response": json.dumps({"agent_id": "agent-uuid-2", "nickname": "owl"}),
+        },
+    ) == (0, {})
+
+    assert router.show_route(r1, all_repos=False)["subagent_id"] == "agent-uuid-1"
+    assert router.show_route(r2, all_repos=False)["subagent_id"] == "agent-uuid-2"
+    assert router.show_route(r3, all_repos=False)["subagent_id"] is None
+    assert not any(
+        rec.get("format") == "agroute-agent-event-v1" for rec in read_route_records(router.config.state_root)
+    )
+
+    # Closing agent-uuid-1 must end ONLY r1 (even though r2 and r3 are newer).
+    assert _run_hook(
+        monkeypatch,
+        capsys,
+        hook_args,
+        {
+            "session_id": "thread-parent-1",
+            "cwd": str(repo),
+            "tool_name": "close_agent",
+            "tool_input": {"id": "agent-uuid-1"},
+            "tool_response": {"status": "completed"},
+        },
+    ) == (0, {})
+
+    assert router.show_route(r1, all_repos=False)["route_status"] == "done"
+    assert router.show_route(r2, all_repos=False)["route_status"] == "routed"
+    assert router.show_route(r3, all_repos=False)["route_status"] == "routed"
+
+    # Closing an unknown ID when only r2 (linked to agent-uuid-2) would otherwise exist vs unlinked r3:
+    # first close r3 directly via single-unlinked-candidate fallback, then verify unknown id NEVER ends r2.
+    assert _run_hook(
+        monkeypatch,
+        capsys,
+        ["post-tool", "--host", "codex", "--config", str(cfg), "--no-user-config"],
+        {
+            "thread_id": "thread-parent-1",
+            "cwd": str(repo),
+            "tool_name": "close_agent",
+            "tool_input": {"id": "agent-unlinked-only"},
+        },
+    ) == (0, {})
+    assert router.show_route(r3, all_repos=False)["route_status"] == "done"
+    assert router.show_route(r2, all_repos=False)["route_status"] == "routed"
+
+    assert _run_hook(
+        monkeypatch,
+        capsys,
+        hook_args,
+        {
+            "session_id": "thread-parent-1",
+            "cwd": str(repo),
+            "tool_name": "close_agent",
+            "tool_input": {"id": "agent-wrong-id"},
+        },
+    ) == (0, {})
+    assert router.show_route(r2, all_repos=False)["route_status"] == "routed"
+
+
+def test_codex_close_agent_without_link_never_picks_newest_on_ambiguity(tmp_path, monkeypatch, capsys):
+    _isolate_homes(monkeypatch, tmp_path)
+    repo, _, _ = _seed_repo(tmp_path)
+    cfg = repo / "agroute.toml"
+    router = Router(cfg, project=repo, include_user_config=False)
+    _seed_usage(router)
+
+    r_old = router.plan(
+        "codex",
+        {"decision_id": "4" * 64, "chosen": {"model": "codex/gpt-6.2-sol", "effort": "high"}},
+        prompt="first",
+        session_id="thread-ambig",
+        now="2026-12-01T00:01:00Z",
+    )["route_id"]
+    r_new = router.plan(
+        "codex",
+        {"decision_id": "5" * 64, "chosen": {"model": "codex/gpt-6.2-sol", "effort": "high"}},
+        prompt="second",
+        session_id="thread-ambig",
+        now="2026-12-01T00:02:00Z",
+    )["route_id"]
+
+    hook_args = ["post-tool", "--host", "codex", "--config", str(cfg), "--no-user-config"]
+    for tool_input in ({"id": "agent-missing-link"}, {}):
+        assert _run_hook(
+            monkeypatch,
+            capsys,
+            hook_args,
+            {
+                "thread_id": "thread-ambig",
+                "cwd": str(repo),
+                "tool_name": "close_agent",
+                "tool_input": tool_input,
+            },
+        ) == (0, {})
+
+    assert router.show_route(r_old, all_repos=False)["route_status"] == "routed"
+    assert router.show_route(r_new, all_repos=False)["route_status"] == "routed"
+    assert not any(
+        rec.get("reason") == "agent_close" for rec in read_route_records(router.config.state_root)
+    )
+
+    # Link the older route explicitly via agent attachment; closing its agent ID ends ONLY r_old,
+    # then a single unlinked route r_new remains and can be ended without a link.
+    append_route_records(
+        router.config.state_root,
+        [
+            {
+                "format": ROUTE_ATTACH_FORMAT,
+                "route_id": r_old,
+                "attached_at": "2026-12-01T00:02:30Z",
+                "subagent_id": "agent-old-linked",
+            }
+        ],
+    )
+    assert _run_hook(
+        monkeypatch,
+        capsys,
+        hook_args,
+        {
+            "thread_id": "thread-ambig",
+            "cwd": str(repo),
+            "tool_name": "close_agent",
+            "tool_input": {"id": "agent-old-linked"},
+        },
+    ) == (0, {})
+    assert router.show_route(r_old, all_repos=False)["route_status"] == "done"
+    assert router.show_route(r_new, all_repos=False)["route_status"] == "routed"
+
+    assert _run_hook(
+        monkeypatch,
+        capsys,
+        hook_args,
+        {
+            "thread_id": "thread-ambig",
+            "cwd": str(repo),
+            "tool_name": "close_agent",
+            "tool_input": {},
+        },
+    ) == (0, {})
+    assert router.show_route(r_new, all_repos=False)["route_status"] == "done"
+
+
+def test_codex_spawn_agent_rejects_ambiguous_or_bad_tokens_and_supports_v2_task_name(
+    tmp_path, monkeypatch, capsys
+):
+    _isolate_homes(monkeypatch, tmp_path)
+    repo, _, _ = _seed_repo(tmp_path)
+    cfg = repo / "agroute.toml"
+    router = Router(cfg, project=repo, include_user_config=False)
+    _seed_usage(router)
+
+    r1 = router.plan(
+        "codex",
+        {"decision_id": "6" * 64, "chosen": {"model": "codex/gpt-6.2-sol", "effort": "high"}},
+        prompt="worker 1",
+        session_id="thread-tok",
+        now="2026-12-01T00:01:00Z",
+    )["route_id"]
+    r2 = router.plan(
+        "codex",
+        {"decision_id": "7" * 64, "chosen": {"model": "codex/gpt-6.2-sol", "effort": "high"}},
+        prompt="worker 2",
+        session_id="thread-tok",
+        now="2026-12-01T00:02:00Z",
+    )["route_id"]
+    hook_args = ["post-tool", "--host", "codex", "--config", str(cfg), "--no-user-config"]
+
+    # Contradictory tokens and unknown tokens link nothing; ambiguous unlinked call links nothing.
+    for msg in (
+        f"do task\n\nagroute-route: {r1}\nagroute-route: {r2}",
+        "do task\n\nagroute-route: route-deadbeefcafe",
+        "do task without token",
+    ):
+        assert _run_hook(
+            monkeypatch,
+            capsys,
+            hook_args,
+            {
+                "thread_id": "thread-tok",
+                "cwd": str(repo),
+                "tool_name": "spawn_agent",
+                "tool_input": {"message": msg, "model": "gpt-6.2-sol"},
+                "tool_response": {"agent_id": "ignored-id"},
+            },
+        ) == (0, {})
+
+    assert router.show_route(r1, all_repos=False)["subagent_id"] is None
+    assert router.show_route(r2, all_repos=False)["subagent_id"] is None
+
+    # Tool errors must also be ignored.
+    assert _run_hook(
+        monkeypatch,
+        capsys,
+        hook_args,
+        {
+            "thread_id": "thread-tok",
+            "cwd": str(repo),
+            "tool_name": "spawn_agent",
+            "isError": True,
+            "tool_input": {"prompt": f"agroute-route: {r1}"},
+            "tool_response": {"agent_id": "should-not-attach"},
+        },
+    ) == (0, {})
+    assert router.show_route(r1, all_repos=False)["subagent_id"] is None
+
+    # Close r2 cleanly so only r1 remains open; then v2 task_name output links uniquely and close_agent(target=...) ends it.
+    router.close_route(r2, status="cancelled", now="2026-12-01T00:02:30Z")
+    assert _run_hook(
+        monkeypatch,
+        capsys,
+        hook_args,
+        {
+            "session_id": "thread-tok",
+            "cwd": str(repo),
+            "tool_name": "spawn_agent",
+            "tool_input": {"message": "run test suite", "task_name": "runner"},
+            "tool_response": {"task_name": "/root/runner"},
+        },
+    ) == (0, {})
+    assert router.show_route(r1, all_repos=False)["subagent_id"] == "/root/runner"
+
+    assert _run_hook(
+        monkeypatch,
+        capsys,
+        hook_args,
+        {
+            "session_id": "thread-tok",
+            "cwd": str(repo),
+            "tool_name": "close_agent",
+            "tool_input": {"target": "/root/runner"},
+        },
+    ) == (0, {})
+    assert router.show_route(r1, all_repos=False)["route_status"] == "done"
+
+
+def test_codex_hooks_manifest_covers_spawn_and_close_agent():
+    hooks_json = json.loads(
+        (Path(__file__).resolve().parents[1] / "hooks" / "hooks.json").read_text(encoding="utf-8")
+    )
+    post_matchers = [entry["matcher"] for entry in hooks_json["hooks"]["PostToolUse"]]
+    for tool in ("Bash", "Agent", "spawn_agent", "close_agent"):
+        assert any(re.fullmatch(matcher, tool) for matcher in post_matchers), (
+            f"hooks/hooks.json PostToolUse must match {tool}"
+        )

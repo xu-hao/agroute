@@ -29,6 +29,7 @@ _AGR_PLAN_RE = re.compile(r"\bplan\b")
 _MODEL_FLAG_RE = re.compile(r"(?:--model(?:=|\s+)|-m\s+)['\"]?([A-Za-z0-9._:/-]+)['\"]?")
 _AGR_EXEC_RE = re.compile(r"(?:^|[\s/\"'])ag(?:r|route)\s+exec\b")
 _CONVERSATION_ID_RE = re.compile(r'"conversationId"\s*:\s*"([^"\\]+)"')
+_ROUTE_TOKEN_LINE_RE = re.compile(r"^[ \t]*agroute-route:[ \t]*(route-[0-9a-f]{12})[ \t]*$", re.MULTILINE)
 
 
 def _infer_host(host: str | None, payload: dict) -> str:
@@ -221,9 +222,9 @@ def _extract_tool_context(payload: dict) -> tuple[str, dict, bool]:
     else:
         tool_args = {}
 
-    has_error = bool(payload.get("error")) or bool(payload.get("toolResultIsError"))
+    has_error = bool(payload.get("error")) or bool(payload.get("isError")) or bool(payload.get("toolResultIsError"))
     resp = payload.get("tool_response")
-    if isinstance(resp, dict) and bool(resp.get("is_error")):
+    if isinstance(resp, dict) and (bool(resp.get("is_error")) or bool(resp.get("isError"))):
         has_error = True
     return tool_name, tool_args, has_error
 
@@ -277,6 +278,153 @@ def _swarm_roster_name(route: dict) -> str | None:
     return None
 
 
+def _codex_route_tokens(value: object, depth: int = 0) -> set[str]:
+    """Extract distinct `agroute-route: route-<12 hex>` tokens from a nested hook value."""
+    if depth > 6:
+        return set()
+    if isinstance(value, str):
+        return set(_ROUTE_TOKEN_LINE_RE.findall(value))
+    found: set[str] = set()
+    if isinstance(value, dict):
+        for item in value.values():
+            found.update(_codex_route_tokens(item, depth + 1))
+    elif isinstance(value, (list, tuple)):
+        for item in value:
+            found.update(_codex_route_tokens(item, depth + 1))
+    return found
+
+
+def _codex_tool_response_dict(payload: dict) -> dict:
+    raw = payload.get("tool_response") if payload.get("tool_response") is not None else payload.get("toolResult")
+    if isinstance(raw, str):
+        try:
+            raw = json.loads(raw)
+        except ValueError:
+            return {}
+    return raw if isinstance(raw, dict) else {}
+
+
+def _first_nonempty_str(mapping: dict, keys: tuple[str, ...]) -> str | None:
+    for key in keys:
+        val = mapping.get(key)
+        if isinstance(val, str) and val.strip():
+            return val.strip()
+    return None
+
+
+def _codex_open_spawn_routes(config, payload: dict) -> list[tuple[Path, Path, dict]]:
+    out: list[tuple[Path, Path, dict]] = []
+    for repo in _candidate_repositories(config, payload):
+        cr, sr = Path(repo["capture_root"]), Path(repo["state_root"])
+        for route in load_repository_routes(cr, sr, str(repo["repository_id"])):
+            if (
+                route.get("route_status") in ("routed", "review")
+                and route.get("execution_mode") == "native"
+                and route.get("host_agent") == "codex"
+                and (route.get("invocation") or {}).get("tool_name") == "spawn_agent"
+            ):
+                out.append((cr, sr, route))
+    return out
+
+
+def _codex_select_single_route(
+    routes: list[tuple[Path, Path, dict]],
+    *,
+    sid: str,
+    tokens: set[str],
+    require_owner: bool,
+    unlinked_only: bool,
+    model: str = "",
+) -> tuple[Path, Path, dict] | None:
+    """Resolve at most one Codex native `spawn_agent` route by token or unique match; never by recency."""
+    if tokens:
+        if len(tokens) != 1:
+            return None
+        target = next(iter(tokens))
+        for item in routes:
+            if item[2]["route_id"] == target and _session_matches_or_unowned(item[2], sid):
+                return item
+        return None
+
+    wanted_model = model.strip().lower()
+    matches: list[tuple[Path, Path, dict]] = []
+    for cr, sr, route in routes:
+        if require_owner:
+            if (route.get("owner_session") or {}).get("session_id") != sid:
+                continue
+        elif not _session_matches_or_unowned(route, sid):
+            continue
+        if unlinked_only and route.get("subagent_id"):
+            continue
+        if wanted_model and str(route.get("model") or "").strip().lower() != wanted_model:
+            continue
+        matches.append((cr, sr, route))
+    return matches[0] if len(matches) == 1 else None
+
+
+def _handle_codex_spawn_agent(config, payload: dict, tool_args: dict, sid: str, now_iso: str) -> None:
+    """Bind `spawn_agent`'s child id (`agent_id` or `task_name`) via `ROUTE_ATTACH_FORMAT`, staying on model protocol."""
+    resp = _codex_tool_response_dict(payload)
+    child_id = _first_nonempty_str(resp, ("agent_id", "agentId", "id", "task_name"))
+    if child_id is None:
+        return
+    chosen = _codex_select_single_route(
+        _codex_open_spawn_routes(config, payload),
+        sid=sid,
+        tokens=_codex_route_tokens(tool_args),
+        require_owner=True,
+        unlinked_only=True,
+        model=str(tool_args.get("model") or ""),
+    )
+    if chosen is None:
+        return
+    cr, sr, route = chosen
+    _append_records_by_state_root(config, {sr: (cr, [{
+        "format": ROUTE_ATTACH_FORMAT,
+        "route_id": route["route_id"],
+        "attached_at": now_iso,
+        "subagent_id": child_id,
+    }])})
+
+
+def _handle_codex_close_agent(config, payload: dict, tool_args: dict, sid: str, now_iso: str) -> None:
+    """End only the Codex route linked to the closed agent id, or a single unlinked candidate; never newest."""
+    routes = [
+        item for item in _codex_open_spawn_routes(config, payload) if _session_matches_or_unowned(item[2], sid)
+    ]
+    if not routes:
+        return
+    tokens = _codex_route_tokens(tool_args)
+    if tokens:
+        chosen = _codex_select_single_route(routes, sid=sid, tokens=tokens, require_owner=False, unlinked_only=False)
+        targets = [chosen] if chosen is not None else []
+    else:
+        closed_id = _first_nonempty_str(tool_args, ("id", "agent_id", "agentId", "target", "subagent_id"))
+        if closed_id is None:
+            closed_id = _first_nonempty_str(_codex_tool_response_dict(payload), ("agent_id", "agentId", "id", "target"))
+        linked = [item for item in routes if closed_id is not None and item[2].get("subagent_id") == closed_id]
+        if linked:
+            targets = linked
+        else:
+            single = _codex_select_single_route(
+                routes, sid=sid, tokens=set(), require_owner=False, unlinked_only=True
+            )
+            targets = [single] if single is not None else []
+
+    if not targets:
+        return
+    reason = get_adapter("codex").native_completion_tools().get("close_agent", ("spawn_agent", "agent_close"))[1]
+    by_sr: dict[Path, tuple[Path, list[dict]]] = {}
+    for cr, sr, route in targets:
+        by_sr.setdefault(sr, (cr, []))[1].append({
+            "format": ROUTE_ENDED_FORMAT,
+            "route_id": route["route_id"],
+            "ended_at": now_iso,
+            "reason": reason,
+        })
+    _append_records_by_state_root(config, by_sr)
+
+
 def _handle_post_tool(config, host: str, payload: dict, now_dt) -> dict:
     sid = _extract_session_id(payload)
     if not sid:
@@ -286,6 +434,14 @@ def _handle_post_tool(config, host: str, payload: dict, now_dt) -> dict:
         return {}
 
     now_iso = format_timestamp(now_dt)
+
+    if tool_name == "spawn_agent":
+        _handle_codex_spawn_agent(config, payload, tool_args, sid, now_iso)
+        return {}
+
+    if tool_name == "close_agent":
+        _handle_codex_close_agent(config, payload, tool_args, sid, now_iso)
+        return {}
 
     if tool_name == "invoke_subagent":
         raw_result = payload.get("toolResult") or payload.get("tool_response")
