@@ -245,6 +245,7 @@ class AgentAdapter(abc.ABC):
         `None` means the host offers no deterministic instrumentation for its native agents.
         """
         return None
+
     @property
     def uses_idle_stop_protocol(self) -> bool:
         """Whether this host's Stop hook uses `fullyIdle`/`terminationReason` idle signaling."""
@@ -1214,6 +1215,10 @@ class CodexAdapter(AgentAdapter):
 
     def native_prompt_params(self) -> dict[str, str]:
         return {"spawn_agent": "prompt"}
+
+    def native_agent_tracker(self) -> Any | None:
+        """Codex has no deterministic subagent instrumentation; stay on the model-based protocol."""
+        return None
 
     def migrate_usage_state(self, state: dict, raw: dict) -> None:
         from .usage import _migrate_codex_limit
