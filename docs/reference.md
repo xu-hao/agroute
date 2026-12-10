@@ -1083,9 +1083,10 @@ running state, and snapshots (`agr list --json`, `agr tui`) count running agents
 
 An agent's state is its event with the latest `at`; on equal `at`, `ended` wins. A repeated or
 older record therefore never changes the state, and a `started` later than an `ended` means the
-agent resumed (for example a message waking an idle worker). Records without a usable `at` sort
-oldest. Model-reported state is never presented as verified: `agr list` marks it `running?` (verified is
-`running`), `agr tui` headlines `N routed · V running · M reported · K need outcome` (`K` counts open routes
+agent resumed (for example a message waking an idle worker). An Antigravity scan that confirms
+a recorded kill without a runtime timestamp preserves the recorded kill time. Records without
+a usable `at` sort oldest. `agr list` shows model-reported activity as `running?` and verified
+activity as `running`. `agr tui` headlines `N routed · V running · M reported · K need outcome` (`K` counts open routes
 that are not running), and the route detail prints `run_state · verified|model-reported · via
 <source>`. `agr list --state` also accepts `run_state` values, and `agr list` prints the two
 counts and each unrouted agent below the table.
@@ -1349,23 +1350,40 @@ that reads the Antigravity CLI state directory (`$AGROUTE_AGY_STATE_DIR`, defaul
 | `presence/<root conversation>.lock` | `flock`ed by the live `agy` process that owns the conversation tree and released when it exits. It is read through `/proc/locks`. |
 | `brain/<child>/.system_generated/logs/transcript.jsonl` (first steps only) | the launch prompt, which holds the route token, and the model the host ran |
 
-`scan(owner_sessions)` returns one event per child of each owning conversation. A child
-appears if a summary row names that conversation as its parent, or if the conversation's
-`subagents/` directory or swarm roster lists it:
+`scan(owner_sessions)` considers children named by matching summary rows, `subagents/` files,
+or the swarm roster. A killed roster entry can establish a child's end when its summary row
+is absent. If the summary database is missing, unreadable, or has an unrecognized schema,
+the scan returns before reading the roster.
 
 | Child state | Event | `reason` | `source` |
 | --- | --- | --- | --- |
-| subagent `SUBAGENT_STATE_KILLED`, roster `phase = KILLED` / `killed`, or row `killed` | `ended` | `killed` | `state:subagents`, `state:swarm-members` or `state:conversation_summaries` |
-| row `IDLE` with `not_fully_idle` unset (finished, or a swarm worker parked after its turn) | `ended` | `completed` | `state:conversation_summaries` |
-| row `RUNNING`, or `IDLE` with `not_fully_idle` set (waiting on a background task), and the root's presence lock is held | `started` | — | `state:conversation_summaries` |
+| roster `phase = KILLED` / `killed` | `ended` | `killed` | `state:swarm-members` |
+| row `killed = 1` | `ended` | `killed` | `state:conversation_summaries` |
+| subagent `SUBAGENT_STATE_KILLED` with a row showing `killed = 0` and `RUNNING`, or `killed = 0`, `IDLE`, and `not_fully_idle = 1` | `ended` | `killed` | `state:subagents` |
+| row `IDLE` with `not_fully_idle = 0` and `killed = 0` (finished, or an unkilled swarm worker parked after its turn) | `ended` | `completed` | `state:conversation_summaries` |
+| row with `killed = 0` and status `RUNNING`, or `killed = 0`, status `IDLE`, and `not_fully_idle = 1`, while the root's presence lock is held | `started` | — | `state:conversation_summaries` |
 | the same, but no process holds the root's presence lock | `ended` | `owner_gone` | `state:presence-lock` |
-| no row yet, an unrecognized `status`, an unreadable or unrecognized database, or no readable `/proc/locks` for an active row | none (state `unknown`) | | |
+| no row and no killed roster entry, an unrecognized `status` without a roster or DB kill, or no readable `/proc/locks` for an otherwise-active row | none (state `unknown`) | | |
 
-`at` is the row's `last_modified_time`, which the runtime writes. A swarm worker that a later
-message wakes therefore reports a newer `started`. An agent's state is its record with the latest `at`, and `ended` wins when two records have the same `at`.
-Antigravity leaves some rows, `RUNNING` ones included, at Go's zero time
-(`0001-01-01 00:00:00`). That value is not a real timestamp, so those rows report the scan
-time instead. Otherwise every hook event would outrank them.
+Summary values for the conversation ID, status, parent ID, and timestamp must be SQLite
+`TEXT`. The tracker skips rows with malformed conversation IDs and treats non-`TEXT`
+statuses, parent IDs, and timestamps as absent.
+
+The scan resolves evidence in this order: a killed swarm roster member, a DB row with `killed = 1`,
+`SUBAGENT_STATE_KILLED` when the DB row is active, an `IDLE` completion, then active-row liveness.
+The subagent file alone does not establish a kill when the row is missing or has an unrecognized
+status. An `IDLE` row with `not_fully_idle = 0` and `killed = 0` is completed; `not_fully_idle = 1`
+means the child is still working on a background task. `at` is the row's `last_modified_time`,
+which the runtime writes. A swarm worker that a later message wakes therefore reports a newer
+`started`. The event reducer keeps the record with the latest `at`, and `ended` wins equal-time
+ties. Antigravity leaves some rows, `RUNNING` ones included, at Go's zero time
+(`0001-01-01 00:00:00`). That value is not a real timestamp, so rows without a usable timestamp
+normally report the scan time. A kill observed this way keeps the recorded kill time if the
+child's latest persisted event already ended it as killed. With no prior kill, or after a
+strictly later start, the scan reports the kill at scan time. A kill with a newer runtime
+timestamp uses that timestamp. If an `IDLE` completion has no usable timestamp and its subagent
+file says `SUBAGENT_STATE_KILLED`, the scan emits no completion event: using the later scan time
+could otherwise replace an explicit kill hook under the latest-`at` rule.
 Nested children resolve liveness through their root conversation, because only root
 conversations hold presence locks. The database alone cannot show that the owner has exited:
 in a live probe, a child row kept `not_fully_idle` set for about 100 s after its owning
@@ -1384,9 +1402,15 @@ The `source` is `hook:PostToolUse:<tool>` and `at` is the hook time:
 - `swarm` `action = "kill"` → `ended` / `killed` for the named worker. The worker's
   conversation is resolved from the coordinator's `swarm/members.json`.
 - `manage_subagents` `Action = "kill"` → `ended` / `killed` for each listed ID. `"kill_all"`
-  does the same for each child in the conversation's `subagents/` directory that was still
-  working. A child whose row already says finished (`IDLE`, nothing pending) gets no new
-  event and keeps its `completed` state.
+  does the same for each child in the conversation's `subagents/` directory whose
+  `conversation_summaries.db` row belongs to that conversation and shows it is still working
+  (`killed = 0` and either `RUNNING` or `IDLE` with `not_fully_idle = 1`). For rows with
+  `killed = 1`, the hook records a kill at hook time unless the latest recorded event in that
+  store already ended the child as `killed`. A later `started` event makes the child eligible
+  again. A swarm member already marked `killed` / `phase = KILLED` is excluded because the
+  roster already records its end. The DB must be readable and have the expected schema.
+  Absent rows, finished rows with `killed = 0`, and unrecognized statuses with no killed flag
+  produce no hook event.
 
 Failed tool calls and malformed IDs record nothing. Records go to the stores that hold
 routes owned by the conversation, or to the configured store when there are none. Agent

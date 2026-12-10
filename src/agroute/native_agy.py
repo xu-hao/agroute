@@ -16,8 +16,8 @@ Antigravity writes, for every conversation tree it runs, state that no model aut
 
 A child is running when it is not killed, its row says `RUNNING` or `not_fully_idle` (a child waiting
 on a background task is `IDLE` with `not_fully_idle` set), and its root conversation's owning process
-still holds the presence lock; the row alone goes stale when that process exits. Anything unreadable
-or unrecognized yields no event (state `unknown`).
+still holds the presence lock; the row alone goes stale when that process exits. Unreadable or
+unrecognized state yields no event unless the roster or DB provides explicit kill evidence.
 """
 
 from __future__ import annotations
@@ -30,7 +30,7 @@ import re
 import sqlite3
 from typing import Iterable
 
-from .routes import AGENT_EVENT_FORMAT
+from .routes import AGENT_EVENT_FORMAT, ScanTime
 
 STATE_DIR_ENV = "AGROUTE_AGY_STATE_DIR"
 
@@ -116,13 +116,29 @@ def _iso_from_db(value: object) -> str | None:
     offset = "+00:00" if zone in (None, "Z") else zone
     try:
         parsed = datetime.fromisoformat(f"{day}T{clock}.{micro}{offset}")
-    except ValueError:
+        if parsed.year < _MIN_REAL_YEAR:
+            # Antigravity leaves Go's zero time (`0001-01-01 00:00:00`) on some rows: no real timestamp.
+            return None
+        parsed = parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    parsed = parsed.astimezone(timezone.utc)
     if parsed.year < _MIN_REAL_YEAR:
-        # Antigravity leaves Go's zero time (`0001-01-01 00:00:00`) on some rows: no real timestamp.
         return None
     return _iso(parsed)
+
+
+def _decode_db_text(storage_type: bytes, value: object) -> str | None:
+    """Decode one SQLite TEXT value without allowing a bad row to poison its siblings."""
+    return value.decode("utf-8") if storage_type == b"text" and isinstance(value, bytes) else None
+
+
+def _db_flag(value: object) -> bool | None:
+    """Parse SQLite boolean flags without treating nonempty malformed text as true."""
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, int) and value in (0, 1):
+        return bool(value)
+    return None
 
 
 def _iso(value: datetime) -> str:
@@ -173,35 +189,50 @@ class AgyNativeTracker:
 
     def _summaries(self) -> dict[str, dict] | None:
         db_path = self.state_dir / "conversation_summaries.db"
-        if db_path.is_symlink() or not db_path.is_file():
-            return None
+        db = None
         try:
+            if db_path.is_symlink() or not db_path.is_file():
+                return None
             db = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
-        except sqlite3.Error:
-            return None
-        try:
             columns = {row[1] for row in db.execute("PRAGMA table_info(conversation_summaries)")}
             if not _REQUIRED_COLUMNS <= columns:
                 return None
+            # Decode TEXT after fetching each row so one invalid UTF-8 value cannot discard
+            # otherwise healthy conversation rows. SQLite returns both TEXT and BLOB as bytes
+            # with this factory, so also fetch the storage class of each text field.
+            db.text_factory = bytes
             rows = db.execute(
-                "SELECT conversation_id, status, parent_conversation_id, killed, not_fully_idle, "
-                "last_modified_time FROM conversation_summaries"
+                "SELECT typeof(conversation_id), conversation_id, typeof(status), status, "
+                "typeof(parent_conversation_id), parent_conversation_id, killed, not_fully_idle, "
+                "typeof(last_modified_time), last_modified_time FROM conversation_summaries"
             ).fetchall()
-        except sqlite3.Error:
+        except (sqlite3.Error, OSError):
             return None
         finally:
-            db.close()
-        return {
-            str(cid): {
-                "status": status,
-                "parent": parent or "",
-                "killed": bool(killed),
-                "not_fully_idle": bool(nfi),
+            if db is not None:
+                db.close()
+
+        summaries: dict[str, dict] = {}
+        for cid_type, cid, status_type, status, parent_type, parent, killed, nfi, modified_type, modified in rows:
+            try:
+                cid = _decode_db_text(cid_type, cid)
+                status = _decode_db_text(status_type, status)
+                parent = _decode_db_text(parent_type, parent)
+                modified = _decode_db_text(modified_type, modified)
+            except UnicodeDecodeError:
+                continue
+            killed_flag = _db_flag(killed)
+            not_fully_idle_flag = _db_flag(nfi)
+            if not valid_conversation_id(cid) or killed_flag is None or not_fully_idle_flag is None:
+                continue
+            summaries[cid] = {
+                "status": status or "",
+                "parent": parent if valid_conversation_id(parent) else "",
+                "killed": killed_flag,
+                "not_fully_idle": not_fully_idle_flag,
                 "at": _iso_from_db(modified),
             }
-            for cid, status, parent, killed, nfi, modified in rows
-            if isinstance(cid, str)
-        }
+        return summaries
 
     def _system_dir(self, conversation_id: str) -> Path:
         return self.state_dir / "brain" / conversation_id / ".system_generated"
@@ -226,16 +257,22 @@ class AgyNativeTracker:
                 out[cid] = state
         return out
 
-    def finished_children(self, owner: str) -> set[str]:
-        """Children of `owner` whose rows say they had finished (`IDLE`, nothing pending, not killed)."""
-        summaries = self._summaries() or {}
+    def kill_all_children(self, owner: str) -> dict[str, bool]:
+        """Map children eligible for kill_all to their DB killed flags."""
+        summaries = self._summaries()
+        if summaries is None:
+            return {}
+        members = self.swarm_members(owner)
         return {
-            cid
+            cid: row["killed"]
             for cid, row in summaries.items()
             if row["parent"] == owner
-            and row["status"] == _STATUS_IDLE
-            and not row["not_fully_idle"]
-            and not row["killed"]
+            and not (members.get(cid) or {}).get("killed")
+            and (
+                row["killed"]
+                or row["status"] == _STATUS_RUNNING
+                or (row["status"] == _STATUS_IDLE and row["not_fully_idle"])
+            )
         }
 
     def swarm_members(self, owner: str) -> dict[str, dict]:
@@ -315,19 +352,28 @@ class AgyNativeTracker:
 
     # -- public API -------------------------------------------------------------
 
-    def scan(self, owner_sessions: Iterable[str], *, now: datetime | None = None) -> list[dict]:
+    def scan(self, owner_sessions: Iterable[str | dict], *, now: datetime | None = None) -> list[dict]:
         """Agent events for every native child of each owning Antigravity conversation.
 
         Each child yields one event describing its current state: `started` while it runs, or
         `ended` with reason `killed`, `owner_gone` or `completed`. `at` is the runtime's own
         timestamp for that state, so a swarm worker woken after idling reports a later `started`;
-        a row without a real timestamp (Antigravity's zero time) reports the scan time (`now`).
-        Children whose state cannot be read or is not recognized yield nothing.
+        a row without a real timestamp (Antigravity's zero time) normally reports the scan time
+        (`now`). A zero-time `IDLE` completion with `SUBAGENT_STATE_KILLED` yields no scan event,
+        because that fabricated time could replace an explicit kill hook. Children whose state
+        cannot be read or is not recognized yield nothing unless the roster or DB says killed.
         """
-        owners = [o for o in dict.fromkeys(owner_sessions) if valid_conversation_id(o)]
+        owners = {}
+        for session in owner_sessions:
+            if isinstance(session, dict):
+                if session.get("host") not in (None, "agy"):
+                    continue
+                session = session.get("session_id")
+            if valid_conversation_id(session):
+                owners[session] = None
         if not owners:
             return []
-        scan_at = _iso(now if now is not None else datetime.now(timezone.utc))
+        scan_at = ScanTime(_iso(now if now is not None else datetime.now(timezone.utc)))
         summaries = self._summaries()
         locks = _held_lock_keys(self.proc_root)
         if summaries is None:
@@ -342,6 +388,8 @@ class AgyNativeTracker:
             root = self._root_of(owner, summaries)
             alive = self._owner_alive(root, locks) if root is not None and locks is not None else None
             for child in sorted(children):
+                if not valid_conversation_id(child):
+                    continue
                 row = summaries.get(child)
                 member = members.get(child)
                 token_route, transcript_model = self._transcript_head(child)
@@ -364,16 +412,27 @@ class AgyNativeTracker:
                         )
                     )
 
-                if subagents.get(child) == _SUBAGENT_KILLED:
-                    emit("ended", "state:subagents", "killed")
-                elif member is not None and member["killed"]:
+                if member is not None and member["killed"]:
                     emit("ended", "state:swarm-members", "killed")
                 elif row is not None and row["killed"]:
                     emit("ended", "state:conversation_summaries", "killed")
+                elif (
+                    row is not None
+                    and subagents.get(child) == _SUBAGENT_KILLED
+                    and (
+                        row["status"] == _STATUS_RUNNING
+                        or (row["status"] == _STATUS_IDLE and row["not_fully_idle"])
+                    )
+                ):
+                    emit("ended", "state:subagents", "killed")
+                elif row is not None and row["status"] == _STATUS_IDLE and not row["not_fully_idle"]:
+                    # A non-killed IDLE row normally stays completed when kill_all also marks its
+                    # subagent file. Without a usable DB timestamp, scan time could outrank a kill hook.
+                    if row["at"] is None and subagents.get(child) == _SUBAGENT_KILLED:
+                        continue
+                    emit("ended", "state:conversation_summaries", "completed")
                 elif row is None or row["status"] not in (_STATUS_RUNNING, _STATUS_IDLE):
                     continue
-                elif row["status"] == _STATUS_IDLE and not row["not_fully_idle"]:
-                    emit("ended", "state:conversation_summaries", "completed")
                 elif alive is None:
                     continue
                 elif not alive:
