@@ -127,9 +127,9 @@ def _iso_from_db(value: object) -> str | None:
     return _iso(parsed)
 
 
-def _decode_db_text(value: object) -> object:
+def _decode_db_text(storage_type: bytes, value: object) -> str | None:
     """Decode one SQLite TEXT value without allowing a bad row to poison its siblings."""
-    return value.decode("utf-8") if isinstance(value, bytes) else value
+    return value.decode("utf-8") if storage_type == b"text" and isinstance(value, bytes) else None
 
 
 def _db_flag(value: object) -> bool | None:
@@ -198,11 +198,13 @@ class AgyNativeTracker:
             if not _REQUIRED_COLUMNS <= columns:
                 return None
             # Decode TEXT after fetching each row so one invalid UTF-8 value cannot discard
-            # otherwise healthy conversation rows.
+            # otherwise healthy conversation rows. SQLite returns both TEXT and BLOB as bytes
+            # with this factory, so also fetch the storage class of each text field.
             db.text_factory = bytes
             rows = db.execute(
-                "SELECT conversation_id, status, parent_conversation_id, killed, not_fully_idle, "
-                "last_modified_time FROM conversation_summaries"
+                "SELECT typeof(conversation_id), conversation_id, typeof(status), status, "
+                "typeof(parent_conversation_id), parent_conversation_id, killed, not_fully_idle, "
+                "typeof(last_modified_time), last_modified_time FROM conversation_summaries"
             ).fetchall()
         except (sqlite3.Error, OSError):
             return None
@@ -211,12 +213,12 @@ class AgyNativeTracker:
                 db.close()
 
         summaries: dict[str, dict] = {}
-        for cid, status, parent, killed, nfi, modified in rows:
+        for cid_type, cid, status_type, status, parent_type, parent, killed, nfi, modified_type, modified in rows:
             try:
-                cid = _decode_db_text(cid)
-                status = _decode_db_text(status)
-                parent = _decode_db_text(parent)
-                modified = _decode_db_text(modified)
+                cid = _decode_db_text(cid_type, cid)
+                status = _decode_db_text(status_type, status)
+                parent = _decode_db_text(parent_type, parent)
+                modified = _decode_db_text(modified_type, modified)
             except UnicodeDecodeError:
                 continue
             killed_flag = _db_flag(killed)
@@ -224,7 +226,7 @@ class AgyNativeTracker:
             if not valid_conversation_id(cid) or killed_flag is None or not_fully_idle_flag is None:
                 continue
             summaries[cid] = {
-                "status": status if isinstance(status, str) else "",
+                "status": status or "",
                 "parent": parent if valid_conversation_id(parent) else "",
                 "killed": killed_flag,
                 "not_fully_idle": not_fully_idle_flag,
@@ -255,14 +257,14 @@ class AgyNativeTracker:
                 out[cid] = state
         return out
 
-    def kill_all_children(self, owner: str) -> set[str]:
-        """Children of `owner` that kill_all can confirm are working or already killed in the DB."""
+    def kill_all_children(self, owner: str) -> dict[str, bool]:
+        """Map children eligible for kill_all to their DB killed flags."""
         summaries = self._summaries()
         if summaries is None:
-            return set()
+            return {}
         members = self.swarm_members(owner)
         return {
-            cid
+            cid: row["killed"]
             for cid, row in summaries.items()
             if row["parent"] == owner
             and not (members.get(cid) or {}).get("killed")

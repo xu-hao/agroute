@@ -4,14 +4,15 @@
 
 - **Fix Antigravity native tracker edge cases (#209).** Summary reads now contain unreadable-path
   errors, skip rows with invalid UTF-8 or malformed boolean flags, and keep healthy sibling rows.
+  SQLite BLOB values cannot replace matching TEXT IDs or supply a status, parent ID, or timestamp.
   Scans apply kill evidence in order (killed swarm roster, DB `killed = 1`, then
   `SUBAGENT_STATE_KILLED` only for an active DB row), complete `IDLE` rows only when
   `not_fully_idle = 0` and `killed = 0`, and emit no event for a missing row or an unrecognized
   status without explicit roster/DB kill evidence. A zero or unusable timestamp on an `IDLE` child
   marked `SUBAGENT_STATE_KILLED` no longer creates a later scan-time completion that can replace an
-  explicit kill hook. `manage_subagents kill_all`
-  records children whose DB row is active or already has `killed = 1`, while skipping swarm members
-  already marked killed in the roster.
+  explicit kill hook. `manage_subagents kill_all` records active children and preserves the existing
+  kill time for children with `killed = 1` whose latest event is `ended` / `killed`. It skips
+  swarm members already marked killed in the roster.
 
 - **Track Claude Code native subagents from runtime hooks and session state (#197).** `agr hook`
   gains `subagent-start` and `subagent-stop`, and `hooks/hooks.json` registers `SubagentStart`,

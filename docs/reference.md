@@ -1349,9 +1349,10 @@ that reads the Antigravity CLI state directory (`$AGROUTE_AGY_STATE_DIR`, defaul
 | `presence/<root conversation>.lock` | `flock`ed by the live `agy` process that owns the conversation tree and released when it exits. It is read through `/proc/locks`. |
 | `brain/<child>/.system_generated/logs/transcript.jsonl` (first steps only) | the launch prompt, which holds the route token, and the model the host ran |
 
-`scan(owner_sessions)` returns one event per child of each owning conversation. A child
-appears if a summary row names that conversation as its parent, or if the conversation's
-`subagents/` directory or swarm roster lists it:
+`scan(owner_sessions)` considers children named by matching summary rows, `subagents/` files,
+or the swarm roster. A killed roster entry can establish a child's end when its summary row
+is absent. If the summary database is missing, unreadable, or has an unrecognized schema,
+the scan returns before reading the roster.
 
 | Child state | Event | `reason` | `source` |
 | --- | --- | --- | --- |
@@ -1361,7 +1362,11 @@ appears if a summary row names that conversation as its parent, or if the conver
 | row `IDLE` with `not_fully_idle = 0` and `killed = 0` (finished, or an unkilled swarm worker parked after its turn) | `ended` | `completed` | `state:conversation_summaries` |
 | row with `killed = 0` and status `RUNNING`, or `killed = 0`, status `IDLE`, and `not_fully_idle = 1`, while the root's presence lock is held | `started` | — | `state:conversation_summaries` |
 | the same, but no process holds the root's presence lock | `ended` | `owner_gone` | `state:presence-lock` |
-| no row and no killed roster entry, an unrecognized `status` without a roster or DB kill, an unreadable or unrecognized database, or no readable `/proc/locks` for an otherwise-active row | none (state `unknown`) | | |
+| no row and no killed roster entry, an unrecognized `status` without a roster or DB kill, or no readable `/proc/locks` for an otherwise-active row | none (state `unknown`) | | |
+
+Summary values for the conversation ID, status, parent ID, and timestamp must be SQLite
+`TEXT`. The tracker skips rows with malformed conversation IDs and treats non-`TEXT`
+statuses, parent IDs, and timestamps as absent.
 
 The scan resolves evidence in this order: a killed swarm roster member, a DB row with `killed = 1`,
 `SUBAGENT_STATE_KILLED` when the DB row is active, an `IDLE` completion, then active-row liveness.
@@ -1395,10 +1400,13 @@ The `source` is `hook:PostToolUse:<tool>` and `at` is the hook time:
 - `manage_subagents` `Action = "kill"` → `ended` / `killed` for each listed ID. `"kill_all"`
   does the same for each child in the conversation's `subagents/` directory whose
   `conversation_summaries.db` row belongs to that conversation and shows it is still working
-  (`RUNNING`, or `IDLE` with `not_fully_idle = 1`) or already has `killed = 1`. A swarm member
-  already marked `killed` / `phase = KILLED` is excluded because the roster already records its end.
-  The DB must be readable and have the expected schema; absent rows, finished rows with `killed = 0`,
-  and unrecognized statuses with no killed flag produce no hook event.
+  (`killed = 0` and either `RUNNING` or `IDLE` with `not_fully_idle = 1`). For rows with
+  `killed = 1`, the hook records a kill at hook time unless the latest recorded event in that
+  store already ended the child as `killed`. A later `started` event makes the child eligible
+  again. A swarm member already marked `killed` / `phase = KILLED` is excluded because the
+  roster already records its end. The DB must be readable and have the expected schema.
+  Absent rows, finished rows with `killed = 0`, and unrecognized statuses with no killed flag
+  produce no hook event.
 
 Failed tool calls and malformed IDs record nothing. Records go to the stores that hold
 routes owned by the conversation, or to the configured store when there are none. Agent

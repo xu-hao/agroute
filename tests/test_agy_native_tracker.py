@@ -574,6 +574,50 @@ def test_agy_kill_all_uses_db_killed_rows_and_respects_killed_swarm_members(
     assert not [event for event in hook_events if event["agent_id"] == SWARM_KILLED]
 
 
+def test_agy_repeated_kill_all_preserves_first_kill_until_child_restarts(
+    owned_repo, agy_state, monkeypatch, capsys
+):
+    from agroute.routes import _agent_events_by_agent
+
+    repo, cfg, router, _ = owned_repo
+    base = {"conversationId": ROOT, "workspacePaths": [str(repo)], "cwd": str(repo)}
+    launch = {
+        **base, "toolCall": {"name": "invoke_subagent", "args": {}}, "toolResult": {"conversationId": KILLED},
+    }
+    kill_all = {**base, "toolCall": {"name": "manage_subagents", "args": {"Action": "kill_all"}}}
+    agy_state.conversation(ROOT, status=RUN)
+    for child, status in ((KILLED, RUN), (BACKGROUND, IDLE)):
+        agy_state.conversation(child, status=status, killed=True, parent=ROOT, modified="2026-12-09 16:59:00+00:00")
+        agy_state.subagent(ROOT, child, state="SUBAGENT_STATE_KILLED")
+
+    # Only one child has prior events, and its launch is newer than the DB kill.
+    _hook(monkeypatch, capsys, cfg, launch, now="2026-12-09T17:00:00Z")
+    first_kill = "2026-12-09T18:00:00Z"
+    _hook(monkeypatch, capsys, cfg, kill_all, now=first_kill)
+    first_events = _agent_events(router)
+    assert [(e["agent_id"], e["event"], e["reason"], e["at"]) for e in first_events[1:]] == [
+        (BACKGROUND, "ended", "killed", first_kill),
+        (KILLED, "ended", "killed", first_kill),
+    ]
+
+    _hook(monkeypatch, capsys, cfg, kill_all, now="2026-12-09T18:05:00Z")
+    repeated_events = _agent_events(router)
+    scan_events = get_adapter("agy").native_agent_tracker().scan([ROOT])
+    reduced = _agent_events_by_agent(repeated_events + scan_events)
+    for child in (KILLED, BACKGROUND):
+        state = reduced[("agy", child)]
+        assert (state["state"], state["reason"], state["at"]) == ("ended", "killed", first_kill)
+    assert repeated_events == first_events
+
+    # A new start makes the child eligible again even if the DB still reports the old kill.
+    _hook(monkeypatch, capsys, cfg, launch, now="2026-12-09T18:07:00Z")
+    before_kill = _agent_events(router)
+    _hook(monkeypatch, capsys, cfg, kill_all, now="2026-12-09T18:10:00Z")
+    assert [(e["agent_id"], e["event"], e["reason"], e["at"]) for e in _agent_events(router)[len(before_kill):]] == [
+        (KILLED, "ended", "killed", "2026-12-09T18:10:00Z"),
+    ]
+
+
 def test_agy_unreadable_summary_path_is_unknown_to_scan_and_kill_all(
     owned_repo, agy_state, monkeypatch, capsys
 ):
@@ -616,6 +660,32 @@ def test_agy_invalid_utf8_summary_row_does_not_discard_healthy_rows(agy_state):
 
     assert FINISHED in events and events[FINISHED]["reason"] == "completed"
     assert RUNNING not in events
+
+
+def test_agy_blob_summary_id_does_not_displace_text_row(agy_state):
+    agy_state.conversation(ROOT, status=RUN)
+    agy_state.conversation(FINISHED, status=IDLE, parent=ROOT, modified="2026-12-09 17:00:00+00:00")
+    agy_state.conversation(FINISHED.encode(), status=IDLE, parent=ROOT, killed=True)
+
+    events = _by_agent(get_adapter("agy").native_agent_tracker().scan([ROOT]))
+
+    assert (events[FINISHED]["reason"], events[FINISHED]["at"]) == ("completed", "2026-12-09T17:00:00Z")
+
+
+def test_agy_blob_summary_fields_are_not_interpreted_as_text(agy_state):
+    from datetime import datetime, timezone
+
+    agy_state.conversation(ROOT, status=RUN)
+    agy_state.conversation(RUNNING, status=RUN.encode(), parent=ROOT)
+    agy_state.conversation(BACKGROUND, status=IDLE, parent=ROOT.encode())
+    agy_state.conversation(FINISHED, status=IDLE, parent=ROOT, modified=b"2026-12-09 17:00:00+00:00")
+    agy_state.hold(ROOT)
+
+    tracker = get_adapter("agy").native_agent_tracker()
+    events = _by_agent(tracker.scan([ROOT], now=datetime(2026, 12, 9, 18, 0, tzinfo=timezone.utc)))
+
+    assert set(events) == {FINISHED}
+    assert (events[FINISHED]["reason"], events[FINISHED]["at"]) == ("completed", "2026-12-09T18:00:00Z")
 
 
 def test_agy_summary_flags_reject_non_boolean_text(agy_state):
