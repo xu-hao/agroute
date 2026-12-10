@@ -1086,7 +1086,7 @@ class ClaudeAdapter(AgentAdapter):
     def probe_usage(self, cwd: Path, *, now=None) -> dict | None:
         if not shutil.which("claude"):
             raise AgRouteError("usage probe: Claude CLI is not installed")
-        from .usage import _now_utc, parse_native_usage
+        from .usage import _now_utc, _patch_windows, _window_has_evidence, parse_native_usage
 
         now_dt = _now_utc(now) if now is not None else None
         auth_info = self._probe_auth_status(cwd, now_dt=now_dt)
@@ -1104,42 +1104,38 @@ class ClaudeAdapter(AgentAdapter):
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise AgRouteError(f"usage probe: Claude command failed: {exc}") from exc
         combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
-        is_api_key = auth_info is not None and auth_info.get("auth_method") == "api_key"
+        logged_in = auth_info is not None and auth_info.get("logged_in") is True
         # Cached transcripts are useful evidence, but cannot turn a failed
         # current probe into a fresh successful availability report.
         try:
-            patch = parse_native_usage("claude", combined, now=now)
-        except AgRouteError:
-            if (
-                is_api_key
-                and "usage_report" not in combined
-                and ("estimated cost:" in combined.lower() or "local_command" in combined)
+            patch = parse_native_usage("claude", combined, now=now, claude_logged_in=logged_in)
+            if proc.returncode != 0 and not (
+                patch.get("auth", {}).get("status")
+                or patch.get("rate_limited") is True
+                or any(win.get("status") == "rejected" for _, win in _patch_windows(patch))
             ):
+                raise AgRouteError(f"usage probe: Claude command failed (exit {proc.returncode})")
+            if not (
+                patch.get("auth")
+                or "rate_limited" in patch
+                or patch.get("cooldown_until")
+                or any(win.get("status") != "invalid" and _window_has_evidence(win) for _, win in _patch_windows(patch))
+            ):
+                raise AgRouteError("usage probe: Claude returned no subscription quota windows or availability status")
+        except AgRouteError as exc:
+            if logged_in and auth_info.get("auth_method") == "api_key":
                 raise AgRouteError(
-                    "usage probe: Claude CLI is authenticated with an API key and returned no subscription quota windows"
-                )
+                    f"usage probe: Claude CLI is authenticated with an API key. {exc}"
+                ) from exc
             raise
-        if (
-            is_api_key
-            and "usage_report" not in combined
-            and ("estimated cost:" in combined.lower() or "local_command" in combined)
-            and (
-                not patch
-                or patch.get("auth")
-                or not any(k in patch for k in ("session_5h", "weekly_7d", "tiers", "availability"))
-            )
-        ):
-            raise AgRouteError(
-                "usage probe: Claude CLI is authenticated with an API key and returned no subscription quota windows"
-            )
-        if patch and isinstance(patch.get("auth"), dict) and patch["auth"].get("status"):
+        if isinstance(patch.get("auth"), dict) and patch["auth"].get("status"):
             auth = patch["auth"]
             raise AgRouteAuthError(
                 f"usage probe: {auth['error']}",
                 auth_status=auth["status"],
                 auth_reason=auth["error"],
             )
-        if patch and patch.get("detected_plan") is None:
+        if patch.get("detected_plan") is None:
             detected = self.probe_plan_tier(cwd)
             if detected is None and auth_info is not None:
                 detected = auth_info.get("detected_plan")

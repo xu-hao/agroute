@@ -434,6 +434,8 @@ def _discover_claude_live_patch() -> dict:
                     '"loggedIn"',
                     '"usage_report"',
                     '"assistant"',
+                    '"result"',
+                    '"error"',
                 )
             ):
                 continue
@@ -447,7 +449,7 @@ def _discover_claude_live_patch() -> dict:
                 except ValueError:
                     pass
             event_patch = {}
-            if _parse_json_events(line, event_patch):
+            if _parse_json_events(line, event_patch, agent="claude"):
                 ev_id = hashlib.sha256(f"{path}:{line_offset}:{line}".encode()).hexdigest()
                 if isinstance(event_patch.get("auth"), dict):
                     auth_entry = deepcopy(event_patch["auth"])
@@ -484,7 +486,11 @@ def _discover_claude_live_patch() -> dict:
                     patch.setdefault("warnings", []).extend(event_patch.get("warnings", []))
                     has_allowed = any(win.get("status") == "allowed" for _, win in _patch_windows(event_patch))
                     has_rejected = any(win.get("status") == "rejected" for _, win in _patch_windows(event_patch))
-                    is_valid_usage_rep = isinstance(obj, dict) and isinstance(obj.get("usage_report"), dict)
+                    is_valid_usage_rep = (
+                        isinstance(obj, dict)
+                        and isinstance(obj.get("usage_report"), dict)
+                        and any(key != "availability" and _window_has_evidence(win) for key, win in _patch_windows(event_patch))
+                    )
                     if (has_allowed and not has_rejected) or is_valid_usage_rep:
                         valid_obs = (obj.get("timestamp") if isinstance(obj, dict) else None) or fallback_time
                         if isinstance(obj, dict) and obj.get("timestamp") is not None:
@@ -615,7 +621,30 @@ def _read_raw_store(config):
 
 
 def read_store(config):
+    store, recovered = _read_reconciled_store(config)
+    if recovered:
+        try:
+            with _usage_locked(config):
+                # Re-read after locking so concurrent updates cannot be overwritten.
+                return _read_store_locked(config)
+        except OSError:
+            # Passive reads still work when recovery cannot be made durable.
+            pass
+    return store
+
+
+def _read_store_locked(config):
+    """Reconcile passive evidence and retain recovery identities under the usage lock."""
+    store, recovered = _read_reconciled_store(config)
+    if recovered:
+        write_store(config, store)
+    return store
+
+
+def _read_reconciled_store(config):
+    """Read passive evidence without writes and report newly retired refusal identities."""
     store = _read_raw_store(config)
+    stored_claude = deepcopy(store["agents"]["claude"])
     for name in registered_agents():
         ag = store["agents"][name]
         if name == "claude":
@@ -653,6 +682,7 @@ def read_store(config):
                         ag["auth"] = cached_auth
             for key, win in _patch_windows(patch):
                 _put_window(ag, key, _merge_window(_get_window(ag, key), win))
+            _reconcile_claude_access(ag)
             if isinstance(patch.get("auth"), dict) and patch["auth"].get("status"):
                 t_auth = _validate_auth(patch["auth"], "discovered.claude.auth")
                 stored_auth = ag.get("auth") or {}
@@ -711,7 +741,11 @@ def read_store(config):
         times = [win["observed_at"] for _, win in _patch_windows(ag) if win.get("observed_at")]
         if times:
             ag["updated_at"] = max(times + ([ag["updated_at"]] if ag["updated_at"] else []), key=parse_timestamp)
-    return store
+    recovered = any(
+        win.get("superseded_events") != _get_window(stored_claude, key).get("superseded_events")
+        for key, win in _patch_windows(store["agents"]["claude"])
+    )
+    return store, recovered
 
 
 def write_store(config, store):
@@ -753,7 +787,14 @@ def _merge_window(previous, incoming):
     if incoming.get("event_id") in ignored:
         return deepcopy(previous)
     if old_time and new_time and parse_timestamp(new_time) < parse_timestamp(old_time):
-        return deepcopy(previous)
+        result = deepcopy(previous)
+        if incoming.get("event_id") and incoming["event_id"] != previous.get("event_id"):
+            # Discovery may visit the newer allowance before the old refusal.
+            # Remember that refusal even though its clock already loses here.
+            result["superseded_events"] = list(dict.fromkeys(
+                ignored + incoming.get("superseded_events", []) + [incoming["event_id"]]
+            ))[-256:]
+        return result
     result = deepcopy(previous)
     if "status" in incoming:
         result = deepcopy(incoming)
@@ -791,6 +832,43 @@ def _merge_window(previous, incoming):
     return result
 
 
+def _reconcile_claude_access(state):
+    """Supersede account-wide subscription failures with newer quota or allowance evidence."""
+    availability = state["availability"]
+    probe = state["probe"]
+    subscription_unavailable = availability.get("status") in ("rejected", "invalid") and availability.get("error")
+    failed_at = probe.get("failed_at")
+    if not subscription_unavailable and not failed_at:
+        return
+    valid_at = _claude_access_evidence_time(state)
+    if not valid_at:
+        return
+    refusal_at = availability.get("observed_at")
+    if subscription_unavailable and (not refusal_at or parse_timestamp(valid_at) > parse_timestamp(refusal_at)):
+        # Retain the refusal's identity without creating a separate quota freshness obligation.
+        recovered = _merge_window(availability, {**_empty_window(), "status": "allowed", "observed_at": valid_at})
+        recovered.pop("status")
+        state["availability"] = recovered
+    if failed_at and parse_timestamp(valid_at) > parse_timestamp(failed_at):
+        probe.pop("failed_at")
+        probe.pop("error", None)
+
+
+def _claude_access_evidence_time(patch):
+    valid_times = []
+    for _, win in _patch_windows(patch):
+        status = win.get("status")
+        if status == "allowed":
+            observed = win.get("observed_at")
+        elif status in (None, "reported") and win.get("used_pct") is not None:
+            observed = win.get("measured_at") or win.get("observed_at")
+        else:
+            continue
+        if observed and (not win.get("reset_at") or parse_timestamp(observed) < parse_timestamp(win["reset_at"])):
+            valid_times.append(observed)
+    return max(valid_times, key=parse_timestamp) if valid_times else None
+
+
 def _window_rejection_reason(agent, group, s5, w7):
     for label, win in (("session", s5), ("weekly", w7)):
         if win.get("status") == "rejected":
@@ -801,13 +879,17 @@ def _window_rejection_reason(agent, group, s5, w7):
 
 
 def _rejection_reason(agent, state):
-    reason = _window_rejection_reason(agent, "shared", state["session_5h"], state["weekly_7d"])
     availability = state.get("availability", {})
+    if availability.get("status") in ("rejected", "invalid") and availability.get("error"):
+        return availability["error"]
+    reason = _window_rejection_reason(agent, "shared", state["session_5h"], state["weekly_7d"])
     if reason:
         return reason
     if availability.get("status") == "rejected":
         until = f" until {availability['reset_at']}" if availability.get("reset_at") else ""
         return f"{agent} access rejected{until}"
+    if agent == "claude":
+        return _probe_failure_reason(state)
     return None
 
 
@@ -944,15 +1026,19 @@ def _window_freshness_issue(key, win, state, cfg, now_dt, *, is_host=False, incl
     return None
 
 
-def _agent_wide_freshness_reason(agent_name, state, cfg, now_dt, *, is_host=False):
-    """Return an agent-wide failure reason (auth, probe failure, global block, or zero valid evidence)."""
-    auth_reason = _auth_failure_reason(agent_name, state)
-    if auth_reason:
-        return auth_reason
+def _probe_failure_reason(state):
     probe = state.get("probe", {})
     failed, succeeded = probe.get("failed_at"), probe.get("succeeded_at")
     if failed and (not succeeded or parse_timestamp(failed) >= parse_timestamp(succeeded)):
         return f"last probe failed at {failed}: {probe.get('error', 'unknown error')}"
+    return None
+
+
+def _agent_wide_freshness_reason(agent_name, state, cfg, now_dt, *, is_host=False):
+    """Return an agent-wide failure reason (auth, probe failure, global block, or zero valid evidence)."""
+    failure = _auth_failure_reason(agent_name, state) or _probe_failure_reason(state)
+    if failure:
+        return failure
     avail = state.get("availability", {})
     avail_issue = _window_freshness_issue("availability", avail, state, cfg, now_dt, is_host=is_host)
     if avail_issue:
@@ -2353,11 +2439,47 @@ _TEXT_AUTH_PHRASES = (
     "please run /login",
 )
 
+_CLAUDE_NO_RATE_LIMITS = "Claude /usage returned usage_report.rate_limits: null (no subscription quota windows)"
+_CLAUDE_BILLING_RE = re.compile(
+    r"^(?:(?:api )?error:\s*)?(?:"
+    r"claude code can(?:not|['’]t) use your claude subscription|"
+    r"(?:a )?payment is past[ -]due|"
+    r"(?:your )?(?:claude )?subscription (?:is |has been )?(?:past[ -]due|stopped|inactive|canceled|cancelled|expired)|"
+    r"pay or renew at https://claude\.ai/settings/billing"
+    r")\b",
+    re.IGNORECASE,
+)
+_CLAUDE_CLI_REFUSAL_RE = re.compile(
+    r"^claude code can(?:not|['’]t) use your claude subscription, usually because a payment is past due "
+    r"· pay or renew at https://claude\.ai/settings/billing\b",
+    re.IGNORECASE,
+)
+_RATE_LIMIT_PHRASES = (
+    "rate limit reached", "rate limit exceeded", "quota exceeded", "usage limit reached",
+    "rate_limit_error", "too many requests", "http 429",
+)
+
+
+def _claude_billing_refusal(raw_text: str, *, payment_required=False) -> dict | None:
+    for raw_line in raw_text.splitlines():
+        line = raw_line.strip()
+        if _CLAUDE_BILLING_RE.match(line):
+            return {**_empty_window(), "status": "rejected", "error": line[:1024].rstrip()}
+    if payment_required:
+        return {
+            **_empty_window(),
+            "status": "rejected",
+            "error": "Claude payment required. Check https://claude.ai/settings/billing.",
+        }
+    return None
+
 
 def _extract_claude_error_text(obj: dict) -> str:
     parts: list[str] = []
     for key in ("result", "error", "reason", "status_message", "detail"):
         val = obj.get(key)
+        if key == "error" and isinstance(val, dict):
+            val = val.get("message")
         if isinstance(val, str) and val:
             parts.append(val)
     msg = obj.get("message")
@@ -2421,31 +2543,35 @@ def _claude_auth_status_from_obj(obj: dict, *, raw_text: str = "", now_dt=None) 
     return None
 
 
-def _parse_json_events(raw_text, patch, *, agent=None, now_dt=None):
+def _parse_json_events(raw_text, patch, *, agent=None, now_dt=None, claude_logged_in=False):
+    """Return None for plain text and whether recognized evidence was found for JSON."""
     lines = [line.strip() for line in raw_text.splitlines() if line.strip()]
-    if not lines:
-        return False
-    parsed_objects = []
+    values = []
+    plain_lines = []
     try:
-        top = json.loads(raw_text)
-        if isinstance(top, dict):
-            parsed_objects = [top]
-        elif isinstance(top, list) and all(isinstance(item, dict) for item in top):
-            parsed_objects = top
+        values.append(json.loads(raw_text))
     except ValueError:
         for line in lines:
-            brace = line.find("{")
-            if brace < 0:
-                continue
-            candidate = line[brace:].strip()
             try:
-                obj = json.loads(candidate)
+                values.append(json.loads(line))
             except ValueError:
-                continue
-            if isinstance(obj, dict):
-                parsed_objects.append(obj)
-    if not parsed_objects:
-        return False
+                # Some native logs prefix their JSON records with a log label.
+                for start in re.finditer(r"[\[{]", line):
+                    try:
+                        values.append(json.loads(line[start.start():]))
+                        break
+                    except ValueError:
+                        continue
+                else:
+                    plain_lines.append(line)
+        if not values:
+            return None
+    parsed_objects = []
+    for value in values:
+        if isinstance(value, dict):
+            parsed_objects.append(value)
+        elif isinstance(value, list):
+            parsed_objects.extend(item for item in value if isinstance(item, dict))
 
     changed = False
     saw_api_key_none = False
@@ -2454,9 +2580,12 @@ def _parse_json_events(raw_text, patch, *, agent=None, now_dt=None):
     saw_estimated_cost = False
     saw_usage_report = False
     last_observed = None
+    has_untimed_null = False
+    latest_timed_null = None
 
     for obj in parsed_objects:
-        if isinstance(obj.get("usage_report"), dict):
+        report = obj.get("usage_report")
+        if isinstance(report, dict):
             saw_usage_report = True
         if obj.get("apiKeySource") == "none":
             saw_api_key_none = True
@@ -2490,6 +2619,18 @@ def _parse_json_events(raw_text, patch, *, agent=None, now_dt=None):
                     win.setdefault("observed_at", observed)
                     if win.get("used_pct") is not None:
                         win.setdefault("measured_at", win["observed_at"])
+        if (
+            agent == "claude"
+            and isinstance(report, dict)
+            and "rate_limits" in report
+            and report["rate_limits"] is None
+        ):
+            if observed is None:
+                has_untimed_null = True
+            else:
+                null_time = parse_timestamp(observed)
+                if latest_timed_null is None or null_time > latest_timed_null:
+                    latest_timed_null = null_time
         for key, win in _patch_windows(event_patch):
             _put_window(patch, key, _merge_window(_get_window(patch, key), win))
         if "auth" in event_patch:
@@ -2533,8 +2674,31 @@ def _parse_json_events(raw_text, patch, *, agent=None, now_dt=None):
         if event_patch.get(COMPLETE_REPORT):
             patch[COMPLETE_REPORT] = True
 
+    if agent == "claude" and not patch.get("availability", {}).get("error"):
+        refusal = _claude_billing_refusal("\n".join(plain_lines))
+        if refusal:
+            patch["availability"] = refusal
+            changed = True
+    valid_at = _claude_access_evidence_time(patch) if agent == "claude" else None
+    if (
+        (has_untimed_null or latest_timed_null is not None)
+        and not patch.get("auth")
+        and not patch.get("rate_limited")
+        and not any(win.get("status") == "rejected" for _, win in _patch_windows(patch))
+        and not (
+            not has_untimed_null and valid_at and latest_timed_null is not None
+            and parse_timestamp(valid_at) > latest_timed_null
+        )
+    ):
+        missing_limits = {**_empty_window(), "status": "invalid", "error": _CLAUDE_NO_RATE_LIMITS}
+        if not has_untimed_null and latest_timed_null is not None:
+            missing_limits["observed_at"] = format_timestamp(latest_timed_null)
+        patch["availability"] = missing_limits
+        changed = True
+
     if (
         not changed
+        and not claude_logged_in
         and not saw_usage_report
         and not served_by_anthropic_false
         and saw_api_key_none
@@ -2635,15 +2799,39 @@ def _parse_json_object(obj, patch, *, agent=None, now_dt=None):
     if obj.get("type") == "rate_limit_event" or "rate_limit_info" in obj or "rateLimitInfo" in obj:
         if _apply_claude_event(obj, patch):
             changed = True
-    if obj.get("type") == "assistant" and obj.get("error") in (
+    event_type = obj.get("type")
+    is_error = obj.get("is_error") is True
+    message = obj.get("message")
+    error_envelope = (
+        event_type == "error" or is_error or obj.get("error") or obj.get("isApiErrorMessage") is True
+        or obj.get("api_error_status") == 402
+        or (isinstance(message, dict) and (message.get("model") == "<synthetic>" or message.get("error")))
+    )
+    error_text = _extract_claude_error_text(obj)
+    if agent == "claude" and (
+        error_envelope or (event_type == "assistant" and _CLAUDE_CLI_REFUSAL_RE.match(error_text.strip()))
+    ):
+        refusal = _claude_billing_refusal(
+            error_text,
+            payment_required=(obj.get("api_error_status") == 402 or obj.get("error") in ("billing_error", "payment_required")),
+        )
+        if refusal:
+            patch["availability"] = refusal
+            return True
+    if (
+        agent == "claude" and event_type == "result" and obj.get("local_command") == "usage"
+        and not is_error and "usage_report" not in obj and isinstance(obj.get("result"), str)
+    ):
+        changed = _parse_text_usage(obj["result"], patch, agent="claude") or changed
+    if event_type == "assistant" and obj.get("error") in (
         "authentication_failed",
         "authentication_error",
         "unauthorized",
     ):
         patch["auth"] = _make_claude_auth_patch(_extract_claude_error_text(obj))
         changed = True
-    if obj.get("type") == "result" and obj.get("is_error") is True:
-        err_text = _extract_claude_error_text(obj).lower()
+    if event_type == "result" and is_error:
+        err_text = error_text.lower()
         if (
             obj.get("api_error_status") == 401
             or obj.get("error") in ("authentication_failed", "authentication_error", "unauthorized")
@@ -2652,12 +2840,17 @@ def _parse_json_object(obj, patch, *, agent=None, now_dt=None):
             patch["auth"] = _make_claude_auth_patch(err_text)
             changed = True
         elif (
-            obj.get("api_error_status") in (403, 429)
-            or obj.get("terminal_reason") in ("api_error", "rate_limit")
-            or any(k in err_text for k in ("rate limit", "quota", "subscription", "usage limit", "hit your weekly limit"))
+            obj.get("api_error_status") == 429
+            or obj.get("terminal_reason") == "rate_limit"
+            or any(phrase in err_text for phrase in _RATE_LIMIT_PHRASES)
+            or _HIT_LIMIT_RE.search(err_text)
         ):
             patch["rate_limited"] = True
             changed = True
+        elif agent == "claude" and not any(
+            win.get("status") == "rejected" for _, win in _patch_windows(patch)
+        ):
+            raise AgRouteError(f"usage ingest: Claude command failed: {error_text or 'unrecognized terminal error'}")
     if obj.get("event") == "result" and isinstance(obj.get("result"), dict):
         res_obj = obj["result"]
         if res_obj.get("status") == "RATE_LIMITED":
@@ -2677,9 +2870,19 @@ _TIER_LINE_RE = re.compile(
     r"(?:tier\s+([a-z0-9._-]+)|(?:current\s+week|weekly|limit|quota)\s*\(\s*([a-z0-9._-]+)\s*\)|^\s*([a-z0-9._-]+)\s*:\s*\d)",
     re.IGNORECASE,
 )
+_CLAUDE_QUOTA_LINE_RE = re.compile(
+    r"^(?:(?:current\s+(?:session|week)|session(?:_5h| limit)|weekly(?:_7d)?|"
+    r"5h|5-hour|7d|7-day|primary|secondary|limit|quota)"
+    r"(?:\s+(?:limit|usage))?(?:\s*\([^\n)]+\))?|tier\s+[a-z0-9._-]+|[a-z0-9._-]+(?=\s*:))"
+    r"\s*[:·|]?\s*\d+(?:\.\d+)?\s*%(?:\s*(?:used|remaining)\b|(?=\s*(?:$|\(?resets?\b)))",
+    re.IGNORECASE,
+)
 
 
 def _parse_text_usage(raw_text, patch, *, agent=None):
+    if agent == "claude" and (refusal := _claude_billing_refusal(raw_text)):
+        patch["availability"] = refusal
+        return True
     if _apply_agy_usage_response(raw_text, patch, successful=False):
         return True
     changed = False
@@ -2737,18 +2940,7 @@ def _parse_text_usage(raw_text, patch, *, agent=None):
             else None
         )
         if (
-            any(
-                phrase in lower
-                for phrase in (
-                    "rate limit reached",
-                    "rate limit exceeded",
-                    "quota exceeded",
-                    "usage limit reached",
-                    "rate_limit_error",
-                    "too many requests",
-                    "http 429",
-                )
-            )
+            any(phrase in lower for phrase in _RATE_LIMIT_PHRASES)
             or _HIT_LIMIT_RE.search(lower)
         ):
             patch["rate_limited"] = True
@@ -2756,6 +2948,8 @@ def _parse_text_usage(raw_text, patch, *, agent=None):
                 patch["cooldown_until"] = reset_iso
             changed = True
 
+        if agent == "claude" and not _CLAUDE_QUOTA_LINE_RE.match(line):
+            continue
         pct_match = _PCT_RE.search(line)
         if not pct_match:
             continue
@@ -2797,7 +2991,7 @@ def _parse_text_usage(raw_text, patch, *, agent=None):
     return changed
 
 
-def parse_native_usage(agent, raw_text, *, tier=None, now=None):
+def parse_native_usage(agent, raw_text, *, tier=None, now=None, claude_logged_in=False):
     agent_id(agent, "agent")
     if tier is not None:
         tier = text(tier, "tier", label=True, max_length=64)
@@ -2805,11 +2999,18 @@ def parse_native_usage(agent, raw_text, *, tier=None, now=None):
         raise AgRouteError("usage ingest: input text is empty")
     now_dt = _now_utc(now) if now is not None else None
     patch = {}
-    recognized = _parse_json_events(raw_text, patch, agent=agent, now_dt=now_dt)
-    if not recognized:
+    recognized = _parse_json_events(raw_text, patch, agent=agent, now_dt=now_dt, claude_logged_in=claude_logged_in)
+    if recognized is None:
         recognized = _parse_text_usage(raw_text, patch, agent=agent)
     if not recognized:
         raise AgRouteError(f"usage ingest: no recognizable native usage or rate-limit data found for '{agent}'")
+    availability = patch.get("availability", {})
+    if agent == "claude" and availability.get("status") == "invalid":
+        raise AgRouteError(f"usage ingest: {availability['error']}")
+    if agent == "claude" and availability.get("status") == "rejected" and availability.get("error"):
+        patch.pop("rate_limited", None)
+        patch.pop("cooldown_until", None)
+        return patch
     if tier is not None and not patch.get("auth"):
         rejected_reset = patch.get("cooldown_until")
         scoped_rejected = patch.get("rate_limited") is True
@@ -2844,7 +3045,7 @@ def apply_usage_patch(config, agent, patch, *, source="ingest", now=None):
     agent_id(agent, "agent")
     now_dt = _now_utc(now)
     with _usage_locked(config):
-        store = read_store(config)
+        store = _read_store_locked(config)
         # Retain expired raw scopes as refresh obligations. Evaluation alone
         # clears them; a partial report must not forget an unrefreshed scope.
         current = deepcopy(store["agents"][agent])
@@ -2881,6 +3082,8 @@ def apply_usage_patch(config, agent, patch, *, source="ingest", now=None):
                 if incoming.get("used_pct") is not None:
                     incoming.setdefault("measured_at", incoming["observed_at"])
             _put_window(current, key, _merge_window(_get_window(current, key), incoming))
+        if agent == "claude":
+            _reconcile_claude_access(current)
         if "rate_limited" in patch and patch["rate_limited"] is not None:
             current["rate_limited"] = boolean(patch["rate_limited"], "rate_limited")
             if not current["rate_limited"] and "cooldown_until" not in patch:
@@ -3072,7 +3275,7 @@ def _builtin_probe_patch(name: str, cwd: Path, *, now=None) -> dict | None:
 def _record_probe_failure(config, name, exc, now):
     now_iso = format_timestamp(_now_utc(now))
     with _usage_locked(config):
-        store = read_store(config)
+        store = _read_store_locked(config)
         ag = store["agents"][name]
         probe = ag.setdefault("probe", {})
         probe.update(attempted_at=now_iso, failed_at=now_iso, error=str(exc)[:4096])

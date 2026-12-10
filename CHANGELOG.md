@@ -2,6 +2,17 @@
 
 ## Unreleased
 
+- Fix Claude quota routing when a subscription stops (#213). Local usage-contributor tips
+  and arbitrary JSON prose no longer produce quota percentages, including newline-separated
+  arrays. Genuine wrapped `/usage` text and weekly-limit lines remain supported. Null rate
+  limits fail the probe unless all null reports are timestamped and newer quota evidence
+  supersedes the latest one, independently of line order. Billing
+  refusals exclude Claude without treating ordinary assistant prose or generic metadata errors
+  as billing evidence. Generic terminal errors and failed commands cannot refresh quota from
+  earlier counters. Passive recovery survives touching an unchanged refusal transcript, while
+  usage reads work on read-only state and project directories with recovery retained in memory
+  when it cannot be persisted.
+
 - **Fix Antigravity native tracker edge cases (#209).** Summary reads now contain unreadable-path
   errors, skip rows with invalid UTF-8 or malformed boolean flags, and keep healthy sibling rows.
   SQLite BLOB values cannot replace matching TEXT IDs or supply a status, parent ID, or timestamp.
