@@ -906,8 +906,116 @@ def close_plan_route(
     return result
 
 
-def load_repository_routes(capture_root: Path, state_root: Path, repository_id: str) -> list[dict]:
-    """Load and correlate agr plan records with agr close events, howhard decisions, and outcomes."""
+def _event_time(raw) -> datetime:
+    if isinstance(raw, str):
+        try:
+            parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+            return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    return datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
+    """Collapse agent events to one state per (host, agent_id).
+
+    The state is the event with the latest `at`; on equal `at`, `ended` wins, so repeated or
+    older records never change it and a later `started` means the agent resumed.
+    """
+    states: dict[tuple[str, str], dict] = {}
+    for rec in records:
+        if rec.get("format") != AGENT_EVENT_FORMAT:
+            continue
+        host, agent_id, event = rec.get("host"), rec.get("agent_id"), rec.get("event")
+        if not (isinstance(host, str) and host and isinstance(agent_id, str) and agent_id):
+            continue
+        if event not in ("started", "ended"):
+            continue
+        key = (host, agent_id)
+        current = states.get(key)
+        route_id = rec.get("route_id") if isinstance(rec.get("route_id"), str) and rec.get("route_id") else None
+        if current is None:
+            current = {"host": host, "agent_id": agent_id, "route_id": route_id, "state": None}
+            states[key] = current
+        if current["route_id"] is None:
+            current["route_id"] = route_id
+        rank = (_event_time(rec.get("at")), event == "ended")
+        if current["state"] is None or rank > current["_rank"]:
+            current["state"] = "ended" if event == "ended" else "running"
+            current["_rank"] = rank
+            current["source"] = str(rec.get("source") or "")
+            current["at"] = rec.get("at")
+            current["reason"] = rec.get("reason")
+    for state in states.values():
+        state.pop("_rank", None)
+    return states
+
+
+def _tracker_events(owner_sessions_by_host: dict[str, list[dict]]) -> list[dict]:
+    """Collect runtime-state events from adapter trackers; unrecognized state yields nothing."""
+    events: list[dict] = []
+    for host in registered_agents():
+        sessions = owner_sessions_by_host.get(host, [])
+        try:
+            tracker_factory = getattr(get_adapter(host), "native_agent_tracker", None)
+            tracker = tracker_factory() if callable(tracker_factory) else None
+            scanned = tracker.scan(sessions) if tracker is not None else []
+        except Exception:
+            continue
+        events.extend(e for e in (scanned or []) if isinstance(e, dict))
+    return events
+
+
+def _route_run_fields(
+    *,
+    route_status: str,
+    closed: bool,
+    ended: bool,
+    stale: bool,
+    owner_alive: bool | None,
+    worker_proc: dict | None,
+    worker_alive: bool | None,
+    launch_linked: bool,
+    agent_states: list[dict],
+) -> dict:
+    """Derive run_state, run_evidence and run_source for one route."""
+    if worker_proc is not None and worker_alive is not None:
+        return {
+            "run_state": "running" if worker_alive and not closed and not ended else "ended",
+            "run_evidence": "deterministic",
+            "run_source": "process",
+        }
+    running = [a for a in agent_states if a["state"] == "running"]
+    done = [a for a in agent_states if a["state"] == "ended"]
+    if running:
+        return {"run_state": "running", "run_evidence": "deterministic", "run_source": running[0].get("source") or None}
+    if done:
+        return {"run_state": "ended", "run_evidence": "deterministic", "run_source": done[0].get("source") or None}
+    if closed:
+        return {"run_state": "ended", "run_evidence": "model", "run_source": "agr close"}
+    if stale:
+        return {
+            "run_state": "ended",
+            "run_evidence": "deterministic",
+            "run_source": "process" if owner_alive is False else "state:owner_session",
+        }
+    if ended:
+        return {"run_state": "ended", "run_evidence": "model", "run_source": "hook"}
+    if route_status in ("routed", "review") and launch_linked:
+        return {"run_state": "running", "run_evidence": "model", "run_source": "agr attach"}
+    if route_status in ("routed", "review"):
+        return {"run_state": "planned", "run_evidence": "model", "run_source": None}
+    return {"run_state": "unknown", "run_evidence": None, "run_source": None}
+
+
+def load_repository_routes(
+    capture_root: Path, state_root: Path, repository_id: str, *, agents_out: list[dict] | None = None
+) -> list[dict]:
+    """Load and correlate agr plan records with agr close events, howhard decisions, and outcomes.
+
+    When `agents_out` is given, it receives the per-agent running states (`host`, `agent_id`,
+    `route_id`, `state`, `source`) derived from `agroute-agent-event-v1` records and tracker scans.
+    """
     raw_route_records = read_route_records(state_root)
     plan_records: list[dict] = []
     close_by_route: dict[str, dict] = {}
@@ -959,6 +1067,20 @@ def load_repository_routes(capture_root: Path, state_root: Path, repository_id: 
             continue
         else:
             plan_records.append(item)
+
+    open_sessions: dict[str, list[dict]] = {}
+    for rec in plan_records:
+        rid = str(rec.get("route_id") or "")
+        sess = session_by_route.get(rid, rec.get("owner_session"))
+        if rid and rid not in close_by_route and isinstance(sess, dict):
+            open_sessions.setdefault(str(rec.get("host_agent") or "agy"), []).append(sess)
+    agent_states = _agent_events_by_agent(
+        raw_route_records + _tracker_events(open_sessions)
+    )
+    agents_by_route: dict[str, list[dict]] = {}
+    for state in agent_states.values():
+        if state["route_id"]:
+            agents_by_route.setdefault(state["route_id"], []).append(state)
 
     hh_root = _resolve_howhard_root(capture_root, state_root)
 
@@ -1098,6 +1220,18 @@ def load_repository_routes(capture_root: Path, state_root: Path, repository_id: 
         )
         superseded_by_val = (close_rec or {}).get("superseded_by")
 
+        run_fields = _route_run_fields(
+            route_status=route_status,
+            closed=close_rec is not None,
+            ended=route_id in ended_by_route or (worker_alive is False),
+            stale=route_id in stale_by_route or owner_alive is False,
+            owner_alive=owner_alive,
+            worker_proc=worker_proc,
+            worker_alive=worker_alive,
+            launch_linked=route_id in subagent_by_route or route_id in worker_name_by_route,
+            agent_states=agents_by_route.get(route_id, []),
+        )
+
         route_entry = {
             "route_id": route_id,
             "decision_id": dec_id,
@@ -1140,6 +1274,7 @@ def load_repository_routes(capture_root: Path, state_root: Path, repository_id: 
             "worker_name": worker_name,
             "subagent_id": subagent_by_route.get(route_id),
             "owner_session": owner_sess,
+            **run_fields,
         }
         if isinstance(close_rec, dict) and type(close_rec.get("credit_usd")) in (int, float):
             route_entry["credit_usd"] = float(close_rec["credit_usd"])
@@ -1236,6 +1371,9 @@ def load_repository_routes(capture_root: Path, state_root: Path, repository_id: 
             "forecasts": _extract_forecasts(dec_doc),
             "note": str(obs.get("note")) if isinstance(obs, dict) and obs.get("note") else None,
             "task_text": task_text[:4000] if isinstance(task_text, str) else None,
+            "run_state": "unknown",
+            "run_evidence": None,
+            "run_source": None,
         }
         chosen_cell = _chosen_selection_cell(dec_doc, chosen)
         if isinstance(chosen_cell, dict):
@@ -1294,9 +1432,14 @@ def load_repository_routes(capture_root: Path, state_root: Path, repository_id: 
                 "forecasts": [],
                 "note": str(obs.get("note")) if obs.get("note") else None,
                 "task_text": task_text[:4000] if isinstance(task_text, str) else None,
+                "run_state": "unknown",
+                "run_evidence": None,
+                "run_source": None,
             }
         )
 
+    if agents_out is not None:
+        agents_out.extend(deepcopy(a) for a in agent_states.values())
     return routes
 
 
@@ -1317,17 +1460,53 @@ def build_snapshot(router, *, all_repos: bool = True, now=None) -> dict:
         }
     ]
     all_routes: list[dict] = []
+    agent_states: list[dict] = []
     for repo in repos:
         all_routes.extend(
             load_repository_routes(
                 Path(repo["capture_root"]),
                 Path(repo["state_root"]),
                 str(repo["repository_id"]),
+                agents_out=agent_states,
             )
         )
     all_routes.sort(key=lambda r: (r["created_at"], r["route_id"]), reverse=True)
     routed_count = sum(1 for r in all_routes if r.get("route_status") in ("routed", "review"))
     observed_count = sum(1 for r in all_routes if r.get("route_status") not in ("routed", "review"))
+    wrapped_live = {
+        r["route_id"]
+        for r in all_routes
+        if r.get("route_status") in ("routed", "review")
+        and r.get("worker_process") is not None
+        and r.get("run_state") == "running"
+        and r.get("run_evidence") == "deterministic"
+    }
+    running_agents = {
+        (a["host"], a["agent_id"])
+        for a in agent_states
+        if a["state"] == "running" and a.get("route_id") not in wrapped_live
+    }
+    running_verified_count = len(wrapped_live) + len(running_agents)
+    route_ids = {r["route_id"] for r in all_routes}
+    unrouted_agents = sorted(
+        (
+            {k: a.get(k) for k in ("host", "agent_id", "source", "at")}
+            for a in agent_states
+            if a["state"] == "running" and a.get("route_id") not in route_ids
+        ),
+        key=lambda a: (a["host"], a["agent_id"]),
+    )
+    unrouted_agents = [
+        a for i, a in enumerate(unrouted_agents)
+        if (a["host"], a["agent_id"]) not in {(b["host"], b["agent_id"]) for b in unrouted_agents[:i]}
+    ]
+    running_reported_count = sum(
+        1
+        for r in all_routes
+        if r.get("route_status") in ("routed", "review")
+        and r.get("run_state") == "running"
+        and r.get("run_evidence") == "model"
+    )
     return {
         "format": SNAPSHOT_FORMAT,
         "captured_at": format_timestamp(now_dt),
@@ -1335,6 +1514,9 @@ def build_snapshot(router, *, all_repos: bool = True, now=None) -> dict:
         "agents": usage["agents"],
         "routed_count": routed_count,
         "observed_count": observed_count,
+        "running_verified_count": running_verified_count,
+        "running_reported_count": running_reported_count,
+        "unrouted_agents": unrouted_agents,
         "routes": all_routes,
     }
 

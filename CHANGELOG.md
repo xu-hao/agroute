@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Show verified and model-reported running counts separately (#196).** Routes gain
+  `run_state`, `run_evidence` and `run_source`; snapshots and `agr list --json` gain
+  `running_verified_count`, `running_reported_count` and `unrouted_agents` (from
+  `agroute-agent-event-v1` records and adapter tracker scans, with `routed_count` unchanged).
+  `agr list` adds a `RUN` column, a counts line and unrouted agents, `--state` accepts
+  `run_state` values, and `agr tui` shows `N routed · V running · M reported · K need outcome` with
+  the run state, evidence and source in the route detail and its modal. An agent's state is its
+  latest event by `at` (`ended` wins a tie), so a later `started` means it resumed.
 - **Track Antigravity native subagents from runtime state (#199).** `invoke_subagent`
   children and `swarm` workers are now classified from state the Antigravity runtime writes:
   conversation status and `not_fully_idle` in `conversation_summaries.db`, subagent and
