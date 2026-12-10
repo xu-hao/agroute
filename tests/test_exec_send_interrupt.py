@@ -15,6 +15,7 @@ import signal
 import stat
 import subprocess
 import sys
+import threading
 import time
 
 import pytest
@@ -545,6 +546,10 @@ def _exec_in_process(harness, rid, *extra):
     return rc, harness.capsys.readouterr()
 
 
+def _live_exec_threads() -> list[str]:
+    return [t.name for t in threading.enumerate() if t.name.startswith("agr-exec-") and t.is_alive()]
+
+
 def test_non_epipe_error_on_first_prompt_write_fails_the_exec(harness, monkeypatch):
     # Only a broken pipe means "the worker left"; EIO and the like must fail `agr exec`.
     import errno
@@ -581,6 +586,9 @@ def test_non_epipe_error_on_first_prompt_write_fails_the_exec(harness, monkeypat
     assert harness.entries("turn_started") == []
     ended = harness.ended(rid)
     assert len(ended) == 1 and ended[0] != 0
+    assert _live_exec_threads() == []
+    meta = load_channel_meta(harness.router.config.state_root, rid)
+    assert meta is not None and meta.get("socket") and not Path(meta["socket"]).exists()
 
 
 def test_unrelated_channel_start_error_propagates(harness, monkeypatch):
@@ -597,6 +605,86 @@ def test_unrelated_channel_start_error_propagates(harness, monkeypatch):
     assert rc == 1 and "channel start exploded" in captured.err
     ended = harness.ended(rid)
     assert len(ended) == 1 and ended[0] != 0
+    assert _live_exec_threads() == []
+    meta = load_channel_meta(harness.router.config.state_root, rid)
+    assert meta is not None and meta.get("socket") and not Path(meta["socket"]).exists()
+
+
+def test_drain_timeout_joins_reader_thread_and_flushes_output_before_closing(harness, monkeypatch, tmp_path):
+    # When the first-prompt drain times out, shutdown() must join agr-exec-reader before
+    # ExitStack closes the output file so no reader thread leaks and buffered output is preserved.
+    from agroute.exec_channel import ClaudeChannel
+
+    quick = tmp_path / "quick-bin"
+    quick.mkdir()
+    stub = quick / "claude"
+    stub.write_text(
+        f"#!{sys.executable}\n"
+        "import os, signal, sys, time\n"
+        "os.close(0)\n"
+        "sys.stdout.write('startup-line\\n')\n"
+        "sys.stdout.flush()\n"
+        "def on_term(signum, frame):\n"
+        "    sys.stdout.write('on-term-line\\n')\n"
+        "    sys.stdout.flush()\n"
+        "    raise SystemExit(143)\n"
+        "signal.signal(signal.SIGTERM, on_term)\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    stub.chmod(0o755)
+    orig_handle_line = ClaudeChannel.handle_line
+
+    def slow_term_line(self, raw):
+        if b"on-term-line" in raw:
+            time.sleep(0.6)
+        return orig_handle_line(self, raw)
+
+    monkeypatch.setattr(ClaudeChannel, "handle_line", slow_term_line)
+    monkeypatch.setenv("PATH", f"{quick}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("AGROUTE_EXEC_DRAIN_GRACE_S", "0.2")
+
+    rid = harness.plan("claude", "claude-opus-5-5", "high")
+    out = harness.tmp / "drain-timeout.out"
+    rc, captured = _exec_in_process(harness, rid, "--output-file", str(out))
+    assert rc == 1 and "Broken pipe" in captured.err
+    assert _live_exec_threads() == []
+    assert out.read_text(encoding="utf-8").splitlines() == ["startup-line", "on-term-line"]
+    ended = harness.ended(rid)
+    assert len(ended) == 1 and ended[0] != 0
+    worker = next(r["worker_process"] for r in read_route_records(harness.router.config.state_root)
+                  if r.get("route_id") == rid and r.get("worker_process"))
+    assert not is_process_alive(worker)
+    meta = load_channel_meta(harness.router.config.state_root, rid)
+    assert meta is not None and meta.get("socket") and not Path(meta["socket"]).exists()
+
+
+def test_exec_normal_and_exit_within_grace_leave_no_live_exec_threads(harness, monkeypatch, tmp_path):
+    # Normal completion and exit-within-grace paths must also leave zero live agr-exec-* threads.
+    monkeypatch.setenv("FAKE_STEPS", "1")
+    rid_ok = harness.plan("claude", "claude-opus-5-5", "high")
+    out_ok = harness.tmp / "normal.out"
+    rc, captured = _exec_in_process(harness, rid_ok, "--output-file", str(out_ok))
+    assert rc == 0, captured.err
+    assert _live_exec_threads() == []
+    meta_ok = load_channel_meta(harness.router.config.state_root, rid_ok)
+    assert meta_ok is not None and meta_ok.get("socket") and not Path(meta_ok["socket"]).exists()
+
+    quick = tmp_path / "quick-grace-bin"
+    quick.mkdir()
+    stub = quick / "claude"
+    stub.write_text("#!/bin/sh\nexec 0<&-\necho 'exited-in-grace'\nexit 3\n", encoding="utf-8")
+    stub.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{quick}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setenv("AGROUTE_EXEC_DRAIN_GRACE_S", "2")
+    rid_grace = harness.plan("claude", "claude-opus-5-5", "high")
+    out_grace = harness.tmp / "grace.out"
+    rc, captured = _exec_in_process(harness, rid_grace, "--output-file", str(out_grace))
+    assert rc == 3, captured.err
+    assert _live_exec_threads() == []
+    assert out_grace.read_text(encoding="utf-8").strip() == "exited-in-grace"
+    meta_grace = load_channel_meta(harness.router.config.state_root, rid_grace)
+    assert meta_grace is not None and meta_grace.get("socket") and not Path(meta_grace["socket"]).exists()
 
 
 def test_live_worker_that_closes_stdin_is_terminated_after_the_drain_grace(harness, monkeypatch, tmp_path):
