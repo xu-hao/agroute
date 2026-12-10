@@ -1109,6 +1109,12 @@ class ClaudeAdapter(AgentAdapter):
         # current probe into a fresh successful availability report.
         try:
             patch = parse_native_usage("claude", combined, now=now, claude_logged_in=logged_in)
+            if proc.returncode != 0 and not (
+                patch.get("auth", {}).get("status")
+                or patch.get("rate_limited") is True
+                or any(win.get("status") == "rejected" for _, win in _patch_windows(patch))
+            ):
+                raise AgRouteError(f"usage probe: Claude command failed (exit {proc.returncode})")
             if not (
                 patch.get("auth")
                 or "rate_limited" in patch

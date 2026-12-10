@@ -621,12 +621,28 @@ def _read_raw_store(config):
 
 
 def read_store(config):
-    with _usage_locked(config):
-        return _read_store_locked(config)
+    store, recovered = _read_reconciled_store(config)
+    if recovered:
+        try:
+            with _usage_locked(config):
+                # Re-read after locking so concurrent updates cannot be overwritten.
+                return _read_store_locked(config)
+        except OSError:
+            # Passive reads still work when recovery cannot be made durable.
+            pass
+    return store
 
 
 def _read_store_locked(config):
     """Reconcile passive evidence and retain recovery identities under the usage lock."""
+    store, recovered = _read_reconciled_store(config)
+    if recovered:
+        write_store(config, store)
+    return store
+
+
+def _read_reconciled_store(config):
+    """Read passive evidence without writes and report newly retired refusal identities."""
     store = _read_raw_store(config)
     stored_claude = deepcopy(store["agents"]["claude"])
     for name in registered_agents():
@@ -725,14 +741,11 @@ def _read_store_locked(config):
         times = [win["observed_at"] for _, win in _patch_windows(ag) if win.get("observed_at")]
         if times:
             ag["updated_at"] = max(times + ([ag["updated_at"]] if ag["updated_at"] else []), key=parse_timestamp)
-    if any(
+    recovered = any(
         win.get("superseded_events") != _get_window(stored_claude, key).get("superseded_events")
         for key, win in _patch_windows(store["agents"]["claude"])
-    ):
-        # A read can recover access without a probe or ingest. Persist the evidence
-        # and its retired identities so a later mtime change cannot replay them.
-        write_store(config, store)
-    return store
+    )
+    return store, recovered
 
 
 def write_store(config, store):
@@ -2567,7 +2580,8 @@ def _parse_json_events(raw_text, patch, *, agent=None, now_dt=None, claude_logge
     saw_estimated_cost = False
     saw_usage_report = False
     last_observed = None
-    missing_limits = None
+    has_untimed_null = False
+    latest_timed_null = None
 
     for obj in parsed_objects:
         report = obj.get("usage_report")
@@ -2611,10 +2625,12 @@ def _parse_json_events(raw_text, patch, *, agent=None, now_dt=None, claude_logge
             and "rate_limits" in report
             and report["rate_limits"] is None
         ):
-            missing = {**_empty_window(), "status": "invalid", "error": _CLAUDE_NO_RATE_LIMITS}
-            if observed is not None:
-                missing["observed_at"] = observed
-            missing_limits = _merge_window(missing_limits or _empty_window(), missing)
+            if observed is None:
+                has_untimed_null = True
+            else:
+                null_time = parse_timestamp(observed)
+                if latest_timed_null is None or null_time > latest_timed_null:
+                    latest_timed_null = null_time
         for key, win in _patch_windows(event_patch):
             _put_window(patch, key, _merge_window(_get_window(patch, key), win))
         if "auth" in event_patch:
@@ -2665,15 +2681,18 @@ def _parse_json_events(raw_text, patch, *, agent=None, now_dt=None, claude_logge
             changed = True
     valid_at = _claude_access_evidence_time(patch) if agent == "claude" else None
     if (
-        missing_limits is not None
+        (has_untimed_null or latest_timed_null is not None)
         and not patch.get("auth")
         and not patch.get("rate_limited")
         and not any(win.get("status") == "rejected" for _, win in _patch_windows(patch))
         and not (
-            valid_at and missing_limits.get("observed_at")
-            and parse_timestamp(valid_at) > parse_timestamp(missing_limits["observed_at"])
+            not has_untimed_null and valid_at and latest_timed_null is not None
+            and parse_timestamp(valid_at) > latest_timed_null
         )
     ):
+        missing_limits = {**_empty_window(), "status": "invalid", "error": _CLAUDE_NO_RATE_LIMITS}
+        if not has_untimed_null and latest_timed_null is not None:
+            missing_limits["observed_at"] = format_timestamp(latest_timed_null)
         patch["availability"] = missing_limits
         changed = True
 
@@ -2828,6 +2847,10 @@ def _parse_json_object(obj, patch, *, agent=None, now_dt=None):
         ):
             patch["rate_limited"] = True
             changed = True
+        elif agent == "claude" and not any(
+            win.get("status") == "rejected" for _, win in _patch_windows(patch)
+        ):
+            raise AgRouteError(f"usage ingest: Claude command failed: {error_text or 'unrecognized terminal error'}")
     if obj.get("event") == "result" and isinstance(obj.get("result"), dict):
         res_obj = obj["result"]
         if res_obj.get("status") == "RATE_LIMITED":

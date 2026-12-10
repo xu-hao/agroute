@@ -494,3 +494,104 @@ def test_claude_weekly_percentage_advice_is_not_quota(tmp_path, with_heading):
         text = "What's contributing to your usage?\nLast 7d \u00b7 10 requests\n" + text
     with pytest.raises(AgRouteError, match="no recognizable native usage"):
         Router(project=tmp_path).usage_ingest("claude", text, now="2026-11-08T17:00:00Z")
+
+
+@pytest.mark.parametrize("layout", ["array", "ndjson"])
+def test_claude_quota_before_generic_terminal_error_is_not_a_valid_patch(layout):
+    from agroute.usage import parse_native_usage
+
+    events = [
+        {"type": "result", "usage_report": {"rate_limits": {"limits": [
+            {"kind": "weekly_all", "percent": 14},
+        ]}}},
+        {"type": "result", "is_error": True, "result": "Unable to read subscription quota metadata."},
+    ]
+    raw = json.dumps(events) if layout == "array" else "\n".join(map(json.dumps, events))
+    with pytest.raises(AgRouteError, match="Unable to read subscription quota metadata"):
+        parse_native_usage("claude", raw)
+
+
+@pytest.mark.parametrize("readonly", ["state", "project"])
+@pytest.mark.parametrize("boundary", ["read_store", "usage_show", "cli"])
+@pytest.mark.parametrize("recovery", [False, True], ids=["ordinary-read", "passive-recovery"])
+def test_usage_reads_succeed_with_readonly_directories(tmp_path, monkeypatch, capsys, readonly, boundary, recovery):
+    from pathlib import Path
+
+    from agroute.cli import main
+    from agroute.usage import apply_usage_patch, read_store
+
+    project = tmp_path / "project"
+    project.mkdir()
+    state_dir = tmp_path / "state"
+    router = Router(project=project, state_directory=state_dir)
+    router.usage_set("claude", weekly_used_pct=14, now="2026-11-09T12:00:00Z")
+    if recovery:
+        apply_usage_patch(router.config, "claude", {"availability": {
+            "used_pct": None, "reset_at": None,
+            "status": "rejected", "error": "Payment is past due", "event_id": "old-refusal",
+            "observed_at": "2026-11-09T12:10:00Z",
+        }}, now="2026-11-09T12:10:00Z")
+        monkeypatch.setattr("agroute.usage._discover_claude_live_patch", lambda: {"weekly_7d": {
+            "used_pct": 15, "reset_at": None,
+            "observed_at": "2026-11-09T12:20:00Z", "measured_at": "2026-11-09T12:20:00Z",
+        }})
+    original_store = (state_dir / "usage.json").read_bytes()
+    directory = state_dir if readonly == "state" else project
+    paths = [directory, *directory.rglob("*")]
+    modes = {p: p.stat().st_mode & 0o777 for p in paths}
+    denied = []
+    original_open = Path.open
+
+    def readonly_open(path, mode="r", *args, **kwargs):
+        # Enforce the same permissions even when the test runner has root privileges.
+        if path.is_relative_to(directory) and any(flag in mode for flag in "wax+"):
+            denied.append(path)
+            raise PermissionError("read-only test directory")
+        return original_open(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", readonly_open)
+    monkeypatch.chdir(project)
+    try:
+        for path in paths:
+            path.chmod(0o555 if path.is_dir() else 0o444)
+        if boundary == "read_store":
+            snapshot = read_store(router.config)["agents"]["claude"]
+        elif boundary == "usage_show":
+            snapshot = router.usage_show("claude", now="2026-11-09T12:20:00Z")["agents"]["claude"]
+        else:
+            assert main(["usage", "show", "--agent", "claude", "--state-dir", str(state_dir),
+                         "--now", "2026-11-09T12:20:00Z", "--json"]) == 0
+            snapshot = json.loads(capsys.readouterr().out)["agents"]["claude"]
+        assert snapshot["weekly_7d"]["used_pct"] == (15 if recovery else 14)
+        assert snapshot["availability"].get("status") != "rejected"
+        if recovery:
+            assert "old-refusal" in snapshot["availability"]["superseded_events"]
+        else:
+            assert not denied, "an ordinary read must never attempt a write lock"
+        assert (state_dir / "usage.json").read_bytes() == original_store
+    finally:
+        for path in paths:
+            path.chmod(modes[path])
+
+
+@pytest.mark.parametrize("error_type", [OSError, PermissionError])
+def test_passive_recovery_write_failure_returns_in_memory_snapshot(tmp_path, monkeypatch, error_type):
+    from agroute.usage import apply_usage_patch, read_store
+
+    router = Router(project=tmp_path)
+    apply_usage_patch(router.config, "claude", {"availability": {
+        "used_pct": None, "reset_at": None, "status": "rejected", "error": "Payment is past due",
+        "event_id": "old-refusal", "observed_at": "2026-11-09T12:10:00Z",
+    }}, now="2026-11-09T12:10:00Z")
+    monkeypatch.setattr("agroute.usage._discover_claude_live_patch", lambda: {"weekly_7d": {
+        "used_pct": 15, "reset_at": None, "observed_at": "2026-11-09T12:20:00Z",
+    }})
+
+    def fail_write(*args, **kwargs):
+        raise error_type("cannot persist recovery")
+
+    monkeypatch.setattr("agroute.usage.atomic_write", fail_write)
+    state = read_store(router.config)["agents"]["claude"]
+    assert state["weekly_7d"]["used_pct"] == 15
+    assert state["availability"].get("status") != "rejected"
+    assert "old-refusal" in state["availability"]["superseded_events"]

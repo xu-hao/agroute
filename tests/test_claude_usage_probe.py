@@ -926,3 +926,73 @@ def test_applied_recovery_is_returned_and_persisted_before_passive_reconciliatio
         assert not state["availability"].get("error")
         assert not state["rate_limited"]
         assert state["weekly_7d"]["used_pct"] == 14
+
+
+@pytest.mark.parametrize("exit_code", [0, 1])
+def test_builtin_probe_quota_then_generic_terminal_error_fails(tmp_path, monkeypatch, exit_code):
+    auth = {"loggedIn": True, "authMethod": "claude.ai"}
+    install_fake_claude(tmp_path, monkeypatch, auth, json.dumps(usage([limit(percent=14)])))
+    router = Router(project=tmp_path)
+    router.usage_probe("claude", now=T0)
+    failure = {"type": "result", "is_error": True, "result": "Unable to read subscription quota metadata."}
+    stream = "\n".join(map(json.dumps, [usage([limit(percent=15)]), failure]))
+    install_fake_claude(tmp_path, monkeypatch, auth, stream, exit_code=exit_code)
+    with pytest.raises(AgRouteError, match="Unable to read subscription quota metadata"):
+        router.usage_probe("claude", now=T1)
+    state = router.usage_show("claude", now=T1)["agents"]["claude"]
+    assert state["probe"]["succeeded_at"] == T0 and state["probe"]["failed_at"] == T1
+    assert state["weekly_7d"]["used_pct"] == 14 and state["updated_at"] == T0
+    assert state["availability"].get("status") != "rejected"
+    assert not state["eligible_as_target"]
+
+
+def test_builtin_probe_nonzero_exit_with_quota_only_fails(tmp_path, monkeypatch):
+    auth = {"loggedIn": True, "authMethod": "claude.ai"}
+    report = json.dumps(usage([limit(percent=14)]))
+    install_fake_claude(tmp_path, monkeypatch, auth, report)
+    router = Router(project=tmp_path)
+    router.usage_probe("claude", now=T0)
+    install_fake_claude(tmp_path, monkeypatch, auth, report, exit_code=1)
+    with pytest.raises(AgRouteError, match="command failed"):
+        router.usage_probe("claude", now=T1)
+    state = router.usage_show("claude", now=T1)["agents"]["claude"]
+    assert state["probe"]["succeeded_at"] == T0 and state["probe"]["failed_at"] == T1
+    assert not state["eligible_as_target"]
+
+
+@pytest.mark.parametrize("refusal_kind", ["billing", "rate-limit", "auth"])
+def test_builtin_probe_nonzero_exit_retains_recognized_refusal(tmp_path, monkeypatch, refusal_kind):
+    refusal = past_due_result() if refusal_kind == "billing" else {
+        "type": "result", "is_error": True,
+        "result": "Rate limit exceeded" if refusal_kind == "rate-limit" else "Authentication failed",
+        "api_error_status": 429 if refusal_kind == "rate-limit" else 401,
+    }
+    stream = "\n".join(map(json.dumps, [usage([limit(percent=14)]), refusal]))
+    install_fake_claude(tmp_path, monkeypatch, {"loggedIn": True, "authMethod": "claude.ai"}, stream, exit_code=1)
+    router = Router(project=tmp_path)
+    if refusal_kind == "auth":
+        with pytest.raises(AgRouteAuthError):
+            router.usage_probe("claude", now=T1)
+    else:
+        router.usage_probe("claude", now=T1)
+    state = router.usage_show("claude", now=T1)["agents"]["claude"]
+    assert not state["eligible_as_target"]
+    if refusal_kind == "billing":
+        assert state["availability"]["status"] == "rejected"
+    elif refusal_kind == "rate-limit":
+        assert state["rate_limited"]
+    else:
+        assert state["auth"]["status"]
+
+
+@pytest.mark.parametrize("order", [(0, 1, 2), (1, 0, 2), (2, 1, 0), (2, 0, 1), (0, 2, 1), (1, 2, 0)])
+@pytest.mark.parametrize("recovery_kind", ["quota", "allowed"])
+def test_untimed_null_report_cannot_be_superseded_in_any_stream_order(tmp_path, order, recovery_kind):
+    events = [
+        {"type": "result", "timestamp": T0, "usage_report": {"rate_limits": None}},
+        {"type": "result", "usage_report": {"rate_limits": None}},
+        dict(usage([limit(percent=14)]), timestamp=T1) if recovery_kind == "quota" else event("allowed"),
+    ]
+    router, _ = setup(tmp_path)
+    with pytest.raises(AgRouteError, match="rate_limits: null"):
+        router.usage_ingest("claude", "\n".join(json.dumps(events[i]) for i in order), now=T2)

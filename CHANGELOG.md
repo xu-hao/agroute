@@ -5,9 +5,13 @@
 - Fix Claude quota routing when a subscription stops (#213). Local usage-contributor tips
   and arbitrary JSON prose no longer produce quota percentages, including newline-separated
   arrays. Genuine wrapped `/usage` text and weekly-limit lines remain supported. Null rate
-  limits fail the probe unless newer timestamped quota evidence supersedes them. Billing
+  limits fail the probe unless all null reports are timestamped and newer quota evidence
+  supersedes the latest one, independently of line order. Billing
   refusals exclude Claude without treating ordinary assistant prose or generic metadata errors
-  as billing evidence. Passive recovery survives touching an unchanged refusal transcript.
+  as billing evidence. Generic terminal errors and failed commands cannot refresh quota from
+  earlier counters. Passive recovery survives touching an unchanged refusal transcript, while
+  usage reads work on read-only state and project directories with recovery retained in memory
+  when it cannot be persisted.
 
 - **Track Claude Code native subagents from runtime hooks and session state (#197).** `agr hook`
   gains `subagent-start` and `subagent-stop`, and `hooks/hooks.json` registers `SubagentStart`,

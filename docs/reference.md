@@ -627,8 +627,11 @@ transcript events use their file time and a hashed source/line identity. A curre
 supersedes previously observed identities for exactly the quotas it refreshes. Touching an
 old transcript cannot replay a rejection, while a newly recorded identical rejection is
 new evidence and can exclude the route again. Discovery reads the last 256 KiB of the five
-most recently modified transcript files. Passive recovery persists superseded event identities
-in the usage store under its lock, including recovery observed by `usage show` without a probe.
+most recently modified transcript files. Reads reconcile passive evidence without write locks.
+Only newly superseded refusal identities trigger a locked re-read and persistence, including
+recovery observed by `usage show` without a probe. If locking or writing fails on a read-only
+state or project directory, reads return the reconciled in-memory snapshot; retirement of those
+identities becomes durable only when persistence succeeds.
 
 The snapshot's `updated_at` describes quota evidence time. `probe.attempted_at`,
 `probe.succeeded_at`, `probe.failed_at`, and `probe.error` track probe operations separately;
@@ -697,11 +700,13 @@ The local contributor tips under “What's contributing to your usage?”, inclu
 and “Last 7d”, and advice such as “Weekly usage by 87% in long sessions” are ignored as quota input.
 
 A `/usage` report with `usage_report.rate_limits: null` fails the probe for both OAuth and
-API-key authentication unless strictly newer timestamped quota or allowed rate-limit evidence
-in the stream supersedes it. Event timestamps determine this order even when lines arrive out
-of order; standalone null reports and null reports at or after the valid evidence still fail.
-Explicit billing refusals or auth errors retain their specific exclusion reasons. Failure leaves
-`probe.succeeded_at` unchanged and excludes Claude even when earlier counters are still visible.
+API-key authentication unless every null report has a timestamp and strictly newer timestamped
+quota or allowed rate-limit evidence in the stream supersedes the latest null report. An
+untimed null report cannot be proven older and always prevents a successful quota refresh,
+including when mixed with timed null reports. These rules are independent of line order;
+standalone null reports and null reports at or after the valid evidence still fail.
+Explicit billing refusals, rate limits, or auth errors retain their specific exclusion reasons.
+Failure leaves `probe.succeeded_at` unchanged and excludes Claude even when earlier counters are still visible.
 Passive transcript discovery also treats an explicit null report as unavailable quota evidence.
 
 A stopped or past-due subscription refusal from `agr usage ingest`, a probe, or a recent
@@ -710,7 +715,11 @@ as the exclusion reason and with unknown usage and reset time. This applies even
 `usage ingest` specifies a tier. Assistant events require an error/synthetic envelope or the
 Claude CLI's subscription-refusal framing; ordinary assistant discussions of invoices and
 billing links do not reject access. Generic errors about reading quota or subscription metadata
-fail the probe without creating billing rejection evidence or advancing `probe.succeeded_at`.
+fail the probe without creating billing rejection evidence or advancing `probe.succeeded_at`,
+even when valid quota evidence appears earlier in the stream. An unrecognized terminal
+`is_error: true` result raises an error. A non-zero Claude command exit also fails the probe
+despite quota evidence, unless the output supplies a recognized refusal, rate limit, or auth
+status; those statuses retain their specific exclusion behavior.
 Newer valid quota or allowed rate-limit evidence can restore access. The normal per-window
 quota limits still apply after recovery, and touching a superseded transcript cannot undo it.
 
