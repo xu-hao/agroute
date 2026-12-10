@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fix Claude quota routing when a subscription stops (#213). Local usage-contributor tips
+  no longer produce quota percentages. A `/usage` report with null rate limits fails the
+  probe, and past-due billing refusals exclude Claude until newer evidence confirms access.
+
 - **Track Claude Code native subagents from runtime hooks and session state (#197).** `agr hook`
   gains `subagent-start` and `subagent-stop`, and `hooks/hooks.json` registers `SubagentStart`,
   `SubagentStop` and `PostToolUse` `TaskStop`. `Agent`, `SubagentStart`, `SubagentStop` and

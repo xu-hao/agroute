@@ -685,6 +685,22 @@ delegates authentication detection to `claude` CLI output and session transcript
   `allowed` rate-limit events, or successful probes supersede those transcript entries (by
   timestamp and `superseded_events`) so touching old transcripts never replays a login block.
 
+### Claude subscription usage and billing refusals
+
+For Claude's JSON and NDJSON output, agroute reads structured quota fields and recognized
+error events. The local contributor tips under “What's contributing to your usage?”,
+including “Last 24h” and “Last 7d”, are ignored as quota input in both streams and pasted text.
+A `/usage` report with `usage_report.rate_limits: null` and no explicit refusal or auth error
+fails the probe for both OAuth and API-key authentication. The failure leaves
+`probe.succeeded_at` unchanged and excludes Claude even when earlier counters are still visible.
+Passive transcript discovery also treats an explicit null report as unavailable quota evidence.
+
+A stopped or past-due subscription refusal from `agr usage ingest`, a probe, or a recent
+transcript records provider-wide `availability.status = "rejected"` with the billing message
+as the exclusion reason and with unknown usage and reset time. This applies even when
+`usage ingest` specifies a tier. Newer valid quota or allowed rate-limit evidence can restore
+access. The normal per-window quota limits still apply after recovery.
+
 
 (execution-plan-resolution)=
 ## Execution plan resolution and host affinity

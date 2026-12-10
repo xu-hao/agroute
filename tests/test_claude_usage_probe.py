@@ -1,5 +1,6 @@
 """Claude quota evidence and probe freshness at public boundaries (issue #21)."""
 
+from datetime import datetime
 import json
 import os
 from pathlib import Path
@@ -7,7 +8,7 @@ import sys
 
 import pytest
 
-from agroute import AgRouteError, Router
+from agroute import AgRouteAuthError, AgRouteError, Router
 from agroute.cli import main
 
 RESET = "2026-11-10T21:00:00Z"
@@ -283,7 +284,6 @@ def test_untimestamped_old_rejection_does_not_replay_but_new_occurrence_does(tmp
     rejected.pop("timestamp")
     path = transcript(rejected)
     # Match the fixture's untimestamped event to its intended historical order.
-    from datetime import datetime
     event_time = datetime.fromisoformat(T1.replace("Z", "+00:00")).timestamp()
     os.utime(path, (event_time, event_time))
     router.usage_probe("claude", now=T2)
@@ -486,3 +486,307 @@ def test_unscoped_credit_rejection_survives_partial_quota_counter(tmp_path):
     assert router.usage_show("claude", now=restored_at)["agents"]["claude"][
         "eligible_as_target"
     ]
+
+
+# ---------------------------------------------------------------------------
+# Stopped / past-due Claude subscriptions (issue #213)
+# ---------------------------------------------------------------------------
+
+# Anonymized from Claude Code 2.1.341 `claude -p /usage --output-format stream-json --verbose`
+# on a stopped (past-due) subscription: exit 0, `rate_limits: null`, local contributor tips.
+USAGE_TIPS = (
+    "What's contributing to your usage?\n"
+    "Last 24h \u00b7 10017 requests \u00b7 46 sessions\n"
+    "  72%  Start fresh when you switch tasks \u00b7 run /clear\n"
+    "Last 7d \u00b7 30727 requests \u00b7 71 sessions\n"
+    "  87%  Review sessions active over many hours\n"
+)
+SESSION_ID = "00000000-0000-4000-8000-000000000000"
+PAST_DUE = (
+    "Claude Code can't use your Claude subscription, usually because a payment is past due "
+    "\u00b7 Pay or renew at https://claude.ai/settings/billing (if you just paid, try again "
+    "shortly), or use an Anthropic API key instead"
+)
+
+
+def stopped_usage_stream():
+    return "\n".join(
+        json.dumps(line)
+        for line in (
+            {
+                "type": "system",
+                "subtype": "init",
+                "session_id": SESSION_ID,
+                "apiKeySource": "none",
+                "claude_code_version": "2.1.341",
+            },
+            {
+                "type": "system",
+                "subtype": "local_command_run",
+                "command": "usage",
+                "session_id": SESSION_ID,
+                "local_command_source": USAGE_TIPS,
+            },
+            {
+                "type": "result",
+                "subtype": "success",
+                "is_error": False,
+                "local_command": "usage",
+                "session_id": SESSION_ID,
+                "result": USAGE_TIPS,
+                "usage_report": {
+                    "session": {"requests": 0, "total_cost_usd": 0.0},
+                    "rate_limits": None,
+                },
+            },
+        )
+    )
+
+
+def past_due_assistant():
+    return {
+        "type": "assistant",
+        "session_id": SESSION_ID,
+        "message": {
+            "id": "msg_00000000",
+            "role": "assistant",
+            "model": "<synthetic>",
+            "content": [{"type": "text", "text": PAST_DUE}],
+        },
+    }
+
+
+def past_due_result():
+    return {
+        "type": "result",
+        "subtype": "success",
+        "is_error": True,
+        "num_turns": 1,
+        "session_id": SESSION_ID,
+        "result": PAST_DUE,
+    }
+
+
+def install_fake_claude(tmp_path, monkeypatch, auth_status, usage_stdout, *, usage_stderr="", exit_code=0):
+    """Put a fake `claude` CLI on PATH and restore the real built-in adapter probe."""
+    from types import MethodType
+
+    from agroute.adapters import ClaudeAdapter, get_adapter
+
+    bindir = tmp_path / "fake-bin"
+    bindir.mkdir(exist_ok=True)
+    fake = bindir / "claude"
+    fake.write_text(
+        f"#!{sys.executable}\n"
+        "import sys\n"
+        "args = sys.argv[1:]\n"
+        "if args[:2] == ['auth', 'status']:\n"
+        f"    sys.stdout.write({json.dumps(auth_status)!r})\n"
+        "    sys.exit(0)\n"
+        "if '-p' in args and '/usage' in args:\n"
+        f"    sys.stdout.write({usage_stdout!r})\n"
+        f"    sys.stderr.write({usage_stderr!r})\n"
+        f"    sys.exit({exit_code})\n"
+        "sys.exit(2)\n"
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bindir) + os.pathsep + os.environ["PATH"])
+    adapter = get_adapter("claude")
+    monkeypatch.setattr(adapter, "probe_usage", MethodType(ClaudeAdapter.probe_usage, adapter))
+
+
+def test_null_rate_limits_with_usage_tips_is_not_scraped_into_a_weekly_window(tmp_path):
+    router, _ = setup(tmp_path)
+    with pytest.raises(AgRouteError, match="rate_limits"):
+        router.usage_ingest("claude", stopped_usage_stream(), now=T0)
+    state = router.usage_show("claude", now=T0)["agents"]["claude"]
+    assert state["weekly_7d"]["used_pct"] is None
+    assert state["updated_at"] is None
+
+
+def test_configured_probe_with_null_rate_limits_fails_and_excludes_claude(tmp_path):
+    router, script = setup(tmp_path, usage([limit(percent=14)]))
+    router.usage_probe("claude", now=T0)
+    script.write_text("print(" + repr(stopped_usage_stream()) + ")\n")
+    with pytest.raises(AgRouteError, match="rate_limits"):
+        router.usage_probe("claude", now=T1)
+    state = router.usage_show("claude", now=T1)["agents"]["claude"]
+    assert state["probe"]["succeeded_at"] == T0 and state["probe"]["failed_at"] == T1
+    assert state["updated_at"] == T0 and state["weekly_7d"]["used_pct"] == 14
+    assert not state["eligible_as_target"]
+    with pytest.raises(AgRouteError) as exc_info:
+        router.candidates("claude", include_agents=["claude"], now=T2)
+    assert not exc_info.value.details["candidates"]
+    reason = next(e["reason"] for e in exc_info.value.details["excluded"] if e["agent"] == "claude")
+    assert "rate_limits" in reason
+    restored_at = "2026-11-09T12:25:00Z"
+    router.usage_ingest("claude", json.dumps(usage([limit(percent=15)])), now=restored_at)
+    restored = router.usage_show("claude", now=restored_at)["agents"]["claude"]
+    assert restored["eligible_as_target"] and restored["probe"]["succeeded_at"] == T0
+
+
+@pytest.mark.parametrize(
+    ("auth_status", "message"),
+    [
+        ({"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "max"}, "subscription"),
+        ({"loggedIn": True, "authMethod": "api_key"}, "api key"),
+    ],
+)
+def test_builtin_probe_with_null_rate_limits_fails_for_oauth_and_api_key(
+    tmp_path, monkeypatch, auth_status, message
+):
+    install_fake_claude(tmp_path, monkeypatch, auth_status, stopped_usage_stream() + "\n")
+    router = Router(project=tmp_path)
+    with pytest.raises(AgRouteError) as exc_info:
+        router.usage_probe("claude", now=T0)
+    assert not isinstance(exc_info.value, AgRouteAuthError)
+    assert message in str(exc_info.value).lower()
+    state = router.usage_show("claude", now=T0)["agents"]["claude"]
+    assert state["probe"].get("succeeded_at") is None and state["probe"]["failed_at"] == T0
+    assert state["weekly_7d"]["used_pct"] is None
+    assert not state["eligible_as_target"]
+
+
+def test_builtin_probe_with_only_local_cost_does_not_mistake_oauth_for_logged_out(tmp_path, monkeypatch):
+    stdout = "\n".join(
+        [
+            json.dumps({"type": "system", "subtype": "init", "apiKeySource": "none"}),
+            json.dumps({"type": "result", "local_command": "usage", "result": "Estimated cost: $0.0000"}),
+        ]
+    )
+    install_fake_claude(tmp_path, monkeypatch, {"loggedIn": True, "authMethod": "claude.ai"}, stdout)
+    with pytest.raises(AgRouteError, match="no recognizable native usage") as exc_info:
+        Router(project=tmp_path).usage_probe("claude", now=T0)
+    assert not isinstance(exc_info.value, AgRouteAuthError)
+
+
+@pytest.mark.parametrize(
+    "refusal",
+    [
+        PAST_DUE,
+        json.dumps(past_due_result()),
+        json.dumps(past_due_assistant()),
+        "\n".join(
+            json.dumps(line)
+            for line in (
+                {"type": "system", "subtype": "init", "session_id": SESSION_ID, "apiKeySource": "none"},
+                past_due_assistant(),
+                past_due_result(),
+            )
+        ),
+    ],
+    ids=["text", "result-json", "assistant-json", "stream-json"],
+)
+def test_past_due_subscription_refusal_excludes_claude_until_current_report(tmp_path, refusal):
+    router, _ = setup(tmp_path, usage([limit(percent=14)]))
+    router.usage_probe("claude", now=T0)
+    ingested = router.usage_ingest("claude", refusal, now=T1)["usage"]
+    assert ingested["availability"]["status"] == "rejected"
+    assert ingested["availability"]["used_pct"] is None
+    assert ingested["availability"]["reset_at"] is None
+    state = router.usage_show("claude", now=T1)["agents"]["claude"]
+    assert not state["eligible_as_target"] and not state["eligible_as_host_native"]
+    assert "past due" in state["target_exclusion_reason"]
+    assert "claude.ai/settings/billing" in state["target_exclusion_reason"]
+    with pytest.raises(AgRouteError) as exc_info:
+        router.candidates("claude", include_agents=["claude"], now=T1)
+    assert not exc_info.value.details["candidates"]
+    assert any(
+        e["agent"] == "claude" and "past due" in e["reason"] for e in exc_info.value.details["excluded"]
+    )
+    # A current subscription quota report proves access was restored.
+    router.usage_probe("claude", now=T2)
+    restored = router.usage_show("claude", now=T2)["agents"]["claude"]
+    assert restored["eligible_as_target"] and restored["availability"].get("status") != "rejected"
+    assert sum(
+        c["model"].startswith("claude/")
+        for c in router.candidates("claude", include_agents=["claude"], now=T2)["candidates"]
+    ) == 2
+
+
+def test_cli_ingest_of_past_due_refusal_text_succeeds(tmp_path, capsys):
+    setup(tmp_path)
+    assert (
+        main(
+            [
+                "usage",
+                "ingest",
+                "--agent",
+                "claude",
+                "--text",
+                PAST_DUE,
+                "--config",
+                str(tmp_path / "agroute.toml"),
+                "--now",
+                T1,
+            ]
+        )
+        == 0
+    )
+    out = json.loads(capsys.readouterr().out)
+    assert out["usage"]["availability"]["status"] == "rejected"
+    assert "past due" in out["usage"]["availability"]["error"]
+
+
+@pytest.mark.parametrize("structured", [True, False], ids=["result", "stderr-after-init"])
+def test_builtin_probe_records_billing_refusal(tmp_path, monkeypatch, structured):
+    auth = {"loggedIn": True, "authMethod": "claude.ai"}
+    init = json.dumps({"type": "system", "subtype": "init", "apiKeySource": "none"})
+    stdout = "\n".join([init, json.dumps(past_due_result())]) if structured else init
+    stderr = "" if structured else PAST_DUE
+    install_fake_claude(tmp_path, monkeypatch, auth, stdout, usage_stderr=stderr, exit_code=1)
+    router = Router(project=tmp_path)
+    state = router.usage_probe("claude", now=T1)["probed"]["claude"]
+    assert state["availability"]["status"] == "rejected"
+    assert state["availability"]["error"] == PAST_DUE
+    assert not router.usage_show("claude", now=T1)["agents"]["claude"]["eligible_as_target"]
+
+
+def test_past_due_refusal_does_not_survive_as_a_scoped_tier_rejection(tmp_path):
+    router, _ = setup(tmp_path, usage([limit(percent=14)]))
+    router.usage_probe("claude", now=T0)
+    router.usage_ingest("claude", PAST_DUE, tier="fable-weekly", now=T1)
+    with pytest.raises(AgRouteError, match="past due"):
+        router.candidates("claude", include_agents=["claude"], now=T1)
+    assert not router.usage_show("claude", now=T1)["agents"]["claude"]["tiers"]
+
+
+def test_partial_report_before_refusal_does_not_restore_access(tmp_path):
+    router, _ = setup(tmp_path)
+    router.usage_ingest("claude", PAST_DUE, now=T1)
+    older = dict(usage([limit(percent=14)]), timestamp=T0)
+    router.usage_ingest("claude", json.dumps(older), now=T2)
+    assert not router.usage_show("claude", now=T2)["agents"]["claude"]["eligible_as_target"]
+    router.usage_ingest("claude", json.dumps(usage([limit(percent=14)])), now=T2)
+    assert router.usage_show("claude", now=T2)["agents"]["claude"]["eligible_as_target"]
+
+
+@pytest.mark.parametrize("structured", [past_due_assistant, past_due_result], ids=["assistant", "result"])
+def test_transcript_past_due_refusal_overrides_fresh_windows_and_probe_restores(tmp_path, structured):
+    router, _ = setup(tmp_path, usage([limit(percent=14)]))
+    router.usage_probe("claude", now=T0)
+    path = transcript(structured())
+    event_time = datetime.fromisoformat(T1).timestamp()
+    os.utime(path, (event_time, event_time))
+    state = router.usage_show("claude", now=T1)["agents"]["claude"]
+    assert not state["eligible_as_target"]
+    assert "past due" in state["target_exclusion_reason"]
+    router.usage_probe("claude", now=T2)
+    assert router.usage_show("claude", now=T2)["agents"]["claude"]["eligible_as_target"]
+    # Touching the old transcript cannot replay the superseded refusal.
+    path.write_text(path.read_text() + json.dumps({"type": "assistant", "message": "fixture"}) + "\n")
+    assert router.usage_show("claude", now=T2)["agents"]["claude"]["eligible_as_target"]
+
+
+def test_transcript_null_rate_limits_blocks_old_windows_until_fresh_report(tmp_path):
+    router, _ = setup(tmp_path, usage([limit(percent=14)]))
+    router.usage_probe("claude", now=T0)
+    null_report = json.loads(stopped_usage_stream().splitlines()[-1])
+    path = transcript(dict(null_report, timestamp=T1))
+    state = router.usage_show("claude", now=T1)["agents"]["claude"]
+    assert not state["eligible_as_target"] and "rate_limits" in state["target_exclusion_reason"]
+    assert state["weekly_7d"]["used_pct"] == 14
+    recovered = dict(usage([limit(percent=15)]), timestamp=T2)
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(recovered) + "\n")
+    assert router.usage_show("claude", now=T2)["agents"]["claude"]["eligible_as_target"]

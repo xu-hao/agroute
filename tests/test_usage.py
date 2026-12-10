@@ -367,3 +367,53 @@ def test_equal_timestamp_shared_cache_does_not_override_local_usage_set(tmp_path
     router.usage_set('agy', session_used_pct=82, now='2026-11-09T12:00:00Z')
     state = router.usage_show('agy', now='2026-11-09T12:01:00Z')['agents']['agy']
     assert state['session_5h']['used_pct'] == 82.0
+
+
+# Claude Code 2.1.341 `/usage` "What's contributing to your usage?" tips are local
+# usage-contributor statistics, not subscription quota windows (#213).
+CLAUDE_USAGE_TIP_LINES = [
+    "What's contributing to your usage?",
+    "Last 24h \u00b7 10017 requests \u00b7 46 sessions",
+    "  72%  Start fresh when you switch tasks \u00b7 run /clear",
+    "Last 7d \u00b7 30727 requests \u00b7 71 sessions",
+    "  87%  Review sessions active over many hours",
+]
+
+
+@pytest.mark.parametrize(
+    "usage_text",
+    ["\n".join(CLAUDE_USAGE_TIP_LINES), " ".join(CLAUDE_USAGE_TIP_LINES), "  87% of weekly usage from long sessions"],
+    ids=["multi-line", "flattened", "isolated-tip"],
+)
+def test_claude_usage_contributor_tips_are_not_quota_windows(tmp_path, usage_text):
+    router = Router(project=tmp_path)
+    with pytest.raises(AgRouteError, match="no recognizable native usage"):
+        router.usage_ingest("claude", usage_text, now="2026-11-08T17:00:00Z")
+    state = router.usage_show("claude", now="2026-11-08T17:00:00Z")["agents"]["claude"]
+    assert state["weekly_7d"]["used_pct"] is None and state["session_5h"]["used_pct"] is None
+
+
+def test_claude_usage_text_with_contributor_tips_keeps_only_real_windows(tmp_path):
+    router = Router(project=tmp_path)
+    text = "\n".join(
+        [
+            "Current session: 45% used (resets 2026-11-08T21:00:00Z)",
+            "",
+            *CLAUDE_USAGE_TIP_LINES,
+            "Current week (all models): 30% used (resets 2026-11-14T00:00:00Z)",
+            "Last 7d \u00b7 30727 requests \u00b7 71 sessions \u00b7 87% of weekly usage from long sessions",
+            "  87% of weekly usage from long sessions",
+        ]
+    )
+    res = router.usage_ingest("claude", text, now="2026-11-08T17:00:00Z")["usage"]
+    assert res["session_5h"]["used_pct"] == 45.0
+    assert res["weekly_7d"]["used_pct"] == 30.0
+    assert not res["tiers"]
+
+
+@pytest.mark.parametrize("stream", [False, True], ids=["json", "ndjson"])
+def test_claude_json_prose_without_quota_evidence_is_not_scraped(tmp_path, stream):
+    event = json.dumps({"type": "result", "is_error": False, "result": "Try to reduce your weekly usage by 25%."})
+    raw = json.dumps({"type": "system", "subtype": "init"}) + "\n" + event if stream else event
+    with pytest.raises(AgRouteError, match="no recognizable native usage"):
+        Router(project=tmp_path).usage_ingest("claude", raw, now="2026-11-08T17:00:00Z")
