@@ -12,6 +12,24 @@
   queued and no background task running, so the route still ends as `done`. `--no-channel` keeps
   the previous pass-through behaviour. Worker argv for Codex changes from `codex exec` to
   `codex app-server`.
+- **Show verified and model-reported running counts separately (#196).** Routes gain
+  `run_state`, `run_evidence` and `run_source`; snapshots and `agr list --json` gain
+  `running_verified_count`, `running_reported_count` and `unrouted_agents` (from
+  `agroute-agent-event-v1` records and adapter tracker scans, with `routed_count` unchanged).
+  `agr list` adds a `RUN` column, a counts line and unrouted agents, `--state` accepts
+  `run_state` values, and `agr tui` shows `N routed · V running · M reported · K need outcome` with
+  the run state, evidence and source in the route detail and its modal. An agent's state is its
+  latest event by `at` (`ended` wins a tie), so a later `started` means it resumed.
+- **Track Antigravity native subagents from runtime state (#199).** `invoke_subagent`
+  children and `swarm` workers are now classified from state the Antigravity runtime writes:
+  conversation status and `not_fully_idle` in `conversation_summaries.db`, subagent and
+  swarm-roster kill state, and the owning process's presence lock. A finished or parked worker
+  reads as `ended` (`completed`). A killed one reads as `ended` (`killed`). A worker whose
+  `agy` process has exited reads as `ended` (`owner_gone`). Before this change, all of these
+  stayed open until `swarm kill`. `AgyAdapter.native_agent_tracker()` exposes the scan, and
+  `agr hook post-tool --host agy` appends `agroute-agent-event-v1` records for
+  `invoke_subagent`, `swarm add` / `kill`, and `manage_subagents kill` / `kill_all`. See
+  "Antigravity native agent tracking" in `docs/reference.md`.
 - **Scope CLI worker discovery to the owner's process tree (#207).** The `post-tool` hook no
   longer binds another session's live `codex exec` / `claude -p` / `agy -p` process to a route;
   only descendants of the route's live `owner_process` qualify, and with none the route ends

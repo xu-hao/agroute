@@ -10,6 +10,7 @@ import re
 from .adapters import get_adapter
 from .config import load_config
 from .liveness import discover_live_cli_worker_process
+from .native_agy import AgyNativeTracker, agent_event, roster_route_id, route_token, valid_conversation_id
 from .route_store import append_route_records, writable_store
 from .routes import (
     ROUTE_ATTACH_FORMAT,
@@ -29,6 +30,7 @@ _AGR_PLAN_RE = re.compile(r"\bplan\b")
 _MODEL_FLAG_RE = re.compile(r"(?:--model(?:=|\s+)|-m\s+)['\"]?([A-Za-z0-9._:/-]+)['\"]?")
 _AGR_EXEC_RE = re.compile(r"(?:^|[\s/\"'])ag(?:r|route)\s+exec\b")
 _CONVERSATION_ID_RE = re.compile(r'"conversationId"\s*:\s*"([^"\\]+)"')
+_CHILD_ID_RE = re.compile(r'"conversation_?[iI]d"\s*:\s*"([^"\\]+)"')
 
 
 def _infer_host(host: str | None, payload: dict) -> str:
@@ -277,6 +279,97 @@ def _swarm_roster_name(route: dict) -> str | None:
     return None
 
 
+def _tool_result(payload: dict) -> object:
+    raw = payload.get("toolResult")
+    if raw is None:
+        raw = payload.get("tool_response")
+    if isinstance(raw, str):
+        try:
+            return json.loads(raw)
+        except ValueError:
+            return raw
+    return raw
+
+
+def _append_agent_events(config, payload: dict, sid: str, events: list[dict]) -> None:
+    """Append agent events to the stores holding this session's routes, else to the configured store."""
+    if not events:
+        return
+    repos = _candidate_repositories(config, payload)
+    owned: dict[Path, tuple[Path, list[dict]]] = {}
+    for repo in repos:
+        cr, sr = Path(repo["capture_root"]), Path(repo["state_root"])
+        for route in load_repository_routes(cr, sr, str(repo["repository_id"])):
+            if (route.get("owner_session") or {}).get("session_id") == sid:
+                owned[sr] = (cr, list(events))
+                break
+    if not owned and repos:
+        first = repos[0]
+        owned[Path(first["state_root"])] = (Path(first["capture_root"]), list(events))
+    _append_records_by_state_root(config, owned)
+
+
+def _agy_post_tool_agent_events(tool_name: str, tool_args: dict, payload: dict, sid: str, now_iso: str) -> list[dict]:
+    """`agroute-agent-event-v1` records for Antigravity native launches and kills seen by PostToolUse."""
+    source = f"hook:PostToolUse:{tool_name}"
+    result = _tool_result(payload)
+    if tool_name == "invoke_subagent":
+        haystack = json.dumps(result) if isinstance(result, (dict, list)) else str(result or "")
+        child_ids = [c for c in dict.fromkeys(_CHILD_ID_RE.findall(haystack)) if valid_conversation_id(c)]
+        token = route_token(json.dumps(tool_args)) if len(child_ids) == 1 else None
+        return [
+            agent_event(agent_id=c, owner_session_id=sid, event="started", source=source, at=now_iso,
+                        route_id=token)
+            for c in child_ids
+            if c != sid
+        ]
+    if tool_name == "swarm":
+        action = str(tool_args.get("action") or "").strip().lower()
+        name = str(tool_args.get("name") or "").strip()
+        if isinstance(result, str) and "{" in result:
+            try:
+                result = json.loads(result[result.index("{"):])
+            except ValueError:
+                result = None
+        if action == "add" and isinstance(result, dict) and result.get("status") == "added":
+            cid = result.get("conversation_id")
+            model = result.get("model")
+            if not valid_conversation_id(cid) or cid == sid:
+                return []
+            return [agent_event(
+                agent_id=cid, owner_session_id=sid, event="started", source=source, at=now_iso,
+                route_id=roster_route_id(result.get("name") or name),
+                model=model if isinstance(model, str) and model else None,
+            )]
+        if action == "kill" and name:
+            members = AgyNativeTracker().swarm_members(sid)
+            return [
+                agent_event(agent_id=cid, owner_session_id=sid, event="ended", reason="killed", source=source,
+                            at=now_iso, route_id=roster_route_id(m["name"]), model=m["model"])
+                for cid, m in members.items()
+                if m["name"] == name
+            ]
+        return []
+    if tool_name == "manage_subagents":
+        action = str(tool_args.get("Action") or tool_args.get("action") or "").strip().lower()
+        if action == "kill_all":
+            # Only children still working are killed; finished ones keep their completed state.
+            tracker = AgyNativeTracker()
+            finished = tracker.finished_children(sid)
+            ids = [c for c in tracker.subagent_states(sid) if c not in finished]
+        elif action == "kill":
+            raw = tool_args.get("ConversationIds") or tool_args.get("conversationIds") or []
+            ids = [v for v in raw if isinstance(v, str)] if isinstance(raw, list) else []
+        else:
+            return []
+        return [
+            agent_event(agent_id=c, owner_session_id=sid, event="ended", reason="killed", source=source, at=now_iso)
+            for c in dict.fromkeys(ids)
+            if valid_conversation_id(c) and c != sid
+        ]
+    return []
+
+
 def _handle_post_tool(config, host: str, payload: dict, now_dt) -> dict:
     sid = _extract_session_id(payload)
     if not sid:
@@ -286,6 +379,9 @@ def _handle_post_tool(config, host: str, payload: dict, now_dt) -> dict:
         return {}
 
     now_iso = format_timestamp(now_dt)
+
+    if host == "agy" and tool_name in ("invoke_subagent", "swarm", "manage_subagents"):
+        _append_agent_events(config, payload, sid, _agy_post_tool_agent_events(tool_name, tool_args, payload, sid, now_iso))
 
     if tool_name == "invoke_subagent":
         raw_result = payload.get("toolResult") or payload.get("tool_response")

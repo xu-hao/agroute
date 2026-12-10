@@ -1476,7 +1476,7 @@ class Router:
             routes = [
                 r
                 for r in routes
-                if st in (r.get("status"), r.get("route_status"), r.get("outcome"))
+                if st in (r.get("status"), r.get("route_status"), r.get("outcome"), r.get("run_state"))
             ]
         if limit is not None:
             if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:

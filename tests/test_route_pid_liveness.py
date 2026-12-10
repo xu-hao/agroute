@@ -505,7 +505,7 @@ async def test_agr_plan_replaces_is_atomic_hands_off_credit_and_tui_supports_sta
     app = build_app(lambda: snap, refresh_interval=60.0)
     async with app.run_test(size=(130, 28)) as pilot:
         await pilot.pause()
-        assert "1 routed · 2 observed" in str(app.query_one("#route-subject", Static).render())
+        assert "1 routed · 0 running · 0 reported · 1 need outcome · 2 observed" in str(app.query_one("#route-subject", Static).render())
         table = app.query_one("#routes", DataTable)
         assert table.get_row(plan_stale["route_id"])[0].plain == "stale"
 

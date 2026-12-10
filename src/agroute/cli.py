@@ -262,7 +262,7 @@ def _build_parser():
     p_list.add_argument(
         "--state",
         default=None,
-        help="Filter by route lifecycle (routed|review|stale|done|switched|cancelled) or howhard outcome (clean|loud|silent|interrupted|unscored)",
+        help="Filter by route lifecycle (routed|review|stale|done|switched|cancelled) or howhard outcome (clean|loud|silent|interrupted|unscored) or running state (running|ended|planned|unknown)",
     )
     p_list.add_argument("--limit", type=int, default=50, help="Maximum routes to display (default: 50)")
     p_list.add_argument("--current-repo", action="store_true", help="Inspect only the current repository")
@@ -591,12 +591,12 @@ def main(argv=None):
                 _emit(res, as_json=True)
             else:
                 routes = res["routes"]
-                if not routes:
-                    _emit("no model routes recorded", as_json=False)
-                else:
-                    lines = [
-                        f"{'ROUTE':<8} {'OUTCOME':<11} {'MODE':<6} {'REPO':<12} {'AGENT':<11} {'MODEL':<22} {'EFFORT':<7} {'ID':<18} LABEL"
-                    ]
+                unrouted = res.get("unrouted_agents") or []
+                lines = []
+                if routes:
+                    lines.append(
+                        f"{'ROUTE':<8} {'OUTCOME':<11} {'MODE':<6} {'REPO':<12} {'AGENT':<11} {'MODEL':<22} {'EFFORT':<7} {'RUN':<8} {'ID':<18} LABEL"
+                    )
                     for r in routes:
                         repo_lbl = tui._repository_label(r["repository"])[:12]
                         ag_lbl = tui._agent_label(r)[:11]
@@ -605,9 +605,21 @@ def main(argv=None):
                         eff_lbl = tui._effort_label(r["effort"])[:7]
                         lines.append(
                             f"{rt_lbl:<8} {out_lbl:<11} {r['execution_mode']:<6} {repo_lbl:<12} {ag_lbl:<11} "
-                            f"{r['model'][:22]:<22} {eff_lbl:<7} {r['route_id']:<18} {r['label'][:44]}"
+                            f"{r['model'][:22]:<22} {eff_lbl:<7} {tui._run_label(r):<8} {r['route_id']:<18} {r['label'][:44]}"
                         )
-                    _emit("\n".join(lines), as_json=False)
+                else:
+                    lines.append("no model routes recorded")
+                if routes or unrouted:
+                    lines.append(
+                        f"running: {res.get('running_verified_count', 0)} verified, "
+                        f"{res.get('running_reported_count', 0)} model-reported (running? = model-reported)"
+                    )
+                for agent in unrouted:
+                    lines.append(
+                        f"unrouted agent: {agent['host']} {agent['agent_id']} running "
+                        f"(verified via {agent.get('source') or 'host'})"
+                    )
+                _emit("\n".join(lines), as_json=False)
             return 0
 
         if args.command == "close":
