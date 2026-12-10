@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Flush `agr exec` output on drain timeout (#212).** Supervisor shutdown joins the reader
+  thread before closing the output file, preserving buffered output and leaving no reader
+  thread running after the failed first-prompt drain.
+
 - **Track Claude Code native subagents from runtime hooks and session state (#197).** `agr hook`
   gains `subagent-start` and `subagent-stop`, and `hooks/hooks.json` registers `SubagentStart`,
   `SubagentStop` and `PostToolUse` `TaskStop`. `Agent`, `SubagentStart`, `SubagentStop` and

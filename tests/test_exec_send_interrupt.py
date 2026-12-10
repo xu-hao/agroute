@@ -550,6 +550,50 @@ def _live_exec_threads() -> list[str]:
     return [t.name for t in threading.enumerate() if t.name.startswith("agr-exec-") and t.is_alive()]
 
 
+class _FinishedExecProc:
+    def __init__(self, returncode=0):
+        self.returncode = returncode
+        self.stdin = io.BytesIO()
+        self.stdout = io.BytesIO()
+
+    def wait(self):
+        return self.returncode
+
+
+def test_exec_supervisor_shutdown_twice_is_idempotent(tmp_path):
+    from agroute.exec_channel import ExecSupervisor, WorkerChannel
+
+    class NoPromptChannel(WorkerChannel):
+        def start(self):
+            pass
+
+    socket_path = tmp_path / "control.sock"
+    supervisor = ExecSupervisor(NoPromptChannel([], ""), _FinishedExecProc(), None, socket_path)
+    supervisor.bind_socket()
+    supervisor.start()
+    assert supervisor.wait() == 0
+    supervisor.shutdown()
+    supervisor.shutdown()
+    assert not socket_path.exists()
+    assert _live_exec_threads() == []
+
+
+def test_exec_supervisor_wait_after_failed_start_skips_unstarted_reader():
+    from agroute.exec_channel import ExecSupervisor, WorkerChannel
+    from agroute.validation import AgRouteError
+
+    class FailingChannel(WorkerChannel):
+        def start(self):
+            raise AgRouteError("startup failed")
+
+    supervisor = ExecSupervisor(FailingChannel([], ""), _FinishedExecProc(7), None, None)
+    with pytest.raises(AgRouteError, match="startup failed"):
+        supervisor.start()
+    assert len(supervisor._threads) == 1 and supervisor._threads[0].ident is None
+    assert supervisor.wait() == 7
+    supervisor.shutdown()
+
+
 def test_non_epipe_error_on_first_prompt_write_fails_the_exec(harness, monkeypatch):
     # Only a broken pipe means "the worker left"; EIO and the like must fail `agr exec`.
     import errno
@@ -618,6 +662,7 @@ def test_drain_timeout_joins_reader_thread_and_flushes_output_before_closing(har
     quick = tmp_path / "quick-bin"
     quick.mkdir()
     stub = quick / "claude"
+    ready = tmp_path / "child-ready"
     stub.write_text(
         f"#!{sys.executable}\n"
         "import os, signal, sys, time\n"
@@ -629,17 +674,24 @@ def test_drain_timeout_joins_reader_thread_and_flushes_output_before_closing(har
         "    sys.stdout.flush()\n"
         "    raise SystemExit(143)\n"
         "signal.signal(signal.SIGTERM, on_term)\n"
+        f"open({str(ready)!r}, 'w').close()\n"
         "time.sleep(60)\n",
         encoding="utf-8",
     )
     stub.chmod(0o755)
     orig_handle_line = ClaudeChannel.handle_line
+    orig_start = ClaudeChannel.start
+
+    def start_after_child_ready(self):
+        _wait(ready.exists, what="child to close stdin and install its SIGTERM handler")
+        return orig_start(self)
 
     def slow_term_line(self, raw):
         if b"on-term-line" in raw:
             time.sleep(0.6)
         return orig_handle_line(self, raw)
 
+    monkeypatch.setattr(ClaudeChannel, "start", start_after_child_ready)
     monkeypatch.setattr(ClaudeChannel, "handle_line", slow_term_line)
     monkeypatch.setenv("PATH", f"{quick}{os.pathsep}{os.environ['PATH']}")
     monkeypatch.setenv("AGROUTE_EXEC_DRAIN_GRACE_S", "0.2")
