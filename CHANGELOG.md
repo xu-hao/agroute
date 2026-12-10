@@ -1,8 +1,8 @@
 # Changelog
 
-## Unreleased
+## 0.11.0 — 2026-12-10
 
-- Fix Claude quota routing when a subscription stops (#213). Local usage-contributor tips
+- **Fix Claude quota routing when a subscription stops (#213).** Local usage-contributor tips
   and arbitrary JSON prose no longer produce quota percentages, including newline-separated
   arrays. Genuine wrapped `/usage` text and weekly-limit lines remain supported. Null rate
   limits fail the probe unless all null reports are timestamped and newer quota evidence
@@ -104,6 +104,8 @@
   only descendants of the route's live `owner_process` qualify, and with none the route ends
   as `cli_exit`. The related tests now read an injected process root instead of the host's
   real process table.
+
+- Bump the package, native plugin manifests, and quickstart installation pointers to `0.11.0` (#217).
 
 ## 0.10.0 — 2026-12-07
 
