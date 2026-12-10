@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import threading
 import time
 
@@ -545,27 +546,86 @@ def resolve_open_plan_route(state_root: Path, identifier: str, *, action: str) -
     return resolved
 
 
+def _exec_adapter_host(command: list[str]) -> str | None:
+    base = Path(command[0]).name
+    for name in registered_agents():
+        if get_adapter(name).cli_binary == base:
+            return name
+    return None
+
+
 def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_file=None,
-                    stderr_file=None, stdin=None, stdout=None, stderr=None, now=None) -> int:
-    """Run one CLI turn and persist its exact process and exit in the route store."""
+                    stderr_file=None, stdin=None, stdout=None, stderr=None, now=None,
+                    no_channel=False, resume=False) -> int:
+    """Run one CLI turn and persist its exact process and exit in the route store.
+
+    Workers whose argv the host adapter recognizes run behind an input channel and a control
+    socket so `agr send` / `agr interrupt` can reach them; `resume` reruns the route's recorded
+    worker on its recorded session with the message read from stdin.
+    """
+    from . import exec_channel as xc
+
     target = resolve_open_plan_route(config.state_root, identifier, action="exec")
-    command = list(worker_argv or [])
-    if command[:1] == ["--"]:
-        command.pop(0)
+    route_id = target["route_id"]
+    prompt = None
+    append = False
+    if resume:
+        meta = xc.load_channel_meta(config.state_root, route_id)
+        if meta is None or not meta.get("session_id") or not meta.get("steerable"):
+            raise AgRouteError(f"exec: route '{route_id}' has no resumable agr exec session")
+        command = list(meta["worker_argv"])
+        cwd = meta.get("cwd")
+        output_file, stderr_file = meta.get("output_file"), meta.get("stderr_file")
+        prompt = (stdin.read() if stdin is not None else sys.stdin.read()) or ""
+        if not prompt.strip():
+            raise AgRouteError("exec: --resume needs the message on stdin")
+        append = True
+        stdin = None
+    else:
+        command = list(worker_argv or [])
+        if command[:1] == ["--"]:
+            command.pop(0)
+        if not command:
+            invocation = target.get("invocation") or {}
+            fallback = target.get("fallback") or {}
+            command = list(invocation.get("worker_argv") or fallback.get("worker_argv") or [])
+            legacy_argv = list(invocation.get("argv") or [])
+            if not command and legacy_argv and Path(legacy_argv[0]).name not in ("agr", "agroute"):
+                command = legacy_argv
     if not command:
-        invocation = target.get("invocation") or {}
-        fallback = target.get("fallback") or {}
-        command = list(invocation.get("worker_argv") or fallback.get("worker_argv") or [])
-        legacy_argv = list(invocation.get("argv") or [])
-        if not command and legacy_argv and Path(legacy_argv[0]).name not in ("agr", "agroute"):
-            command = legacy_argv
-    if not command:
-        raise AgRouteError(f"exec: route '{target['route_id']}' has no CLI worker command")
+        raise AgRouteError(f"exec: route '{route_id}' has no CLI worker command")
     prefix = command[:command.index("--")] if "--" in command else command
     if Path(command[0]).name in ("agr", "agroute") and "exec" in prefix[1:]:
         after_exec = prefix[prefix.index("exec", 1) + 1:]
-        if any(token.startswith("route-") and target["route_id"].startswith(token) for token in after_exec):
+        if any(token.startswith("route-") and route_id.startswith(token) for token in after_exec):
             raise AgRouteError("exec: refusing recursive agr exec command")
+
+    host = _exec_adapter_host(command)
+    channel, reason = None, "disabled by --no-channel" if no_channel else None
+    if host is None and not no_channel:
+        reason = f"{Path(command[0]).name!r} is not a known host CLI"
+    if host is not None and not no_channel:
+        resume_session = meta["session_id"] if resume else None
+        adapter = get_adapter(host)
+        channel, reason = adapter.exec_channel(command, prompt=prompt, resume_session=resume_session)
+        if channel is None and reason == xc.NO_PROMPT and stdin is None:
+            piped = xc.read_stdin_prompt()
+            if piped is not None:
+                channel, reason = adapter.exec_channel(command, prompt=piped)
+    if channel is not None and cwd:
+        channel.options["base_dir"] = str(cwd)
+    if resume and channel is None:
+        raise AgRouteError(f"exec: cannot resume route '{route_id}': {reason}")
+    _, socket_path = xc.channel_paths(config.state_root, route_id)
+    channel_meta = xc.new_channel_meta(
+        route_id, host or Path(command[0]).name, command, cwd=cwd, output_file=output_file,
+        stderr_file=stderr_file, socket_path=socket_path if channel is not None else None,
+        steerable=channel is not None and socket_path is not None,
+        reason=reason,
+        session_id=meta.get("session_id") if resume else None,
+    )
+    if channel is not None and socket_path is None:
+        channel_meta["reason"] = "no control socket path fits (set XDG_RUNTIME_DIR)"
 
     with ExitStack() as files:
         def destination(path, inherited):
@@ -573,24 +633,41 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
                 return inherited
             path = Path(path)
             path.parent.mkdir(parents=True, exist_ok=True)
-            return files.enter_context(path.open("wb"))
+            return files.enter_context(path.open("ab" if append else "wb"))
 
+        supervisor = None
         try:
             child_stdout = destination(output_file, stdout)
             child_stderr = destination(stderr_file, stderr)
-            proc = subprocess.Popen(command, cwd=cwd, stdin=stdin, stdout=child_stdout, stderr=child_stderr)
+            if channel is not None:
+                supervisor = xc.ExecSupervisor(
+                    channel, None, child_stdout, socket_path if channel_meta["steerable"] else None,
+                )
+                supervisor.bind_socket()
+                files.callback(supervisor.shutdown)
+                proc = subprocess.Popen(channel.argv, cwd=cwd, stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=child_stderr)
+                supervisor.proc = proc
+            else:
+                proc = subprocess.Popen(command, cwd=cwd, stdin=stdin, stdout=child_stdout, stderr=child_stderr)
         except OSError as exc:
             raise AgRouteError(f"exec: failed to launch {command[0]!r}: {exc}") from exc
 
+        def record_session(session_id):
+            channel_meta["session_id"] = session_id
+            xc.write_channel_meta(config.state_root, route_id, channel_meta)
+
+        xc.write_channel_meta(config.state_root, route_id, channel_meta)
         started = time.monotonic()
         prior_handlers = {}
+        returncode = None
         try:
             identity = capture_process_identity(proc.pid) or {
                 "pid": proc.pid, "start_token": None, "boot_id": None,
             }
             attach = {
                 "format": ROUTE_ATTACH_FORMAT,
-                "route_id": target["route_id"],
+                "route_id": route_id,
                 "attached_at": format_timestamp(_now_utc(now)),
                 "worker_process": identity,
             }
@@ -606,25 +683,51 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
                 for sig in (signal.SIGINT, signal.SIGTERM):
                     prior_handlers[sig] = signal.getsignal(sig)
                     signal.signal(sig, lambda received, frame: proc.send_signal(received) if proc.poll() is None else None)
-            proc.wait()
+            if supervisor is not None:
+                supervisor.on_session = record_session
+                supervisor.start()
+                returncode = supervisor.wait()
+            else:
+                proc.wait()
         finally:
             for sig, handler in prior_handlers.items():
                 signal.signal(sig, handler)
             if proc.poll() is None:
                 proc.terminate()
                 proc.wait()
+            if returncode is None:
+                returncode = proc.returncode
             ended = {
                 "format": ROUTE_ENDED_FORMAT,
-                "route_id": target["route_id"],
+                "route_id": route_id,
                 "ended_at": format_timestamp(_now_utc()),
                 "reason": "cli_exit",
-                "exit_code": proc.returncode,
+                "exit_code": returncode,
                 "seconds": round(time.monotonic() - started, 6),
             }
             with _usage_locked(config):
                 claim(config)
                 append_route_records(config.state_root, [ended])
-    return proc.returncode
+    return returncode
+
+
+def send_route_message(config, identifier, message, *, exec_args=()) -> dict:
+    """Deliver a user message to a route's live `agr exec` worker, or resume its finished session."""
+    from .exec_channel import deliver
+
+    if not isinstance(message, str) or not message.strip():
+        raise AgRouteError("send: message must be non-empty text")
+    target = resolve_open_plan_route(config.state_root, identifier, action="send")
+    return deliver(config, target, "send", message,
+                   exec_command=[sys.executable, "-m", "agroute"], exec_args=list(exec_args))
+
+
+def interrupt_route(config, identifier) -> dict:
+    """Stop the current turn of a route's live `agr exec` worker."""
+    from .exec_channel import deliver
+
+    target = resolve_open_plan_route(config.state_root, identifier, action="interrupt")
+    return deliver(config, target, "interrupt", None, exec_command=[])
 
 
 def attach_plan_route(

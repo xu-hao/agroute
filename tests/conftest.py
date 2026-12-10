@@ -1,6 +1,8 @@
 """Shared pytest fixtures."""
 
 import json
+import shutil
+import tempfile
 import time
 import pytest
 
@@ -36,6 +38,10 @@ def isolated_env(monkeypatch, tmp_path, request):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
+    # `agr exec` control sockets fall back here when the state-root path is too long for AF_UNIX.
+    runtime_dir = tempfile.mkdtemp(prefix="agr-rt-", dir="/tmp")
+    request.addfinalizer(lambda: shutil.rmtree(runtime_dir, ignore_errors=True))
+    monkeypatch.setenv("XDG_RUNTIME_DIR", runtime_dir)
     # Antigravity native-agent tracking reads this runtime state directory; never the real one.
     monkeypatch.setenv("AGROUTE_AGY_STATE_DIR", str(tmp_path / "agy-state"))
 

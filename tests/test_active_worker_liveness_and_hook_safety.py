@@ -100,7 +100,10 @@ def test_agr_exec_records_direct_subprocess_lifecycle_and_resume(tmp_path, monke
         while ready.exists() and router.show_route(rid, all_repos=False)["worker_alive"] is not True and time.monotonic() < deadline:
             time.sleep(0.02)
         assert ready.exists()
-        assert json.loads(ready.read_text()) == plan["invocation"]["worker_argv"][1:]
+        # `agr exec` owns the worker's input channel: `codex exec` runs as `codex app-server` (#195).
+        worker_argv = plan["invocation"]["worker_argv"]
+        assert worker_argv[1] == "exec"
+        assert json.loads(ready.read_text()) == ["app-server", "-c", "model_reasoning_effort=high"]
         running = router.show_route(rid, all_repos=False)
         assert running["worker_alive"] is True
         assert router.snapshot(all_repos=False)["routed_count"] == 1

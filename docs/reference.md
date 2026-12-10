@@ -737,13 +737,91 @@ tool delegation fails at launch (for example, if a host client reaches its local
 limit), the host agent can immediately execute `fallback` via CLI and record the outcome as raw native
 feedback (`howhard observe ... --native`). The fallback `argv` also runs through `agr exec`.
 
-`agr exec <route_id> [--cwd DIR] [--output-file PATH] [--stderr-file PATH]
+`agr exec <route_id> [--cwd DIR] [--output-file PATH] [--stderr-file PATH] [--no-channel]
 [-- <worker_argv...>]` resolves an open planned route, runs its stored `worker_argv` when
 none is supplied, streams stdout and stderr by default, and returns the worker's exit
 code. It writes `agroute-route-attach-v1` with the child's process identity at launch and
 `agroute-route-ended-v1` (`reason = "cli_exit"`, exit code, elapsed seconds) at exit.
 Another `agr exec` turn on an unclosed route reattaches a new worker and restores its
 active status until that turn ends. Unknown and closed routes are refused.
+
+(exec-input-channel)=
+### Messaging and interrupting `agr exec` workers (`agr send`, `agr interrupt`)
+
+`agr exec` owns the input channel of a worker whose argv its host adapter recognizes
+(`AgentAdapter.exec_channel`). The first prompt goes through that channel instead of the
+argv, and stdout is passed through to the same destination as before:
+
+| Host | Worker argv `agr exec` accepts | Channel | Message | Interrupt |
+| --- | --- | --- | --- | --- |
+| Claude Code | `claude -p ... --output-format stream-json ... [-- PROMPT]` | adds `--input-format stream-json --replay-user-messages` and writes stream-json on stdin | stream-json `user` message; lands in the running turn | stream-json `control_request` `interrupt` |
+| Codex | `codex exec --json [--model M] [-c K=V] [--sandbox S] [-C DIR] [--full-auto] [-o FILE] [--output-schema FILE] [--ephemeral] [--skip-git-repo-check] [--] PROMPT` | runs `codex app-server [-c K=V]` over stdio JSON-RPC (`initialize`, `thread/start` with `approvalPolicy = "never"`, `turn/start`) | `turn/steer` into the running turn, or `turn/start` when no turn runs | `turn/interrupt` |
+| Antigravity | `agy ... --output-format stream-json ... -p PROMPT` | drops `-p PROMPT`, adds `--input-format stream-json`, writes `{"event": "user", ...}` lines | stream-json `user` message; Antigravity runs a message sent mid-turn as the **next** turn | refused: its stream-json input has no interrupt request |
+
+The prompt comes from the argv (after `--` for Claude) or, when the argv carries none, from a
+piped stdin. Claude output keeps its stream-json events; replayed user messages appear with
+`isReplay: true`. Codex app-server notifications are translated into `codex exec --json`
+events (`thread.started`, `turn.started`, `item.started`, `item.completed` with snake_case
+item fields, `turn.completed` with `usage`, `turn.failed`, `error`); server requests such as
+approvals are answered with an error, as in unattended `codex exec`. `agr exec` returns 1 when
+a Codex turn fails or is interrupted, when `turn/start` is rejected, or when the
+`--output-schema` file cannot be read (reported as an `error` event). A worker argv the adapter does not recognize, any other
+executable, and `--no-channel` keep the previous behaviour: the argv runs unchanged with
+inherited stdin, and the route takes no messages.
+
+**Control socket.** While the worker runs, `agr exec` serves an `AF_UNIX` socket at
+`<state_root>/exec/<route_id>.sock` (or `$XDG_RUNTIME_DIR/agroute/<hash>/<route_id>.sock`
+when that path is too long for `AF_UNIX`); the directory is `0700` and the socket `0600`.
+`<state_root>/exec/<route_id>.json` (`agroute-exec-channel-v1`) records the host, the worker
+argv, working directory, output files, socket path, the worker's session id once the event
+stream reports it, and the `agr exec` process identity. A second `agr exec` on a route whose
+socket answers is refused.
+
+**Lifecycle.** After the worker's result, `agr exec` closes the input channel once every
+message sent has been consumed and the event stream reports no running background task:
+
+- Claude: every sent message has come back as a replayed user message and the latest
+  `system`/`background_tasks_changed` event lists no tasks. When a turn ends while a
+  background task still runs, `agr exec` waits for the follow-up turn Claude starts once the
+  task ends and closes after its result. Verified live with Claude Code 2.1.340 (`haiku`,
+  2026-12-09): after a `run_in_background` Bash task ended, `background_tasks_changed` listed no
+  tasks and the follow-up `system`/`init` arrived about 10 ms later, followed by its `result`.
+  The wait is bounded: if no follow-up turn starts within `CLAUDE_FOLLOWUP_GRACE_S` (default
+  30 seconds; `AGROUTE_EXEC_FOLLOWUP_GRACE_S` overrides it) after the tasks reach zero,
+  `agr exec` closes the input anyway, so the worker exits and the route still ends.
+- Codex: no turn is open and no `turn/start` or `turn/steer` request is pending.
+- Antigravity: one `result` has arrived for each message sent.
+
+The input also stays open while an `agr send` or `agr interrupt` request still awaits the
+worker's acknowledgement, and the close condition is re-checked once it arrives.
+
+If the worker has already closed its stdin when the first prompt is written (a broken pipe),
+`agr exec` drains its output and waits up to `INPUT_DRAIN_GRACE_S` (default 5 seconds;
+`AGROUTE_EXEC_DRAIN_GRACE_S` overrides it) for it to exit, then returns the worker's own exit
+code. A worker still running after that never received its prompt: `agr exec` terminates it,
+records the exit, and fails with the broken-pipe error. Any other error while writing the
+first prompt fails `agr exec` at once, and the worker is terminated.
+
+The worker then exits, `agr exec` writes `agroute-route-ended-v1`, and the route becomes `done`
+as before. Process identity, attach, and ended records are unchanged.
+
+**`agr send <route_id> MESSAGE`** (`-` reads the message from stdin) delivers a user message
+to the route's live `agr exec` and prints `{"route_id", "action": "send", "mode": "live",
+"host", "delivery", "protocol"}`. When the route is unclosed but its worker has finished,
+`agr send` resumes the recorded session as a new supervised `agr exec` turn
+(`agr exec <route_id> --resume`, which reruns the recorded worker argv with `--resume
+<session>` for Claude, `--conversation <id>` for Antigravity, or `thread/resume` for Codex,
+appends to the recorded output files, and reads the message from stdin) and prints
+`"mode": "resumed"` with `session_id` and `exec_pid`. Without recorded output files the
+resumed turn writes to `<state_root>/exec/<route_id>.resume.log`.
+
+**`agr interrupt <route_id>`** stops the current turn of the route's live `agr exec` worker
+and prints the same shape with `"action": "interrupt"`. The worker reports the interrupted
+turn as its result; unless a message is queued, the channel then closes and the worker exits.
+
+Both commands are refused (exit 1) for unknown or closed routes, for routes no `agr exec` has
+run, for workers started without an input channel, and, for `agr interrupt`, when no
+`agr exec` is live or no turn is running.
 
 An Antigravity native `swarm` worker writes no CLI capture artifact. Its actual token usage is
 recorded in the worker's own conversation transcript,
