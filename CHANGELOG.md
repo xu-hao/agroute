@@ -13,6 +13,60 @@
   single unlinked candidate (never the newest ambiguous route), `hooks/hooks.json` adds
   `spawn_agent` to its `PostToolUse` matcher, and `docs/reference.md` documents the findings and
   failure modes.
+- **Make the model-based route protocol for native agents robust and documented (#200).**
+  `agr plan` now emits native launch calls the host tool accepts: the Claude Code `Agent`
+  `model` is `opus`, `sonnet`, `haiku` or `fable` (the route keeps the resolved model, and an
+  unmappable model plans with a warning), and adapters normalize alias and full id for
+  comparison (`normalize_model`). Every native invocation carries the route token
+  `agroute-route: route-<id>` (`invocation.route_token`, ending the prompt; an Antigravity
+  `swarm` worker is named with the route ID), and `agr close --switched-to` continuation routes
+  now carry a stored invocation, returned as `continuation_invocation`. The new
+  `agroute.hooks.link_native_launch` helper links a launch to a route by token, else only when
+  exactly one open route matches the owner session, host tool and normalized model, and never by
+  newest route; the `post-tool` hook uses it for `invoke_subagent`, `swarm` and synchronous
+  `Agent` / `close_agent` completion instead of picking the newest route. The `Stop` reminder
+  lists the coordinator's open routes, marks those with no linked launch, and gives the exact
+  `howhard observe` or `agr close` commands. `docs/reference.md` documents which steps are
+  model-performed, each failure mode and how it shows, and what coordinators must do; the
+  `agroute` skill instructs coordinators accordingly.
+  Token links are documented as model-reported (the token is text the model copies): a token
+  links only a route planned for the same launch tool and, when the hook knows no session, only a
+  route no session owns; a synchronous `Agent` call with neither token nor model leaves its route
+  open; the Stop reminder names background `Agent` launches (tracked by #197) as a reason for
+  `no linked launch`; and the route loader skips `agroute-agent-event-v1` records.
+- **Message and interrupt running `agr exec` workers (#195).** `agr exec` now owns the input
+  channel of Claude Code, Codex, and Antigravity workers: Claude runs with stream-json input,
+  Codex runs on `codex app-server` (its notifications translated back into `codex exec --json`
+  events), and Antigravity runs with stream-json input. New `agr send ROUTE MESSAGE` delivers a
+  message to the running worker through an owner-only control socket, or resumes a finished
+  worker's session as a new supervised turn; new `agr interrupt ROUTE` stops the current turn
+  (Claude and Codex). `agr exec` closes the worker's input once its result arrives with nothing
+  queued and no background task running, so the route still ends as `done`. `--no-channel` keeps
+  the previous pass-through behaviour. Worker argv for Codex changes from `codex exec` to
+  `codex app-server`.
+- **Show verified and model-reported running counts separately (#196).** Routes gain
+  `run_state`, `run_evidence` and `run_source`; snapshots and `agr list --json` gain
+  `running_verified_count`, `running_reported_count` and `unrouted_agents` (from
+  `agroute-agent-event-v1` records and adapter tracker scans, with `routed_count` unchanged).
+  `agr list` adds a `RUN` column, a counts line and unrouted agents, `--state` accepts
+  `run_state` values, and `agr tui` shows `N routed · V running · M reported · K need outcome` with
+  the run state, evidence and source in the route detail and its modal. An agent's state is its
+  latest event by `at` (`ended` wins a tie), so a later `started` means it resumed.
+- **Track Antigravity native subagents from runtime state (#199).** `invoke_subagent`
+  children and `swarm` workers are now classified from state the Antigravity runtime writes:
+  conversation status and `not_fully_idle` in `conversation_summaries.db`, subagent and
+  swarm-roster kill state, and the owning process's presence lock. A finished or parked worker
+  reads as `ended` (`completed`). A killed one reads as `ended` (`killed`). A worker whose
+  `agy` process has exited reads as `ended` (`owner_gone`). Before this change, all of these
+  stayed open until `swarm kill`. `AgyAdapter.native_agent_tracker()` exposes the scan, and
+  `agr hook post-tool --host agy` appends `agroute-agent-event-v1` records for
+  `invoke_subagent`, `swarm add` / `kill`, and `manage_subagents kill` / `kill_all`. See
+  "Antigravity native agent tracking" in `docs/reference.md`.
+- **Scope CLI worker discovery to the owner's process tree (#207).** The `post-tool` hook no
+  longer binds another session's live `codex exec` / `claude -p` / `agy -p` process to a route;
+  only descendants of the route's live `owner_process` qualify, and with none the route ends
+  as `cli_exit`. The related tests now read an injected process root instead of the host's
+  real process table.
 
 ## 0.10.0 — 2026-12-07
 

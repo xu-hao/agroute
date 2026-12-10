@@ -184,6 +184,29 @@ def _row_outcome_label(row: dict) -> str:
     return "—"
 
 
+def _run_label(row: dict) -> str:
+    """Short running-state label; model-reported state is never shown as verified."""
+    state = row.get("run_state")
+    if state is None or state == "unknown":
+        return "—"
+    if state == "running":
+        return "running" if row.get("run_evidence") == "deterministic" else "running?"
+    return str(state)
+
+
+def _run_detail(row: dict) -> str:
+    state = row.get("run_state")
+    if state is None:
+        return "—"
+    evidence = {"deterministic": "verified", "model": "model-reported"}.get(row.get("run_evidence"))
+    parts = [str(state)]
+    if evidence:
+        parts.append(evidence)
+    if row.get("run_source"):
+        parts.append(f"via {row['run_source']}")
+    return " · ".join(parts)
+
+
 def _is_active_row(row: dict) -> bool:
     rs = _row_route_status(row)
     return rs in ("routed", "review")
@@ -196,6 +219,7 @@ def _row_matches_state(row: dict, needle: str) -> bool:
         rs,
         _row_route_label(row),
         row.get("outcome"),
+        row.get("run_state"),
         None if out == "—" else out,
         row.get("status"),
     )
@@ -330,6 +354,7 @@ def _detail_text(row: dict) -> str:
     worker_suffix = f" · worker_pid: {worker_txt}" if worker_txt else ""
     eff_suffix = f" ({row['effort'] if row.get('effort') is not None else '—'})"
     return (
+        f"running: {_run_detail(row)}\n"
         f"{row['route_id']} · route={route_lbl} · {row['execution_mode']} "
         f"({row['host_agent']} → {row['target_agent']}) · {_repository_label(row['repository'])}\n"
         f"target: {row['qualified_model']}{eff_suffix} · type: {row['task_type']} · "
@@ -369,6 +394,9 @@ def _modal_detail(row: dict) -> str:
         f"Owner session: {_owner_session_summary(row) or '—'}",
         f"Owner PID: {_owner_pid_summary(row) or '—'}",
         f"Worker PID: {_worker_pid_summary(row) or '—'}",
+        f"Run state: {row.get('run_state') or '—'}",
+        f"Run evidence: {row.get('run_evidence') or '—'}",
+        f"Run source: {row.get('run_source') or '—'}",
         f"Outcome: {outcome_disp}",
         f"Outcome source: {row.get('outcome_source') or '—'}",
         f"Cause: {row.get('cause') or '—'}",
@@ -1404,7 +1432,7 @@ def build_app(
         TITLE = "AGRoute"
         CSS = frame.CSS + """
         #routes, #quotas { min-height: 4; height: 1fr; }
-        #route-detail { height: 6; }
+        #route-detail { height: 8; }
         #filter-picker { width: 76%; max-width: 96; height: 70%; max-height: 24;
                          padding: 0 1; background: #ffffff; color: #111111;
                          border: double #111111; }
@@ -1813,6 +1841,11 @@ def build_app(
         def _update_subject_and_status(self, snapshot: dict) -> None:
             all_rows = list(snapshot.get("routes") or [])
             routed_count = snapshot.get("routed_count", 0)
+            running_verified = snapshot.get("running_verified_count", 0)
+            running_reported = snapshot.get("running_reported_count", 0)
+            need_outcome = sum(
+                1 for row in all_rows if _is_active_row(row) and row.get("run_state") != "running"
+            )
             observed_count = snapshot.get("observed_count", 0)
             history = "shown · h hide" if self._show_history else "hidden · h show"
             repository = "all repos"
@@ -1838,7 +1871,8 @@ def build_app(
             else:
                 self.query_one("#route-subject", Static).update(
                     f"MACHINE │ AGROUTE │ [ROUTES] · quotas (u) │ "
-                    f"{routed_count} routed · {observed_count} observed · "
+                    f"{routed_count} routed · {running_verified} running · {running_reported} reported · "
+                    f"{need_outcome} need outcome · {observed_count} observed · "
                     f"{repository} · {agent} · {model} · {state} · observed {history}"
                 )
             agent_summary = _agent_status_summary(snapshot.get("agents") or {})

@@ -700,18 +700,33 @@ eligible candidate pool and emits an `agroute-execution-plan-v1` object:
 - **`execution_mode = "native"` (`target_agent == host_agent`)**:
   - `agy`, concrete model slug (for example `claude-opus-5-5-high`): `tool_name = "swarm"`
     with `action = "add"`, `name`, `model` (the slug, which already names its effort),
-    `workspace`, and optional `brief` (the prompt). `name` is the `--role` reduced to a
-    lowercase roster slug matching `[a-z0-9]+(-[a-z0-9]+)*` and clamped to at most 24
-    characters without trailing hyphens, for example `Parser Builder`
-    becomes `parser-builder`. An empty result or a reserved roster name (`all`,
-    `coordinator`) becomes `task-worker`.
+    `workspace`, and optional `brief` (the prompt). `name` is the route ID, so the worker
+    can be linked back to its route and addressed by `swarm` `action = "kill"` (see
+    {ref}`native-route-protocol`). `AgentAdapter.build_native_invocation` alone builds the
+    role slug instead: `--role` reduced to a lowercase roster slug matching
+    `[a-z0-9]+(-[a-z0-9]+)*`, clamped to at most 24 characters without trailing hyphens
+    (`Parser Builder` becomes `parser-builder`; an empty result or a reserved roster name
+    (`all`, `coordinator`) becomes `task-worker`).
   - `agy`, configured `invoke_subagent` tier (`inherit`, `flash_lite`, `flash`, `pro`):
     `tool_name = "invoke_subagent"` with `TypeName`, `Model`, `Role`, `Workspace`, and
     optional `Prompt`.
   - `claude`: `tool_name = "Agent"` with `subagent_type`, `description`, `model`, `effort`,
-    and optional `prompt`.
+    and optional `prompt`. The `Agent` tool accepts only `opus`, `sonnet`, `haiku` or `fable`
+    for `model`, so `model` is that alias (`claude-opus-5-5` becomes `opus`). The route keeps
+    the resolved model: `resolved_target.model`, `howhard_cell.model` and the route's `model`
+    stay `claude-opus-5-5`, and `fallback.worker_argv` keeps the full id because `claude -p
+    --model` accepts it. A model that names none of the four aliases is emitted unchanged
+    with a `plan:` warning, since the tool may refuse it.
   - `codex`: `tool_name = "spawn_agent"` with `model`, `reasoning_effort`, optional
     `agent_type`, and optional `prompt`.
+- **Route token on every native invocation.** `invocation.route_token` is the exact line
+  `agroute-route: <route_id>`. When the plan has a prompt, the token ends that prompt
+  parameter (`prompt`, `Prompt` or `brief`) as its own line and `invocation.route_token_embedded`
+  is `true`. A `swarm` invocation embeds the token in `name` instead. Without `--prompt`
+  there is no prompt parameter, `route_token_embedded` is `false`, and the coordinator ends
+  the prompt it writes with the `route_token` line. A native `agr close --switched-to`
+  continuation route gets the same kind of invocation (see
+  {ref}`native-route-protocol`).
 - **`execution_mode = "cli"` (`target_agent != host_agent`)**:
   - `invocation.argv` runs `agr exec <route_id> -- <worker_argv...>`; `worker_argv`
     preserves the target command for inspection. The wrapper carries explicit config,
@@ -737,13 +752,91 @@ tool delegation fails at launch (for example, if a host client reaches its local
 limit), the host agent can immediately execute `fallback` via CLI and record the outcome as raw native
 feedback (`howhard observe ... --native`). The fallback `argv` also runs through `agr exec`.
 
-`agr exec <route_id> [--cwd DIR] [--output-file PATH] [--stderr-file PATH]
+`agr exec <route_id> [--cwd DIR] [--output-file PATH] [--stderr-file PATH] [--no-channel]
 [-- <worker_argv...>]` resolves an open planned route, runs its stored `worker_argv` when
 none is supplied, streams stdout and stderr by default, and returns the worker's exit
 code. It writes `agroute-route-attach-v1` with the child's process identity at launch and
 `agroute-route-ended-v1` (`reason = "cli_exit"`, exit code, elapsed seconds) at exit.
 Another `agr exec` turn on an unclosed route reattaches a new worker and restores its
 active status until that turn ends. Unknown and closed routes are refused.
+
+(exec-input-channel)=
+### Messaging and interrupting `agr exec` workers (`agr send`, `agr interrupt`)
+
+`agr exec` owns the input channel of a worker whose argv its host adapter recognizes
+(`AgentAdapter.exec_channel`). The first prompt goes through that channel instead of the
+argv, and stdout is passed through to the same destination as before:
+
+| Host | Worker argv `agr exec` accepts | Channel | Message | Interrupt |
+| --- | --- | --- | --- | --- |
+| Claude Code | `claude -p ... --output-format stream-json ... [-- PROMPT]` | adds `--input-format stream-json --replay-user-messages` and writes stream-json on stdin | stream-json `user` message; lands in the running turn | stream-json `control_request` `interrupt` |
+| Codex | `codex exec --json [--model M] [-c K=V] [--sandbox S] [-C DIR] [--full-auto] [-o FILE] [--output-schema FILE] [--ephemeral] [--skip-git-repo-check] [--] PROMPT` | runs `codex app-server [-c K=V]` over stdio JSON-RPC (`initialize`, `thread/start` with `approvalPolicy = "never"`, `turn/start`) | `turn/steer` into the running turn, or `turn/start` when no turn runs | `turn/interrupt` |
+| Antigravity | `agy ... --output-format stream-json ... -p PROMPT` | drops `-p PROMPT`, adds `--input-format stream-json`, writes `{"event": "user", ...}` lines | stream-json `user` message; Antigravity runs a message sent mid-turn as the **next** turn | refused: its stream-json input has no interrupt request |
+
+The prompt comes from the argv (after `--` for Claude) or, when the argv carries none, from a
+piped stdin. Claude output keeps its stream-json events; replayed user messages appear with
+`isReplay: true`. Codex app-server notifications are translated into `codex exec --json`
+events (`thread.started`, `turn.started`, `item.started`, `item.completed` with snake_case
+item fields, `turn.completed` with `usage`, `turn.failed`, `error`); server requests such as
+approvals are answered with an error, as in unattended `codex exec`. `agr exec` returns 1 when
+a Codex turn fails or is interrupted, when `turn/start` is rejected, or when the
+`--output-schema` file cannot be read (reported as an `error` event). A worker argv the adapter does not recognize, any other
+executable, and `--no-channel` keep the previous behaviour: the argv runs unchanged with
+inherited stdin, and the route takes no messages.
+
+**Control socket.** While the worker runs, `agr exec` serves an `AF_UNIX` socket at
+`<state_root>/exec/<route_id>.sock` (or `$XDG_RUNTIME_DIR/agroute/<hash>/<route_id>.sock`
+when that path is too long for `AF_UNIX`); the directory is `0700` and the socket `0600`.
+`<state_root>/exec/<route_id>.json` (`agroute-exec-channel-v1`) records the host, the worker
+argv, working directory, output files, socket path, the worker's session id once the event
+stream reports it, and the `agr exec` process identity. A second `agr exec` on a route whose
+socket answers is refused.
+
+**Lifecycle.** After the worker's result, `agr exec` closes the input channel once every
+message sent has been consumed and the event stream reports no running background task:
+
+- Claude: every sent message has come back as a replayed user message and the latest
+  `system`/`background_tasks_changed` event lists no tasks. When a turn ends while a
+  background task still runs, `agr exec` waits for the follow-up turn Claude starts once the
+  task ends and closes after its result. Verified live with Claude Code 2.1.340 (`haiku`,
+  2026-12-09): after a `run_in_background` Bash task ended, `background_tasks_changed` listed no
+  tasks and the follow-up `system`/`init` arrived about 10 ms later, followed by its `result`.
+  The wait is bounded: if no follow-up turn starts within `CLAUDE_FOLLOWUP_GRACE_S` (default
+  30 seconds; `AGROUTE_EXEC_FOLLOWUP_GRACE_S` overrides it) after the tasks reach zero,
+  `agr exec` closes the input anyway, so the worker exits and the route still ends.
+- Codex: no turn is open and no `turn/start` or `turn/steer` request is pending.
+- Antigravity: one `result` has arrived for each message sent.
+
+The input also stays open while an `agr send` or `agr interrupt` request still awaits the
+worker's acknowledgement, and the close condition is re-checked once it arrives.
+
+If the worker has already closed its stdin when the first prompt is written (a broken pipe),
+`agr exec` drains its output and waits up to `INPUT_DRAIN_GRACE_S` (default 5 seconds;
+`AGROUTE_EXEC_DRAIN_GRACE_S` overrides it) for it to exit, then returns the worker's own exit
+code. A worker still running after that never received its prompt: `agr exec` terminates it,
+records the exit, and fails with the broken-pipe error. Any other error while writing the
+first prompt fails `agr exec` at once, and the worker is terminated.
+
+The worker then exits, `agr exec` writes `agroute-route-ended-v1`, and the route becomes `done`
+as before. Process identity, attach, and ended records are unchanged.
+
+**`agr send <route_id> MESSAGE`** (`-` reads the message from stdin) delivers a user message
+to the route's live `agr exec` and prints `{"route_id", "action": "send", "mode": "live",
+"host", "delivery", "protocol"}`. When the route is unclosed but its worker has finished,
+`agr send` resumes the recorded session as a new supervised `agr exec` turn
+(`agr exec <route_id> --resume`, which reruns the recorded worker argv with `--resume
+<session>` for Claude, `--conversation <id>` for Antigravity, or `thread/resume` for Codex,
+appends to the recorded output files, and reads the message from stdin) and prints
+`"mode": "resumed"` with `session_id` and `exec_pid`. Without recorded output files the
+resumed turn writes to `<state_root>/exec/<route_id>.resume.log`.
+
+**`agr interrupt <route_id>`** stops the current turn of the route's live `agr exec` worker
+and prints the same shape with `"action": "interrupt"`. The worker reports the interrupted
+turn as its result; unless a message is queued, the channel then closes and the worker exits.
+
+Both commands are refused (exit 1) for unknown or closed routes, for routes no `agr exec` has
+run, for workers started without an input channel, and, for `agr interrupt`, when no
+`agr exec` is live or no turn is running.
 
 An Antigravity native `swarm` worker writes no CLI capture artifact. Its actual token usage is
 recorded in the worker's own conversation transcript,
@@ -859,13 +952,14 @@ interface and dynamic dispatch registry (`agroute.adapters`). Each supported age
 - `capture_adapter`: CLI stream output capture protocol name (`agy-print-v1`, `claude-sdk-v1`, `codex-exec-v1`).
 - `validate_native_candidate`: agent-specific constraints on native subagent model parameters (in Antigravity, a concrete model slug or an `invoke_subagent` tier).
 - `discover_candidates`: surface-aware local model discovery (`native` vs `cli`).
-- `build_native_invocation`: formats the native tool call directive (`swarm` or `invoke_subagent`, `Agent`, `spawn_agent`).
+- `build_native_invocation`: formats the native tool call directive (`swarm` or `invoke_subagent`, `Agent`, `spawn_agent`). `native_launch_model` and `native_launch_warning` give the model value the launch tool accepts (the Claude `Agent` alias) and flag one it may refuse; `native_prompt_params` and `tag_native_invocation` name the prompt parameter and add the {ref}`route token <native-route-protocol>`; `normalize_model` makes an alias and its full id compare equal.
 - `build_cli_invocation`: constructs the non-interactive CLI argv and prompt delivery mechanism.
 - `discover_live_usage_patch`: discovers rate-limit telemetry from local session files and probe caches.
 - `probe_usage`: performs zero-token or RPC rate-limit probing.
 - `resolve_quota_group` & `resolve_quota_pools`: resolves model-specific or multi-provider quota buckets (such as `3p` and `gemini` pools).
 - `rate_card_key`: resolves a candidate cell to its exact built-in {ref}`rate-card <built-in-rate-cards>` catalog key, or `None`.
-- Optional default-implemented backend hooks (`plan_presets`, `plan_aliases`, `pool_group_alias`, `uses_top_level_fallback_for_pool`, `default_pool_order`, `cli_binary`, `session_env_vars`, `session_payload_keys`, `matches_cli_worker_argv`, `matches_cli_command`, `matches_host_payload`, `native_completion_tools`, `uses_idle_stop_protocol`, `handles_stop_payload`, `migrate_usage_state`, and `matches_model_hint`) that decouple configuration plans, calibration/TUI pool ordering, OS/session liveness, lifecycle hooks, legacy usage store migration, and bare-model inference from hardcoded agent lists.
+- `native_agent_tracker`: `None` when the host has no deterministic instrumentation for its native agents, or a tracker whose `scan(owner_sessions)` returns `agroute-agent-event-v1` records derived from runtime state. Antigravity returns one; see {ref}`antigravity-native-agent-tracking`.
+- Optional default-implemented backend hooks (`plan_presets`, `plan_aliases`, `pool_group_alias`, `uses_top_level_fallback_for_pool`, `default_pool_order`, `cli_binary`, `session_env_vars`, `session_payload_keys`, `matches_cli_worker_argv`, `matches_cli_command`, `matches_host_payload`, `native_completion_tools`, `normalize_model`, `native_launch_model`, `native_launch_warning`, `native_prompt_params`, `tag_native_invocation`, `uses_idle_stop_protocol`, `handles_stop_payload`, `migrate_usage_state`, and `matches_model_hint`) that decouple configuration plans, calibration/TUI pool ordering, OS/session liveness, lifecycle hooks, legacy usage store migration, and bare-model inference from hardcoded agent lists.
 
 New agent integrations or mock adapters can be registered dynamically via `register_adapter(adapter)`
 and queried with `get_adapter(name)` (with `registered_agents()` exposing every registered backend across validation, config loading, usage stores, hooks, liveness, TUI, and routing without core edits).
@@ -879,7 +973,8 @@ correlates these records with `.git/howhard/` (`payloads.sqlite3`, `decision-eve
 `outcomes.jsonl`, and `pending.jsonl`, including `amends` chains). Automatic receipt linking
 uses only `decision_id`; keep howhard's `--id` as a human-readable execution ID.
 
-The `ROUTE` column belongs to agroute: `routed` and `review` are active; `stale` marks an
+The `ROUTE` column belongs to agroute: `routed` and `review` are open (see "Running state"
+below for which open routes are actually running); `stale` marks an
 unobserved, unclosed route whose owning conversation (`owner_session`) ended or whose
 recorded owning OS process (`owner_process`) has exited;
   `done`, `switched`, and `cancelled` are terminal (a route whose worker execution has
@@ -961,16 +1056,47 @@ not create a howhard capability observation. JSON exposes `route_status`, `outco
   The display refreshes after a probe finishes. `--no-probe` disables these probes.
 - `agr list [--all] [--repo NAME] [--agent AGENT] [--model MODEL] [--state STATE] [--limit N] [--json]`:
   scriptable tabular or JSON view of the same route records. `--state` accepts route
-  lifecycle (`routed`, `review`, `stale`, `done`, `switched`, `cancelled`) or outcome values,
-  including `unscored`.
+  lifecycle (`routed`, `review`, `stale`, `done`, `switched`, `cancelled`), outcome values
+  (including `unscored`), or running state (`running`, `ended`, `planned`, `unknown`).
 - `agr show <id> [--json]`: full route record, invocation details, owner session and PID state, and decision metadata
   for a route ID, decision ID, or execution ID.
+
+### Running state: verified and model-reported counts
+
+`routed_count` (routes still `routed` or `review`) is not a count of running agents: a native
+route stays open until it is observed or closed. Every route therefore also carries a derived
+running state, and snapshots (`agr list --json`, `agr tui`) count running agents separately:
+
+- `run_state`: `running`, `ended`, `planned` (no launch linked) or `unknown`.
+- `run_evidence`: `deterministic` when the state comes from process identity or runtime-emitted
+  host instrumentation (`agroute-agent-event-v1` records linked by `route_id`, or adapter
+  tracker scans of runtime state); `model` when it rests only on model-performed steps (no launch
+  recorded, a recorded `subagent_id` or worker name, an `ended` marker, or `agr close`), and `null`
+  only when `run_state` is `unknown`. Linked agent events take precedence over `agr close`.
+- `run_source`: the source behind `run_state` (`process`, `hook:<event>[:<tool>]`,
+  `state:<what was read>`, `agr close`, `agr attach`, or `hook`).
+- `running_verified_count`: live wrapped (`agr exec`) workers plus native agents whose latest
+  event (by `at`, `ended` winning a tie) is `started`, including agents that no route links. A
+  `started` later than an `ended` means the agent resumed and counts again.
+- `running_reported_count`: open routes whose running state is model-reported only.
+- `unrouted_agents`: the running native agents no route links (`host`, `agent_id`, `source`, `at`).
+
+An agent's state is its event with the latest `at`; on equal `at`, `ended` wins. A repeated or
+older record therefore never changes the state, and a `started` later than an `ended` means the
+agent resumed (for example a message waking an idle worker). Records without a usable `at` sort
+oldest. Model-reported state is never presented as verified: `agr list` marks it `running?` (verified is
+`running`), `agr tui` headlines `N routed · V running · M reported · K need outcome` (`K` counts open routes
+that are not running), and the route detail prints `run_state · verified|model-reported · via
+<source>`. `agr list --state` also accepts `run_state` values, and `agr list` prints the two
+counts and each unrouted agent below the table.
 
 ### Zero-TTL conversation & process liveness (`owner_session`, `agr hook`, `agr attach`, `agr plan --replaces`)
 
 `agroute` never imposes a wall-clock TTL on active route status, and treats `native` and
 `cli` routes identically: a route stays `routed` / `review` across multi-step workflows for
-hours or days until observed, closed, or ended with its owning conversation or process:
+hours or days until observed, closed, or ended with its owning conversation or process.
+Staying open is not the same as running: see "Running state" above for `run_state` and the
+verified and model-reported counts:
 
 - **Consistent `owner_session` capture**: `agr plan` (and `agr close --switched-to`)
   automatically records `owner_session` (`{host, session_id}`) from `--session-id` /
@@ -986,17 +1112,24 @@ hours or days until observed, closed, or ended with its owning conversation or p
   - `post-tool` (`run_command|swarm|invoke_subagent|manage_subagents` in Antigravity,
     `Bash|Agent|spawn_agent|close_agent` in Claude Code / Codex) backfills `owner_session` strictly from new route IDs emitted in `agr plan` or
     `agr close --switched-to` outputs (never from `agr list`, `agr show`, or input arguments),
-    rebinds default `"task-worker"` swarm roster names on `swarm` `action = "add"`, links
-    `spawn_agent` to a single token-matched or unique open Codex route when dispatched via
+    links a `swarm` `action = "add"` worker to its route by route-ID name or, failing that,
+    by the one open matching route (never the newest; see {ref}`native-route-protocol`), links
+    `spawn_agent` to a single token-matched or unique open Codex route via
     `ROUTE_ATTACH_FORMAT` (`subagent_id`), ends `close_agent` strictly by closed `agent_id`
     (or a single unlinked Codex candidate when no open or ended route is linked to that
-    agent ID, never newest-wins), records
+    agent ID, never newest-wins; see {ref}`codex-native-subagents`), records
     non-close `agroute-route-ended-v1` events on `swarm` `action = "kill"`,
     `manage_subagents` `Action = "kill"` / `"kill_all"`, synchronous Claude `Agent`
     completion, or raw synchronous CLI worker completion, and attaches
     live background CLI `worker_process` identities (`{pid, start_token, boot_id}`) so
     `routed_count` tracks active workers and resumes cleanly across `codex exec resume` turns.
-    `invoke_subagent` binds its returned `conversationId` as `subagent_id` for targeted kills.
+    Discovery binds only a live worker (matching agent and model) that is a descendant of the
+    route's live `owner_process`; a worker from another session is never bound. With no known
+    owner, or no descendant, nothing is bound and the hook records the synchronous
+    `cli_exit` ended event as before.
+    `invoke_subagent` binds its returned `conversationId` as `subagent_id` for targeted kills,
+    on the route its `Prompt` token names or the one open matching route; a synchronous
+    `Agent` completion or `close_agent` ends a route only when exactly one resolves.
     `agr exec` writes its own exact CLI lifecycle events; the command-string hook remains a
     fallback for direct worker CLI calls.
   - `stop` requires explicit `fullyIdle == true` on Antigravity (ignoring `protojson`-omitted
@@ -1005,7 +1138,9 @@ hours or days until observed, closed, or ended with its owning conversation or p
     that conversation across any registered repository, `stop` nudges once
     (`{"decision": "continue", ...}` on Antigravity `NO_TOOL_CALL` with
     `not continuationActive` and `executionNum == 0`, `{"decision": "block", ...}` on
-    Claude/Codex) so forgotten observations/closures complete cleanly; on `USER_CANCELED`,
+    Claude/Codex) so forgotten observations/closures complete cleanly. The reminder lists the
+    open routes with whether each has a linked launch and the exact `howhard observe` or
+    `agr close` commands (see {ref}`native-route-protocol`); on `USER_CANCELED`,
     `ERROR`, budget/invocation limits, or repeated Antigravity idle stop, it appends
     `agroute-route-stale-v1` events and releases unspent reservations.
   - `session-end` appends `agroute-route-stale-v1` events and releases unspent reservations
@@ -1028,6 +1163,8 @@ hours or days until observed, closed, or ended with its owning conversation or p
   - On its own, `--pid` binds the worker if the PID is a recognized CLI worker invocation
     (`codex exec`, `claude -p`, or `agy -p`) or, for a CLI route, a distinct descendant of
     the current live owner. Otherwise it binds the owner.
+    An explicit recognized CLI worker PID binds even outside the owner's process tree, because
+    the operator named it; hook discovery never does.
   - `--session-id` binds `owner_session`. `--host` selects the session's host agent.
 - **Non-terminal `stale` status**: when an unclosed, unobserved route receives an
   `agroute-route-stale-v1` event or its `owner_process` is no longer running, `route_status`
@@ -1041,6 +1178,178 @@ hours or days until observed, closed, or ended with its owning conversation or p
   reservation once the new plan succeeds. If the replacement plan is refused, the original
   route and its reservation remain unchanged.
 
+(native-route-protocol)=
+### Native route protocol: the model-based fallback
+
+A native agent (an `Agent`, `spawn_agent`, `invoke_subagent` or `swarm` launch inside the
+coordinating session) is not an `agr exec` process, so `agroute` cannot watch it start or
+end. Wherever a host provides deterministic signals (runtime hook events or runtime-written
+state), its agents are tracked from those, and their routes show
+`run_evidence = deterministic`. For every route that no such signal covers, tracking rests on
+steps the model performs. This section is the contract for those steps and for how they fail.
+
+Which steps are which:
+
+| Step | Performed by | Evidence |
+| --- | --- | --- |
+| Run `agr plan` and read the plan | Model | The route record exists, so `run_state` is at least `planned`. |
+| Copy `invocation.parameters` into the host's launch tool unchanged | Model | None: a copied call is indistinguishable from a retyped one. |
+| Record the owner session on the route | Deterministic: `agr plan` reads the host session variables, and the `post-tool` hook backfills it from the `agr plan` output | Process or hook. |
+| Link a launch to its route | The `post-tool` hook matches deterministically, but its input is model-written: a token the model copied into the launch, or the launch's own tool and model. A link by token is only as good as the copied token, so it is model-reported | `run_evidence = model`. A launch that is not linked leaves `run_state = planned`. |
+| Record `howhard observe` or `agr close` | Model | `run_evidence = model`. |
+| End of a native agent | Deterministic where the host reports it; otherwise the model, through the observation or close | `run_evidence = model` until then. |
+
+**Launch calls.** The plan's `invocation.parameters` is a call the host tool accepts: the
+Claude `Agent` `model` is one of `opus`, `sonnet`, `haiku` or `fable` (the route keeps the full
+resolved id), and every native invocation carries the route token described under
+{ref}`plan resolution <plan-route-token>`. The coordinator copies `parameters` as given and,
+when `route_token_embedded` is `false`, ends its prompt with the `route_token` line.
+
+(plan-route-token)=
+**The route token** is `agroute-route: route-<12 hex>`, one line at the end of the prompt (an
+Antigravity `swarm` worker is named with the route ID instead). Hooks read it from the launch
+tool input. It is a linking aid: counting never requires it, and a launch without it is still
+counted wherever a host tracker sees it. Several different tokens in one launch input
+contradict each other and name no route.
+
+**Linking a launch to a route** (`agroute.hooks.link_native_launch(config, payload, *, host,
+tool, model=None, launch_input=None, session_id=None, include_linked=False)`, returning a
+`LaunchLink` with `route_id`, `method`, `candidates`, `state_root` and `capture_root`). The
+`post-tool` hook calls it; it only reads the route store. No host tracker calls it yet: trackers
+that read runtime state arrive with the per-host tracking work (#197 for Claude Code, #198 for
+Codex and #199 for Antigravity).
+
+1. **By token.** When the launch input names exactly one route, the launch links to it if it is
+   open, native on `host`, planned for the same launch tool, and owned by `session_id` (when the
+   hook knows no session, only a route that no session owns). `method = "token"`. The matching
+   is deterministic, but the token is text the model copied into the launch, so the link is
+   model-reported: a token copied from another open route in the same session links to that
+   route. A token naming no such route links nothing and does not fall back to step 2.
+2. **Else only when exactly one open route matches.** The same owner session, the same
+   launch tool, the same model after `AgentAdapter.normalize_model` (so `opus` equals
+   `claude-opus-5-5`; a launch that reports no model matches any), and no launch linked to it
+   yet (a route with an agent event, a bound subagent or a bound worker name is linked).
+   `method = "unique"`.
+3. **Never by recency.** When several routes match, `method = "ambiguous"`, `route_id` stays
+   `None` and `candidates` lists them; nothing is linked or ended. No match is
+   `method = "none"`.
+
+The `post-tool` hook uses it to bind an `invoke_subagent` child, a `swarm` worker name, or a
+`spawn_agent` child (`subagent_id`) to their routes, and to end the route a synchronous `Agent`
+(Claude Code) call finished (`close_agent` matches by linked `subagent_id` first, then token or
+a single unlinked Codex candidate; see {ref}`codex-native-subagents`). A hook that cannot
+resolve one route changes nothing.
+
+A synchronous `Agent` call is its own launch and completion, so the hook cannot require an
+earlier linked launch. Without a token it ends a route only when the call reports a model and
+exactly one open route in the session has that model and launch tool; a call that reports no
+model leaves every route open. Even then an unrelated synchronous `Agent` of the same model
+ends a planned route that was never launched, so such an end is model-reported. A background
+`Agent` launch (`run_in_background`) is never linked or ended by the hook: it returns before
+the agent runs, and tracking it needs the Claude Code tracker (#197). Its route shows `no
+linked launch` until then.
+
+**Stop reconciliation.** `agr hook stop` (a `block` on Claude Code and Codex when
+`stop_hook_active` is false, a `continue` on Antigravity when idle) lists the coordinator's open
+routes, at most eight with a count of the rest. Each entry says whether its launch is linked
+(`launch linked`, or `no linked launch`), and gives the exact commands: `howhard observe
+<decision_id> <clean|loud|silent|interrupted> --id <EXECUTION_ID> --json` for a matched
+receipt (the host-affinity `--native` form and its `agr close ROUTE_ID --obs <EXECUTION_ID>`
+follow for a raw native route, and `agr close ROUTE_ID --tokens <N> --seconds <SEC> --credit-usd <USD>`
+for a continuation route), and `agr close ROUTE_ID --status cancelled` for a route that was
+abandoned or never launched.
+
+Failure modes and how they show (`agr list`, `agr tui`, snapshots):
+
+| Failure | What it looks like | What to do |
+| --- | --- | --- |
+| The model plans but never launches | `run_state = planned`, `run_evidence = model`; the Stop reminder says `no linked launch` | `agr close ROUTE_ID --status cancelled` |
+| The agent runs in the background (`run_in_background`) | The hook links nothing, so the route stays `planned` and the Stop reminder says `no linked launch` although the agent runs (the reminder names this case) | `howhard observe` or `agr close` when it finishes; runtime tracking is #197 |
+| The token was copied from another open route | The launch links to that other route, not the planned one | Launch once per route, with that route's own call |
+| The launch call was retyped, so the token is gone, and several routes match | The route stays unlinked (`planned`); the launch is not counted against any route | Launch once per route with the plan's call unchanged; close the stray route |
+| The launch used a different model than planned | No match by model; the route stays `planned` | Re-plan (`agr plan --replaces ROUTE_ID`) or close the route with `--status cancelled` |
+| The token names a route that is closed or another session's | Nothing links; no guess is made | Plan a fresh route for the launch |
+| The agent finished but the coordinator never records it | `run_evidence = model`: the route stays open and counts only as model-reported, never as verified running | `howhard observe` or `agr close` |
+| The coordinator's session ends or is canceled first | The route turns `stale` (`session-end`, or `stop` on a cancel) | A late `howhard observe` or `agr close` still settles it |
+| The host rejects the native call (slot limit or HTTP 429) | The route stays `planned` | Use `fallback.argv`, or re-plan with `--replaces`, as the skill describes |
+
+A route resting on these steps is reported as model-reported; displays never present it as
+verified.
+
+Coordinators must: copy the plan's `invocation.parameters` unchanged (and the `route_token`
+line when `route_token_embedded` is `false`); launch exactly one agent per route; and record
+`howhard observe` or `agr close` for every route, including abandoned (`--status cancelled`) and
+switched (`--switched-to`) ones. A `--switched-to` continuation route is launched with its own
+`continuation_invocation` (also stored as the route's `invocation`), whose prompt the
+coordinator writes and ends with that route's token.
+
+(antigravity-native-agent-tracking)=
+### Antigravity native agent tracking
+
+Antigravity writes deterministic runtime state for its native subagents, so `agroute` tracks
+`invoke_subagent` children and `swarm` workers from that state and from runtime hook events.
+It never relies on model-authored text for this. Both sources emit `agroute-agent-event-v1`
+records (`host = "agy"`, `agent_id` = the child's conversation ID, `owner_session_id` = the
+launching conversation).
+
+**Runtime state read.** `AgyAdapter.native_agent_tracker()` returns an `AgyNativeTracker`
+that reads the Antigravity CLI state directory (`$AGROUTE_AGY_STATE_DIR`, default
+`~/.gemini/antigravity-cli`) read-only. It never takes a lock or writes a file:
+
+| Source | What it gives |
+| --- | --- |
+| `conversation_summaries.db` (`conversation_summaries` table) | per conversation: `status` (`CASCADE_RUN_STATUS_RUNNING` / `_IDLE`), `not_fully_idle`, `killed`, `parent_conversation_id`, `last_modified_time` |
+| `brain/<parent>/.system_generated/subagents/<child>.json` | `state`: `SUBAGENT_STATE_ALIVE` (not killed) or `SUBAGENT_STATE_KILLED`, for `invoke_subagent` children and swarm workers |
+| `brain/<coordinator>/.system_generated/swarm/members.json` | swarm roster name → `conversation_id`, `phase`, `killed`, `applied_model` |
+| `presence/<root conversation>.lock` | `flock`ed by the live `agy` process that owns the conversation tree and released when it exits. It is read through `/proc/locks`. |
+| `brain/<child>/.system_generated/logs/transcript.jsonl` (first steps only) | the launch prompt, which holds the route token, and the model the host ran |
+
+`scan(owner_sessions)` returns one event per child of each owning conversation. A child
+appears if a summary row names that conversation as its parent, or if the conversation's
+`subagents/` directory or swarm roster lists it:
+
+| Child state | Event | `reason` | `source` |
+| --- | --- | --- | --- |
+| subagent `SUBAGENT_STATE_KILLED`, roster `phase = KILLED` / `killed`, or row `killed` | `ended` | `killed` | `state:subagents`, `state:swarm-members` or `state:conversation_summaries` |
+| row `IDLE` with `not_fully_idle` unset (finished, or a swarm worker parked after its turn) | `ended` | `completed` | `state:conversation_summaries` |
+| row `RUNNING`, or `IDLE` with `not_fully_idle` set (waiting on a background task), and the root's presence lock is held | `started` | — | `state:conversation_summaries` |
+| the same, but no process holds the root's presence lock | `ended` | `owner_gone` | `state:presence-lock` |
+| no row yet, an unrecognized `status`, an unreadable or unrecognized database, or no readable `/proc/locks` for an active row | none (state `unknown`) | | |
+
+`at` is the row's `last_modified_time`, which the runtime writes. A swarm worker that a later
+message wakes therefore reports a newer `started`. An agent's state is its record with the latest `at`, and `ended` wins when two records have the same `at`.
+Antigravity leaves some rows, `RUNNING` ones included, at Go's zero time
+(`0001-01-01 00:00:00`). That value is not a real timestamp, so those rows report the scan
+time instead. Otherwise every hook event would outrank them.
+Nested children resolve liveness through their root conversation, because only root
+conversations hold presence locks. The database alone cannot show that the owner has exited:
+in a live probe, a child row kept `not_fully_idle` set for about 100 s after its owning
+process exited. `route_id` comes from an `agroute-route: route-<12 hex>` token in the
+child's launch prompt, or from a route ID embedded in the swarm roster name. Otherwise it is
+`null`.
+
+**Hook events.** `agr hook post-tool --host agy` appends the same records as they happen.
+The `source` is `hook:PostToolUse:<tool>` and `at` is the hook time:
+
+- `invoke_subagent` → `started` for each returned child `conversationId`. If the call
+  launched exactly one child, the record takes its `route_id` from the route token in the
+  tool input.
+- `swarm` `action = "add"` with result `status = "added"` → `started` for the result's
+  `conversation_id`, using the result's `model` and the route ID in the roster name.
+- `swarm` `action = "kill"` → `ended` / `killed` for the named worker. The worker's
+  conversation is resolved from the coordinator's `swarm/members.json`.
+- `manage_subagents` `Action = "kill"` → `ended` / `killed` for each listed ID. `"kill_all"`
+  does the same for each child in the conversation's `subagents/` directory that was still
+  working. A child whose row already says finished (`IDLE`, nothing pending) gets no new
+  event and keeps its `completed` state.
+
+Failed tool calls and malformed IDs record nothing. Records go to the stores that hold
+routes owned by the conversation, or to the configured store when there are none. Agent
+events never become routes. Hooks fire inside child conversations with the child's own
+`conversationId`. The tracker does not depend on Stop hooks for children, because no Stop
+hook for a child was observed directly.
+
+(codex-native-subagents)=
 ### Codex native subagents (`spawn_agent`)
 
 Codex native subagents (`spawn_agent`) stay on the model-based protocol rather than deterministic

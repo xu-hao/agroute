@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 
@@ -99,7 +100,10 @@ def test_agr_exec_records_direct_subprocess_lifecycle_and_resume(tmp_path, monke
         while ready.exists() and router.show_route(rid, all_repos=False)["worker_alive"] is not True and time.monotonic() < deadline:
             time.sleep(0.02)
         assert ready.exists()
-        assert json.loads(ready.read_text()) == plan["invocation"]["worker_argv"][1:]
+        # `agr exec` owns the worker's input channel: `codex exec` runs as `codex app-server` (#195).
+        worker_argv = plan["invocation"]["worker_argv"]
+        assert worker_argv[1] == "exec"
+        assert json.loads(ready.read_text()) == ["app-server", "-c", "model_reasoning_effort=high"]
         running = router.show_route(rid, all_repos=False)
         assert running["worker_alive"] is True
         assert router.snapshot(all_repos=False)["routed_count"] == 1
@@ -449,14 +453,14 @@ async def test_swarm_kill_and_subagent_kill_all_drop_routed_count_immediately_wh
         now="2026-12-01T00:00:00Z",
     )
 
-    # Plan 1: active swarm worker with default role, renamed at `swarm add` time to `impl-alpha`.
+    # Plan 1: active swarm worker named after its route, renamed at `swarm add` time to `impl-alpha`.
     r_alpha = router.plan(
         "agy",
         {"decision_id": "a" * 64, "chosen": {"model": "agy/gemini-4-carbon-medium", "effort": "medium"}},
         prompt="Implement alpha",
         now="2026-12-01T00:01:00Z",
     )
-    assert r_alpha["invocation"]["parameters"]["name"] == "task-worker"
+    assert r_alpha["invocation"]["parameters"]["name"] == r_alpha["route_id"]
     _run_hook(
         monkeypatch,
         capsys,
@@ -503,7 +507,7 @@ async def test_swarm_kill_and_subagent_kill_all_drop_routed_count_immediately_wh
 
     assert router.snapshot(all_repos=False, now="2026-12-01T00:04:00Z")["routed_count"] == 3
 
-    # Coordinator permanently kills `rev-beta` via `swarm` `action="kill"` (deferring `howhard observe`).
+    # Coordinator permanently kills `rev-beta` (named by its route ID) via `swarm` `action="kill"`.
     rc_kill, _ = _run_hook(
         monkeypatch,
         capsys,
@@ -512,7 +516,10 @@ async def test_swarm_kill_and_subagent_kill_all_drop_routed_count_immediately_wh
             "conversationId": "conv-swarm-coord",
             "workspacePaths": [str(repo)],
             "cwd": str(repo),
-            "toolCall": {"name": "swarm", "args": {"action": "kill", "name": "rev-beta"}},
+            "toolCall": {
+                "name": "swarm",
+                "args": {"action": "kill", "name": r_beta["invocation"]["parameters"]["name"]},
+            },
         },
     )
     assert rc_kill == 0
@@ -527,7 +534,7 @@ async def test_swarm_kill_and_subagent_kill_all_drop_routed_count_immediately_wh
     app = build_app(lambda: snap_after_kill, refresh_interval=60.0)
     async with app.run_test(size=(130, 28)) as pilot:
         await pilot.pause()
-        assert "2 routed · 1 observed" in str(app.query_one("#route-subject", Static).render())
+        assert "2 routed · 0 running · 1 reported · 1 need outcome · 1 observed" in str(app.query_one("#route-subject", Static).render())
         table = app.query_one("#routes", DataTable)
         assert table.get_row(r_beta["route_id"])[0].plain == "done*"
         assert table.get_row(r_beta["route_id"])[1].plain == "—"
@@ -637,6 +644,43 @@ async def test_swarm_kill_and_subagent_kill_all_drop_routed_count_immediately_wh
     assert pool_after["last_snapshot"]["observed_at"] == "2026-12-01T00:15:00Z"
 
 
+def _write_fake_proc_entry(proc: Path, pid: int, ppid: int, argv: list[str], start_token: str = "1000") -> None:
+    pdir = proc / str(pid)
+    pdir.mkdir(parents=True)
+    comm = Path(argv[0]).name
+    fields = ["S", str(ppid)] + ["0"] * 17 + [start_token] + ["0"] * 3
+    (pdir / "stat").write_text(f"{pid} ({comm}) " + " ".join(fields), encoding="utf-8")
+    (pdir / "comm").write_text(comm + "\n", encoding="utf-8")
+    (pdir / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
+
+
+def _clone_real_proc_entry(proc: Path, pid: int) -> None:
+    """Copy a real child worker and its ancestors into the fake root, so the owner tree is intact."""
+    boot = proc / "sys" / "kernel" / "random"
+    boot.mkdir(parents=True, exist_ok=True)
+    (boot / "boot_id").write_bytes(Path("/proc/sys/kernel/random/boot_id").read_bytes())
+    cur = pid
+    while cur > 1 and not (proc / str(cur)).exists():
+        pdir = proc / str(cur)
+        pdir.mkdir(parents=True)
+        for name in ("stat", "comm", "cmdline"):
+            (pdir / name).write_bytes((Path("/proc") / str(cur) / name).read_bytes())
+        raw = (pdir / "stat").read_text(encoding="utf-8", errors="replace")
+        cur = int(raw[raw.rfind(")") + 1 :].split()[1])
+
+
+def _use_fake_proc_root(monkeypatch, proc: Path) -> None:
+    """Make the hook's CLI worker discovery read `proc` instead of the host's real process table."""
+    from agroute import hooks
+
+    real = hooks.discover_live_cli_worker_process
+
+    def scoped(*args, **kwargs):
+        return real(*args, proc_root=proc, **kwargs)
+
+    monkeypatch.setattr(hooks, "discover_live_cli_worker_process", scoped)
+
+
 def test_cli_worker_background_pid_and_sync_exit_update_routed_count_and_support_resume(
     tmp_path, monkeypatch, capsys
 ):
@@ -676,10 +720,14 @@ def test_cli_worker_background_pid_and_sync_exit_update_routed_count_and_support
     fake_codex = fake_bin / "codex"
     fake_codex.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(60)\n", encoding="utf-8")
     fake_codex.chmod(0o755)
+    proc = tmp_path / "fake-proc"
+    proc.mkdir()
+    _use_fake_proc_root(monkeypatch, proc)
 
     worker1 = subprocess.Popen(
         [str(fake_codex), "exec", "--json", "--model", "gpt-6.2-sol", "-c", "model_reasoning_effort=high", "Fix bug"]
     )
+    _clone_real_proc_entry(proc, worker1.pid)
     try:
         # 1. Backgrounded `codex exec`: `PostToolUse` fires while `worker1` is alive -> binds `worker_process`!
         rc1, _ = _run_hook(
@@ -726,6 +774,8 @@ def test_cli_worker_background_pid_and_sync_exit_update_routed_count_and_support
     worker2 = subprocess.Popen(
         [str(fake_codex), "exec", "resume", "--json", "--model", "gpt-6.2-sol", "thread-1", "Follow-up"]
     )
+    shutil.rmtree(proc / str(worker1.pid))
+    _clone_real_proc_entry(proc, worker2.pid)
     try:
         _run_hook(
             monkeypatch,
@@ -754,6 +804,7 @@ def test_cli_worker_background_pid_and_sync_exit_update_routed_count_and_support
 
     assert router.snapshot(all_repos=False, now="2026-12-01T01:07:00Z")["routed_count"] == 1
 
+    shutil.rmtree(proc / str(worker2.pid))
     # 3. Synchronous `claude -p` worker that already exited before `PostToolUse` fires -> immediately `done` (`routed_count == 0`)!
     rc_sync, _ = _run_hook(
         monkeypatch,
@@ -939,3 +990,43 @@ def test_attach_both_pids_and_force_owner_rebind(attach_route_setup, capsys):
             assert shown["owner_process"]["pid"] == coordinator.pid
             assert shown["worker_process"] is None
             assert shown["route_status"] == "review"
+
+
+def test_cli_hook_does_not_bind_unrelated_live_worker_outside_owner_tree(tmp_path, monkeypatch, capsys):
+    monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(tmp_path / "spool"))
+    _clear_session_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "conv-scope")
+    repo, _, _ = _seed_repo(tmp_path)
+    cfg = repo / "agroute.toml"
+    router = Router(cfg, project=repo, include_user_config=False)
+    _seed_usage(router, now="2026-12-01T00:59:00Z")
+    route = router.plan(
+        "agy",
+        {"decision_id": "f" * 64, "chosen": {"model": "claude/claude-opus-5-5", "effort": "high"}},
+        prompt="Audit invariants",
+        now="2026-12-01T01:00:00Z",
+    )
+    proc = tmp_path / "fake-proc"
+    proc.mkdir()
+    _write_fake_proc_entry(proc, 424242, 1, ["claude", "-p", "--model", "claude-opus-5-5", "Other"], "777")
+    _use_fake_proc_root(monkeypatch, proc)
+
+    rc, _ = _run_hook(
+        monkeypatch,
+        capsys,
+        ["post-tool", "--host", "agy", "--config", str(cfg), "--no-user-config", "--now", "2026-12-01T01:08:00Z"],
+        {
+            "conversationId": "conv-scope",
+            "workspacePaths": [str(repo)],
+            "cwd": str(repo),
+            "toolCall": {
+                "name": "run_command",
+                "args": {"CommandLine": "claude -p --output-format stream-json --model claude-opus-5-5 'Audit'"},
+            },
+        },
+    )
+    assert rc == 0
+    shown = router.show_route(route["route_id"], all_repos=False)
+    assert shown["worker_process"] is None
+    assert shown["route_status"] == "done"
+    assert router.snapshot(all_repos=False, now="2026-12-01T01:08:05Z")["routed_count"] == 0

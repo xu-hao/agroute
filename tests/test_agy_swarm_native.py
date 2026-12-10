@@ -104,16 +104,20 @@ def plan(tmp_path, model, effort, *, config=None, role="Parser Builder", prompt=
 def test_concrete_slug_plans_a_swarm_worker(tmp_path, agy_models):
     result = plan(tmp_path, "agy/claude-opus-5-5-high", "high", workspace="share")
     assert result["execution_mode"] == "native"
+    route_id = result["route_id"]
     assert result["invocation"] == {
         "kind": "native_tool",
         "tool_name": "swarm",
         "parameters": {
             "action": "add",
-            "name": "parser-builder",
+            # The roster name is the route ID, so a hook can link the worker back to its route.
+            "name": route_id,
             "model": "claude-opus-5-5-high",
             "workspace": "share",
-            "brief": "implement parser",
+            "brief": f"implement parser\n\nagroute-route: {route_id}",
         },
+        "route_token": f"agroute-route: {route_id}",
+        "route_token_embedded": True,
     }
     assert result["fallback"]["argv"][:2] == ["agr", "exec"]
     assert result["fallback"]["worker_argv"][:7] == [
@@ -125,7 +129,7 @@ def test_carbon_slug_plans_a_swarm_worker(tmp_path, agy_models):
     result = plan(tmp_path, "agy/gemini-4-carbon-medium", "medium", role="Doc Writer")
     assert result["invocation"]["tool_name"] == "swarm"
     assert result["invocation"]["parameters"]["model"] == "gemini-4-carbon-medium"
-    assert result["invocation"]["parameters"]["name"] == "doc-writer"
+    assert result["invocation"]["parameters"]["name"] == result["route_id"]
 
 
 @pytest.mark.parametrize("tier", ["pro", "flash", "flash_lite", "inherit"])
@@ -133,6 +137,7 @@ def test_configured_legacy_tier_plans_invoke_subagent(tmp_path, tier):
     config = tmp_path / "agroute.toml"
     config.write_text(f'[[agents.agy.native_candidates]]\nmodel = "{tier}"\neffort = "standard"\n', encoding="utf-8")
     result = plan(tmp_path, f"agy/{tier}", "standard", config=config)
+    route_id = result["route_id"]
     assert result["invocation"] == {
         "kind": "native_tool",
         "tool_name": "invoke_subagent",
@@ -141,8 +146,10 @@ def test_configured_legacy_tier_plans_invoke_subagent(tmp_path, tier):
             "Model": tier,
             "Role": "Parser Builder",
             "Workspace": "inherit",
-            "Prompt": "implement parser",
+            "Prompt": f"implement parser\n\nagroute-route: {route_id}",
         },
+        "route_token": f"agroute-route: {route_id}",
+        "route_token_embedded": True,
     }
 
 
