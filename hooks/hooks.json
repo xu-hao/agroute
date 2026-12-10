@@ -14,7 +14,7 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "Bash|Agent|close_agent|TaskStop",
+        "matcher": "Bash|Agent|spawn_agent|close_agent|TaskStop",
         "hooks": [
           {
             "type": "command",

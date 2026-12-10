@@ -150,20 +150,20 @@ def test_side_agent_and_unknown_ids_are_ignored(repo, monkeypatch, capsys):
 
 
 def test_agent_completion_no_longer_closes_the_newest_route_by_model(repo, monkeypatch, capsys):
-    assert _routed(repo) == 1
+    assert len(repo[2].list_routes(all_repos=False)) == 1
     for model in ("claude-opus-5-5", None):
         _hook(monkeypatch, capsys, repo, "post-tool", _agent_post("completed", f"m-{model}", model=model, token="route-ffffffffffff"))
         assert repo[2].show_route(repo[3], all_repos=False)["route_status"] == "routed"
-        assert _routed(repo) == 1
+        assert len(repo[2].list_routes(all_repos=False)) == 1
     assert not any(r.get("reason") == "agent_complete" for r in read_route_records(repo[2].config.state_root))
 
 
 def test_agent_events_with_route_token_are_not_loaded_as_routes(repo, monkeypatch, capsys):
-    assert _routed(repo) == 1
+    assert len(repo[2].list_routes(all_repos=False)) == 1
     _hook(monkeypatch, capsys, repo, "post-tool", _agent_post("async_launched", "t1", token=repo[3]))
     _hook(monkeypatch, capsys, repo, "post-tool", _agent_post("completed", "t2", token=repo[3]))
     assert {e["route_id"] for e in _events(repo)} == {repo[3]}
-    assert _routed(repo) == 1
+    assert len(repo[2].list_routes(all_repos=False)) == 1
     assert repo[2].show_route(repo[3], all_repos=False)["route_id"] == repo[3]
 
 

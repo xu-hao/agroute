@@ -368,7 +368,7 @@ async def test_tui_renders_routes_modals_and_filters():
         await pilot.pause()
 
         subject = app.query_one("#route-subject", Static)
-        assert "MACHINE │ AGROUTE │ [ROUTES] · quotas (u) │ 2 routed · 1 observed" in str(subject.render())
+        assert "MACHINE │ AGROUTE │ [ROUTES] · quotas (u) │ 2 routed · 0 running · 0 reported · 2 need outcome · 1 observed" in str(subject.render())
         assert len(app.query("#quota-strip")) == 0
         assert len(app.query("#quota-rule")) == 0
 

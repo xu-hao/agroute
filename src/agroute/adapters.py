@@ -11,6 +11,7 @@ import shutil
 import subprocess
 from typing import Any
 
+from .route_token import append_route_token, route_token_line
 from .validation import AgRouteAuthError, AgRouteError
 
 _CODEX_EXEC_RE = re.compile(r"(?:^|[\s/\"'])codex\s+exec\b")
@@ -199,8 +200,50 @@ class AgentAdapter(abc.ABC):
         """Map post-tool completion tool names to `(expected_launch_tool, ended_reason)`."""
         return {}
 
-    def native_agent_tracker(self):
-        """Return a tracker whose `scan(owner_sessions)` derives agent events from runtime state, or `None`."""
+    def normalize_model(self, model: str) -> str:
+        """Canonical form for comparing a route's resolved model with a model a launch reports.
+
+        The default compares ids case-insensitively. A host whose launch tool accepts only
+        aliases overrides this so an alias and its full id compare equal.
+        """
+        return str(model).strip().lower()
+
+    def native_launch_model(self, model: str) -> str:
+        """The model value this host's native launch tool accepts for the resolved `model`."""
+        return model
+
+    def native_launch_warning(self, model: str) -> str | None:
+        """Explain why the native launch tool may not accept `model`, or `None` when it does."""
+        return None
+
+    def native_prompt_params(self) -> dict[str, str]:
+        """Map each native launch tool name to its parameter that carries the worker prompt."""
+        return {}
+
+    def tag_native_invocation(self, invocation: dict, route_id: str) -> dict:
+        """Add the route token to a native launch invocation (see `route_token`).
+
+        The token ends the prompt parameter when the invocation has one. Otherwise the
+        invocation reports the exact line for the coordinator to end its own prompt with
+        (`route_token_embedded` is `False`).
+        """
+        params = invocation.get("parameters")
+        if not isinstance(params, dict):
+            return invocation
+        key = self.native_prompt_params().get(str(invocation.get("tool_name")))
+        embedded = False
+        if key is not None and isinstance(params.get(key), str):
+            params[key] = append_route_token(params[key], route_id)
+            embedded = True
+        invocation["route_token"] = route_token_line(route_id)
+        invocation["route_token_embedded"] = embedded
+        return invocation
+
+    def native_agent_tracker(self) -> Any | None:
+        """A tracker whose `scan(owner_sessions)` returns agent events from runtime state, or `None`.
+
+        `None` means the host offers no deterministic instrumentation for its native agents.
+        """
         return None
 
     @property
@@ -220,7 +263,17 @@ class AgentAdapter(abc.ABC):
         """Return True when an unqualified model ID should default to this backend."""
         return False
 
+    def exec_channel(self, argv: list[str], *, prompt: str | None = None,
+                     resume_session: str | None = None) -> tuple[Any, str | None]:
+        """Return `(channel, None)` when `agr exec` can own this worker's input, else `(None, reason)`.
 
+        `prompt` replaces the prompt carried in `argv`; `resume_session` resumes that host session.
+        """
+        return None, f"{self.display_name} workers have no agr exec input channel"
+
+
+# Claude Code `Agent` tool `model` enum: the only values the tool accepts.
+CLAUDE_AGENT_MODELS = ("opus", "sonnet", "haiku", "fable")
 # Antigravity `invoke_subagent` model enum: abstract tiers that name no concrete model.
 AGY_SUBAGENT_TIERS = ("inherit", "flash_lite", "flash", "pro")
 # Roster names the Antigravity swarm reserves for addressing.
@@ -351,6 +404,10 @@ class AgyAdapter(AgentAdapter):
     def handles_stop_payload(self, payload: dict) -> bool:
         return any(k in payload for k in ("fullyIdle", "executionNum", "terminationReason", "continuationActive"))
 
+    def native_agent_tracker(self) -> Any:
+        from .native_agy import AgyNativeTracker
+        return AgyNativeTracker()
+
     def migrate_usage_state(self, state: dict, raw: dict) -> None:
         from .usage import _migrate_legacy_agy_epoch_windows
         _migrate_legacy_agy_epoch_windows(state)
@@ -388,6 +445,19 @@ class AgyAdapter(AgentAdapter):
         # CLI model IDs carry the effort as a suffix; strip exactly the cell's own effort.
         suffix = f"-{effort}"
         return model[: -len(suffix)] if model.endswith(suffix) else model
+
+    def native_prompt_params(self) -> dict[str, str]:
+        return {"invoke_subagent": "Prompt", "swarm": "brief"}
+
+    def tag_native_invocation(self, invocation: dict, route_id: str) -> dict:
+        super().tag_native_invocation(invocation, route_id)
+        params = invocation.get("parameters")
+        if invocation.get("tool_name") == "swarm" and isinstance(params, dict):
+            # The roster name is the route id: a `swarm` call has no other field a hook can read
+            # back, and `swarm kill` addresses the worker by this name.
+            params["name"] = route_id
+            invocation["route_token_embedded"] = True
+        return invocation
 
     def build_native_invocation(
         self,
@@ -453,6 +523,11 @@ class AgyAdapter(AgentAdapter):
             "prompt_delivery": "argv" if prompt is not None else "append_arg_or_stdin",
             "capture_adapter": self.capture_adapter,
         }
+
+    def exec_channel(self, argv, *, prompt=None, resume_session=None):
+        from .exec_channel import AgyChannel, build_channel
+
+        return build_channel(AgyChannel, argv, prompt=prompt, resume_session=resume_session)
 
     def discover_live_usage_patch(self) -> dict:
         from .usage import _read_shared_probe_cache
@@ -694,6 +769,9 @@ class ClaudeAdapter(AgentAdapter):
     def capture_adapter(self) -> str:
         return "claude-sdk-v1"
 
+    def native_completion_tools(self) -> dict[str, tuple[str, str]]:
+        return {"Agent": ("Agent", "completed")}
+
     @property
     def cli_binary(self) -> str:
         return "claude"
@@ -759,6 +837,29 @@ class ClaudeAdapter(AgentAdapter):
 
         return ClaudeNativeTracker(**paths)
 
+    def native_prompt_params(self) -> dict[str, str]:
+        return {"Agent": "prompt"}
+
+    def _agent_alias(self, model: str) -> str | None:
+        for token in re.split(r"[^a-z0-9]+", str(model).lower()):
+            if token in CLAUDE_AGENT_MODELS:
+                return token
+        return None
+
+    def normalize_model(self, model: str) -> str:
+        return self._agent_alias(model) or super().normalize_model(model)
+
+    def native_launch_model(self, model: str) -> str:
+        return self._agent_alias(model) or model
+
+    def native_launch_warning(self, model: str) -> str | None:
+        if self._agent_alias(model) is not None:
+            return None
+        return (
+            f"the Claude Code Agent tool accepts only {', '.join(CLAUDE_AGENT_MODELS)} for `model`, "
+            f"and '{model}' names none of them; the launch call keeps '{model}' and may be refused"
+        )
+
     def migrate_usage_state(self, state: dict, raw: dict) -> None:
         if "availability" not in raw and "probe" not in raw:
             from .usage import _migrate_legacy_claude_state
@@ -791,7 +892,7 @@ class ClaudeAdapter(AgentAdapter):
         params: dict[str, Any] = {
             "subagent_type": subagent_type or "general-purpose",
             "description": role,
-            "model": model,
+            "model": self.native_launch_model(model),
         }
         if effort is not None:
             params["effort"] = effort
@@ -828,6 +929,11 @@ class ClaudeAdapter(AgentAdapter):
             "prompt_delivery": "argv" if prompt is not None else "append_arg_or_stdin",
             "capture_adapter": self.capture_adapter,
         }
+
+    def exec_channel(self, argv, *, prompt=None, resume_session=None):
+        from .exec_channel import ClaudeChannel, build_channel
+
+        return build_channel(ClaudeChannel, argv, prompt=prompt, resume_session=resume_session)
 
     def discover_live_usage_patch(self) -> dict:
         from .usage import _discover_claude_live_patch, _read_shared_probe_cache
@@ -1113,6 +1219,13 @@ class CodexAdapter(AgentAdapter):
     def native_completion_tools(self) -> dict[str, tuple[str, str]]:
         return {"close_agent": ("spawn_agent", "agent_close")}
 
+    def native_prompt_params(self) -> dict[str, str]:
+        return {"spawn_agent": "prompt"}
+
+    def native_agent_tracker(self) -> Any | None:
+        """Codex has no deterministic subagent instrumentation; stay on the model-based protocol."""
+        return None
+
     def migrate_usage_state(self, state: dict, raw: dict) -> None:
         from .usage import _migrate_codex_limit
         _migrate_codex_limit(state)
@@ -1175,6 +1288,11 @@ class CodexAdapter(AgentAdapter):
             "prompt_delivery": "argv_after_double_dash" if prompt is not None else "append_arg_or_stdin",
             "capture_adapter": self.capture_adapter,
         }
+
+    def exec_channel(self, argv, *, prompt=None, resume_session=None):
+        from .exec_channel import CodexChannel, build_channel
+
+        return build_channel(CodexChannel, argv, prompt=prompt, resume_session=resume_session)
 
     def discover_live_usage_patch(self) -> dict:
         from .usage import _discover_codex_live_patch, _read_shared_probe_cache
