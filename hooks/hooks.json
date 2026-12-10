@@ -14,11 +14,33 @@
     ],
     "PostToolUse": [
       {
-        "matcher": "Bash|Agent|spawn_agent|close_agent",
+        "matcher": "Bash|Agent|spawn_agent|close_agent|TaskStop",
         "hooks": [
           {
             "type": "command",
             "command": "agr hook post-tool --host claude",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SubagentStart": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agr hook subagent-start --host claude",
+            "timeout": 10
+          }
+        ]
+      }
+    ],
+    "SubagentStop": [
+      {
+        "hooks": [
+          {
+            "type": "command",
+            "command": "agr hook subagent-stop --host claude",
             "timeout": 10
           }
         ]

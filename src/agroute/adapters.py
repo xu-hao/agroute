@@ -769,6 +769,9 @@ class ClaudeAdapter(AgentAdapter):
     def capture_adapter(self) -> str:
         return "claude-sdk-v1"
 
+    def native_completion_tools(self) -> dict[str, tuple[str, str]]:
+        return {"Agent": ("Agent", "completed")}
+
     @property
     def cli_binary(self) -> str:
         return "claude"
@@ -828,8 +831,11 @@ class ClaudeAdapter(AgentAdapter):
     def matches_cli_command(self, command_str: str) -> bool:
         return bool(_CLAUDE_PRINT_RE.search(command_str)) and "/usage" not in command_str
 
-    def native_completion_tools(self) -> dict[str, tuple[str, str]]:
-        return {"Agent": ("Agent", "agent_complete")}
+    def native_agent_tracker(self, **paths):
+        """Track `Agent` subagents from runtime state; `paths` override projects, tasks, `/proc` and state roots."""
+        from .native_claude import ClaudeNativeTracker
+
+        return ClaudeNativeTracker(**paths)
 
     def native_prompt_params(self) -> dict[str, str]:
         return {"Agent": "prompt"}

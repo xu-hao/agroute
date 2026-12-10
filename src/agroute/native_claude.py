@@ -1,0 +1,357 @@
+"""Deterministic tracking of Claude Code native subagents (`Agent` tool) from runtime signals.
+
+Two sources feed `agroute-agent-event-v1` records (see `docs/reference.md`):
+
+* runtime-emitted hooks (`PostToolUse` `Agent`/`TaskStop`, `SubagentStart`, `SubagentStop`),
+  translated by `agroute.hooks`; and
+* runtime-written session state that `ClaudeNativeTracker.scan` reads on demand to backstop
+  missed hooks: `<projects>/<project>/<session>/subagents/agent-<id>.meta.json`, runtime task
+  notifications in the parent transcript, and the open `tasks` directory handle each live
+  `claude` process holds under `$TMPDIR/claude-<uid>/<project>/<session>/tasks`.
+
+Only runtime-written fields are read, never model text. A format the tracker does not
+recognize yields no events.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable
+from datetime import datetime, timezone
+import json
+import os
+from pathlib import Path
+import re
+import tempfile
+
+from .liveness import _binary_base, _list_live_entries
+from .routes import AGENT_EVENT_FORMAT
+from .validation import format_timestamp
+
+TRACKER_STATE_FORMAT = "agroute-claude-native-tracker-v3"
+TRACKER_STATE_FILE = "claude-native-tracker.json"
+SOURCE_META = "state:subagent-meta"
+SOURCE_NOTIFICATION = "state:task-notification"
+SOURCE_PROCESS = "process"
+
+_ROUTE_TOKEN_RE = re.compile(r"^[ \t]*agroute-route:[ \t]*(route-[0-9a-f]{12})[ \t]*$", re.MULTILINE)
+_TASK_ID_RE = re.compile(r"<task-id>([^<]+)</task-id>")
+_TOOL_USE_ID_RE = re.compile(r"<tool-use-id>([^<]+)</tool-use-id>")
+_STATUS_RE = re.compile(r"<status>(completed|killed|failed)</status>")
+_META_NAME_RE = re.compile(r"^agent-([A-Za-z0-9_-]+)\.meta\.json$")
+_SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_STATUS_REASONS = {"completed": "completed", "killed": "killed", "failed": "failed"}
+
+
+def route_token(*texts: object) -> str | None:
+    """Return the route id from the first `agroute-route: route-<12 hex>` line in `texts`."""
+    for text in texts:
+        if isinstance(text, str):
+            match = _ROUTE_TOKEN_RE.search(text)
+            if match:
+                return match.group(1)
+    return None
+
+
+def agent_event(
+    *,
+    agent_id: str,
+    owner_session_id: str | None,
+    event: str,
+    source: str,
+    at: str,
+    reason: str | None = None,
+    route_id: str | None = None,
+    model: str | None = None,
+    host: str = "claude",
+) -> dict:
+    """Build one `agroute-agent-event-v1` record."""
+    return {
+        "format": AGENT_EVENT_FORMAT,
+        "host": host,
+        "agent_id": agent_id,
+        "owner_session_id": owner_session_id,
+        "event": event,
+        "reason": reason,
+        "source": source,
+        "at": at,
+        "route_id": route_id,
+        "model": model,
+    }
+
+
+def default_projects_dir() -> Path:
+    base = os.environ.get("CLAUDE_CONFIG_DIR")
+    return (Path(base) if base else Path.home() / ".claude") / "projects"
+
+
+def default_tasks_root() -> Path:
+    uid = os.getuid() if hasattr(os, "getuid") else 0
+    return Path(os.environ.get("TMPDIR") or tempfile.gettempdir()) / f"claude-{uid}"
+
+
+def _session_ids(owner_sessions: Iterable[object] | None) -> list[str]:
+    ids: list[str] = []
+    for item in owner_sessions or ():
+        if isinstance(item, dict):
+            if item.get("host") not in (None, "claude"):
+                continue
+            item = item.get("session_id")
+        if isinstance(item, str) and _SAFE_SESSION_RE.match(item) and item not in ids:
+            ids.append(item)
+    return ids
+
+
+def _read_meta(path: Path) -> dict | None:
+    """Return the parsed `agent-<id>.meta.json`, or `None` when absent or not a recognized shape."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict):
+        return None
+    if not isinstance(raw.get("toolUseId"), str) or not raw["toolUseId"]:
+        return None
+    if "finished" in raw and not isinstance(raw["finished"], bool):
+        return None
+    return raw
+
+
+class ClaudeNativeTracker:
+    """Derive agent events for Claude Code subagents from runtime-written session state."""
+
+    def __init__(
+        self,
+        *,
+        projects_dir: Path | None = None,
+        tasks_root: Path | None = None,
+        proc_root: Path | None = None,
+        state_root: Path | None = None,
+        now=None,
+    ) -> None:
+        self.projects_dir = Path(projects_dir) if projects_dir is not None else default_projects_dir()
+        self.tasks_root = Path(tasks_root) if tasks_root is not None else default_tasks_root()
+        self.proc_root = Path(proc_root) if proc_root is not None else None
+        self.state_path = Path(state_root) / TRACKER_STATE_FILE if state_root is not None else None
+        self._now = now
+        self._cache: dict | None = None
+
+    # -- persisted incremental transcript offsets ------------------------------------------
+
+    def _load(self) -> dict:
+        if self._cache is not None:
+            return self._cache
+        cache: dict = {"format": TRACKER_STATE_FORMAT, "transcripts": {}}
+        if self.state_path is not None:
+            try:
+                raw = json.loads(self.state_path.read_text(encoding="utf-8"))
+                if isinstance(raw, dict) and raw.get("format") == TRACKER_STATE_FORMAT and isinstance(
+                    raw.get("transcripts"), dict
+                ):
+                    cache = raw
+            except (OSError, ValueError):
+                pass
+        self._cache = cache
+        return cache
+
+    def _save(self) -> None:
+        if self.state_path is None or self._cache is None:
+            return
+        try:
+            self.state_path.parent.mkdir(parents=True, exist_ok=True)
+            tmp = self.state_path.with_name(self.state_path.name + f".{os.getpid()}.tmp")
+            tmp.write_text(json.dumps(self._cache, sort_keys=True), encoding="utf-8")
+            os.replace(tmp, self.state_path)
+        except OSError:
+            pass
+
+    def _notifications(self, transcript: Path) -> dict[str, tuple[str, str | None]]:
+        """Return `{task-id or tool-use-id: (status, record time)}` read incrementally from `transcript`.
+
+        Only the runtime's own notification record counts: a `user` record whose `origin` is
+        `{kind: task-notification, producer: session-task}` and whose message content is the
+        notification text. The same text inside assistant messages, tool results, queue echoes or
+        human input is model- or user-controlled and is ignored.
+        """
+        entry = self._load()["transcripts"].setdefault(str(transcript), {"offset": 0, "notifications": {}})
+        try:
+            size = transcript.stat().st_size
+        except OSError:
+            return self._found(entry)
+        offset = entry.get("offset", 0)
+        if not isinstance(offset, int) or offset < 0 or offset > size:
+            offset = 0
+            entry["notifications"] = {}
+        if offset < size:
+            try:
+                with transcript.open("rb") as handle:
+                    handle.seek(offset)
+                    chunk = handle.read(size - offset)
+            except OSError:
+                return self._found(entry)
+            # Only consume complete lines; a partial trailing line is read again next time.
+            end = chunk.rfind(b"\n") + 1
+            found = entry.setdefault("notifications", {})
+            for raw in chunk[:end].splitlines():
+                if b"<task-notification>" not in raw:
+                    continue
+                try:
+                    record = json.loads(raw)
+                except ValueError:
+                    continue
+                for ident, status in _runtime_notifications(record):
+                    found[ident] = [status, _record_time(record)]
+            entry["offset"] = offset + end
+        return self._found(entry)
+
+    @staticmethod
+    def _found(entry: dict) -> dict[str, tuple[str, str | None]]:
+        out: dict[str, tuple[str, str | None]] = {}
+        for ident, value in (entry.get("notifications") or {}).items():
+            if isinstance(value, list) and len(value) == 2 and isinstance(value[0], str):
+                out[ident] = (value[0], value[1] if isinstance(value[1], str) else None)
+        return out
+
+    # -- live claude processes -------------------------------------------------------------
+
+    def _live_sessions(self) -> set[str] | None:
+        """Session ids held open by live `claude` processes, or `None` when that is unknowable."""
+        proc = self.proc_root if self.proc_root is not None else Path("/proc")
+        try:
+            if not proc.is_dir():
+                return None
+            list(proc.iterdir())  # an unreadable proc root is unknown, never "no process"
+        except OSError:
+            return None
+        roots = {os.path.normpath(str(self.tasks_root)), os.path.realpath(self.tasks_root)}
+        live: set[str] = set()
+        for pid, entry in _list_live_entries(proc).items():
+            if _binary_base(entry) != "claude":
+                continue
+            try:
+                links = list((proc / str(pid) / "fd").iterdir())
+            except OSError:
+                return None  # cannot prove which session this process owns
+            for link in links:
+                try:
+                    target = os.path.normpath(os.readlink(link))
+                except OSError:
+                    continue
+                for root in roots:
+                    if not target.startswith(root + os.sep):
+                        continue
+                    parts = target[len(root) + 1 :].split(os.sep)
+                    if len(parts) >= 3 and parts[2] == "tasks":
+                        live.add(parts[1])
+        return live
+
+    # -- scan ------------------------------------------------------------------------------
+
+    def scan(self, owner_sessions: Iterable[object] | None) -> list[dict]:
+        """Return agent events for the subagents of `owner_sessions` found in runtime state."""
+        sessions = _session_ids(owner_sessions)
+        if not sessions or not self.projects_dir.is_dir():
+            return []
+        at = format_timestamp(self._now) if self._now is not None else _utc_now_iso()
+        live: set[str] | None = None
+        live_loaded = False
+        events: list[dict] = []
+        for session in sessions:
+            for project in sorted(p for p in self.projects_dir.iterdir() if p.is_dir()):
+                sub_dir = project / session / "subagents"
+                if not sub_dir.is_dir():
+                    continue
+                notes = self._notifications(project / f"{session}.jsonl")
+                for meta_path in sorted(sub_dir.glob("agent-*.meta.json")):
+                    name = _META_NAME_RE.match(meta_path.name)
+                    meta = _read_meta(meta_path) if name else None
+                    if name is None or meta is None:
+                        continue
+                    agent_id = name.group(1)
+                    model = meta.get("model") if isinstance(meta.get("model"), str) else None
+                    meta_at = _mtime_iso(meta_path) or at
+                    ended: tuple[str, str, str] | None = None
+                    if meta.get("finished") is True:
+                        ended = ("completed", SOURCE_META, meta_at)
+                    else:
+                        status, note_at = notes.get(agent_id) or notes.get(meta["toolUseId"]) or (None, None)
+                        if status in _STATUS_REASONS:
+                            ended = (_STATUS_REASONS[status], SOURCE_NOTIFICATION, note_at or at)
+                    if ended is None:
+                        if not live_loaded:
+                            live, live_loaded = self._live_sessions(), True
+                        if live is not None and session not in live:
+                            ended = ("owner_gone", SOURCE_PROCESS, at)  # the runtime gives no time
+                    common = {"agent_id": agent_id, "owner_session_id": session, "model": model}
+                    events.append(agent_event(event="started", source=SOURCE_META, at=meta_at, **common))
+                    if ended is not None:
+                        events.append(
+                            agent_event(event="ended", reason=ended[0], source=ended[1], at=ended[2], **common)
+                        )
+        self._save()
+        return events
+
+
+def _utc_now_iso() -> str:
+    return format_timestamp(datetime.now(timezone.utc))
+
+
+def _mtime_iso(path: Path) -> str | None:
+    try:
+        return format_timestamp(datetime.fromtimestamp(path.stat().st_mtime, timezone.utc))
+    except (OSError, ValueError, OverflowError):
+        return None
+
+
+def _record_time(record: dict) -> str | None:
+    attachment = record.get("attachment")
+    stamp = attachment.get("timestamp") if isinstance(attachment, dict) else None
+    if not isinstance(stamp, str):
+        stamp = record.get("timestamp")
+    if not isinstance(stamp, str):
+        return None
+    try:
+        return format_timestamp(stamp.replace("Z", "+00:00") if stamp.endswith("Z") else stamp)
+    except (ValueError, TypeError):
+        return None
+
+
+def _runtime_notifications(record: object) -> list[tuple[str, str]]:
+    """`(id, status)` pairs from one transcript record, only if the runtime itself wrote it.
+
+    The runtime writes a notification as a `user` record (dequeued between turns) or as an
+    `attachment` record (`queued_command`, absorbed mid-turn), both with the origin
+    `{kind: task-notification, producer: session-task}`. Only the envelope header is read: the
+    text before `<summary>` or `<result>`. A subagent's own reply sits inside `<result>`.
+    """
+    if not isinstance(record, dict):
+        return []
+    content: object = None
+    if record.get("type") == "user":
+        message = record.get("message")
+        if isinstance(message, dict) and message.get("role") == "user":
+            content = message.get("content")
+        origin = record.get("origin")
+    elif record.get("type") == "attachment":
+        attachment = record.get("attachment")
+        if not isinstance(attachment, dict) or attachment.get("type") != "queued_command":
+            return []
+        if attachment.get("commandMode") != "task-notification":
+            return []
+        content = attachment.get("prompt")
+        origin = attachment.get("origin")
+    else:
+        return []
+    if not isinstance(origin, dict) or origin.get("kind") != "task-notification" or origin.get("producer") != "session-task":
+        return []
+    if not isinstance(content, str) or not content.lstrip().startswith("<task-notification>"):
+        return []
+    header = re.split(r"<summary>|<result>", content, maxsplit=1)[0]
+    status = _STATUS_RE.search(header)
+    if status is None:
+        return []
+    out: list[tuple[str, str]] = []
+    for pattern in (_TASK_ID_RE, _TOOL_USE_ID_RE):
+        ident = pattern.search(header)
+        if ident is not None:
+            out.append((ident.group(1), status.group(1)))
+    return out

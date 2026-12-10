@@ -978,7 +978,7 @@ below for which open routes are actually running); `stale` marks an
 unobserved, unclosed route whose owning conversation (`owner_session`) ended or whose
 recorded owning OS process (`owner_process`) has exited;
   `done`, `switched`, and `cancelled` are terminal (a route whose worker execution has
-finished via `swarm` `kill`, `manage_subagents` `kill` / `kill_all`, `Agent` completion,
+finished via `swarm` `kill`, `manage_subagents` `kill` / `kill_all`,
 `close_agent`, `agr exec` CLI exit, or
 exited `worker_process` before `howhard observe` or `agr close` also displays `done` /
 `done*` with `OUTCOME = —`, removing finished workers from `routed_count` while keeping the
@@ -1105,12 +1105,12 @@ verified and model-reported counts:
   coordinating conversation's lifecycle inside multi-day host daemons (`agy -c`, `codex
   app-server`, long-lived `claude` sessions).
 - **Cross-host plugin lifecycle hooks (`hooks.json`, `hooks/hooks.json`, `agr hook`)**:
-  `agr hook {session-start,post-tool,stop,session-end} [--host {agy,claude,codex}]` reads
+  `agr hook {session-start,post-tool,stop,session-end,subagent-start,subagent-stop} [--host {agy,claude,codex}]` reads
   hook JSON on `stdin` and always fails open (`{}`) on invalid payloads:
   - `session-start` writes `export AGROUTE_SESSION_ID=<session_id>` to `$CLAUDE_ENV_FILE`
     when set so subsequent `Bash` commands (`agr plan`) inherit the Claude session ID.
   - `post-tool` (`run_command|swarm|invoke_subagent|manage_subagents` in Antigravity,
-    `Bash|Agent|spawn_agent|close_agent` in Claude Code / Codex) backfills `owner_session` strictly from new route IDs emitted in `agr plan` or
+    `Bash|Agent|spawn_agent|close_agent|TaskStop` in Claude Code / Codex) backfills `owner_session` strictly from new route IDs emitted in `agr plan` or
     `agr close --switched-to` outputs (never from `agr list`, `agr show`, or input arguments),
     links a `swarm` `action = "add"` worker to its route by route-ID name or, failing that,
     by the one open matching route (never the newest; see {ref}`native-route-protocol`), links
@@ -1119,7 +1119,7 @@ verified and model-reported counts:
     (or a single unlinked Codex candidate when no open or ended route is linked to that
     agent ID, never newest-wins; see {ref}`codex-native-subagents`), records
     non-close `agroute-route-ended-v1` events on `swarm` `action = "kill"`,
-    `manage_subagents` `Action = "kill"` / `"kill_all"`, synchronous Claude `Agent`
+    `manage_subagents` `Action = "kill"` / `"kill_all"`, Codex `close_agent`, synchronous Claude `Agent`
     completion, or raw synchronous CLI worker completion, and attaches
     live background CLI `worker_process` identities (`{pid, start_token, boot_id}`) so
     `routed_count` tracks active workers and resumes cleanly across `codex exec resume` turns.
@@ -1177,6 +1177,51 @@ verified and model-reported counts:
   (`superseded_by = <new_route_id>`, `switched_from = <old_route_id>`) while releasing its
   reservation once the new plan succeeds. If the replacement plan is refused, the original
   route and its reservation remain unchanged.
+
+### Claude Code native subagents (`Agent` tool)
+
+Claude Code `Agent` subagents are tracked from runtime-emitted hooks and runtime-written
+session state, never from model text. Every signal becomes an `agroute-agent-event-v1` record
+(`host = "claude"`, `agent_id`, `owner_session_id`, `event` = `started` or `ended`, `reason`
+= `completed`, `killed`, `failed` or `owner_gone`, `source`, `at`, `route_id`, `model`) in
+the owning repository's `<state_root>/routes.sqlite3` (the repository holding the `route_id`
+route, else the hook's configured or `cwd` repository; never other registered repositories).
+Events are idempotent and carry the time the host state changed in `at`. Agent event records
+are never loaded as planned routes. The `Agent` hook no longer ends the newest
+route that matches the requested model; routes are linked only through the optional
+`agroute-route: route-<12 hex>` token in the launch prompt (`route_id`, a linking aid that
+counting never requires).
+
+| Signal | Documented | Event |
+| --- | --- | --- |
+| `PostToolUse` `Agent`: `tool_response.status` `async_launched` or `completed`, `agentId`, `resolvedModel` | Yes | `started` (`hook:PostToolUse:Agent`), plus `ended`/`completed` for `completed`. `model` is `resolvedModel`. |
+| `SubagentStart`: `agent_id`, `agent_type` | Yes | `started` (`hook:SubagentStart`) |
+| `SubagentStop`: `agent_id`, `agent_type` | Yes | `ended`/`completed` (`hook:SubagentStop`) for an agent seen launched. |
+| `PostToolUse` `TaskStop`: `tool_input.task_id` | Yes (hook); that the task id equals the subagent `agentId` is observed, not documented | `ended`/`killed` (`hook:PostToolUse:TaskStop`) for an agent seen launched. |
+| `SubagentStop` for internal side agents (empty `agent_type`) | Yes | Ignored. |
+| `SubagentStop` after `TaskStop` | Not documented | Not relied on; `TaskStop` ends the agent. |
+| `<projects>/<project>/<session>/subagents/agent-<id>.meta.json` with `toolUseId`, `model`, `finished` | No (measured on Claude Code 2.1.340) | Read by `scan`: `finished: true` is `ended`/`completed` (`state:subagent-meta`, stamped with the file's modified time). |
+| The runtime's task-notification record in the parent transcript `<session>.jsonl`, written either as a `user` record (dequeued between turns) with string content, or as an `attachment` record (`attachment.type = "queued_command"`, `commandMode = "task-notification"`, text in `prompt`, absorbed mid-turn), both with `origin = {kind: "task-notification", producer: "session-task"}`; the text holds `<task-id>`, `<tool-use-id>` and `<status>` | No (same) | Read by `scan`: `completed`, `killed` or `failed` ends the agent at the record `timestamp` (`state:task-notification`). Only the envelope header before `<summary>` or `<result>` is parsed, because `<result>` is the subagent's own output. The same text in assistant messages, tool results, queue echoes or other records is ignored. |
+| Open handle on `<tasks_root>/<project>/<session>/tasks` (default `$TMPDIR/claude-<uid>`) per live `claude` process, read through `/proc/<pid>/fd` | No (same) | Read by `scan`: a session no live `claude` process holds ends its agents with `ended`/`owner_gone` (`process`). |
+
+`SubagentStop` and `TaskStop` carry no route token, so `ended` goes to each candidate repository whose store recorded `started` for that agent id. A `started` with no route token (for example `SubagentStart`) goes to the hook's configured repository and to the one resolved from `cwd`, which can be two stores when they differ. Hooks ignore `SubagentStop` and `TaskStop` for agent ids never seen launched in the store and
+ignore `SubagentStop` with an empty `agent_type`. A killed agent never gets `finished` in its
+`meta.json`; its end comes from `TaskStop` or the task notification.
+
+`ClaudeAdapter.native_agent_tracker(*, projects_dir=None, tasks_root=None, proc_root=None,
+state_root=None)` returns a `ClaudeNativeTracker`; `scan(owner_sessions)` takes session ids (or
+`{host, session_id}` mappings) and returns the events above for those sessions' subagents. Paths
+default to `${CLAUDE_CONFIG_DIR:-~/.claude}/projects` and `${TMPDIR:-/tmp}/claude-<uid>`.
+Transcripts reach tens of megabytes, so `scan` reads each parent transcript incrementally from
+an offset kept (with the notifications found so far) in `<state_root>/claude-native-tracker.json`,
+consuming complete lines only and restarting when a transcript shrinks. `started` events carry
+the `meta.json` modified time, so a later scan cannot supersede an earlier `ended`; `owner_gone`
+carries the scan time because the runtime gives none. Unrecognized state yields no event for
+that agent: a `meta.json` without a string `toolUseId` (or with a non-boolean `finished`), an
+unknown notification status, or a notification outside the runtime's own record. An unreadable
+`/proc` (missing, or no permission on its root or a `claude` process's `fd`) gives no
+`owner_gone`. The tracker does not check which `agr` version wrote the state; it checks the
+shapes it reads.
 
 (native-route-protocol)=
 ### Native route protocol: the model-based fallback
