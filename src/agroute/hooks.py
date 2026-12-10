@@ -743,10 +743,9 @@ def _agy_post_tool_agent_events(tool_name: str, tool_args: dict, payload: dict, 
     if tool_name == "manage_subagents":
         action = str(tool_args.get("Action") or tool_args.get("action") or "").strip().lower()
         if action == "kill_all":
-            # Only children positively known to be still working are killed; finished or unknown ones are spared.
             tracker = AgyNativeTracker()
-            working = tracker.working_children(sid)
-            ids = [c for c in tracker.subagent_states(sid) if c in working]
+            killable = tracker.kill_all_children(sid)
+            ids = [c for c in tracker.subagent_states(sid) if c in killable]
         elif action == "kill":
             raw = tool_args.get("ConversationIds") or tool_args.get("conversationIds") or []
             ids = [v for v in raw if isinstance(v, str)] if isinstance(raw, list) else []

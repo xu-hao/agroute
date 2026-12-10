@@ -245,10 +245,10 @@ def _seed_repo(root: Path) -> tuple[Path, Path]:
     return repo, cfg
 
 
-def _hook(monkeypatch, capsys, cfg, payload):
+def _hook(monkeypatch, capsys, cfg, payload, *, now="2026-12-09T18:00:00Z"):
     monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
     rc = main(["hook", "post-tool", "--host", "agy", "--config", str(cfg), "--no-user-config",
-               "--now", "2026-12-09T18:00:00Z"])
+               "--now", now])
     out = capsys.readouterr().out.strip()
     assert rc == 0 and (json.loads(out) if out else {}) == {}
 
@@ -414,7 +414,7 @@ def test_agy_kill_all_hook_spares_children_when_db_missing_or_unknown(owned_repo
     _hook(monkeypatch, capsys, cfg, {**base, "toolCall": {"name": "manage_subagents", "args": {"Action": "kill_all"}}})
     assert _agent_events(router) == []
 
-    # Valid DB: only RUNNING and BACKGROUND (not already killed, not finished, not unknown/missing) get killed.
+    # Valid DB: active rows and explicit DB kills get events; finished, unknown and missing rows do not.
     agy_state.db.unlink()
     with sqlite3.connect(agy_state.db) as db:
         db.execute(SCHEMA)
@@ -426,7 +426,7 @@ def test_agy_kill_all_hook_spares_children_when_db_missing_or_unknown(owned_repo
     _hook(monkeypatch, capsys, cfg, {**base, "toolCall": {"name": "manage_subagents", "args": {"Action": "kill_all"}}})
 
     killed_ids = {e["agent_id"] for e in _agent_events(router)}
-    assert killed_ids == {RUNNING, BACKGROUND}
+    assert killed_ids == {RUNNING, BACKGROUND, KILLED}
 
 
 def test_agy_hook_and_scan_agree_on_finished_child_after_kill_all(owned_repo, agy_state, monkeypatch, capsys):
@@ -465,3 +465,177 @@ def test_agy_hook_and_scan_agree_on_finished_child_after_kill_all(owned_repo, ag
     # Tie-breaking contract: latest `at` wins, and `ended` wins equal-`at` ties.
     same_at = {**scan_events[FINISHED], "event": "started", "reason": None}
     assert _agent_events_by_agent([same_at, scan_events[FINISHED]])[("agy", FINISHED)]["state"] == "ended"
+
+
+def test_agy_zero_time_completion_does_not_overwrite_explicit_kill(
+    owned_repo, agy_state, monkeypatch, capsys
+):
+    from datetime import datetime, timezone
+
+    from agroute.native_agy import AgyNativeTracker
+    from agroute.routes import _agent_events_by_agent
+
+    repo, cfg, router, _ = owned_repo
+    base = {"conversationId": ROOT, "workspacePaths": [str(repo)], "cwd": str(repo)}
+    agy_state.conversation(ROOT, status=RUN)
+    agy_state.hold(ROOT)
+    agy_state.conversation(FINISHED, status=IDLE, parent=ROOT, modified="0001-01-01 00:00:00")
+    agy_state.subagent(ROOT, FINISHED, state="SUBAGENT_STATE_KILLED")
+
+    _hook(
+        monkeypatch,
+        capsys,
+        cfg,
+        {**base, "toolCall": {"name": "manage_subagents", "args": {"Action": "kill", "ConversationIds": [FINISHED]}}},
+    )
+    hook_events = _agent_events(router)
+    assert [(event["agent_id"], event["reason"], event["at"]) for event in hook_events] == [
+        (FINISHED, "killed", "2026-12-09T18:00:00Z")
+    ]
+
+    scan_events = AgyNativeTracker(agy_state.root).scan(
+        [ROOT], now=datetime(2026, 12, 9, 19, 0, tzinfo=timezone.utc)
+    )
+
+    assert not [event for event in scan_events if event["agent_id"] == FINISHED]
+    assert _agent_events_by_agent(hook_events + scan_events)[("agy", FINISHED)]["reason"] == "killed"
+
+
+def test_agy_killed_subagent_state_needs_a_recognized_active_db_row(agy_state):
+    from agroute.native_agy import AgyNativeTracker
+
+    agy_state.conversation(ROOT, status=RUN)
+    agy_state.hold(ROOT)
+    # These ambiguous files can also be written by kill_all for already-finished children.
+    agy_state.subagent(ROOT, NOT_YET_IN_DB, state="SUBAGENT_STATE_KILLED")
+    agy_state.conversation(UNKNOWN_STATUS, status="CASCADE_RUN_STATUS_SOMETHING_NEW", parent=ROOT)
+    agy_state.subagent(ROOT, UNKNOWN_STATUS, state="SUBAGENT_STATE_KILLED")
+
+    events = _by_agent(AgyNativeTracker(agy_state.root).scan([ROOT]))
+
+    assert NOT_YET_IN_DB not in events
+    assert UNKNOWN_STATUS not in events
+
+
+def test_agy_kill_all_uses_db_killed_rows_and_respects_killed_swarm_members(
+    owned_repo, agy_state, monkeypatch, capsys
+):
+    from agroute.native_agy import AgyNativeTracker
+    from agroute.routes import _agent_events_by_agent
+
+    repo, cfg, router, _ = owned_repo
+    base = {"conversationId": ROOT, "workspacePaths": [str(repo)], "cwd": str(repo)}
+    agy_state.conversation(ROOT, status=RUN)
+    agy_state.hold(ROOT)
+
+    # A launch record is newer than the DB's stale killed timestamp.
+    _hook(
+        monkeypatch,
+        capsys,
+        cfg,
+        {**base, "toolCall": {"name": "invoke_subagent", "args": {}}, "toolResult": {"conversationId": KILLED}},
+        now="2026-12-09T17:59:00Z",
+    )
+    agy_state.conversation(KILLED, status=RUN, killed=True, parent=ROOT, modified="2026-12-09 17:50:00+00:00")
+    agy_state.subagent(ROOT, KILLED, state="SUBAGENT_STATE_KILLED")
+
+    # The roster already records this stale RUNNING row as killed; kill_all must not duplicate it.
+    agy_state.conversation(SWARM_KILLED, status=RUN, parent=ROOT, modified="2026-12-09 17:50:00+00:00")
+    agy_state.subagent(ROOT, SWARM_KILLED, state="SUBAGENT_STATE_KILLED")
+    agy_state.swarm(ROOT, {
+        "worker-already-killed": {
+            "conversation_id": SWARM_KILLED,
+            "role": "worker",
+            "phase": "KILLED",
+            "killed": True,
+        }
+    })
+
+    # A still-working IDLE child remains eligible for the hook event.
+    agy_state.conversation(BACKGROUND, status=IDLE, not_fully_idle=True, parent=ROOT,
+                           modified="2026-12-09 17:59:00+00:00")
+    agy_state.subagent(ROOT, BACKGROUND)
+
+    _hook(monkeypatch, capsys, cfg, {**base, "toolCall": {"name": "manage_subagents", "args": {"Action": "kill_all"}}})
+    hook_events = _agent_events(router)
+    assert {event["agent_id"] for event in hook_events if event["reason"] == "killed"} == {KILLED, BACKGROUND}
+
+    scan_events = _by_agent(AgyNativeTracker(agy_state.root).scan([ROOT]))
+    assert (scan_events[KILLED]["reason"], scan_events[KILLED]["source"]) == (
+        "killed", "state:conversation_summaries"
+    )
+    assert (scan_events[SWARM_KILLED]["reason"], scan_events[SWARM_KILLED]["source"]) == (
+        "killed", "state:swarm-members"
+    )
+    reduced = _agent_events_by_agent(hook_events + list(scan_events.values()))
+    assert reduced[("agy", KILLED)]["state"] == "ended"
+    assert reduced[("agy", KILLED)]["source"] == "hook:PostToolUse:manage_subagents"
+    assert reduced[("agy", BACKGROUND)]["reason"] == "killed"
+    assert not [event for event in hook_events if event["agent_id"] == SWARM_KILLED]
+
+
+def test_agy_unreadable_summary_path_is_unknown_to_scan_and_kill_all(
+    owned_repo, agy_state, monkeypatch, capsys
+):
+    from agroute.native_agy import AgyNativeTracker
+
+    repo, cfg, router, _ = owned_repo
+    base = {"conversationId": ROOT, "workspacePaths": [str(repo)], "cwd": str(repo)}
+    agy_state.conversation(ROOT, status=RUN)
+    agy_state.conversation(RUNNING, status=RUN, parent=ROOT)
+    agy_state.subagent(ROOT, RUNNING, state="SUBAGENT_STATE_KILLED")
+    original_is_symlink = Path.is_symlink
+
+    def is_symlink_or_denied(path):
+        if path == agy_state.db:
+            raise PermissionError("test unreadable database path")
+        return original_is_symlink(path)
+
+    monkeypatch.setattr(Path, "is_symlink", is_symlink_or_denied)
+
+    assert AgyNativeTracker(agy_state.root).scan([ROOT]) == []
+    _hook(monkeypatch, capsys, cfg, {**base, "toolCall": {"name": "manage_subagents", "args": {"Action": "kill_all"}}})
+    assert _agent_events(router) == []
+
+
+def test_agy_invalid_utf8_summary_row_does_not_discard_healthy_rows(agy_state):
+    from agroute.native_agy import AgyNativeTracker
+
+    agy_state.conversation(ROOT, status=RUN)
+    agy_state.hold(ROOT)
+    agy_state.conversation(FINISHED, status=IDLE, parent=ROOT)
+    with sqlite3.connect(agy_state.db) as db:
+        db.execute(
+            "INSERT INTO conversation_summaries (conversation_id, last_modified_time, status, "
+            "parent_conversation_id, nesting_depth, not_fully_idle, killed) "
+            "VALUES (?, ?, CAST(x'ff' AS TEXT), ?, ?, ?, ?)",
+            (RUNNING, "2026-12-09 18:10:00+00:00", ROOT, 1, 0, 0),
+        )
+
+    events = _by_agent(AgyNativeTracker(agy_state.root).scan([ROOT]))
+
+    assert FINISHED in events and events[FINISHED]["reason"] == "completed"
+    assert RUNNING not in events
+
+
+def test_agy_summary_flags_reject_non_boolean_text(agy_state):
+    from agroute.native_agy import AgyNativeTracker
+
+    agy_state.conversation(ROOT, status=RUN)
+    agy_state.hold(ROOT)
+    with sqlite3.connect(agy_state.db) as db:
+        db.execute(
+            "INSERT INTO conversation_summaries (conversation_id, last_modified_time, status, "
+            "parent_conversation_id, nesting_depth, not_fully_idle, killed) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (BACKGROUND, "2026-12-09 18:10:00+00:00", IDLE, ROOT, 1, "false", 0),
+        )
+        db.execute(
+            "INSERT INTO conversation_summaries (conversation_id, last_modified_time, status, "
+            "parent_conversation_id, nesting_depth, not_fully_idle, killed) VALUES (?, ?, ?, ?, ?, ?, ?)",
+            (KILLED, "2026-12-09 18:10:00+00:00", RUN, ROOT, 1, 0, "false"),
+        )
+
+    events = _by_agent(AgyNativeTracker(agy_state.root).scan([ROOT]))
+
+    assert BACKGROUND not in events
+    assert KILLED not in events
