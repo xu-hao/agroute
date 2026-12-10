@@ -116,11 +116,13 @@ def _iso_from_db(value: object) -> str | None:
     offset = "+00:00" if zone in (None, "Z") else zone
     try:
         parsed = datetime.fromisoformat(f"{day}T{clock}.{micro}{offset}")
-    except ValueError:
+        if parsed.year < _MIN_REAL_YEAR:
+            # Antigravity leaves Go's zero time (`0001-01-01 00:00:00`) on some rows: no real timestamp.
+            return None
+        parsed = parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    parsed = parsed.astimezone(timezone.utc)
     if parsed.year < _MIN_REAL_YEAR:
-        # Antigravity leaves Go's zero time (`0001-01-01 00:00:00`) on some rows: no real timestamp.
         return None
     return _iso(parsed)
 
@@ -177,7 +179,7 @@ class AgyNativeTracker:
             return None
         try:
             db = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
-        except sqlite3.Error:
+        except (sqlite3.Error, OSError):
             return None
         try:
             columns = {row[1] for row in db.execute("PRAGMA table_info(conversation_summaries)")}
@@ -192,15 +194,15 @@ class AgyNativeTracker:
         finally:
             db.close()
         return {
-            str(cid): {
-                "status": status,
-                "parent": parent or "",
+            cid: {
+                "status": status if isinstance(status, str) else "",
+                "parent": parent if valid_conversation_id(parent) else "",
                 "killed": bool(killed),
                 "not_fully_idle": bool(nfi),
                 "at": _iso_from_db(modified),
             }
             for cid, status, parent, killed, nfi, modified in rows
-            if isinstance(cid, str)
+            if valid_conversation_id(cid)
         }
 
     def _system_dir(self, conversation_id: str) -> Path:
@@ -226,16 +228,17 @@ class AgyNativeTracker:
                 out[cid] = state
         return out
 
-    def finished_children(self, owner: str) -> set[str]:
-        """Children of `owner` whose rows say they had finished (`IDLE`, nothing pending, not killed)."""
-        summaries = self._summaries() or {}
+    def working_children(self, owner: str) -> set[str]:
+        """Children of `owner` positively known from `conversation_summaries.db` to be still working."""
+        summaries = self._summaries()
+        if summaries is None:
+            return set()
         return {
             cid
             for cid, row in summaries.items()
             if row["parent"] == owner
-            and row["status"] == _STATUS_IDLE
-            and not row["not_fully_idle"]
             and not row["killed"]
+            and (row["status"] == _STATUS_RUNNING or (row["status"] == _STATUS_IDLE and row["not_fully_idle"]))
         }
 
     def swarm_members(self, owner: str) -> dict[str, dict]:
@@ -342,6 +345,8 @@ class AgyNativeTracker:
             root = self._root_of(owner, summaries)
             alive = self._owner_alive(root, locks) if root is not None and locks is not None else None
             for child in sorted(children):
+                if not valid_conversation_id(child):
+                    continue
                 row = summaries.get(child)
                 member = members.get(child)
                 token_route, transcript_model = self._transcript_head(child)
@@ -364,16 +369,18 @@ class AgyNativeTracker:
                         )
                     )
 
-                if subagents.get(child) == _SUBAGENT_KILLED:
-                    emit("ended", "state:subagents", "killed")
-                elif member is not None and member["killed"]:
+                if member is not None and member["killed"]:
                     emit("ended", "state:swarm-members", "killed")
                 elif row is not None and row["killed"]:
                     emit("ended", "state:conversation_summaries", "killed")
+                elif row is not None and row["status"] == _STATUS_IDLE and not row["not_fully_idle"]:
+                    # Antigravity sets SUBAGENT_STATE_KILLED on already-finished children during kill_all
+                    # without setting row `killed`, so a non-killed IDLE row keeps its `completed` state.
+                    emit("ended", "state:conversation_summaries", "completed")
+                elif subagents.get(child) == _SUBAGENT_KILLED:
+                    emit("ended", "state:subagents", "killed")
                 elif row is None or row["status"] not in (_STATUS_RUNNING, _STATUS_IDLE):
                     continue
-                elif row["status"] == _STATUS_IDLE and not row["not_fully_idle"]:
-                    emit("ended", "state:conversation_summaries", "completed")
                 elif alive is None:
                     continue
                 elif not alive:

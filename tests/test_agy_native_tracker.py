@@ -357,3 +357,111 @@ def test_agy_tracker_treats_the_zero_modified_time_as_unknown_and_uses_scan_time
     # Without an explicit time the scan uses the current time, never the zero time.
     for ev in AgyNativeTracker(agy_state.root).scan([ROOT]):
         assert ev["at"] is not None and not ev["at"].startswith("0001-")
+
+
+def test_agy_tracker_handles_zero_time_with_non_utc_offset_and_malformed_rows(agy_state):
+    from datetime import datetime, timezone
+
+    from agroute.native_agy import AgyNativeTracker
+
+    agy_state.conversation(ROOT, status=RUN)
+    agy_state.hold(ROOT)
+    # Non-UTC zero times and max times can raise OverflowError when converted naively to UTC.
+    agy_state.conversation(RUNNING, status=RUN, parent=ROOT, modified="0001-01-01 00:00:00+05:00")
+    agy_state.conversation(FINISHED, status=IDLE, parent=ROOT, modified="0001-01-01 00:00:00-08:00")
+    agy_state.conversation(BACKGROUND, status=IDLE, not_fully_idle=True, parent=ROOT,
+                           modified="9999-12-31 23:59:59-05:00")
+    # Malformed timestamps and unsafe IDs/parents in the DB must never abort scan().
+    agy_state.conversation(PARKED, status=IDLE, parent=ROOT, modified="not-a-timestamp")
+    with sqlite3.connect(agy_state.db) as db:
+        db.execute(
+            "INSERT OR REPLACE INTO conversation_summaries (conversation_id, last_modified_time, status, "
+            "parent_conversation_id, nesting_depth, not_fully_idle, killed) VALUES (?,?,?,?,?,?,?)",
+            ("../escape", "0001-01-01 00:00:00+05:00", RUN, ROOT, 1, 0, 0),
+        )
+        db.execute(
+            "INSERT OR REPLACE INTO conversation_summaries (conversation_id, last_modified_time, status, "
+            "parent_conversation_id, nesting_depth, not_fully_idle, killed) VALUES (?,?,?,?,?,?,?)",
+            (ORPHAN, 12345, RUN, "../bad-parent", 1, 0, 0),
+        )
+    scan_time = datetime(2026, 12, 9, 19, 0, 0, tzinfo=timezone.utc)
+
+    events = _by_agent(AgyNativeTracker(agy_state.root).scan([ROOT], now=scan_time))
+
+    assert events[RUNNING]["event"] == "started" and events[RUNNING]["at"] == "2026-12-09T19:00:00Z"
+    assert events[FINISHED]["reason"] == "completed" and events[FINISHED]["at"] == "2026-12-09T19:00:00Z"
+    assert events[BACKGROUND]["event"] == "started" and events[BACKGROUND]["at"] == "2026-12-09T19:00:00Z"
+    assert events[PARKED]["reason"] == "completed" and events[PARKED]["at"] == "2026-12-09T19:00:00Z"
+    assert "../escape" not in events and ORPHAN not in events
+
+
+def test_agy_kill_all_hook_spares_children_when_db_missing_or_unknown(owned_repo, agy_state, monkeypatch, capsys):
+    repo, cfg, router, _ = owned_repo
+    base = {"conversationId": ROOT, "workspacePaths": [str(repo)], "cwd": str(repo)}
+
+    for cid in (RUNNING, BACKGROUND, FINISHED, UNKNOWN_STATUS, NOT_YET_IN_DB, KILLED):
+        agy_state.subagent(ROOT, cid, state="SUBAGENT_STATE_KILLED")
+
+    # Missing database: no child is positively known to be working, so kill_all emits nothing.
+    agy_state.db.unlink()
+    _hook(monkeypatch, capsys, cfg, {**base, "toolCall": {"name": "manage_subagents", "args": {"Action": "kill_all"}}})
+    assert _agent_events(router) == []
+
+    # Unrecognized database schema: still emits nothing.
+    with sqlite3.connect(agy_state.db) as db:
+        db.execute("CREATE TABLE conversation_summaries (conversation_id text, status text)")
+        db.execute("INSERT INTO conversation_summaries VALUES (?, ?)", (RUNNING, RUN))
+    _hook(monkeypatch, capsys, cfg, {**base, "toolCall": {"name": "manage_subagents", "args": {"Action": "kill_all"}}})
+    assert _agent_events(router) == []
+
+    # Valid DB: only RUNNING and BACKGROUND (not already killed, not finished, not unknown/missing) get killed.
+    agy_state.db.unlink()
+    with sqlite3.connect(agy_state.db) as db:
+        db.execute(SCHEMA)
+    agy_state.conversation(RUNNING, status=RUN, parent=ROOT)
+    agy_state.conversation(BACKGROUND, status=IDLE, not_fully_idle=True, parent=ROOT)
+    agy_state.conversation(FINISHED, status=IDLE, parent=ROOT)
+    agy_state.conversation(UNKNOWN_STATUS, status="CASCADE_RUN_STATUS_SOMETHING_NEW", parent=ROOT)
+    agy_state.conversation(KILLED, status=RUN, killed=True, parent=ROOT)
+    _hook(monkeypatch, capsys, cfg, {**base, "toolCall": {"name": "manage_subagents", "args": {"Action": "kill_all"}}})
+
+    killed_ids = {e["agent_id"] for e in _agent_events(router)}
+    assert killed_ids == {RUNNING, BACKGROUND}
+
+
+def test_agy_hook_and_scan_agree_on_finished_child_after_kill_all(owned_repo, agy_state, monkeypatch, capsys):
+    from agroute.native_agy import AgyNativeTracker
+    from agroute.routes import _agent_events_by_agent
+
+    repo, cfg, router, _ = owned_repo
+    base = {"conversationId": ROOT, "workspacePaths": [str(repo)], "cwd": str(repo)}
+
+    agy_state.conversation(ROOT, status=RUN)
+    agy_state.hold(ROOT)
+    # Antigravity marks subagents/*.json as SUBAGENT_STATE_KILLED on kill_all even for already-IDLE children.
+    agy_state.conversation(FINISHED, status=IDLE, parent=ROOT, modified="2026-12-09 17:24:56+00:00")
+    agy_state.subagent(ROOT, FINISHED, state="SUBAGENT_STATE_KILLED")
+    agy_state.conversation(BACKGROUND, status=IDLE, not_fully_idle=True, parent=ROOT,
+                           modified="2026-12-09 17:59:00+00:00")
+    agy_state.subagent(ROOT, BACKGROUND, state="SUBAGENT_STATE_KILLED")
+
+    _hook(monkeypatch, capsys, cfg, {**base, "toolCall": {"name": "manage_subagents", "args": {"Action": "kill_all"}}})
+    hook_events = _agent_events(router)
+    assert [(e["agent_id"], e["event"], e["reason"]) for e in hook_events] == [
+        (BACKGROUND, "ended", "killed"),
+    ]
+
+    scan_events = _by_agent(AgyNativeTracker(agy_state.root).scan([ROOT]))
+    assert (scan_events[FINISHED]["event"], scan_events[FINISHED]["reason"], scan_events[FINISHED]["source"]) == (
+        "ended", "completed", "state:conversation_summaries"
+    )
+    assert (scan_events[BACKGROUND]["event"], scan_events[BACKGROUND]["reason"], scan_events[BACKGROUND]["source"]) == (
+        "ended", "killed", "state:subagents"
+    )
+
+    reduced = _agent_events_by_agent(hook_events + list(scan_events.values()))
+    assert reduced[("agy", FINISHED)]["reason"] == "completed"
+    assert reduced[("agy", BACKGROUND)]["reason"] == "killed"
+    # Tie-breaking contract: latest `at` wins, and `ended` wins equal-`at` ties.
+    same_at = {**scan_events[FINISHED], "event": "started", "reason": None}
+    assert _agent_events_by_agent([same_at, scan_events[FINISHED]])[("agy", FINISHED)]["state"] == "ended"

@@ -1355,8 +1355,9 @@ appears if a summary row names that conversation as its parent, or if the conver
 
 | Child state | Event | `reason` | `source` |
 | --- | --- | --- | --- |
-| subagent `SUBAGENT_STATE_KILLED`, roster `phase = KILLED` / `killed`, or row `killed` | `ended` | `killed` | `state:subagents`, `state:swarm-members` or `state:conversation_summaries` |
-| row `IDLE` with `not_fully_idle` unset (finished, or a swarm worker parked after its turn) | `ended` | `completed` | `state:conversation_summaries` |
+| roster `phase = KILLED` / `killed`, or row `killed` | `ended` | `killed` | `state:swarm-members` or `state:conversation_summaries` |
+| row `IDLE` with `not_fully_idle` unset and not `killed` (finished, or an unkilled swarm worker parked after its turn) | `ended` | `completed` | `state:conversation_summaries` |
+| subagent `SUBAGENT_STATE_KILLED` when not already finished (`RUNNING`, `not_fully_idle`, or no row yet) | `ended` | `killed` | `state:subagents` |
 | row `RUNNING`, or `IDLE` with `not_fully_idle` set (waiting on a background task), and the root's presence lock is held | `started` | — | `state:conversation_summaries` |
 | the same, but no process holds the root's presence lock | `ended` | `owner_gone` | `state:presence-lock` |
 | no row yet, an unrecognized `status`, an unreadable or unrecognized database, or no readable `/proc/locks` for an active row | none (state `unknown`) | | |
@@ -1384,9 +1385,10 @@ The `source` is `hook:PostToolUse:<tool>` and `at` is the hook time:
 - `swarm` `action = "kill"` → `ended` / `killed` for the named worker. The worker's
   conversation is resolved from the coordinator's `swarm/members.json`.
 - `manage_subagents` `Action = "kill"` → `ended` / `killed` for each listed ID. `"kill_all"`
-  does the same for each child in the conversation's `subagents/` directory that was still
-  working. A child whose row already says finished (`IDLE`, nothing pending) gets no new
-  event and keeps its `completed` state.
+  does the same for each child in the conversation's `subagents/` directory whose
+  `conversation_summaries.db` row positively shows it is still working (`RUNNING`, or `IDLE` with
+  `not_fully_idle` set, and not already `killed`). Children that already finished, or whose database
+  state is missing, unreadable, or unrecognized, get no `killed` event and keep their state.
 
 Failed tool calls and malformed IDs record nothing. Records go to the stores that hold
 routes owned by the conversation, or to the configured store when there are none. Agent

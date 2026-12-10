@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Fix Antigravity native tracker edge cases (#209).** `native_agy._iso_from_db` now checks
+  pre-2000 sentinel timestamps before UTC conversion and catches `OverflowError` on non-UTC offsets
+  (and `AgyNativeTracker.scan()` ignores malformed IDs/parents and timestamps), `manage_subagents`
+  `kill_all` in `hooks.py` emits `ended`/`killed` only for children positively known from
+  `conversation_summaries.db` to be still working (`RUNNING` or `not_fully_idle` and not already
+  `killed`), and `AgyNativeTracker.scan()` keeps non-killed `IDLE` children as `completed` even when
+  Antigravity writes `SUBAGENT_STATE_KILLED` to `subagents/*.json`.
+
 - **Track Claude Code native subagents from runtime hooks and session state (#197).** `agr hook`
   gains `subagent-start` and `subagent-stop`, and `hooks/hooks.json` registers `SubagentStart`,
   `SubagentStop` and `PostToolUse` `TaskStop`. `Agent`, `SubagentStart`, `SubagentStop` and
