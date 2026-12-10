@@ -46,14 +46,19 @@ def reader() -> "queue.Queue":
     inbox: queue.Queue = queue.Queue()
 
     def pump():
-        for line in sys.stdin:
-            line = line.strip()
-            if line:
-                log("stdin", json.loads(line))
-                inbox.put(json.loads(line))
-        log("stdin_eof", None)
-        stdin_closed.set()
-        inbox.put(None)
+        try:
+            for line in sys.stdin:
+                line = line.strip()
+                if line:
+                    log("stdin", json.loads(line))
+                    inbox.put(json.loads(line))
+            try:
+                log("stdin_eof", None)
+            except OSError:
+                pass
+        finally:
+            stdin_closed.set()
+            inbox.put(None)
 
     threading.Thread(target=pump, daemon=True).start()
     return inbox
@@ -142,7 +147,7 @@ def claude() -> int:
                 out({"type": "result", "subtype": "success", "is_error": False, "result": "background done",
                      "session_id": session})
 
-            threading.Thread(target=finish_bg).start()
+            threading.Thread(target=finish_bg, daemon=True).start()
         out({"type": "assistant", "session_id": session,
              "message": {"content": [{"type": "text", "text": " | ".join(texts)}]}})
         out({"type": "result", "subtype": "success", "is_error": False, "result": " | ".join(texts),
@@ -174,7 +179,10 @@ def codex() -> int:
     thread_id = None
     turn_no = 0
     pending_reply = None
+    eof = False
     while True:
+        if eof:
+            return 0
         msg = inbox.get()
         if msg is None:
             return 0
@@ -203,6 +211,7 @@ def codex() -> int:
                 except queue.Empty:
                     continue
                 if extra is None:
+                    eof = True
                     break
                 if extra.get("method") == "turn/steer":
                     ok = extra["params"].get("expectedTurnId") == turn_id
@@ -238,6 +247,8 @@ def codex() -> int:
                     return 0
                 out(pending_reply)
                 pending_reply = None
+            if eof or (stdin_closed.is_set() and inbox.empty()):
+                return 0
         elif method == "turn/steer":
             out({"id": rid, "error": {"code": -32600, "message": "no active turn"}})
 

@@ -10,6 +10,8 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -72,6 +74,7 @@ class Harness:
         monkeypatch.setenv("FAKE_LOG", str(self.log))
         self.flags = ["--config", str(self.cfg), "--no-user-config"]
         self.procs: list[subprocess.Popen] = []
+        self.resumed_pgids: list[int] = []
         self._decision = 0
 
     def plan(self, target: str, model: str, effort: str, host: str = "agy") -> str:
@@ -85,6 +88,7 @@ class Harness:
         proc = subprocess.Popen(
             [sys.executable, "-m", "agroute", "exec", route_id, *self.flags, *extra],
             cwd=self.repo, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+            start_new_session=True,
         )
         self.procs.append(proc)
         return proc
@@ -102,6 +106,10 @@ class Harness:
             payload = json.loads(captured.out) if captured.out.strip() else None
         except ValueError:
             payload = None
+        if argv[:1] == ("send",) and isinstance(payload, dict) and payload.get("mode") == "resumed":
+            exec_pid = payload.get("exec_pid")
+            if isinstance(exec_pid, int) and exec_pid > 0:
+                self.resumed_pgids.append(exec_pid)
         return rc, payload, captured.err
 
     def kinds(self) -> list:
@@ -118,11 +126,45 @@ class Harness:
         return [r.get("exit_code") for r in read_route_records(self.router.config.state_root)
                 if r.get("route_id") == route_id and r.get("reason") == "cli_exit"]
 
+    @staticmethod
+    def _signal_pgid(pgid: int, sig: int) -> None:
+        try:
+            os.killpg(pgid, sig)
+        except (ProcessLookupError, PermissionError):
+            pass
+
     def stop(self):
+        pgids = [proc.pid for proc in self.procs] + list(self.resumed_pgids)
+        resumed = set(self.resumed_pgids)
+        for pgid in pgids:
+            self._signal_pgid(pgid, signal.SIGTERM)
+        deadline = time.monotonic() + 2.0
         for proc in self.procs:
             if proc.poll() is None:
-                proc.kill()
+                remaining = max(0.0, deadline - time.monotonic())
+                try:
+                    proc.wait(timeout=remaining)
+                except subprocess.TimeoutExpired:
+                    pass
+        for pgid in pgids:
+            self._signal_pgid(pgid, signal.SIGKILL)
+        for proc in self.procs:
             proc.communicate(timeout=10)
+        for pgid in pgids:
+            end = time.monotonic() + 2.0
+            while time.monotonic() < end:
+                if pgid in resumed:
+                    try:
+                        os.waitpid(pgid, os.WNOHANG)
+                    except ChildProcessError:
+                        pass
+                try:
+                    os.killpg(pgid, 0)
+                except (ProcessLookupError, PermissionError):
+                    break
+                time.sleep(0.02)
+        self.procs.clear()
+        self.resumed_pgids.clear()
 
 
 @pytest.fixture
@@ -604,3 +646,124 @@ def test_drain_grace_rejects_unbounded_or_invalid_overrides(monkeypatch, raw):
     assert exec_channel._drain_grace_s() == exec_channel.INPUT_DRAIN_GRACE_S
     monkeypatch.setenv("AGROUTE_EXEC_DRAIN_GRACE_S", "0.5")
     assert exec_channel._drain_grace_s() == 0.5
+
+
+@pytest.mark.parametrize("remove_log_dir", [False, True])
+def test_fake_codex_app_server_exits_promptly_when_stdin_closes_mid_turn(harness, tmp_path, remove_log_dir):
+    # Closing stdin mid-turn must let fake codex app-server exit promptly even if FAKE_LOG's dir is gone.
+    log_dir = tmp_path / "ephemeral-log"
+    log_dir.mkdir()
+    log_path = log_dir / "worker.jsonl"
+    env = {
+        **os.environ,
+        "FAKE_LOG": str(log_path),
+        "FAKE_STEPS": "200",
+        "FAKE_STEP_S": "0.05",
+    }
+    proc = subprocess.Popen(
+        [str(harness.bin / "codex"), "app-server"],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        env=env,
+    )
+    try:
+        assert proc.stdin is not None
+        for msg in (
+            {"id": 1, "method": "initialize", "params": {}},
+            {"id": 2, "method": "thread/start", "params": {"model": "gpt-6.2-sol"}},
+            {"id": 3, "method": "turn/start", "params": {"input": [{"type": "text", "text": "first task"}]}},
+        ):
+            proc.stdin.write((json.dumps(msg) + "\n").encode("utf-8"))
+        proc.stdin.flush()
+        _wait(
+            lambda: log_path.exists() and any(
+                json.loads(line).get("kind") == "turn_started"
+                for line in log_path.read_text(encoding="utf-8").splitlines()
+                if line.strip()
+            ),
+            what="fake codex turn to start",
+        )
+        if remove_log_dir:
+            shutil.rmtree(log_dir)
+        proc.stdin.close()
+        assert proc.wait(timeout=3) == 0
+    finally:
+        if proc.poll() is None:
+            proc.kill()
+            proc.wait(timeout=5)
+        for stream in (proc.stdin, proc.stdout, proc.stderr):
+            if stream is not None and not stream.closed:
+                stream.close()
+
+
+def test_harness_stop_leaves_no_live_worker_mid_turn(harness, monkeypatch):
+    # Stopping a mid-turn agr exec (direct or resumed) must terminate the whole worker process group.
+    def _latest_worker(route_id: str) -> dict:
+        workers = [
+            r["worker_process"]
+            for r in read_route_records(harness.router.config.state_root)
+            if r.get("route_id") == route_id and r.get("worker_process")
+        ]
+        return workers[-1]
+
+    cleanup_pids: list[int] = []
+    cleanup_pgids: list[int] = []
+    try:
+        monkeypatch.setenv("FAKE_STEPS", "10")
+        monkeypatch.setenv("FAKE_STEP_S", "30")
+        rid = harness.plan("codex", "gpt-6.2-sol", "high")
+        harness.exec(rid, "--output-file", str(harness.tmp / "codex.out"))
+        _wait(lambda: harness.entries("turn_started") == ["first task"], what="codex turn")
+        worker = _latest_worker(rid)
+        cleanup_pids.append(worker["pid"])
+        assert is_process_alive(worker)
+
+        harness.stop()
+        assert not is_process_alive(worker)
+
+        # Even if agr exec itself was killed first (poll() is not None), stop() still cleans up its worker.
+        rid_orphan = harness.plan("codex", "gpt-6.2-sol", "high")
+        proc_orphan = harness.exec(rid_orphan, "--output-file", str(harness.tmp / "orphan.out"))
+        _wait(lambda: len(harness.entries("turn_started")) == 2, what="orphan codex turn")
+        orphan_worker = _latest_worker(rid_orphan)
+        cleanup_pids.append(orphan_worker["pid"])
+        proc_orphan.kill()
+        proc_orphan.wait(timeout=5)
+        assert is_process_alive(orphan_worker)
+
+        harness.stop()
+        assert not is_process_alive(orphan_worker)
+
+        # Also verify a resumed agr exec turn stopped mid-turn leaves neither agr exec nor worker alive.
+        monkeypatch.setenv("FAKE_STEPS", "1")
+        monkeypatch.setenv("FAKE_STEP_S", "0.05")
+        rid2 = harness.plan("codex", "gpt-6.2-sol", "high")
+        out2 = harness.tmp / "codex2.out"
+        assert harness.exec(rid2, "--output-file", str(out2)).wait(timeout=20) == 0
+
+        monkeypatch.setenv("FAKE_STEPS", "10")
+        monkeypatch.setenv("FAKE_STEP_S", "30")
+        rc, resumed, err = harness.cli("send", rid2, "follow-up")
+        assert rc == 0, err
+        assert resumed["mode"] == "resumed"
+        cleanup_pgids.append(resumed["exec_pid"])
+        _wait(lambda: harness.entries("turn_started")[-1:] == ["follow-up"], what="resumed codex turn")
+        resumed_worker = _latest_worker(rid2)
+        cleanup_pids.append(resumed_worker["pid"])
+        assert is_process_alive(resumed_worker)
+
+        harness.stop()
+        assert not is_process_alive({"pid": resumed["exec_pid"]})
+        assert not is_process_alive(resumed_worker)
+    finally:
+        for pgid in cleanup_pgids:
+            try:
+                os.killpg(pgid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
+        for pid in cleanup_pids:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except (ProcessLookupError, PermissionError):
+                pass
