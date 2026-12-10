@@ -30,7 +30,7 @@ import re
 import sqlite3
 from typing import Iterable
 
-from .routes import AGENT_EVENT_FORMAT
+from .routes import AGENT_EVENT_FORMAT, ScanTime
 
 STATE_DIR_ENV = "AGROUTE_AGY_STATE_DIR"
 
@@ -352,7 +352,7 @@ class AgyNativeTracker:
 
     # -- public API -------------------------------------------------------------
 
-    def scan(self, owner_sessions: Iterable[str], *, now: datetime | None = None) -> list[dict]:
+    def scan(self, owner_sessions: Iterable[str | dict], *, now: datetime | None = None) -> list[dict]:
         """Agent events for every native child of each owning Antigravity conversation.
 
         Each child yields one event describing its current state: `started` while it runs, or
@@ -363,10 +363,17 @@ class AgyNativeTracker:
         because that fabricated time could replace an explicit kill hook. Children whose state
         cannot be read or is not recognized yield nothing unless the roster or DB says killed.
         """
-        owners = [o for o in dict.fromkeys(owner_sessions) if valid_conversation_id(o)]
+        owners = {}
+        for session in owner_sessions:
+            if isinstance(session, dict):
+                if session.get("host") not in (None, "agy"):
+                    continue
+                session = session.get("session_id")
+            if valid_conversation_id(session):
+                owners[session] = None
         if not owners:
             return []
-        scan_at = _iso(now if now is not None else datetime.now(timezone.utc))
+        scan_at = ScanTime(_iso(now if now is not None else datetime.now(timezone.utc)))
         summaries = self._summaries()
         locks = _held_lock_keys(self.proc_root)
         if summaries is None:

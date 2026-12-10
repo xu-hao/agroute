@@ -10,9 +10,10 @@
   `not_fully_idle = 0` and `killed = 0`, and emit no event for a missing row or an unrecognized
   status without explicit roster/DB kill evidence. A zero or unusable timestamp on an `IDLE` child
   marked `SUBAGENT_STATE_KILLED` no longer creates a later scan-time completion that can replace an
-  explicit kill hook. `manage_subagents kill_all` records active children and preserves the existing
-  kill time for children with `killed = 1` whose latest event is `ended` / `killed`. It skips
-  swarm members already marked killed in the roster.
+  explicit kill hook. Repeated scans of an untimed kill preserve the recorded kill time. After
+  a later start, the next untimed kill ends the child at scan time. `manage_subagents kill_all`
+  records active children and preserves the existing kill time for children with `killed = 1` whose
+  latest event is `ended` / `killed`. It skips swarm members already marked killed in the roster.
 
 - **Track Claude Code native subagents from runtime hooks and session state (#197).** `agr hook`
   gains `subagent-start` and `subagent-stop`, and `hooks/hooks.json` registers `SubagentStart`,

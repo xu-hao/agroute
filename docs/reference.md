@@ -1083,9 +1083,10 @@ running state, and snapshots (`agr list --json`, `agr tui`) count running agents
 
 An agent's state is its event with the latest `at`; on equal `at`, `ended` wins. A repeated or
 older record therefore never changes the state, and a `started` later than an `ended` means the
-agent resumed (for example a message waking an idle worker). Records without a usable `at` sort
-oldest. Model-reported state is never presented as verified: `agr list` marks it `running?` (verified is
-`running`), `agr tui` headlines `N routed · V running · M reported · K need outcome` (`K` counts open routes
+agent resumed (for example a message waking an idle worker). An Antigravity scan that confirms
+a recorded kill without a runtime timestamp preserves the recorded kill time. Records without
+a usable `at` sort oldest. `agr list` shows model-reported activity as `running?` and verified
+activity as `running`. `agr tui` headlines `N routed · V running · M reported · K need outcome` (`K` counts open routes
 that are not running), and the route detail prints `run_state · verified|model-reported · via
 <source>`. `agr list --state` also accepts `run_state` values, and `agr list` prints the two
 counts and each unrouted agent below the table.
@@ -1377,7 +1378,10 @@ which the runtime writes. A swarm worker that a later message wakes therefore re
 `started`. The event reducer keeps the record with the latest `at`, and `ended` wins equal-time
 ties. Antigravity leaves some rows, `RUNNING` ones included, at Go's zero time
 (`0001-01-01 00:00:00`). That value is not a real timestamp, so rows without a usable timestamp
-normally report the scan time. If an `IDLE` completion has no usable timestamp and its subagent
+normally report the scan time. A kill observed this way keeps the recorded kill time if the
+child's latest persisted event already ended it as killed. With no prior kill, or after a
+strictly later start, the scan reports the kill at scan time. A kill with a newer runtime
+timestamp uses that timestamp. If an `IDLE` completion has no usable timestamp and its subagent
 file says `SUBAGENT_STATE_KILLED`, the scan emits no completion event: using the later scan time
 could otherwise replace an explicit kill hook under the latest-`at` rule.
 Nested children resolve liveness through their root conversation, because only root

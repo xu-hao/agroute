@@ -618,6 +618,62 @@ def test_agy_repeated_kill_all_preserves_first_kill_until_child_restarts(
     ]
 
 
+@pytest.mark.parametrize("modified", ["", "0001-01-01 00:00:00", b"2026-12-09 18:05:00+00:00"],
+                         ids=["missing", "zero", "blob"])
+def test_untimed_kill_scan_preserves_hook_time_until_restart(owned_repo, agy_state, monkeypatch, capsys, modified):
+    from datetime import datetime, timezone
+
+    from agroute.routes import _agent_events_by_agent
+
+    repo, cfg, router, _ = owned_repo
+    base = {"conversationId": ROOT, "workspacePaths": [str(repo)], "cwd": str(repo)}
+    kill_time = "2026-12-09T18:00:00Z"
+    for child in (KILLED, BACKGROUND, FINISHED):
+        agy_state.conversation(child, parent=ROOT, killed=True, modified=modified)
+    _hook(monkeypatch, capsys, cfg, {
+        **base, "toolCall": {"name": "manage_subagents",
+                            "args": {"Action": "kill", "ConversationIds": [KILLED, BACKGROUND]}},
+    }, now=kill_time)
+    _hook(monkeypatch, capsys, cfg, {
+        **base, "toolCall": {"name": "invoke_subagent", "args": {}}, "toolResult": {"conversationId": BACKGROUND},
+    }, now="2026-12-09T18:02:00Z")
+
+    history = _agent_events(router)
+    tracker = get_adapter("agy").native_agent_tracker()
+    for minute in (5, 10):
+        now = datetime(2026, 12, 9, 18, minute, tzinfo=timezone.utc)
+        scan_time = now.strftime("%Y-%m-%dT%H:%M:%SZ")
+        scanned = tracker.scan([ROOT], now=now)
+        assert _by_agent(json.loads(json.dumps(scanned)))[KILLED] == {
+            "format": "agroute-agent-event-v1", "host": "agy", "agent_id": KILLED, "owner_session_id": ROOT,
+            "event": "ended", "reason": "killed", "source": "state:conversation_summaries",
+            "at": scan_time, "route_id": None, "model": None,
+        }
+        states = _agent_events_by_agent(history + scanned)
+        for child, expected_at in ((KILLED, kill_time), (BACKGROUND, scan_time), (FINISHED, scan_time)):
+            state = states[("agy", child)]
+            assert (state["state"], state["reason"], state["at"]) == ("ended", "killed", expected_at)
+
+
+def test_timed_kill_scan_updates_hook_time_in_route_listing(owned_repo, agy_state, monkeypatch, capsys):
+    from agroute.routes import load_repository_routes
+
+    repo, cfg, router, _ = owned_repo
+    _hook(monkeypatch, capsys, cfg, {
+        "conversationId": ROOT, "cwd": str(repo), "workspacePaths": [str(repo)],
+        "toolCall": {"name": "manage_subagents", "args": {"Action": "kill", "ConversationIds": [KILLED]}},
+    }, now="2026-12-09T18:00:00Z")
+    agy_state.conversation(KILLED, parent=ROOT, killed=True, modified="2026-12-09 18:05:00+00:00")
+
+    states = []
+    load_repository_routes(repo, router.config.state_root, "repo", agents_out=states)
+
+    assert states == [{
+        "host": "agy", "agent_id": KILLED, "route_id": None, "state": "ended",
+        "reason": "killed", "at": "2026-12-09T18:05:00Z", "source": "state:conversation_summaries",
+    }]
+
+
 def test_agy_unreadable_summary_path_is_unknown_to_scan_and_kill_all(
     owned_repo, agy_state, monkeypatch, capsys
 ):

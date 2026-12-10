@@ -1084,11 +1084,15 @@ def _event_time(raw) -> datetime:
     return datetime.min.replace(tzinfo=timezone.utc)
 
 
+class ScanTime(str):
+    """Observation time for an untimed tracker event. Serializes as a normal v1 timestamp."""
+
+
 def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
     """Collapse agent events to one state per (host, agent_id).
 
-    The state is the event with the latest `at`; on equal `at`, `ended` wins, so repeated or
-    older records never change it and a later `started` means the agent resumed.
+    Reduce persisted events first, then tracker snapshots. Latest `at` wins, with ties
+    going to `ended`. An untimed kill snapshot confirms an existing kill at its recorded time.
     """
     states: dict[tuple[str, str], dict] = {}
     for rec in records:
@@ -1107,12 +1111,19 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
             states[key] = current
         if current["route_id"] is None:
             current["route_id"] = route_id
-        rank = (_event_time(rec.get("at")), event == "ended")
+        at = rec.get("at")
+        if (
+            isinstance(at, ScanTime)
+            and event == current["state"] == "ended"
+            and rec.get("reason") == current["reason"] == "killed"
+        ):
+            continue
+        rank = (_event_time(at), event == "ended")
         if current["state"] is None or rank > current["_rank"]:
             current["state"] = "ended" if event == "ended" else "running"
             current["_rank"] = rank
             current["source"] = str(rec.get("source") or "")
-            current["at"] = rec.get("at")
+            current["at"] = at
             current["reason"] = rec.get("reason")
     for state in states.values():
         state.pop("_rank", None)
