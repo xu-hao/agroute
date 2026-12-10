@@ -973,7 +973,8 @@ class ExecSupervisor:
     def wait(self) -> int:
         self.proc.wait()
         for thread in self._threads[:1]:
-            thread.join(timeout=10)
+            if thread.ident is not None:
+                thread.join(timeout=10)
         return self.channel.exit_code(self.proc.returncode)
 
     def shutdown(self) -> None:
@@ -988,8 +989,9 @@ class ExecSupervisor:
                     self.socket_path.unlink()
             except OSError:
                 pass
-        for thread in self._threads[1:]:
-            thread.join(timeout=2)
+        for thread in self._threads:
+            if thread.ident is not None:
+                thread.join(timeout=2)
         try:
             self.channel.finish()
         except OSError:
