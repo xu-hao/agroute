@@ -239,6 +239,12 @@ class AgentAdapter(abc.ABC):
         invocation["route_token_embedded"] = embedded
         return invocation
 
+    def native_agent_tracker(self) -> Any | None:
+        """A tracker whose `scan(owner_sessions)` returns agent events from runtime state, or `None`.
+
+        `None` means the host offers no deterministic instrumentation for its native agents.
+        """
+        return None
     @property
     def uses_idle_stop_protocol(self) -> bool:
         """Whether this host's Stop hook uses `fullyIdle`/`terminationReason` idle signaling."""
@@ -255,6 +261,14 @@ class AgentAdapter(abc.ABC):
     def matches_model_hint(self, model: str) -> bool:
         """Return True when an unqualified model ID should default to this backend."""
         return False
+
+    def exec_channel(self, argv: list[str], *, prompt: str | None = None,
+                     resume_session: str | None = None) -> tuple[Any, str | None]:
+        """Return `(channel, None)` when `agr exec` can own this worker's input, else `(None, reason)`.
+
+        `prompt` replaces the prompt carried in `argv`; `resume_session` resumes that host session.
+        """
+        return None, f"{self.display_name} workers have no agr exec input channel"
 
 
 # Claude Code `Agent` tool `model` enum: the only values the tool accepts.
@@ -389,6 +403,10 @@ class AgyAdapter(AgentAdapter):
     def handles_stop_payload(self, payload: dict) -> bool:
         return any(k in payload for k in ("fullyIdle", "executionNum", "terminationReason", "continuationActive"))
 
+    def native_agent_tracker(self) -> Any:
+        from .native_agy import AgyNativeTracker
+        return AgyNativeTracker()
+
     def migrate_usage_state(self, state: dict, raw: dict) -> None:
         from .usage import _migrate_legacy_agy_epoch_windows
         _migrate_legacy_agy_epoch_windows(state)
@@ -504,6 +522,11 @@ class AgyAdapter(AgentAdapter):
             "prompt_delivery": "argv" if prompt is not None else "append_arg_or_stdin",
             "capture_adapter": self.capture_adapter,
         }
+
+    def exec_channel(self, argv, *, prompt=None, resume_session=None):
+        from .exec_channel import AgyChannel, build_channel
+
+        return build_channel(AgyChannel, argv, prompt=prompt, resume_session=resume_session)
 
     def discover_live_usage_patch(self) -> dict:
         from .usage import _read_shared_probe_cache
@@ -900,6 +923,11 @@ class ClaudeAdapter(AgentAdapter):
             "capture_adapter": self.capture_adapter,
         }
 
+    def exec_channel(self, argv, *, prompt=None, resume_session=None):
+        from .exec_channel import ClaudeChannel, build_channel
+
+        return build_channel(ClaudeChannel, argv, prompt=prompt, resume_session=resume_session)
+
     def discover_live_usage_patch(self) -> dict:
         from .usage import _discover_claude_live_patch, _read_shared_probe_cache
         patch = _discover_claude_live_patch()
@@ -1249,6 +1277,11 @@ class CodexAdapter(AgentAdapter):
             "prompt_delivery": "argv_after_double_dash" if prompt is not None else "append_arg_or_stdin",
             "capture_adapter": self.capture_adapter,
         }
+
+    def exec_channel(self, argv, *, prompt=None, resume_session=None):
+        from .exec_channel import CodexChannel, build_channel
+
+        return build_channel(CodexChannel, argv, prompt=prompt, resume_session=resume_session)
 
     def discover_live_usage_patch(self) -> dict:
         from .usage import _discover_codex_live_patch, _read_shared_probe_cache

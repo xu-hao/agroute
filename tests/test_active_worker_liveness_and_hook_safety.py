@@ -100,7 +100,10 @@ def test_agr_exec_records_direct_subprocess_lifecycle_and_resume(tmp_path, monke
         while ready.exists() and router.show_route(rid, all_repos=False)["worker_alive"] is not True and time.monotonic() < deadline:
             time.sleep(0.02)
         assert ready.exists()
-        assert json.loads(ready.read_text()) == plan["invocation"]["worker_argv"][1:]
+        # `agr exec` owns the worker's input channel: `codex exec` runs as `codex app-server` (#195).
+        worker_argv = plan["invocation"]["worker_argv"]
+        assert worker_argv[1] == "exec"
+        assert json.loads(ready.read_text()) == ["app-server", "-c", "model_reasoning_effort=high"]
         running = router.show_route(rid, all_repos=False)
         assert running["worker_alive"] is True
         assert router.snapshot(all_repos=False)["routed_count"] == 1
@@ -531,7 +534,7 @@ async def test_swarm_kill_and_subagent_kill_all_drop_routed_count_immediately_wh
     app = build_app(lambda: snap_after_kill, refresh_interval=60.0)
     async with app.run_test(size=(130, 28)) as pilot:
         await pilot.pause()
-        assert "2 routed · 1 observed" in str(app.query_one("#route-subject", Static).render())
+        assert "2 routed · 0 running · 1 reported · 1 need outcome · 1 observed" in str(app.query_one("#route-subject", Static).render())
         table = app.query_one("#routes", DataTable)
         assert table.get_row(r_beta["route_id"])[0].plain == "done*"
         assert table.get_row(r_beta["route_id"])[1].plain == "—"

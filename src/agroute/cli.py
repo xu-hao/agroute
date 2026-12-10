@@ -219,7 +219,22 @@ def _build_parser():
     p_exec.add_argument("--cwd", default=None, help="Worker working directory")
     p_exec.add_argument("--output-file", default=None, help="Write worker stdout to a file")
     p_exec.add_argument("--stderr-file", default=None, help="Write worker stderr to a file")
+    p_exec.add_argument("--no-channel", action="store_true",
+                        help="Run the worker argv unchanged with inherited stdin (no agr send/interrupt)")
+    p_exec.add_argument("--resume", action="store_true",
+                        help="Resume the route's recorded worker session with the message read from stdin")
     _add_common_flags(p_exec)
+
+    # send
+    p_send = subparsers.add_parser("send", help="Send a message to a route's agr exec worker")
+    p_send.add_argument("route_id", help="Open route ID (or unique prefix) run by agr exec")
+    p_send.add_argument("message", help="Message text; '-' reads it from stdin")
+    _add_common_flags(p_send)
+
+    # interrupt
+    p_interrupt = subparsers.add_parser("interrupt", help="Stop the current turn of a route's agr exec worker")
+    p_interrupt.add_argument("route_id", help="Open route ID (or unique prefix) run by agr exec")
+    _add_common_flags(p_interrupt)
 
     # hook
     p_hook = subparsers.add_parser(
@@ -247,7 +262,7 @@ def _build_parser():
     p_list.add_argument(
         "--state",
         default=None,
-        help="Filter by route lifecycle (routed|review|stale|done|switched|cancelled) or howhard outcome (clean|loud|silent|interrupted|unscored)",
+        help="Filter by route lifecycle (routed|review|stale|done|switched|cancelled) or howhard outcome (clean|loud|silent|interrupted|unscored) or running state (running|ended|planned|unknown)",
     )
     p_list.add_argument("--limit", type=int, default=50, help="Maximum routes to display (default: 50)")
     p_list.add_argument("--current-repo", action="store_true", help="Inspect only the current repository")
@@ -377,7 +392,19 @@ def main(argv=None):
             return router.exec_route(
                 args.route_id, worker_argv, cwd=args.cwd,
                 output_file=args.output_file, stderr_file=args.stderr_file, now=args.now,
+                no_channel=args.no_channel, resume=args.resume,
             )
+
+        if args.command == "send":
+            message = sys.stdin.read() if args.message == "-" else args.message
+            exec_args = (["--config", str(args.config)] if args.config else []) + (
+                ["--no-user-config"] if args.no_user_config else [])
+            _emit(router.send_route(args.route_id, message, exec_args=exec_args), as_json=True)
+            return 0
+
+        if args.command == "interrupt":
+            _emit(router.interrupt_route(args.route_id), as_json=True)
+            return 0
 
         if args.command == "config":
             sub = args.config_command or "show"
@@ -564,12 +591,12 @@ def main(argv=None):
                 _emit(res, as_json=True)
             else:
                 routes = res["routes"]
-                if not routes:
-                    _emit("no model routes recorded", as_json=False)
-                else:
-                    lines = [
-                        f"{'ROUTE':<8} {'OUTCOME':<11} {'MODE':<6} {'REPO':<12} {'AGENT':<11} {'MODEL':<22} {'EFFORT':<7} {'ID':<18} LABEL"
-                    ]
+                unrouted = res.get("unrouted_agents") or []
+                lines = []
+                if routes:
+                    lines.append(
+                        f"{'ROUTE':<8} {'OUTCOME':<11} {'MODE':<6} {'REPO':<12} {'AGENT':<11} {'MODEL':<22} {'EFFORT':<7} {'RUN':<8} {'ID':<18} LABEL"
+                    )
                     for r in routes:
                         repo_lbl = tui._repository_label(r["repository"])[:12]
                         ag_lbl = tui._agent_label(r)[:11]
@@ -578,9 +605,21 @@ def main(argv=None):
                         eff_lbl = tui._effort_label(r["effort"])[:7]
                         lines.append(
                             f"{rt_lbl:<8} {out_lbl:<11} {r['execution_mode']:<6} {repo_lbl:<12} {ag_lbl:<11} "
-                            f"{r['model'][:22]:<22} {eff_lbl:<7} {r['route_id']:<18} {r['label'][:44]}"
+                            f"{r['model'][:22]:<22} {eff_lbl:<7} {tui._run_label(r):<8} {r['route_id']:<18} {r['label'][:44]}"
                         )
-                    _emit("\n".join(lines), as_json=False)
+                else:
+                    lines.append("no model routes recorded")
+                if routes or unrouted:
+                    lines.append(
+                        f"running: {res.get('running_verified_count', 0)} verified, "
+                        f"{res.get('running_reported_count', 0)} model-reported (running? = model-reported)"
+                    )
+                for agent in unrouted:
+                    lines.append(
+                        f"unrouted agent: {agent['host']} {agent['agent_id']} running "
+                        f"(verified via {agent.get('source') or 'host'})"
+                    )
+                _emit("\n".join(lines), as_json=False)
             return 0
 
         if args.command == "close":

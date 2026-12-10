@@ -12,6 +12,7 @@ import os
 from pathlib import Path
 import signal
 import subprocess
+import sys
 import threading
 import time
 
@@ -597,27 +598,86 @@ def resolve_open_plan_route(state_root: Path, identifier: str, *, action: str) -
     return resolved
 
 
+def _exec_adapter_host(command: list[str]) -> str | None:
+    base = Path(command[0]).name
+    for name in registered_agents():
+        if get_adapter(name).cli_binary == base:
+            return name
+    return None
+
+
 def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_file=None,
-                    stderr_file=None, stdin=None, stdout=None, stderr=None, now=None) -> int:
-    """Run one CLI turn and persist its exact process and exit in the route store."""
+                    stderr_file=None, stdin=None, stdout=None, stderr=None, now=None,
+                    no_channel=False, resume=False) -> int:
+    """Run one CLI turn and persist its exact process and exit in the route store.
+
+    Workers whose argv the host adapter recognizes run behind an input channel and a control
+    socket so `agr send` / `agr interrupt` can reach them; `resume` reruns the route's recorded
+    worker on its recorded session with the message read from stdin.
+    """
+    from . import exec_channel as xc
+
     target = resolve_open_plan_route(config.state_root, identifier, action="exec")
-    command = list(worker_argv or [])
-    if command[:1] == ["--"]:
-        command.pop(0)
+    route_id = target["route_id"]
+    prompt = None
+    append = False
+    if resume:
+        meta = xc.load_channel_meta(config.state_root, route_id)
+        if meta is None or not meta.get("session_id") or not meta.get("steerable"):
+            raise AgRouteError(f"exec: route '{route_id}' has no resumable agr exec session")
+        command = list(meta["worker_argv"])
+        cwd = meta.get("cwd")
+        output_file, stderr_file = meta.get("output_file"), meta.get("stderr_file")
+        prompt = (stdin.read() if stdin is not None else sys.stdin.read()) or ""
+        if not prompt.strip():
+            raise AgRouteError("exec: --resume needs the message on stdin")
+        append = True
+        stdin = None
+    else:
+        command = list(worker_argv or [])
+        if command[:1] == ["--"]:
+            command.pop(0)
+        if not command:
+            invocation = target.get("invocation") or {}
+            fallback = target.get("fallback") or {}
+            command = list(invocation.get("worker_argv") or fallback.get("worker_argv") or [])
+            legacy_argv = list(invocation.get("argv") or [])
+            if not command and legacy_argv and Path(legacy_argv[0]).name not in ("agr", "agroute"):
+                command = legacy_argv
     if not command:
-        invocation = target.get("invocation") or {}
-        fallback = target.get("fallback") or {}
-        command = list(invocation.get("worker_argv") or fallback.get("worker_argv") or [])
-        legacy_argv = list(invocation.get("argv") or [])
-        if not command and legacy_argv and Path(legacy_argv[0]).name not in ("agr", "agroute"):
-            command = legacy_argv
-    if not command:
-        raise AgRouteError(f"exec: route '{target['route_id']}' has no CLI worker command")
+        raise AgRouteError(f"exec: route '{route_id}' has no CLI worker command")
     prefix = command[:command.index("--")] if "--" in command else command
     if Path(command[0]).name in ("agr", "agroute") and "exec" in prefix[1:]:
         after_exec = prefix[prefix.index("exec", 1) + 1:]
-        if any(token.startswith("route-") and target["route_id"].startswith(token) for token in after_exec):
+        if any(token.startswith("route-") and route_id.startswith(token) for token in after_exec):
             raise AgRouteError("exec: refusing recursive agr exec command")
+
+    host = _exec_adapter_host(command)
+    channel, reason = None, "disabled by --no-channel" if no_channel else None
+    if host is None and not no_channel:
+        reason = f"{Path(command[0]).name!r} is not a known host CLI"
+    if host is not None and not no_channel:
+        resume_session = meta["session_id"] if resume else None
+        adapter = get_adapter(host)
+        channel, reason = adapter.exec_channel(command, prompt=prompt, resume_session=resume_session)
+        if channel is None and reason == xc.NO_PROMPT and stdin is None:
+            piped = xc.read_stdin_prompt()
+            if piped is not None:
+                channel, reason = adapter.exec_channel(command, prompt=piped)
+    if channel is not None and cwd:
+        channel.options["base_dir"] = str(cwd)
+    if resume and channel is None:
+        raise AgRouteError(f"exec: cannot resume route '{route_id}': {reason}")
+    _, socket_path = xc.channel_paths(config.state_root, route_id)
+    channel_meta = xc.new_channel_meta(
+        route_id, host or Path(command[0]).name, command, cwd=cwd, output_file=output_file,
+        stderr_file=stderr_file, socket_path=socket_path if channel is not None else None,
+        steerable=channel is not None and socket_path is not None,
+        reason=reason,
+        session_id=meta.get("session_id") if resume else None,
+    )
+    if channel is not None and socket_path is None:
+        channel_meta["reason"] = "no control socket path fits (set XDG_RUNTIME_DIR)"
 
     with ExitStack() as files:
         def destination(path, inherited):
@@ -625,24 +685,41 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
                 return inherited
             path = Path(path)
             path.parent.mkdir(parents=True, exist_ok=True)
-            return files.enter_context(path.open("wb"))
+            return files.enter_context(path.open("ab" if append else "wb"))
 
+        supervisor = None
         try:
             child_stdout = destination(output_file, stdout)
             child_stderr = destination(stderr_file, stderr)
-            proc = subprocess.Popen(command, cwd=cwd, stdin=stdin, stdout=child_stdout, stderr=child_stderr)
+            if channel is not None:
+                supervisor = xc.ExecSupervisor(
+                    channel, None, child_stdout, socket_path if channel_meta["steerable"] else None,
+                )
+                supervisor.bind_socket()
+                files.callback(supervisor.shutdown)
+                proc = subprocess.Popen(channel.argv, cwd=cwd, stdin=subprocess.PIPE,
+                                        stdout=subprocess.PIPE, stderr=child_stderr)
+                supervisor.proc = proc
+            else:
+                proc = subprocess.Popen(command, cwd=cwd, stdin=stdin, stdout=child_stdout, stderr=child_stderr)
         except OSError as exc:
             raise AgRouteError(f"exec: failed to launch {command[0]!r}: {exc}") from exc
 
+        def record_session(session_id):
+            channel_meta["session_id"] = session_id
+            xc.write_channel_meta(config.state_root, route_id, channel_meta)
+
+        xc.write_channel_meta(config.state_root, route_id, channel_meta)
         started = time.monotonic()
         prior_handlers = {}
+        returncode = None
         try:
             identity = capture_process_identity(proc.pid) or {
                 "pid": proc.pid, "start_token": None, "boot_id": None,
             }
             attach = {
                 "format": ROUTE_ATTACH_FORMAT,
-                "route_id": target["route_id"],
+                "route_id": route_id,
                 "attached_at": format_timestamp(_now_utc(now)),
                 "worker_process": identity,
             }
@@ -658,25 +735,51 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
                 for sig in (signal.SIGINT, signal.SIGTERM):
                     prior_handlers[sig] = signal.getsignal(sig)
                     signal.signal(sig, lambda received, frame: proc.send_signal(received) if proc.poll() is None else None)
-            proc.wait()
+            if supervisor is not None:
+                supervisor.on_session = record_session
+                supervisor.start()
+                returncode = supervisor.wait()
+            else:
+                proc.wait()
         finally:
             for sig, handler in prior_handlers.items():
                 signal.signal(sig, handler)
             if proc.poll() is None:
                 proc.terminate()
                 proc.wait()
+            if returncode is None:
+                returncode = proc.returncode
             ended = {
                 "format": ROUTE_ENDED_FORMAT,
-                "route_id": target["route_id"],
+                "route_id": route_id,
                 "ended_at": format_timestamp(_now_utc()),
                 "reason": "cli_exit",
-                "exit_code": proc.returncode,
+                "exit_code": returncode,
                 "seconds": round(time.monotonic() - started, 6),
             }
             with _usage_locked(config):
                 claim(config)
                 append_route_records(config.state_root, [ended])
-    return proc.returncode
+    return returncode
+
+
+def send_route_message(config, identifier, message, *, exec_args=()) -> dict:
+    """Deliver a user message to a route's live `agr exec` worker, or resume its finished session."""
+    from .exec_channel import deliver
+
+    if not isinstance(message, str) or not message.strip():
+        raise AgRouteError("send: message must be non-empty text")
+    target = resolve_open_plan_route(config.state_root, identifier, action="send")
+    return deliver(config, target, "send", message,
+                   exec_command=[sys.executable, "-m", "agroute"], exec_args=list(exec_args))
+
+
+def interrupt_route(config, identifier) -> dict:
+    """Stop the current turn of a route's live `agr exec` worker."""
+    from .exec_channel import deliver
+
+    target = resolve_open_plan_route(config.state_root, identifier, action="interrupt")
+    return deliver(config, target, "interrupt", None, exec_command=[])
 
 
 def attach_plan_route(
@@ -971,8 +1074,116 @@ def close_plan_route(
     return result
 
 
-def load_repository_routes(capture_root: Path, state_root: Path, repository_id: str) -> list[dict]:
-    """Load and correlate agr plan records with agr close events, howhard decisions, and outcomes."""
+def _event_time(raw) -> datetime:
+    if isinstance(raw, str):
+        try:
+            parsed = datetime.fromisoformat(raw.strip().replace("Z", "+00:00"))
+            return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    return datetime.min.replace(tzinfo=timezone.utc)
+
+
+def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
+    """Collapse agent events to one state per (host, agent_id).
+
+    The state is the event with the latest `at`; on equal `at`, `ended` wins, so repeated or
+    older records never change it and a later `started` means the agent resumed.
+    """
+    states: dict[tuple[str, str], dict] = {}
+    for rec in records:
+        if rec.get("format") != AGENT_EVENT_FORMAT:
+            continue
+        host, agent_id, event = rec.get("host"), rec.get("agent_id"), rec.get("event")
+        if not (isinstance(host, str) and host and isinstance(agent_id, str) and agent_id):
+            continue
+        if event not in ("started", "ended"):
+            continue
+        key = (host, agent_id)
+        current = states.get(key)
+        route_id = rec.get("route_id") if isinstance(rec.get("route_id"), str) and rec.get("route_id") else None
+        if current is None:
+            current = {"host": host, "agent_id": agent_id, "route_id": route_id, "state": None}
+            states[key] = current
+        if current["route_id"] is None:
+            current["route_id"] = route_id
+        rank = (_event_time(rec.get("at")), event == "ended")
+        if current["state"] is None or rank > current["_rank"]:
+            current["state"] = "ended" if event == "ended" else "running"
+            current["_rank"] = rank
+            current["source"] = str(rec.get("source") or "")
+            current["at"] = rec.get("at")
+            current["reason"] = rec.get("reason")
+    for state in states.values():
+        state.pop("_rank", None)
+    return states
+
+
+def _tracker_events(owner_sessions_by_host: dict[str, list[dict]]) -> list[dict]:
+    """Collect runtime-state events from adapter trackers; unrecognized state yields nothing."""
+    events: list[dict] = []
+    for host in registered_agents():
+        sessions = owner_sessions_by_host.get(host, [])
+        try:
+            tracker_factory = getattr(get_adapter(host), "native_agent_tracker", None)
+            tracker = tracker_factory() if callable(tracker_factory) else None
+            scanned = tracker.scan(sessions) if tracker is not None else []
+        except Exception:
+            continue
+        events.extend(e for e in (scanned or []) if isinstance(e, dict))
+    return events
+
+
+def _route_run_fields(
+    *,
+    route_status: str,
+    closed: bool,
+    ended: bool,
+    stale: bool,
+    owner_alive: bool | None,
+    worker_proc: dict | None,
+    worker_alive: bool | None,
+    launch_linked: bool,
+    agent_states: list[dict],
+) -> dict:
+    """Derive run_state, run_evidence and run_source for one route."""
+    if worker_proc is not None and worker_alive is not None:
+        return {
+            "run_state": "running" if worker_alive and not closed and not ended else "ended",
+            "run_evidence": "deterministic",
+            "run_source": "process",
+        }
+    running = [a for a in agent_states if a["state"] == "running"]
+    done = [a for a in agent_states if a["state"] == "ended"]
+    if running:
+        return {"run_state": "running", "run_evidence": "deterministic", "run_source": running[0].get("source") or None}
+    if done:
+        return {"run_state": "ended", "run_evidence": "deterministic", "run_source": done[0].get("source") or None}
+    if closed:
+        return {"run_state": "ended", "run_evidence": "model", "run_source": "agr close"}
+    if stale:
+        return {
+            "run_state": "ended",
+            "run_evidence": "deterministic",
+            "run_source": "process" if owner_alive is False else "state:owner_session",
+        }
+    if ended:
+        return {"run_state": "ended", "run_evidence": "model", "run_source": "hook"}
+    if route_status in ("routed", "review") and launch_linked:
+        return {"run_state": "running", "run_evidence": "model", "run_source": "agr attach"}
+    if route_status in ("routed", "review"):
+        return {"run_state": "planned", "run_evidence": "model", "run_source": None}
+    return {"run_state": "unknown", "run_evidence": None, "run_source": None}
+
+
+def load_repository_routes(
+    capture_root: Path, state_root: Path, repository_id: str, *, agents_out: list[dict] | None = None
+) -> list[dict]:
+    """Load and correlate agr plan records with agr close events, howhard decisions, and outcomes.
+
+    When `agents_out` is given, it receives the per-agent running states (`host`, `agent_id`,
+    `route_id`, `state`, `source`) derived from `agroute-agent-event-v1` records and tracker scans.
+    """
     raw_route_records = read_route_records(state_root)
     plan_records: list[dict] = []
     close_by_route: dict[str, dict] = {}
@@ -1021,9 +1232,23 @@ def load_repository_routes(capture_root: Path, state_root: Path, repository_id: 
             if isinstance(rid, str) and rid:
                 stale_by_route[rid] = item
         elif fmt == AGENT_EVENT_FORMAT:
-            continue  # host agent events are not route plans
+            continue
         else:
             plan_records.append(item)
+
+    open_sessions: dict[str, list[dict]] = {}
+    for rec in plan_records:
+        rid = str(rec.get("route_id") or "")
+        sess = session_by_route.get(rid, rec.get("owner_session"))
+        if rid and rid not in close_by_route and isinstance(sess, dict):
+            open_sessions.setdefault(str(rec.get("host_agent") or "agy"), []).append(sess)
+    agent_states = _agent_events_by_agent(
+        raw_route_records + _tracker_events(open_sessions)
+    )
+    agents_by_route: dict[str, list[dict]] = {}
+    for state in agent_states.values():
+        if state["route_id"]:
+            agents_by_route.setdefault(state["route_id"], []).append(state)
 
     hh_root = _resolve_howhard_root(capture_root, state_root)
 
@@ -1163,6 +1388,18 @@ def load_repository_routes(capture_root: Path, state_root: Path, repository_id: 
         )
         superseded_by_val = (close_rec or {}).get("superseded_by")
 
+        run_fields = _route_run_fields(
+            route_status=route_status,
+            closed=close_rec is not None,
+            ended=route_id in ended_by_route or (worker_alive is False),
+            stale=route_id in stale_by_route or owner_alive is False,
+            owner_alive=owner_alive,
+            worker_proc=worker_proc,
+            worker_alive=worker_alive,
+            launch_linked=route_id in subagent_by_route or route_id in worker_name_by_route,
+            agent_states=agents_by_route.get(route_id, []),
+        )
+
         route_entry = {
             "route_id": route_id,
             "decision_id": dec_id,
@@ -1205,6 +1442,7 @@ def load_repository_routes(capture_root: Path, state_root: Path, repository_id: 
             "worker_name": worker_name,
             "subagent_id": subagent_by_route.get(route_id),
             "owner_session": owner_sess,
+            **run_fields,
         }
         if isinstance(close_rec, dict) and type(close_rec.get("credit_usd")) in (int, float):
             route_entry["credit_usd"] = float(close_rec["credit_usd"])
@@ -1301,6 +1539,9 @@ def load_repository_routes(capture_root: Path, state_root: Path, repository_id: 
             "forecasts": _extract_forecasts(dec_doc),
             "note": str(obs.get("note")) if isinstance(obs, dict) and obs.get("note") else None,
             "task_text": task_text[:4000] if isinstance(task_text, str) else None,
+            "run_state": "unknown",
+            "run_evidence": None,
+            "run_source": None,
         }
         chosen_cell = _chosen_selection_cell(dec_doc, chosen)
         if isinstance(chosen_cell, dict):
@@ -1359,9 +1600,14 @@ def load_repository_routes(capture_root: Path, state_root: Path, repository_id: 
                 "forecasts": [],
                 "note": str(obs.get("note")) if obs.get("note") else None,
                 "task_text": task_text[:4000] if isinstance(task_text, str) else None,
+                "run_state": "unknown",
+                "run_evidence": None,
+                "run_source": None,
             }
         )
 
+    if agents_out is not None:
+        agents_out.extend(deepcopy(a) for a in agent_states.values())
     return routes
 
 
@@ -1382,17 +1628,53 @@ def build_snapshot(router, *, all_repos: bool = True, now=None) -> dict:
         }
     ]
     all_routes: list[dict] = []
+    agent_states: list[dict] = []
     for repo in repos:
         all_routes.extend(
             load_repository_routes(
                 Path(repo["capture_root"]),
                 Path(repo["state_root"]),
                 str(repo["repository_id"]),
+                agents_out=agent_states,
             )
         )
     all_routes.sort(key=lambda r: (r["created_at"], r["route_id"]), reverse=True)
     routed_count = sum(1 for r in all_routes if r.get("route_status") in ("routed", "review"))
     observed_count = sum(1 for r in all_routes if r.get("route_status") not in ("routed", "review"))
+    wrapped_live = {
+        r["route_id"]
+        for r in all_routes
+        if r.get("route_status") in ("routed", "review")
+        and r.get("worker_process") is not None
+        and r.get("run_state") == "running"
+        and r.get("run_evidence") == "deterministic"
+    }
+    running_agents = {
+        (a["host"], a["agent_id"])
+        for a in agent_states
+        if a["state"] == "running" and a.get("route_id") not in wrapped_live
+    }
+    running_verified_count = len(wrapped_live) + len(running_agents)
+    route_ids = {r["route_id"] for r in all_routes}
+    unrouted_agents = sorted(
+        (
+            {k: a.get(k) for k in ("host", "agent_id", "source", "at")}
+            for a in agent_states
+            if a["state"] == "running" and a.get("route_id") not in route_ids
+        ),
+        key=lambda a: (a["host"], a["agent_id"]),
+    )
+    unrouted_agents = [
+        a for i, a in enumerate(unrouted_agents)
+        if (a["host"], a["agent_id"]) not in {(b["host"], b["agent_id"]) for b in unrouted_agents[:i]}
+    ]
+    running_reported_count = sum(
+        1
+        for r in all_routes
+        if r.get("route_status") in ("routed", "review")
+        and r.get("run_state") == "running"
+        and r.get("run_evidence") == "model"
+    )
     return {
         "format": SNAPSHOT_FORMAT,
         "captured_at": format_timestamp(now_dt),
@@ -1400,6 +1682,9 @@ def build_snapshot(router, *, all_repos: bool = True, now=None) -> dict:
         "agents": usage["agents"],
         "routed_count": routed_count,
         "observed_count": observed_count,
+        "running_verified_count": running_verified_count,
+        "running_reported_count": running_reported_count,
+        "unrouted_agents": unrouted_agents,
         "routes": all_routes,
     }
 
