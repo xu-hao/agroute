@@ -237,6 +237,58 @@ def registered_repositories(config) -> list[dict]:
     return list(by_state.values())
 
 
+def wrap_cli_exec_argv(config, route_id, worker_argv):
+    """Wrap a worker command as `agr exec <route_id> -- <worker_argv...>` with the active config flags."""
+    argv = ["agr", "exec"]
+    if config.config_path is not None:
+        argv.extend(["--config", str(config.config_path)])
+    if config.explicit_state:
+        argv.extend(["--state-dir", str(config.state_root)])
+    if not config.include_user_config:
+        argv.append("--no-user-config")
+    return [*argv, route_id, "--", *worker_argv]
+
+
+def build_continuation_invocation(
+    config,
+    route_id: str,
+    *,
+    host_agent: str,
+    target_agent: str,
+    model: str,
+    effort: str | None,
+    role: str,
+    supports_effort: bool = True,
+) -> tuple[dict, dict | None]:
+    """Return the `(invocation, fallback)` that launches a `--switched-to` continuation route.
+
+    The continuation carries no prompt (the original task text is not stored in full), so a
+    native invocation reports the route token for the coordinator to end its prompt with.
+    """
+    invocation_effort = effort if supports_effort else None
+    if target_agent == host_agent:
+        adapter = get_adapter(host_agent)
+        invocation = adapter.build_native_invocation(model, invocation_effort, role=role)
+        adapter.tag_native_invocation(invocation, route_id)
+        cli_res = get_adapter(target_agent).build_cli_invocation(model, invocation_effort)
+        fallback = {
+            "kind": "cli_command",
+            "argv": wrap_cli_exec_argv(config, route_id, cli_res["argv"]),
+            "worker_argv": list(cli_res["argv"]),
+            "prompt_delivery": cli_res["prompt_delivery"],
+            "output_capture_adapter": cli_res["capture_adapter"],
+        }
+        return invocation, fallback
+    cli_res = get_adapter(target_agent).build_cli_invocation(model, invocation_effort)
+    return {
+        "kind": "cli_command",
+        "argv": wrap_cli_exec_argv(config, route_id, cli_res["argv"]),
+        "worker_argv": list(cli_res["argv"]),
+        "prompt_delivery": cli_res["prompt_delivery"],
+        "output_capture_adapter": cli_res["capture_adapter"],
+    }, None
+
+
 def mint_route_id(
     evaluated_at: str,
     decision_id: str | None,
@@ -874,6 +926,7 @@ def close_plan_route(
         raise AgRouteError("close: --effort cannot be combined with --no-effort")
 
     continuation_record: dict | None = None
+    cont_invocation: dict | None = None
     continuation_route_id: str | None = None
     price_warning: str | None = None
     if switched_to is not None:
@@ -922,6 +975,16 @@ def close_plan_route(
         price_fields, price_warning = planned_cell_price(
             config, cont_agent, configured_cell, cont_mode, qualified_cont, now_dt
         )
+        cont_invocation, cont_fallback = build_continuation_invocation(
+            config,
+            continuation_route_id,
+            host_agent=host_agent,
+            target_agent=cont_agent,
+            model=cont_model,
+            effort=cont_effort,
+            role=str(target_rec.get("role") or "Task Worker"),
+            supports_effort=configured_cell.get("supports_effort") is not False,
+        )
         continuation_record = {
             "format": "agroute-route-v1",
             "route_id": continuation_route_id,
@@ -945,7 +1008,8 @@ def close_plan_route(
                 "surface": cont_mode,
             },
             "role": str(target_rec.get("role") or "Task Worker"),
-            "invocation": None,
+            "invocation": deepcopy(cont_invocation),
+            "fallback": deepcopy(cont_fallback),
             "feedback": None,
             **price_fields,
         }
@@ -1004,6 +1068,7 @@ def close_plan_route(
     result = deepcopy(close_record)
     if continuation_route_id is not None:
         result["continuation_route_id"] = continuation_route_id
+        result["continuation_invocation"] = cont_invocation
     if price_warning is not None:
         result["warnings"] = [f"close: {price_warning}"]
     return result

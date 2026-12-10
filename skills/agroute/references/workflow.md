@@ -99,7 +99,10 @@ The returned `agroute-execution-plan-v1` object includes:
 
 - `execution_mode`: `"native"` when `target_agent == host_agent`, or `"cli"` when `target_agent != host_agent`.
 - `invocation`:
-  - For `"native"`: `{"kind": "native_tool", "tool_name": "...", "parameters": {...}}`.
+  - For `"native"`: `{"kind": "native_tool", "tool_name": "...", "parameters": {...},
+    "route_token": "agroute-route: ROUTE_ID", "route_token_embedded": true}`. The token is already
+    in the prompt (or `swarm` `name`) when `route_token_embedded` is `true`; otherwise end the
+    prompt you write with the `route_token` line. The Claude `Agent` `model` is an alias.
   - For `"cli"`: `{"kind": "cli_command", "argv": ["agr", "exec", ...],
     "worker_argv": [...], "output_capture_adapter": "..."}`. `agr exec` records the worker
     attachment and exit in `routes.sqlite3` and returns its exit code.
@@ -198,7 +201,10 @@ replacement `agr plan` call to close the old route as `switched` and hand off it
 reservation atomically (or link separately planned routes with `--from ROUTE_ID` and
 `--superseded-by ROUTE_ID`). Both `native` and `cli` routes automatically record `owner_session`
 (`ANTIGRAVITY_CONVERSATION_ID`, `CODEX_THREAD_ID`, `CLAUDE_SESSION_ID` / `AGROUTE_SESSION_ID`)
-plus `owner_process`. `PostToolUse` tracks `swarm` `kill`, `invoke_subagent` child IDs,
+plus `owner_process`. A native launch links to its route by the route token
+(`agroute-route: ROUTE_ID`, or the route ID as the `swarm` worker name) or by the one open route
+that matches its owner session, tool and model; an ambiguous launch is left unlinked and the
+`Stop` reminder lists it with the exact `howhard observe` / `agr close` commands. `PostToolUse` tracks `swarm` `kill`, `invoke_subagent` child IDs,
 `manage_subagents` `kill` / `kill_all`, synchronous Claude `Agent` completion, and Codex
 `close_agent`. `agr exec` records CLI worker attachment and exit; direct CLI calls retain
 hook fallback tracking. Finished workers leave `routed_count` immediately (`ROUTE=done`,

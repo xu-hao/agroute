@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+- **Make the model-based route protocol for native agents robust and documented (#200).**
+  `agr plan` now emits native launch calls the host tool accepts: the Claude Code `Agent`
+  `model` is `opus`, `sonnet`, `haiku` or `fable` (the route keeps the resolved model, and an
+  unmappable model plans with a warning), and adapters normalize alias and full id for
+  comparison (`normalize_model`). Every native invocation carries the route token
+  `agroute-route: route-<id>` (`invocation.route_token`, ending the prompt; an Antigravity
+  `swarm` worker is named with the route ID), and `agr close --switched-to` continuation routes
+  now carry a stored invocation, returned as `continuation_invocation`. The new
+  `agroute.hooks.link_native_launch` helper links a launch to a route by token, else only when
+  exactly one open route matches the owner session, host tool and normalized model, and never by
+  newest route; the `post-tool` hook uses it for `invoke_subagent`, `swarm` and synchronous
+  `Agent` / `close_agent` completion instead of picking the newest route. The `Stop` reminder
+  lists the coordinator's open routes, marks those with no linked launch, and gives the exact
+  `howhard observe` or `agr close` commands. `docs/reference.md` documents which steps are
+  model-performed, each failure mode and how it shows, and what coordinators must do; the
+  `agroute` skill instructs coordinators accordingly.
+  Token links are documented as model-reported (the token is text the model copies): a token
+  links only a route planned for the same launch tool and, when the hook knows no session, only a
+  route no session owns; a synchronous `Agent` call with neither token nor model leaves its route
+  open; the Stop reminder names background `Agent` launches (tracked by #197) as a reason for
+  `no linked launch`; and the route loader skips `agroute-agent-event-v1` records.
 - **Message and interrupt running `agr exec` workers (#195).** `agr exec` now owns the input
   channel of Claude Code, Codex, and Antigravity workers: Claude runs with stream-json input,
   Codex runs on `codex app-server` (its notifications translated back into `codex exec --json`

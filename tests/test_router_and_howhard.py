@@ -88,7 +88,7 @@ def test_plan_resolution_native_and_cross_agent_across_all_hosts(tmp_path):
         "Model": "pro",
         "Role": "Parser Builder",
         "Workspace": "inherit",
-        "Prompt": "implement parser",
+        "Prompt": f"implement parser\n\nagroute-route: {plan_agy_native['route_id']}",
     }
     assert {k: v for k, v in plan_agy_native["fallback"].items() if k != "feedback"} == {
         "kind": "cli_command",
@@ -152,7 +152,9 @@ def test_plan_resolution_native_and_cross_agent_across_all_hosts(tmp_path):
     )
     assert plan_claude_native["execution_mode"] == "native"
     assert plan_claude_native["invocation"]["tool_name"] == "Agent"
-    assert plan_claude_native["invocation"]["parameters"]["model"] == "claude-sonnet-4-6"
+    # The `Agent` tool accepts only an alias; the route keeps the resolved model.
+    assert plan_claude_native["invocation"]["parameters"]["model"] == "sonnet"
+    assert plan_claude_native["resolved_target"]["model"] == "claude-sonnet-4-6"
 
     plan_claude_to_agy = router.plan(
         "claude",

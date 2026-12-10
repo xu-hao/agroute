@@ -31,6 +31,7 @@ from .routes import (
     record_plan_route,
     register_repository,
     resolve_open_plan_route,
+    wrap_cli_exec_argv as _wrap_cli_exec_argv,
 )
 from .usage import (
     _now_utc,
@@ -66,17 +67,6 @@ from .validation import (
 )
 
 PLAN_FORMAT = "agroute-execution-plan-v1"
-
-
-def _wrap_cli_exec_argv(config, route_id, worker_argv):
-    argv = ["agr", "exec"]
-    if config.config_path is not None:
-        argv.extend(["--config", str(config.config_path)])
-    if config.explicit_state:
-        argv.extend(["--state-dir", str(config.state_root)])
-    if not config.include_user_config:
-        argv.append("--no-user-config")
-    return [*argv, route_id, "--", *worker_argv]
 
 
 def parse_qualified_model(qualified, where="model"):
@@ -1135,6 +1125,10 @@ class Router:
                 subagent_type=subagent_type,
                 workspace=workspace,
             )
+            adapter.tag_native_invocation(invocation, planned_route_id)
+            launch_warning = adapter.native_launch_warning(target_model)
+            if launch_warning is not None:
+                warnings.append(f"plan: {launch_warning}")
             cli_res = adapter.build_cli_invocation(
                 target_model,
                 invocation_effort,
