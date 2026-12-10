@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass
 import json
 import os
@@ -20,6 +21,7 @@ from .routes import (
     ROUTE_ATTACH_FORMAT,
     ROUTE_ENDED_FORMAT,
     ROUTE_STALE_FORMAT,
+    _agent_events_by_agent,
     load_repository_routes,
     registered_repositories,
 )
@@ -279,14 +281,19 @@ def _repo_config_for(config, cr: Path, sr: Path):
 def _append_records_by_state_root(
     config,
     records_by_sr: dict[Path, tuple[Path, list[dict]]],
+    *,
+    filter_records: Callable[[Path, list[dict]], list[dict]] | None = None,
 ) -> None:
     for sr, (cr, records) in records_by_sr.items():
         if not records or not writable_store(sr):
             continue
         repo_cfg = _repo_config_for(config, cr, sr)
         with _usage_locked(repo_cfg):
-            claim(repo_cfg)
-            append_route_records(sr, records)
+            if filter_records is not None:
+                records = filter_records(sr, records)
+            if records:
+                claim(repo_cfg)
+                append_route_records(sr, records)
 
 
 def _mark_routes_stale(
@@ -681,7 +688,7 @@ def _tool_result(payload: dict) -> object:
     return raw
 
 
-def _append_agent_events(config, payload: dict, sid: str, events: list[dict]) -> None:
+def _append_agent_events(config, payload: dict, sid: str, events: list[dict], *, db_killed: set[str]) -> None:
     """Append agent events to the stores holding this session's routes, else to the configured store."""
     if not events:
         return
@@ -696,24 +703,40 @@ def _append_agent_events(config, payload: dict, sid: str, events: list[dict]) ->
     if not owned and repos:
         first = repos[0]
         owned[Path(first["state_root"])] = (Path(first["capture_root"]), list(events))
-    _append_records_by_state_root(config, owned)
+
+    def filter_repeated_kills(state_root: Path, records: list[dict]) -> list[dict]:
+        # Check persisted state under the same lock as the append so overlapping hooks see prior kills.
+        states = _agent_events_by_agent([
+            record for record in read_route_records(state_root)
+            if record.get("host") == "agy" and record.get("owner_session_id") == sid
+        ])
+        repeated = {
+            cid for (_, cid), state in states.items()
+            if cid in db_killed and state["state"] == "ended" and state["reason"] == "killed"
+        }
+        return [record for record in records if record["agent_id"] not in repeated]
+
+    _append_records_by_state_root(config, owned, filter_records=filter_repeated_kills if db_killed else None)
 
 
-def _agy_post_tool_agent_events(tool_name: str, tool_args: dict, payload: dict, sid: str, now_iso: str) -> list[dict]:
-    """`agroute-agent-event-v1` records for Antigravity native launches and kills seen by PostToolUse."""
+def _record_agy_post_tool_agent_events(
+    config, tool_name: str, tool_args: dict, payload: dict, sid: str, now_iso: str
+) -> None:
+    """Record Antigravity native launches and kills seen by PostToolUse."""
     source = f"hook:PostToolUse:{tool_name}"
     result = _tool_result(payload)
+    db_killed: set[str] = set()
     if tool_name == "invoke_subagent":
         haystack = json.dumps(result) if isinstance(result, (dict, list)) else str(result or "")
         child_ids = [c for c in dict.fromkeys(_CHILD_ID_RE.findall(haystack)) if valid_conversation_id(c)]
         token = route_token(json.dumps(tool_args)) if len(child_ids) == 1 else None
-        return [
+        events = [
             agent_event(agent_id=c, owner_session_id=sid, event="started", source=source, at=now_iso,
                         route_id=token)
             for c in child_ids
             if c != sid
         ]
-    if tool_name == "swarm":
+    elif tool_name == "swarm":
         action = str(tool_args.get("action") or "").strip().lower()
         name = str(tool_args.get("name") or "").strip()
         if isinstance(result, str) and "{" in result:
@@ -725,39 +748,42 @@ def _agy_post_tool_agent_events(tool_name: str, tool_args: dict, payload: dict, 
             cid = result.get("conversation_id")
             model = result.get("model")
             if not valid_conversation_id(cid) or cid == sid:
-                return []
-            return [agent_event(
+                return
+            events = [agent_event(
                 agent_id=cid, owner_session_id=sid, event="started", source=source, at=now_iso,
                 route_id=roster_route_id(result.get("name") or name),
                 model=model if isinstance(model, str) and model else None,
             )]
-        if action == "kill" and name:
+        elif action == "kill" and name:
             members = AgyNativeTracker().swarm_members(sid)
-            return [
+            events = [
                 agent_event(agent_id=cid, owner_session_id=sid, event="ended", reason="killed", source=source,
                             at=now_iso, route_id=roster_route_id(m["name"]), model=m["model"])
                 for cid, m in members.items()
                 if m["name"] == name
             ]
-        return []
-    if tool_name == "manage_subagents":
+        else:
+            return
+    elif tool_name == "manage_subagents":
         action = str(tool_args.get("Action") or tool_args.get("action") or "").strip().lower()
         if action == "kill_all":
-            # Only children still working are killed; finished ones keep their completed state.
             tracker = AgyNativeTracker()
-            finished = tracker.finished_children(sid)
-            ids = [c for c in tracker.subagent_states(sid) if c not in finished]
+            killable = tracker.kill_all_children(sid)
+            ids = [c for c in tracker.subagent_states(sid) if c in killable]
+            db_killed = {c for c in ids if killable[c]}
         elif action == "kill":
             raw = tool_args.get("ConversationIds") or tool_args.get("conversationIds") or []
             ids = [v for v in raw if isinstance(v, str)] if isinstance(raw, list) else []
         else:
-            return []
-        return [
+            return
+        events = [
             agent_event(agent_id=c, owner_session_id=sid, event="ended", reason="killed", source=source, at=now_iso)
             for c in dict.fromkeys(ids)
             if valid_conversation_id(c) and c != sid
         ]
-    return []
+    else:
+        return
+    _append_agent_events(config, payload, sid, events, db_killed=db_killed)
 
 
 def _handle_post_tool(config, host: str, payload: dict, now_dt) -> dict:
@@ -776,7 +802,7 @@ def _handle_post_tool(config, host: str, payload: dict, now_dt) -> dict:
             return {}
 
     if host == "agy" and tool_name in ("invoke_subagent", "swarm", "manage_subagents"):
-        _append_agent_events(config, payload, sid, _agy_post_tool_agent_events(tool_name, tool_args, payload, sid, now_iso))
+        _record_agy_post_tool_agent_events(config, tool_name, tool_args, payload, sid, now_iso)
 
     if tool_name == "spawn_agent":
         _handle_codex_spawn_agent(config, payload, tool_args, sid, now_iso)

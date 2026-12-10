@@ -13,6 +13,19 @@
   usage reads work on read-only state and project directories with recovery retained in memory
   when it cannot be persisted.
 
+- **Fix Antigravity native tracker edge cases (#209).** Summary reads now contain unreadable-path
+  errors, skip rows with invalid UTF-8 or malformed boolean flags, and keep healthy sibling rows.
+  SQLite BLOB values cannot replace matching TEXT IDs or supply a status, parent ID, or timestamp.
+  Scans apply kill evidence in order (killed swarm roster, DB `killed = 1`, then
+  `SUBAGENT_STATE_KILLED` only for an active DB row), complete `IDLE` rows only when
+  `not_fully_idle = 0` and `killed = 0`, and emit no event for a missing row or an unrecognized
+  status without explicit roster/DB kill evidence. A zero or unusable timestamp on an `IDLE` child
+  marked `SUBAGENT_STATE_KILLED` no longer creates a later scan-time completion that can replace an
+  explicit kill hook. Repeated scans of an untimed kill preserve the recorded kill time. After
+  a later start, the next untimed kill ends the child at scan time. `manage_subagents kill_all`
+  records active children and preserves the existing kill time for children with `killed = 1` whose
+  latest event is `ended` / `killed`. It skips swarm members already marked killed in the roster.
+
 - **Flush `agr exec` output on drain timeout (#212).** Supervisor shutdown joins the reader
   thread before closing the output file, preserving buffered output and leaving no reader
   thread running after the failed first-prompt drain.
