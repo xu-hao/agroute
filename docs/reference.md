@@ -627,7 +627,8 @@ transcript events use their file time and a hashed source/line identity. A curre
 supersedes previously observed identities for exactly the quotas it refreshes. Touching an
 old transcript cannot replay a rejection, while a newly recorded identical rejection is
 new evidence and can exclude the route again. Discovery reads the last 256 KiB of the five
-most recently modified transcript files.
+most recently modified transcript files. Passive recovery persists superseded event identities
+in the usage store under its lock, including recovery observed by `usage show` without a probe.
 
 The snapshot's `updated_at` describes quota evidence time. `probe.attempted_at`,
 `probe.succeeded_at`, `probe.failed_at`, and `probe.error` track probe operations separately;
@@ -687,19 +688,31 @@ delegates authentication detection to `claude` CLI output and session transcript
 
 ### Claude subscription usage and billing refusals
 
-For Claude's JSON and NDJSON output, agroute reads structured quota fields and recognized
-error events. The local contributor tips under “What's contributing to your usage?”,
-including “Last 24h” and “Last 7d”, are ignored as quota input in both streams and pasted text.
-A `/usage` report with `usage_report.rate_limits: null` and no explicit refusal or auth error
-fails the probe for both OAuth and API-key authentication. The failure leaves
+For Claude's JSON and NDJSON output, including newline-separated arrays, agroute reads
+structured quota fields and recognized error events without scraping raw JSON prose. A
+successful `result` with `local_command: "usage"` and no `usage_report` can also supply plain-text
+quota windows. This fallback is disabled whenever `usage_report` is present. Plain-text quota
+lines require a quota label followed by a percentage, such as `Weekly limit (last 7d): 30% used`.
+The local contributor tips under “What's contributing to your usage?”, including “Last 24h”
+and “Last 7d”, and advice such as “Weekly usage by 87% in long sessions” are ignored as quota input.
+
+A `/usage` report with `usage_report.rate_limits: null` fails the probe for both OAuth and
+API-key authentication unless strictly newer timestamped quota or allowed rate-limit evidence
+in the stream supersedes it. Event timestamps determine this order even when lines arrive out
+of order; standalone null reports and null reports at or after the valid evidence still fail.
+Explicit billing refusals or auth errors retain their specific exclusion reasons. Failure leaves
 `probe.succeeded_at` unchanged and excludes Claude even when earlier counters are still visible.
 Passive transcript discovery also treats an explicit null report as unavailable quota evidence.
 
 A stopped or past-due subscription refusal from `agr usage ingest`, a probe, or a recent
 transcript records provider-wide `availability.status = "rejected"` with the billing message
 as the exclusion reason and with unknown usage and reset time. This applies even when
-`usage ingest` specifies a tier. Newer valid quota or allowed rate-limit evidence can restore
-access. The normal per-window quota limits still apply after recovery.
+`usage ingest` specifies a tier. Assistant events require an error/synthetic envelope or the
+Claude CLI's subscription-refusal framing; ordinary assistant discussions of invoices and
+billing links do not reject access. Generic errors about reading quota or subscription metadata
+fail the probe without creating billing rejection evidence or advancing `probe.succeeded_at`.
+Newer valid quota or allowed rate-limit evidence can restore access. The normal per-window
+quota limits still apply after recovery, and touching a superseded transcript cannot undo it.
 
 
 (execution-plan-resolution)=

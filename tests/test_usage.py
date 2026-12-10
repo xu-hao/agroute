@@ -417,3 +417,80 @@ def test_claude_json_prose_without_quota_evidence_is_not_scraped(tmp_path, strea
     raw = json.dumps({"type": "system", "subtype": "init"}) + "\n" + event if stream else event
     with pytest.raises(AgRouteError, match="no recognizable native usage"):
         Router(project=tmp_path).usage_ingest("claude", raw, now="2026-11-08T17:00:00Z")
+
+
+@pytest.mark.parametrize("layout", ["arrays", "mixed", "scalars"])
+def test_claude_ndjson_arrays_and_scalars_never_fall_back_to_text(tmp_path, layout):
+    prose = {"type": "result", "result": "Try to reduce weekly usage by 25%."}
+    first = [{"type": "system"}]
+    second = [prose] if layout == "arrays" else prose
+    if layout == "scalars":
+        first, second = "No report", "Try to reduce weekly usage by 25%."
+    raw = json.dumps(first) + "\n" + json.dumps(second)
+    router = Router(project=tmp_path)
+    with pytest.raises(AgRouteError, match="no recognizable native usage"):
+        router.usage_ingest("claude", raw, now="2026-11-08T17:00:00Z")
+    state = router.usage_show("claude", now="2026-11-08T17:00:00Z")["agents"]["claude"]
+    assert state["weekly_7d"]["used_pct"] is None and state["updated_at"] is None
+
+
+@pytest.mark.parametrize("prefix", ["", "[info] "])
+def test_claude_ndjson_arrays_preserve_structured_quota_evidence(tmp_path, prefix):
+    report = {"type": "result", "usage_report": {"rate_limits": {"limits": [
+        {"kind": "weekly_all", "percent": 30, "resets_at": "2026-11-14T00:00:00Z"},
+    ]}}}
+    raw = prefix + json.dumps([{"type": "system"}]) + "\n" + prefix + json.dumps([report])
+    applied = Router(project=tmp_path).usage_ingest("claude", raw, now="2026-11-08T17:00:00Z")["usage"]
+    assert applied["weekly_7d"]["used_pct"] == 30
+    assert applied["weekly_7d"]["reset_at"] == "2026-11-14T00:00:00Z"
+
+
+def test_claude_wrapped_usage_text_without_report_preserves_real_windows(tmp_path):
+    result = {
+        "type": "result", "local_command": "usage", "is_error": False,
+        "result": "Current session: 45% used\n" + "\n".join(CLAUDE_USAGE_TIP_LINES),
+    }
+    applied = Router(project=tmp_path).usage_ingest("claude", json.dumps(result), now="2026-11-08T17:00:00Z")["usage"]
+    assert applied["session_5h"]["used_pct"] == 45
+    assert applied["weekly_7d"]["used_pct"] is None
+
+
+@pytest.mark.parametrize("kind", ["arbitrary-result", "null-report", "contributor-tips"])
+def test_claude_wrapped_text_requires_usage_command_and_no_null_report(tmp_path, kind):
+    result = {"type": "result", "local_command": "usage", "is_error": False, "result": "Current session: 45% used"}
+    if kind == "arbitrary-result":
+        result.pop("local_command")
+    elif kind == "null-report":
+        result["usage_report"] = {"rate_limits": None}
+    else:
+        result["result"] = "\n".join(CLAUDE_USAGE_TIP_LINES)
+    with pytest.raises(AgRouteError):
+        Router(project=tmp_path).usage_ingest("claude", json.dumps(result), now="2026-11-08T17:00:00Z")
+
+
+def test_claude_generic_error_does_not_ingest_as_availability(tmp_path):
+    failure = {"type": "result", "is_error": True, "result": "Unable to read subscription quota metadata."}
+    router = Router(project=tmp_path)
+    with pytest.raises(AgRouteError):
+        router.usage_ingest("claude", json.dumps(failure), now="2026-11-08T17:00:00Z")
+    state = router.usage_show("claude", now="2026-11-08T17:00:00Z")["agents"]["claude"]
+    assert state["availability"].get("status") != "rejected" and state["updated_at"] is None
+
+
+@pytest.mark.parametrize("after_tips", [False, True])
+def test_claude_weekly_limit_with_last_7d_is_a_real_quota_line(tmp_path, after_tips):
+    text = "Weekly limit (last 7d): 30% used"
+    if after_tips:
+        text = "\n".join(CLAUDE_USAGE_TIP_LINES) + "\n" + text
+    applied = Router(project=tmp_path).usage_ingest("claude", text, now="2026-11-08T17:00:00Z")["usage"]
+    assert applied["weekly_7d"]["used_pct"] == 30
+    assert not applied["tiers"]
+
+
+@pytest.mark.parametrize("with_heading", [False, True])
+def test_claude_weekly_percentage_advice_is_not_quota(tmp_path, with_heading):
+    text = "Weekly usage by 87% in long sessions"
+    if with_heading:
+        text = "What's contributing to your usage?\nLast 7d \u00b7 10 requests\n" + text
+    with pytest.raises(AgRouteError, match="no recognizable native usage"):
+        Router(project=tmp_path).usage_ingest("claude", text, now="2026-11-08T17:00:00Z")

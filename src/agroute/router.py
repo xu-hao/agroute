@@ -35,6 +35,7 @@ from .routes import (
 )
 from .usage import (
     _now_utc,
+    _read_store_locked,
     _usage_locked,
     active_reserved_credit_by_pool,
     apply_usage_patch,
@@ -1301,7 +1302,7 @@ class Router:
                     }
                 live_mq = None
                 if needs_reservation:
-                    live_store = read_store(self.config)
+                    live_store = _read_store_locked(self.config)
                     live_eff = visible_agent_state(
                         target_agent, live_store["agents"][target_agent], self.config.agents[target_agent], now_dt
                     )

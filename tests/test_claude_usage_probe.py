@@ -790,3 +790,139 @@ def test_transcript_null_rate_limits_blocks_old_windows_until_fresh_report(tmp_p
     with path.open("a", encoding="utf-8") as handle:
         handle.write(json.dumps(recovered) + "\n")
     assert router.usage_show("claude", now=T2)["agents"]["claude"]["eligible_as_target"]
+
+
+def test_ordinary_assistant_billing_explanation_cannot_disable_fresh_quota(tmp_path):
+    router, _ = setup(tmp_path, usage([limit(percent=14)]))
+    router.usage_probe("claude", now=T0)
+    explanation = {
+        "type": "assistant",
+        "timestamp": T1,
+        "message": {
+            "model": "claude-sonnet-4-6",
+            "content": [{"type": "text", "text": (
+                "Payment is past due when an invoice is unpaid after its deadline. "
+                "Update it from https://claude.ai/settings/billing."
+            )}],
+        },
+    }
+    transcript(explanation)
+    state = router.usage_show("claude", now=T1)["agents"]["claude"]
+    assert state["eligible_as_target"] and state["eligible_as_host_native"]
+    assert state["weekly_7d"]["used_pct"] == 14
+    assert state["availability"].get("status") != "rejected"
+    with pytest.raises(AgRouteError, match="no recognizable native usage"):
+        router.usage_ingest("claude", json.dumps(explanation), now=T1)
+
+
+@pytest.mark.parametrize("marker", ["isApiErrorMessage", "error", "synthetic", "is_error"])
+def test_assistant_error_envelopes_still_recognize_billing_refusals(tmp_path, marker):
+    refusal = past_due_assistant()
+    refusal["message"]["model"] = "claude-sonnet-4-6"
+    refusal["message"]["content"][0]["text"] = "Payment is past due. Please renew your subscription."
+    if marker == "synthetic":
+        refusal["message"]["model"] = "<synthetic>"
+    else:
+        refusal[marker] = "billing_error" if marker == "error" else True
+    router, _ = setup(tmp_path)
+    state = router.usage_ingest("claude", json.dumps(refusal), now=T1)["usage"]
+    assert state["availability"]["status"] == "rejected"
+    assert "past due" in state["availability"]["error"]
+
+
+@pytest.mark.parametrize("auth_method", ["claude.ai", "api_key"])
+def test_builtin_probe_generic_subscription_error_preserves_previous_success(tmp_path, monkeypatch, auth_method):
+    auth = {"loggedIn": True, "authMethod": auth_method}
+    install_fake_claude(tmp_path, monkeypatch, auth, json.dumps(usage([limit(percent=14)])))
+    router = Router(project=tmp_path)
+    router.usage_probe("claude", now=T0)
+    failure = {"type": "result", "is_error": True, "result": "Unable to read subscription quota metadata."}
+    install_fake_claude(tmp_path, monkeypatch, auth, json.dumps(failure), exit_code=1)
+    with pytest.raises(AgRouteError) as exc_info:
+        router.usage_probe("claude", now=T1)
+    assert not isinstance(exc_info.value, AgRouteAuthError)
+    state = router.usage_show("claude", now=T1)["agents"]["claude"]
+    assert state["probe"]["succeeded_at"] == T0 and state["probe"]["failed_at"] == T1
+    assert state["weekly_7d"]["used_pct"] == 14 and state["updated_at"] == T0
+    assert state["availability"].get("status") != "rejected"
+    assert not state["eligible_as_target"]
+
+
+@pytest.mark.parametrize("recovery_kind", ["quota", "allowed"])
+@pytest.mark.parametrize("reverse_lines", [False, True], ids=["chronological", "reverse"])
+def test_newer_evidence_in_stream_supersedes_null_report(tmp_path, recovery_kind, reverse_lines):
+    missing = {"type": "result", "timestamp": T0, "usage_report": {"rate_limits": None}}
+    recovery = dict(usage([limit(percent=14)]), timestamp=T1) if recovery_kind == "quota" else event("allowed")
+    events = [missing, recovery]
+    if reverse_lines:
+        events.reverse()
+    router, _ = setup(tmp_path)
+    applied = router.usage_ingest("claude", "\n".join(map(json.dumps, events)), now=T2)["usage"]
+    assert applied["availability"].get("status") != "invalid"
+    assert applied["weekly_7d"]["observed_at"] == T1
+    assert applied["weekly_7d"]["used_pct"] == (14 if recovery_kind == "quota" else None)
+    assert router.usage_show("claude", now=T2)["agents"]["claude"]["eligible_as_target"]
+
+
+@pytest.mark.parametrize("valid_at", [T0, T1], ids=["older-quota", "equal-time-quota"])
+@pytest.mark.parametrize("reverse_lines", [False, True], ids=["chronological", "reverse"])
+def test_null_report_not_superseded_by_older_or_equal_quota(tmp_path, valid_at, reverse_lines):
+    events = [
+        dict(usage([limit(percent=14)]), timestamp=valid_at),
+        {"type": "result", "timestamp": T1, "usage_report": {"rate_limits": None}},
+    ]
+    if reverse_lines:
+        events.reverse()
+    router, _ = setup(tmp_path)
+    with pytest.raises(AgRouteError, match="rate_limits: null"):
+        router.usage_ingest("claude", "\n".join(map(json.dumps, events)), now=T2)
+
+
+@pytest.mark.parametrize("recovery_kind", ["quota", "allowed", "unwindowed-allowed-first"])
+def test_passive_recovery_survives_touching_unchanged_billing_transcript(tmp_path, recovery_kind):
+    router, _ = setup(tmp_path, usage([limit(percent=14)]))
+    router.usage_probe("claude", now=T0)
+    refusal_path = transcript(past_due_assistant())
+    refusal_time = datetime.fromisoformat(T1).timestamp()
+    os.utime(refusal_path, (refusal_time, refusal_time))
+    recovery = (
+        dict(usage([limit(percent=15)]), timestamp=T2) if recovery_kind == "quota"
+        else event("allowed", kind=None if recovery_kind == "unwindowed-allowed-first" else "seven_day", timestamp=T2)
+    )
+    recovery_path = refusal_path.with_name("recovered.jsonl")
+    recovery_path.write_text(json.dumps(recovery) + "\n")
+    recovery_time = datetime.fromisoformat(T0 if recovery_kind == "unwindowed-allowed-first" else T2).timestamp()
+    os.utime(recovery_path, (recovery_time, recovery_time))
+    assert router.usage_show("claude", now=T2)["agents"]["claude"]["eligible_as_target"]
+
+    touched_at = "2026-11-09T12:25:00Z"
+    touched_time = datetime.fromisoformat(touched_at).timestamp()
+    os.utime(refusal_path, (touched_time, touched_time))
+    router = Router(tmp_path / "agroute.toml", project=tmp_path)
+    recovered = router.usage_show("claude", now=touched_at)["agents"]["claude"]
+    assert recovered["eligible_as_target"] and recovered["eligible_as_host_native"]
+    assert recovered["availability"].get("status") != "rejected"
+    assert recovered["weekly_7d"]["used_pct"] == (15 if recovery_kind == "quota" else 14)
+
+    # Identical text at a new source offset is a new refusal, not a touched old one.
+    with refusal_path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(past_due_assistant()) + "\n")
+    os.utime(refusal_path, (touched_time, touched_time))
+    blocked = router.usage_show("claude", now=touched_at)["agents"]["claude"]
+    assert not blocked["eligible_as_target"] and "past due" in blocked["target_exclusion_reason"]
+
+
+@pytest.mark.parametrize("source", ["ingest", "probe"])
+def test_applied_recovery_is_returned_and_persisted_before_passive_reconciliation(tmp_path, source):
+    router, _ = setup(tmp_path, usage([limit(percent=14)]))
+    router.usage_ingest("claude", PAST_DUE, now=T1)
+    if source == "probe":
+        applied = router.usage_probe("claude", now=T2)["probed"]["claude"]
+    else:
+        applied = router.usage_ingest("claude", json.dumps(usage([limit(percent=14)])), now=T2)["usage"]
+    stored = json.loads((Path(router.paths()["state_root"]) / "usage.json").read_text())["agents"]["claude"]
+    for state in (applied, stored):
+        assert state["availability"].get("status") != "rejected"
+        assert not state["availability"].get("error")
+        assert not state["rate_limited"]
+        assert state["weekly_7d"]["used_pct"] == 14
