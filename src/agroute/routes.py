@@ -1111,6 +1111,9 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
             states[key] = current
         if current["route_id"] is None:
             current["route_id"] = route_id
+        for field in ("owner_session_id", "model"):
+            if current.get(field) is None and isinstance(rec.get(field), str):
+                current[field] = rec[field]
         at = rec.get("at")
         if (
             isinstance(at, ScanTime)
@@ -1188,12 +1191,15 @@ def _route_run_fields(
 
 
 def load_repository_routes(
-    capture_root: Path, state_root: Path, repository_id: str, *, agents_out: list[dict] | None = None
+    capture_root: Path, state_root: Path, repository_id: str, *,
+    agents_out: list[dict] | None = None, agents_detail_out: list[dict] | None = None,
 ) -> list[dict]:
     """Load and correlate agr plan records with agr close events, howhard decisions, and outcomes.
 
     When `agents_out` is given, it receives the per-agent running states (`host`, `agent_id`,
     `route_id`, `state`, `source`) derived from `agroute-agent-event-v1` records and tracker scans.
+    `agents_detail_out` additionally carries exact transcript identity and repository scope
+    for dashboard use.
     """
     raw_route_records = read_route_records(state_root)
     plan_records: list[dict] = []
@@ -1419,6 +1425,7 @@ def load_repository_routes(
             "execution_mode": str(rec.get("execution_mode") or ("native" if host_agent == target_agent else "cli")),
             "repository": str(rec.get("repository") or capture_root),
             "repository_id": str(rec.get("repository_id") or repository_id),
+            "state_root": str(state_root),
             "host_agent": host_agent,
             "target_agent": target_agent,
             "model": model,
@@ -1452,6 +1459,7 @@ def load_repository_routes(
             "worker_alive": worker_alive,
             "worker_name": worker_name,
             "subagent_id": subagent_by_route.get(route_id),
+            "agent_id": next((a["agent_id"] for a in agents_by_route.get(route_id, []) if a["state"] == "running"), subagent_by_route.get(route_id)),
             "owner_session": owner_sess,
             **run_fields,
         }
@@ -1618,7 +1626,13 @@ def load_repository_routes(
         )
 
     if agents_out is not None:
-        agents_out.extend(deepcopy(a) for a in agent_states.values())
+        agents_out.extend({k: deepcopy(v) for k, v in a.items()
+                           if k not in ("owner_session_id", "model")}
+                          for a in agent_states.values())
+    if agents_detail_out is not None:
+        agents_detail_out.extend({**deepcopy(a), "repository": str(capture_root),
+                                  "repository_id": repository_id, "state_root": str(state_root)}
+                                 for a in agent_states.values())
     return routes
 
 
@@ -1646,7 +1660,7 @@ def build_snapshot(router, *, all_repos: bool = True, now=None) -> dict:
                 Path(repo["capture_root"]),
                 Path(repo["state_root"]),
                 str(repo["repository_id"]),
-                agents_out=agent_states,
+                agents_detail_out=agent_states,
             )
         )
     all_routes.sort(key=lambda r: (r["created_at"], r["route_id"]), reverse=True)
@@ -1669,7 +1683,8 @@ def build_snapshot(router, *, all_repos: bool = True, now=None) -> dict:
     route_ids = {r["route_id"] for r in all_routes}
     unrouted_agents = sorted(
         (
-            {k: a.get(k) for k in ("host", "agent_id", "source", "at")}
+            {k: a.get(k) for k in ("host", "agent_id", "source", "at", "model",
+                                    "owner_session_id", "repository", "repository_id", "state_root")}
             for a in agent_states
             if a["state"] == "running" and a.get("route_id") not in route_ids
         ),
@@ -1677,7 +1692,9 @@ def build_snapshot(router, *, all_repos: bool = True, now=None) -> dict:
     )
     unrouted_agents = [
         a for i, a in enumerate(unrouted_agents)
-        if (a["host"], a["agent_id"]) not in {(b["host"], b["agent_id"]) for b in unrouted_agents[:i]}
+        if (a["host"], a["agent_id"], a.get("repository_id")) not in {
+            (b["host"], b["agent_id"], b.get("repository_id")) for b in unrouted_agents[:i]
+        }
     ]
     running_reported_count = sum(
         1

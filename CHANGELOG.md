@@ -1,5 +1,13 @@
 # Changelog
 
+## Unreleased
+
+- **Inspect active workers in the terminal dashboard (#219).** The `s` state picker gains
+  Active agents for running routed and detected unlinked native workers, with existing scope
+  filters. `g` opens a live, worker-bound message log from exact local transcripts or recorded
+  `agr exec` output. Missing transcripts are explicit; Codex native worker discovery and input
+  messages absent from captured Codex output remain source-format limitations.
+
 ## 0.11.0 — 2026-12-10
 
 - **Fix Claude quota routing when a subscription stops (#213).** Local usage-contributor tips

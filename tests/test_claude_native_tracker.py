@@ -128,6 +128,20 @@ def test_async_launch_then_subagent_stop(repo, monkeypatch, capsys):
     assert _summary(repo)[-1] == ("a1", "ended", "completed", "hook:SubagentStop")
 
 
+def test_snapshot_exposes_scoped_running_workers_for_dashboard(repo, monkeypatch, capsys):
+    _hook(monkeypatch, capsys, repo, "post-tool", _agent_post("async_launched", "linked", token=repo[3]))
+    _hook(monkeypatch, capsys, repo, "post-tool", _agent_post("async_launched", "unlinked", token="route-ffffffffffff"))
+    _hook(monkeypatch, capsys, repo, "post-tool", _agent_post("completed", "finished", token="route-ffffffffffff"))
+    snapshot = repo[2].snapshot(all_repos=False, now="2026-12-01T00:02:00Z")
+    route = next(row for row in snapshot["routes"] if row["route_id"] == repo[3])
+    assert route["agent_id"] == "linked" and route["run_state"] == "running"
+    assert route["state_root"] == str(repo[2].config.state_root)
+    assert [(a["agent_id"], a["repository_id"], a["model"], a["owner_session_id"])
+            for a in snapshot["unrouted_agents"]] == [
+        ("unlinked", repo[2].config.project_identity, "claude-opus-5-5", SESSION)
+    ]
+
+
 def test_synchronous_completion_emits_started_and_ended(repo, monkeypatch, capsys):
     _hook(monkeypatch, capsys, repo, "post-tool", _agent_post("completed", "sync1"))
     assert [(e["event"], e["reason"]) for e in _events(repo)] == [("started", None), ("ended", "completed")]

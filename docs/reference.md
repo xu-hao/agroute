@@ -1062,6 +1062,20 @@ not create a howhard capability observation. JSON exposes `route_status`, `outco
     and expected-cost row order; `c` toggles the dedicated wrapped `Decision inputs & context`
     view showing the full task prompt, full project context, memories, and evidence runs;
     `Esc` or `Enter` closes the trace. A route without a linked receipt shows a short message.
+    The `s` picker also offers **Active agents**. It shows routes with a running worker and
+    detected running native workers without a route; planned and ended workers are excluded.
+    Repository, agent, and model filters apply to both kinds of row, including repositories and
+    models represented only by unlinked workers. `g` opens the selected worker's scrollable
+    message log; `r` refreshes it, and it refreshes at the dashboard interval while open. The
+    log stays bound to that worker if the table selection, filters, or worker state changes.
+    Reading is bounded to the last 4 MiB and 1,000 readable messages, with an omission marker.
+    It uses the worker's exact Claude subagent, Codex rollout, or Antigravity conversation
+    transcript when present. For `agr exec`, it prefers a local transcript identified by the
+    recorded worker session ID, then its recorded `--output-file` stream. It never substitutes
+    the coordinator's conversation. Captured streams can omit incoming messages (notably the
+    translated Codex stream), and executions without a recorded file or recognizable worker
+    transcript explicitly show no transcript. Codex currently has no deterministic native
+    worker discovery, so unlinked Codex workers cannot appear in Active agents.
   - **`QUOTAS` view (`u` / `Tab`)**: full-height, cursor-navigable `#quotas` Textual `DataTable`
     with 16 columns (`POOL`, `PLAN`, `ROLE`, `STATUS`, `WIN`, `%USED`, `%RSV(nom)`, `%RSV(eff)`,
     `%LEFT`, `$CAP`, `$USED`, `$RSV(nom)`, `$LIVE`, `$RSV(eff)`, `$LEFT`, and `RESETS`) across multi-pool
