@@ -271,6 +271,19 @@ def _repository_label(repository: object) -> str:
     return identity.rsplit("/", 1)[-1] or str(repository or "—")
 
 
+def _repository_memberships(row: dict) -> list[dict]:
+    memberships = row.get("repositories")
+    if isinstance(memberships, list):
+        return [entry for entry in memberships if isinstance(entry, dict)]
+    return [{"repository": row.get("repository"), "repository_id": row.get("repository_id")}]
+
+
+def _matches_repository(row: dict, value: str) -> bool:
+    return any(value in (entry.get("repository_id"), entry.get("repository"),
+                         _repository_label(entry.get("repository")))
+               for entry in _repository_memberships(row))
+
+
 def _agent_label(row: dict) -> str:
     host = str(row.get("host_agent") or "")
     target = str(row.get("target_agent") or "")
@@ -1709,8 +1722,7 @@ def build_app(
                 ordered = [
                     row
                     for row in ordered
-                    if self._repository_filter
-                    in (row["repository_id"], row["repository"], _repository_label(row["repository"]))
+                    if _matches_repository(row, self._repository_filter)
                 ]
             if self._agent_filter is not None:
                 ordered = [row for row in ordered if row["target_agent"] == self._agent_filter]
@@ -1910,10 +1922,12 @@ def build_app(
             if self._repository_filter is not None:
                 repository = next(
                     (
-                        _repository_label(row["repository"])
-                        for row in all_rows
-                        if self._repository_filter
-                        in (row["repository_id"], row["repository"], _repository_label(row["repository"]))
+                        _repository_label(entry.get("repository"))
+                        for row in self._filter_rows()
+                        for entry in _repository_memberships(row)
+                        if self._repository_filter in (
+                            entry.get("repository_id"), entry.get("repository"),
+                            _repository_label(entry.get("repository")))
                     ),
                     self._repository_filter,
                 )
@@ -2083,6 +2097,7 @@ def build_app(
                 "execution_mode": "native", "unrouted_agent": True,
                 "repository": a.get("repository") or "—",
                 "repository_id": a.get("repository_id") or "", "state_root": a.get("state_root"),
+                "repositories": a.get("repositories"),
                 "host_agent": a["host"], "target_agent": a["host"],
                 "agent_id": a["agent_id"], "owner_session_id": a.get("owner_session_id"),
                 "model": a.get("model") or "—", "qualified_model": a.get("model") or "—",
@@ -2093,11 +2108,10 @@ def build_app(
         def action_repository(self) -> None:
             seen: dict[str, str] = {}
             for row in self._filter_rows():
-                repo_id = str(row["repository_id"])
-                seen.setdefault(
-                    repo_id,
-                    f"{_repository_label(row['repository'])} · {row['repository']}",
-                )
+                for entry in _repository_memberships(row):
+                    repo_id = str(entry.get("repository_id") or "")
+                    repository = str(entry.get("repository") or "—")
+                    seen.setdefault(repo_id, f"{_repository_label(repository)} · {repository}")
             if self._repository_filter is not None:
                 seen.setdefault(self._repository_filter, self._repository_filter)
             choices = sorted(seen.items(), key=lambda item: item[1].lower())

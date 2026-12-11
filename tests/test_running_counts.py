@@ -303,6 +303,37 @@ def test_unrouted_agents_are_deduplicated_across_repositories(setup, tmp_path):
     assert len(snap["routes"]) == 2
     assert snap["running_verified_count"] == 1
     assert [a["agent_id"] for a in snap["unrouted_agents"]] == ["shared-1"]
+    assert {r["repository_id"] for r in snap["unrouted_agents"][0]["repositories"]} == {
+        router1.config.project_identity, router2.config.project_identity,
+    }
+
+    pytest.importorskip("textual")
+    import asyncio
+    from agroute.tui import build_app
+    from textual.widgets import DataTable, Input
+
+    async def check_scope():
+        app = build_app(lambda: snap, refresh_interval=3600)
+        async with app.run_test(size=(110, 28)) as pilot:
+            await pilot.pause()
+            table = app.query_one("#routes", DataTable)
+            await pilot.press("s")
+            await pilot.pause()
+            app.screen.query_one("#filter-query", Input).value = "Active agents"
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+            assert table.row_count == 1
+            for label in ("other ·", "repo ·"):
+                await pilot.press("p")
+                await pilot.pause()
+                app.screen.query_one("#filter-query", Input).value = label
+                await pilot.pause()
+                await pilot.press("enter")
+                await pilot.pause()
+                assert table.row_count == 1
+
+    asyncio.run(check_scope())
 
 
 def test_mounted_tui_route_detail_shows_running_line_unclipped(setup):

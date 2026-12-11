@@ -1681,21 +1681,24 @@ def build_snapshot(router, *, all_repos: bool = True, now=None) -> dict:
     }
     running_verified_count = len(wrapped_live) + len(running_agents)
     route_ids = {r["route_id"] for r in all_routes}
-    unrouted_agents = sorted(
-        (
-            {k: a.get(k) for k in ("host", "agent_id", "source", "at", "model",
-                                    "owner_session_id", "repository", "repository_id", "state_root")}
-            for a in agent_states
-            if a["state"] == "running" and a.get("route_id") not in route_ids
-        ),
-        key=lambda a: (a["host"], a["agent_id"]),
-    )
-    unrouted_agents = [
-        a for i, a in enumerate(unrouted_agents)
-        if (a["host"], a["agent_id"], a.get("repository_id")) not in {
-            (b["host"], b["agent_id"], b.get("repository_id")) for b in unrouted_agents[:i]
-        }
-    ]
+    linked_agents = {
+        (a["host"], a["agent_id"])
+        for a in agent_states if a.get("route_id") in route_ids
+    }
+    unrouted_by_identity: dict[tuple[str, str], dict] = {}
+    for agent in sorted(agent_states, key=lambda a: (a["host"], a["agent_id"], a["repository_id"])):
+        identity = (agent["host"], agent["agent_id"])
+        if agent["state"] != "running" or identity in linked_agents:
+            continue
+        repository = {k: agent.get(k) for k in ("repository", "repository_id", "state_root")}
+        entry = unrouted_by_identity.setdefault(identity, {
+            k: agent.get(k) for k in ("host", "agent_id", "source", "at", "model",
+                                       "owner_session_id", "repository", "repository_id", "state_root")
+        })
+        memberships = entry.setdefault("repositories", [])
+        if repository not in memberships:
+            memberships.append(repository)
+    unrouted_agents = list(unrouted_by_identity.values())
     running_reported_count = sum(
         1
         for r in all_routes

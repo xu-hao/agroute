@@ -143,4 +143,24 @@ def test_exact_worker_sources_and_missing_state(tmp_path, monkeypatch):
     transcript = agy / "brain" / "child" / ".system_generated" / "logs" / "transcript.jsonl"
     transcript.parent.mkdir(parents=True)
     transcript.write_text(json.dumps({"source": "MODEL", "type": "PLANNER_RESPONSE", "content": "agy reply"}) + "\n")
-    assert "ASSISTANT\nagy reply" in read_agent_messages({"host": "agy", "agent_id": "child"})
+    agy_row = {"route_id": "agent:agy:child:repo", "execution_mode": "native",
+               "unrouted_agent": True, "target_agent": "agy", "agent_id": "child",
+               "repository_id": "repo", "repository": "fixture"}
+    assert "ASSISTANT\nagy reply" in read_agent_messages(agy_row)
+
+
+@pytest.mark.asyncio
+async def test_message_modal_refreshes_on_schedule_without_reselecting_worker():
+    snapshot = _make_snapshot()
+    snapshot["routes"][0]["agent_id"] = "scheduled-worker"
+    response = ["first response"]
+    app = build_app(lambda: deepcopy(snapshot), message_loader=lambda _row: response[0],
+                    refresh_interval=0.05)
+    async with app.run_test(size=(100, 26)) as pilot:
+        await pilot.pause()
+        await pilot.press("g")
+        await pilot.pause()
+        assert "first response" in str(app.screen.query_one("#show-body", Static).render())
+        response[0] = "later response"
+        await pilot.pause(0.25)
+        assert "later response" in str(app.screen.query_one("#show-body", Static).render())

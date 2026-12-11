@@ -1065,7 +1065,9 @@ not create a howhard capability observation. JSON exposes `route_status`, `outco
     The `s` picker also offers **Active agents**. It shows routes with a running worker and
     detected running native workers without a route; planned and ended workers are excluded.
     Repository, agent, and model filters apply to both kinds of row, including repositories and
-    models represented only by unlinked workers. `g` opens the selected worker's scrollable
+    models represented only by unlinked workers. The same unlinked worker seen in multiple
+    repository stores appears once and remains visible when either repository is selected.
+    `g` opens the selected worker's scrollable
     message log; `r` refreshes it, and it refreshes at the dashboard interval while open. The
     log stays bound to that worker if the table selection, filters, or worker state changes.
     Reading is bounded to the last 4 MiB and 1,000 readable messages, with an omission marker.
