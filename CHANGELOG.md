@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.12.0 — 2026-12-11
 
 - **Inspect active workers in the terminal dashboard (#219).** The `s` state picker gains
   Active agents for running routed and detected unlinked native workers, with existing scope
