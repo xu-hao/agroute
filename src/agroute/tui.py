@@ -13,6 +13,7 @@ from typing import Any, Callable
 from . import frame
 from .adapters import get_adapter
 from .decision_trace import build_decision_trace, render_decision_inputs, render_decision_trace
+from .message_log import read_agent_messages
 from .routes import OBSERVED_STATUSES
 from .validation import AgRouteError, registered_agents
 
@@ -135,6 +136,7 @@ def _age(row: dict, now: datetime | None = None) -> str:
 
 
 _ROUTE_STYLES = {
+    "agent": "bold cyan",
     "routed": "bold cyan",
     "review": "bold yellow",
     "stale": "dim",
@@ -166,6 +168,8 @@ def _row_route_status(row: dict) -> str | None:
 
 
 def _row_route_label(row: dict) -> str:
+    if row.get("unrouted_agent"):
+        return "agent"
     rs = _row_route_status(row)
     if rs is None:
         return "—"
@@ -208,11 +212,16 @@ def _run_detail(row: dict) -> str:
 
 
 def _is_active_row(row: dict) -> bool:
+    if row.get("unrouted_agent"):
+        return True
     rs = _row_route_status(row)
     return rs in ("routed", "review")
 
 
 def _row_matches_state(row: dict, needle: str) -> bool:
+    if needle == "active_agents":
+        return (_row_route_status(row) in ("routed", "review")
+                and row.get("run_state") == "running") or bool(row.get("unrouted_agent"))
     rs = _row_route_status(row)
     out = _row_outcome_label(row)
     return needle in (
@@ -260,6 +269,19 @@ def _repository_label(repository: object) -> str:
     elif identity.endswith(".git"):
         identity = identity[:-4]
     return identity.rsplit("/", 1)[-1] or str(repository or "—")
+
+
+def _repository_memberships(row: dict) -> list[dict]:
+    memberships = row.get("repositories")
+    if isinstance(memberships, list):
+        return [entry for entry in memberships if isinstance(entry, dict)]
+    return [{"repository": row.get("repository"), "repository_id": row.get("repository_id")}]
+
+
+def _matches_repository(row: dict, value: str) -> bool:
+    return any(value in (entry.get("repository_id"), entry.get("repository"),
+                         _repository_label(entry.get("repository")))
+               for entry in _repository_memberships(row))
 
 
 def _agent_label(row: dict) -> str:
@@ -1207,6 +1229,7 @@ def build_app(
     snapshot_factory: Callable[[], dict],
     *,
     decision_loader: Callable[[dict], dict | None] | None = None,
+    message_loader: Callable[[dict], str] | None = None,
     refresh_interval: float = 1.0,
     probe_factory: Callable[[bool], Any] | None = None,
     limit: int | None = 200,
@@ -1323,6 +1346,48 @@ def build_app(
         def action_close(self) -> None:
             self.dismiss(None)
 
+    class MessageLog(ModalScreen[None]):
+        BINDINGS = [Binding("escape,q", "close", "close"),
+                    Binding("r", "refresh", "refresh messages")]
+
+        def __init__(self, row: dict) -> None:
+            super().__init__()
+            self.row = dict(row)  # identity stays fixed when selection or liveness changes
+            self._reading = False
+
+        def compose(self) -> ComposeResult:
+            with Vertical(id="show", classes="wide"):
+                yield Label(f"Agent messages · {self.row.get('agent_id') or self.row['route_id']}", markup=False, id="show-title")
+                with VerticalScroll(id="show-scroll"):
+                    yield Static("Loading messages …", markup=False, id="show-body")
+                yield Static("r refresh · Esc close", markup=False, id="show-keys", classes="status")
+
+        def on_mount(self) -> None:
+            self.query_one("#show", Vertical).styles.height = "94%"
+            self.query_one("#show-scroll", VerticalScroll).styles.height = "1fr"
+            self.action_refresh()
+            self.set_interval(refresh_interval, self.action_refresh)
+
+        def action_refresh(self) -> None:
+            if self._reading:
+                return
+            self._reading = True
+
+            async def work() -> None:
+                try:
+                    result = await _off_loop(lambda: (message_loader or read_agent_messages)(self.row))
+                except (OSError, ValueError, AgRouteError):
+                    result = "No transcript available for this worker."
+                finally:
+                    self._reading = False
+                if self.is_mounted:
+                    self.query_one("#show-body", Static).update(str(result))
+
+            self.run_worker(work(), group="message-log")
+
+        def action_close(self) -> None:
+            self.dismiss(None)
+
     class FilterPicker(ModalScreen[tuple[bool, str | None]]):
         BINDINGS = [Binding("escape", "cancel", "keep current filter")]
 
@@ -1411,6 +1476,7 @@ def build_app(
     class RouteTable(DataTable):
         BINDINGS = [
             Binding("d", "app.decision_trace", "decision trace", show=False),
+            Binding("g", "app.messages", "agent messages", show=False),
             Binding("enter", "select_cursor", "details"),
             Binding("tab", "app.toggle_view", "switch view", show=False),
             *DataTable.BINDINGS[1:],
@@ -1447,6 +1513,7 @@ def build_app(
         ENABLE_COMMAND_PALETTE = False
         BINDINGS = [
             Binding("d", "decision_trace", "decision trace"),
+            Binding("g", "messages", "agent messages"),
             Binding("u", "toggle_view", "quotas/routes"),
             Binding("H", "cycle_role_filter", "cycle quota role filter"),
             Binding("h", "history", "hide/show observed"),
@@ -1647,14 +1714,15 @@ def build_app(
             viewport = (table.scroll_x, table.scroll_y)
             all_rows = list(snapshot.get("routes") or [])
             ordered = list(all_rows)
-            if not self._show_history:
+            if self._state_filter == "active_agents":
+                ordered.extend(self._unrouted_rows(snapshot))
+            elif not self._show_history:
                 ordered = [row for row in ordered if _is_active_row(row)]
             if self._repository_filter is not None:
                 ordered = [
                     row
                     for row in ordered
-                    if self._repository_filter
-                    in (row["repository_id"], row["repository"], _repository_label(row["repository"]))
+                    if _matches_repository(row, self._repository_filter)
                 ]
             if self._agent_filter is not None:
                 ordered = [row for row in ordered if row["target_agent"] == self._agent_filter]
@@ -1675,7 +1743,9 @@ def build_app(
                 ordered = visible
 
             self._visible_route_count = len(ordered)
-            self._total_route_count = len(all_rows)
+            self._total_route_count = len(all_rows) + (
+                len(snapshot.get("unrouted_agents") or []) if self._state_filter == "active_agents" else 0
+            )
             self._rows = {row["route_id"]: row for row in ordered}
             model_width, _ = _flexible_widths(table.size.width)
             table.ordered_columns[5].width = model_width
@@ -1852,16 +1922,18 @@ def build_app(
             if self._repository_filter is not None:
                 repository = next(
                     (
-                        _repository_label(row["repository"])
-                        for row in all_rows
-                        if self._repository_filter
-                        in (row["repository_id"], row["repository"], _repository_label(row["repository"]))
+                        _repository_label(entry.get("repository"))
+                        for row in self._filter_rows()
+                        for entry in _repository_memberships(row)
+                        if self._repository_filter in (
+                            entry.get("repository_id"), entry.get("repository"),
+                            _repository_label(entry.get("repository")))
                     ),
                     self._repository_filter,
                 )
             agent = self._agent_filter or "all agents"
             model = self._model_filter or "all models"
-            state = self._state_filter or "all states"
+            state = "Active agents" if self._state_filter == "active_agents" else (self._state_filter or "all states")
             if self._view == "quotas":
                 self.query_one("#route-subject", Static).update(
                     f"MACHINE │ AGROUTE │ routes (u) · [QUOTAS] │ "
@@ -1903,6 +1975,11 @@ def build_app(
                     "no matching routes"
                     if self._snapshot is not None
                     else "loading AGRoute …"
+                )
+                return
+            if row.get("unrouted_agent"):
+                self.query_one("#route-detail", Static).update(
+                    f"{row['target_agent']} agent {row['agent_id']} · running · g message log"
                 )
                 return
             self.query_one("#route-detail", Static).update(_detail_text(row))
@@ -1962,6 +2039,9 @@ def build_app(
                 return
             row = self._selected()
             if row is not None:
+                if row.get("unrouted_agent"):
+                    self.push_screen(Show("Agent details", f"Agent: {row['agent_id']}\nHost: {row['target_agent']}\nState: running\nPress g for message log."))
+                    return
                 eff_suffix = f" ({row['effort'] if row.get('effort') is not None else '—'})"
                 self.push_screen(
                     Show(
@@ -1994,22 +2074,44 @@ def build_app(
             else:
                 self.push_screen(DecisionTrace(build_decision_trace(document)))
 
+        def action_messages(self) -> None:
+            if self._view != "routes":
+                return
+            row = self._selected()
+            if row is not None:
+                self.push_screen(MessageLog(row))
+
         def _filter_rows(self) -> list[dict]:
             if self._snapshot is None:
                 return []
-            rows = list(self._snapshot.get("routes") or [])
+            rows = list(self._snapshot.get("routes") or []) + self._unrouted_rows(self._snapshot)
             if not self._show_history:
                 rows = [r for r in rows if _is_active_row(r)]
             return rows
 
+        @staticmethod
+        def _unrouted_rows(snapshot: dict) -> list[dict]:
+            return [{
+                "route_id": f"agent:{a['host']}:{a['agent_id']}:{a.get('repository_id') or ''}",
+                "route_status": None, "status": "unrouted", "outcome": None,
+                "execution_mode": "native", "unrouted_agent": True,
+                "repository": a.get("repository") or "—",
+                "repository_id": a.get("repository_id") or "", "state_root": a.get("state_root"),
+                "repositories": a.get("repositories"),
+                "host_agent": a["host"], "target_agent": a["host"],
+                "agent_id": a["agent_id"], "owner_session_id": a.get("owner_session_id"),
+                "model": a.get("model") or "—", "qualified_model": a.get("model") or "—",
+                "effort": None, "label": f"agent {a['agent_id']}",
+                "created_at": a.get("at"), "run_state": "running",
+            } for a in snapshot.get("unrouted_agents") or []]
+
         def action_repository(self) -> None:
             seen: dict[str, str] = {}
             for row in self._filter_rows():
-                repo_id = str(row["repository_id"])
-                seen.setdefault(
-                    repo_id,
-                    f"{_repository_label(row['repository'])} · {row['repository']}",
-                )
+                for entry in _repository_memberships(row):
+                    repo_id = str(entry.get("repository_id") or "")
+                    repository = str(entry.get("repository") or "—")
+                    seen.setdefault(repo_id, f"{_repository_label(repository)} · {repository}")
             if self._repository_filter is not None:
                 seen.setdefault(self._repository_filter, self._repository_filter)
             choices = sorted(seen.items(), key=lambda item: item[1].lower())
@@ -2105,9 +2207,10 @@ def build_app(
                     "unscored",
                 )
             )
-            if self._state_filter is not None:
+            if self._state_filter is not None and self._state_filter != "active_agents":
                 states.add(self._state_filter)
             choices = [(st, st) for st in sorted(states)]
+            choices.insert(0, ("active_agents", "Active agents"))
             self.push_screen(
                 FilterPicker(
                     "Route / outcome filter",
@@ -2132,6 +2235,7 @@ def build_app(
                 f"{key:14} {description}"
                 for key, description in [
                     ("enter", "show selected route details (or full quota breakdown in quotas view)"),
+                    ("g", "show selected agent message log"),
                     ("u / tab", "toggle routes / quotas view"),
                     *((b.key, b.description) for b in self.BINDINGS if b.key != "u"),
                 ]
@@ -2148,6 +2252,7 @@ def build_app(
                     + "\n  switched    route handed off mid-task via model switch (agr close --status switched)"
                     + "\n  cancelled   planned route declined or abandoned before execution (agr close --status cancelled)"
                     + "\n  —           unplanned howhard receipt or standalone raw observation"
+                    + "\n  Active agents  running routed and unlinked native workers"
                     + "\n\nOUTCOME (howhard observation):"
                     + "\n  clean       observed execution completed without rework or escaped defect"
                     + "\n  loud        observed execution required caught rework/retry"
