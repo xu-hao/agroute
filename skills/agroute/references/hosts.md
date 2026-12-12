@@ -7,7 +7,7 @@ surface actually enforces.
 
 | Agent ID | Invoke skill | Native host delegation (`target == host`) | Cross-agent CLI (`target != host`) |
 | --- | --- | --- | --- |
-| `codex` | `$agroute` or `/skills` | Tool: `spawn_agent` with `model` and `reasoning_effort` | `codex exec --json --model <MODEL> -c model_reasoning_effort=<EFFORT> -- "<PROMPT>"` |
+| `codex` | `$agroute` or `/skills` | `spawn_agent` with `task_name`, `message`, `fork_turns = "none"`, `model` and selectable `reasoning_effort` | `codex exec --json --model <MODEL> -c model_reasoning_effort=<EFFORT> -- "<PROMPT>"` |
 | `claude` | `/agroute:agroute` or `/agroute` | Tool: `Agent` with `subagent_type`, `description`, `model` (`opus`, `sonnet`, `haiku` or `fable`), `effort` | `claude -p --verbose --output-format stream-json --model <MODEL> --effort <EFFORT> -- "<PROMPT>"` |
 | `agy` | `/agroute` | Tool: `swarm` with `action = "add"`, `name`, `model` (concrete `agy models` slug such as `gemini-4-carbon-high`), `workspace`, `brief`; or, for a configured tier, `invoke_subagent` with `TypeName`, `Model` (`inherit\|flash_lite\|flash\|pro`), `Role`, `Workspace` | `agy -p --output-format stream-json --model <MODEL> --effort <EFFORT> -- "<PROMPT>"` |
 

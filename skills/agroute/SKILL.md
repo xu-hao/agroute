@@ -74,8 +74,15 @@ while `howhard` owns model/effort selection, execution accounting, and writable 
      `opus`, `sonnet`, `haiku` or `fable`) and its prompt (or, for `swarm`, its `name`) carries
      the route token `agroute-route: ROUTE_ID` that links the launch to its route (a copied token
      is model-reported: one copied from another route links to that route). When
-     `invocation.route_token_embedded` is `false` (no `--prompt` was given), end the prompt you
+     `invocation.route_token_embedded` is `false` (no brief was supplied), end the prompt you
      write with the `invocation.route_token` line.
+     - Codex `spawn_agent` takes `message` and `task_name`. Supply the full trimmed brief with
+       `agr plan --prompt-file FILE` because `fork_turns = "none"` passes no history and
+       allows explicit model and effort. If `message` is absent, including on continuations,
+       add it with the complete brief and that invocation's token once at the end.
+       After success, check `agr show ROUTE_ID --json`. If still planned and unlinked,
+       [report the actual launch](references/workflow.md#4-execute-and-record-outcome-in-howhard)
+       in the same state and verify the returned child. Never spawn again to fix a missing link.
      - Hooks cannot see most native agents finish, so you are the record of it. Every route
        needs a `howhard observe` or `agr close` (use `--status cancelled` for one you never
        launched or abandoned). The `Stop` hook lists your open routes, marks any with

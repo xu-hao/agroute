@@ -24,6 +24,24 @@ from textual.widgets import DataTable, Input, OptionList, Static  # noqa: E402
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("field", ["prompt", "message"])
+async def test_codex_invocation_summary_keeps_brief_out_of_dashboard(field):
+    snapshot = _make_snapshot()
+    snapshot["routes"][0].update(
+        execution_mode="native", target_agent="codex", model="gpt-6.2-sol", qualified_model="codex/gpt-6.2-sol",
+        invocation={
+            "kind": "native_tool", "tool_name": "spawn_agent",
+            "parameters": {"model": "gpt-6.2-sol", field: "Long worker instructions"},
+        },
+    )
+    app = build_app(lambda: deepcopy(snapshot), refresh_interval=60.0)
+    async with app.run_test(size=(150, 32)) as pilot:
+        await pilot.pause()
+        detail = str(app.query_one("#route-detail", Static).render())
+        assert "spawn_agent" in detail and "Long worker instructions" not in detail
+
+
+@pytest.mark.asyncio
 async def test_decision_trace_key_opens_receipt_and_missing_message():
     snapshot = _make_snapshot()
     snapshot["routes"][1]["decision_id"] = None

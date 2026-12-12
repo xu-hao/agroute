@@ -11,7 +11,7 @@ import shutil
 import subprocess
 from typing import Any
 
-from .route_token import append_route_token, route_token_line
+from .route_token import append_route_token, quote_route_tokens, route_token_line
 from .validation import AgRouteAuthError, AgRouteError
 
 _CODEX_EXEC_RE = re.compile(r"(?:^|[\s/\"'])codex\s+exec\b")
@@ -1216,7 +1216,14 @@ class CodexAdapter(AgentAdapter):
         return {"close_agent": ("spawn_agent", "agent_close")}
 
     def native_prompt_params(self) -> dict[str, str]:
-        return {"spawn_agent": "prompt"}
+        return {"spawn_agent": "message"}
+
+    def tag_native_invocation(self, invocation: dict, route_id: str) -> dict:
+        # Concurrent workers can share a role. Only the message carries a linkable token.
+        if invocation.get("tool_name") == "spawn_agent":
+            params = invocation["parameters"]
+            params["task_name"] += "_" + route_id.removeprefix("route-")
+        return super().tag_native_invocation(invocation, route_id)
 
     def native_agent_tracker(self) -> Any | None:
         """Codex has no deterministic subagent instrumentation; stay on the model-based protocol."""
@@ -1246,15 +1253,17 @@ class CodexAdapter(AgentAdapter):
         subagent_type: str | None = None,
         workspace: str = "inherit",
     ) -> dict:
+        # Codex accepts a task name, but no agent_type. Keep legacy overrides as naming hints.
+        stem = "_".join(re.findall(r"[a-z0-9]+", (subagent_type or role).lower()))
         params: dict[str, Any] = {
+            "task_name": stem[:32].rstrip("_") or "task_worker",
+            "fork_turns": "none",
             "model": model,
         }
         if effort is not None:
             params["reasoning_effort"] = effort
-        if subagent_type is not None:
-            params["agent_type"] = subagent_type
         if prompt is not None:
-            params["prompt"] = prompt
+            params["message"] = quote_route_tokens(prompt)
         return {
             "kind": "native_tool",
             "tool_name": "spawn_agent",

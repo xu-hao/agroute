@@ -132,8 +132,27 @@ The returned `agroute-execution-plan-v1` object includes:
 
 ## 4. Execute and record outcome in `howhard`
 
-Execute the task using the native tool or CLI command in `invocation`. If the host refuses
-or terminates the worker with an HTTP 429 / usage-limit error, immediately report it to
+Execute the native tool or CLI command in `invocation`. For native Codex, pass
+`invocation.parameters` to `spawn_agent`. Keep `task_name`,
+`fork_turns = "none"`, `model` and any `reasoning_effort`. With no inherited turns, supply
+the complete assignment via `--prompt-file` or `--prompt` when planning. Trim outer
+whitespace first, including any final newline in the file. The resulting
+`message` already ends with one active token. If `route_token_embedded` is false, including
+on a `continuation_invocation`, add only `message` with the full brief, two newlines and
+that invocation's `route_token` line. Quote older token lines with `> `. Re-plan unlaunched
+legacy `prompt` calls with `--replaces`.
+
+After a successful Codex spawn, use `agr show ROUTE_ID --json` to check `subagent_id`.
+If still `planned` with no child, report the known launch once to
+`agr hook post-tool --host codex` via JSON on stdin in the same project, configuration
+and state directory as the plan. Include the launch `cwd`, coordinator `session_id`,
+`tool_name = "spawn_agent"`, actual `tool_input` with the exact message and token, and
+actual `tool_response` containing the returned `task_name` path or legacy `agent_id`.
+Never invent the response, report a failed or uncertain call, or launch twice. Recheck
+`agr show` for the returned child and `run_state = "running"`. Evidence remains
+model-reported and the route still needs an outcome.
+
+If the host refuses or terminates the worker with an HTTP 429 / usage-limit error, immediately report it to
 `agroute` (`agr usage set --agent AGENT --tier TIER --rate-limited --cooldown-until RESET_AT`
 or `agr usage ingest --agent AGENT [--tier TIER] --text "HTTP 429: ..."`) before re-running
 `agr candidates` for a fallback route. Then record the actual

@@ -7,6 +7,11 @@
   planning refuses an unwritable selected store with a path and `--state-dir` remedy instead
   of writing a hidden temporary store. Successful plans now include `state_root`.
 
+- **Launch Codex native workers directly from the plan (#225).** `spawn_agent` now
+  gets a distinct task name, the selected model and effort with `fork_turns = "none"`,
+  and the complete brief in `message` with a single active route token. Older plans
+  and hook payloads remain readable.
+
 ## 0.12.0 — 2026-12-11
 
 - **Inspect active workers in the terminal dashboard (#219).** The `s` state picker gains

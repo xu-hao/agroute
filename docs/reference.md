@@ -755,13 +755,24 @@ eligible candidate pool and emits an `agroute-execution-plan-v1` object:
     stay `claude-opus-5-5`, and `fallback.worker_argv` keeps the full id because `claude -p
     --model` accepts it. A model that names none of the four aliases is emitted unchanged
     with a `plan:` warning, since the tool may refuse it.
-  - `codex`: `tool_name = "spawn_agent"` with `model`, `reasoning_effort`, optional
-    `agent_type`, and optional `prompt`.
+  - `codex` uses `spawn_agent` with `task_name`, `fork_turns = "none"`, the bare `model`,
+    `reasoning_effort` when selectable, and `message` when a brief was supplied. With no
+    inherited turns, the message must contain the entire assignment. Pass it with
+    `--prompt` or `--prompt-file`. As for all plans, trim leading and trailing whitespace
+    (including a file's final newline). Codex native plans prefix standalone route-token
+    lines in the brief with `> ` so only the new final token links the launch. The CLI
+    fallback keeps the original brief. The adapter formats `--role` as a name of up to
+    32 lowercase ASCII letters, digits and underscores, using `task_worker` if empty.
+    Legacy `--subagent-type` takes precedence as a naming hint. Planning adds an underscore
+    and the route's 12 hex digits to distinguish concurrent launches. Codex receives
+    neither `agent_type` nor `prompt`.
+    See {ref}`codex-native-subagents` for linkage after a successful spawn.
 - **Route token on every native invocation.** `invocation.route_token` is the exact line
   `agroute-route: <route_id>`. When the plan has a prompt, the token ends that prompt
-  parameter (`prompt`, `Prompt` or `brief`) as its own line and `invocation.route_token_embedded`
-  is `true`. A `swarm` invocation embeds the token in `name` instead. Without `--prompt`
-  there is no prompt parameter, `route_token_embedded` is `false`, and the coordinator ends
+  parameter (`message`, `prompt`, `Prompt` or `brief`) as its own line and `invocation.route_token_embedded`
+  is `true`. A `swarm` invocation always embeds the token in `name`. For other native tools,
+  without `--prompt` or `--prompt-file` the prompt parameter is absent,
+  `route_token_embedded` is `false`, and the coordinator ends
   the prompt it writes with the `route_token` line. A native `agr close --switched-to`
   continuation route gets the same kind of invocation (see
   {ref}`native-route-protocol`).
@@ -1488,6 +1499,26 @@ runtime tracking: `CodexAdapter.native_agent_tracker()` returns `None`, `spawn_a
 `close_agent` hooks never emit `agroute-agent-event-v1` records, and open Codex native routes
 remain `run_evidence = "model"`.
 
+For a supplied brief, pass the plan's `invocation.parameters` unchanged to `spawn_agent`.
+Without a brief, including a native `--switched-to` continuation, add only `message` to the
+returned parameters. Use the full assignment, two newlines, then that invocation's
+`route_token` on its own final line. Quote prior token lines with `> `. Use
+`continuation_invocation` and `continuation_route_id` for a switch. Older stored invocations
+with `prompt` remain readable. Re-plan an unlaunched legacy call with `--replaces` to obtain
+current parameters.
+
+After a successful spawn, check `agr show ROUTE_ID --json` in the same project and state
+directory as the plan. If the route is still `planned` with no `subagent_id`, the host may
+have skipped `PostToolUse`. Report that known success once by piping a JSON object to
+`agr hook post-tool --host codex` using the same configuration and state. Include the
+launch directory in `cwd`, the coordinator's `session_id`, `tool_name = "spawn_agent"`,
+the actual `tool_input` including the exact message and token, and the actual
+`tool_response` with the returned child path (`task_name`) or legacy `agent_id`.
+Never infer a child from the requested name, repeat the launch, or report a failed or
+uncertain call. Check `agr show` again for the returned `subagent_id` and
+`run_state = "running"` with `run_evidence = "model"`. Still record the outcome with
+`howhard observe` or `agr close`.
+
 Observed runtime behavior (`codex-cli 0.174.0`):
 
 - **Hooks are missing for subagent lifecycle.** `hooks/list` and generated app-server schemas accept
@@ -1528,8 +1559,8 @@ Tool IDs, hook linking, and failure modes:
   `subagent_id` via `agroute-route-attach-v1` only when a single `agroute-route: route-<12 hex>`
   token in `tool_input` (`prompt` or `message`) or a unique unlinked open Codex route matches.
 - **Failure modes:** because `codex-cli 0.174.0` does not fire `PostToolUse` on `spawn_agent` or
-  `close_agent` and `close_agent` is rarely invoked, multi-agent `subagent_id` linking and route
-  closure rely on the coordinator recording `howhard observe` or `agr close` (enforced once on `Stop`
+  `close_agent` and `close_agent` is rarely invoked, the coordinator must report a missing
+  link as above and record `howhard observe` or `agr close` for closure (enforced once on `Stop`
   when `stop_hook_active` is false); otherwise open Codex routes remain `model`-reported until
   observed, closed, or marked `stale` at `SessionEnd`.
 

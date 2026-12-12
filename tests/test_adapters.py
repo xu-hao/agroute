@@ -83,8 +83,10 @@ def test_build_native_and_cli_invocation_dispatch():
     nat_codex = codex.build_native_invocation("gpt-5.4", "medium", prompt="build", subagent_type="coder")
     assert nat_codex["kind"] == "native_tool"
     assert nat_codex["tool_name"] == "spawn_agent"
-    assert nat_codex["parameters"]["prompt"] == "build"
-    assert nat_codex["parameters"]["agent_type"] == "coder"
+    assert nat_codex["parameters"] == {
+        "task_name": "coder", "message": "build", "fork_turns": "none",
+        "model": "gpt-5.4", "reasoning_effort": "medium",
+    }
 
     # CLI invocations
     cli_agy = agy.build_cli_invocation("gemini-2.5-pro", "high", prompt="audit")
