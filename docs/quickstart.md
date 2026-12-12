@@ -112,6 +112,11 @@ concrete model slug, or `invoke_subagent` for a configured tier, in Antigravity,
 `claude -p`, or `agy -p`). Honor `needs_review` before executing or accepting
 silent-risk work.
 
+For native Codex, supply the full brief when planning. Pass the returned parameters to
+`spawn_agent` unchanged. The child receives `message` and no prior turns. If you omitted
+the brief, add `message` ending in the invocation's `route_token` line. After a successful
+spawn, {ref}`check the child link <codex-native-subagents>` with `agr show ROUTE_ID --json`.
+
 ## Record the outcome and learn
 
 After actual execution, follow the `feedback` block in the resolved plan to record the

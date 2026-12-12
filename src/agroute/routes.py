@@ -1369,7 +1369,7 @@ def load_repository_routes(
             task_text = obs["task_text"]
         if not task_text and isinstance(rec.get("invocation"), dict):
             inv_params = rec["invocation"].get("parameters") or {}
-            for pk in ("brief", "Prompt", "prompt"):
+            for pk in ("brief", "Prompt", "message", "prompt"):
                 if isinstance(inv_params.get(pk), str) and inv_params[pk].strip():
                     task_text = inv_params[pk]
                     break
