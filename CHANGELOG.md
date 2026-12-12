@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.13.0 — 2026-12-12
+
 - Keep each Git project's canonical route store and identity path stable when Git metadata is
   read-only (#224). `--config` alone keeps the Git store while a previous worktree-local
   `.agroute` can be selected with `--state-dir`. `agr paths`, `agr list`, and `agr show`
