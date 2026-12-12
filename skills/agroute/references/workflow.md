@@ -96,6 +96,9 @@ If that store cannot be written, `agr plan` fails without a plan or route; make 
 or deliberately select a writable store with `--state-dir PATH` (or `AGROUTE_STATE_DIR`).
 Do not launch a worker until planning succeeds. The successful plan includes the resolved
 `state_root` alongside its route ID.
+Current `agr` keeps committed plan reservations in `routes.sqlite3` alongside route events,
+using existing `reservations.json` records until the first committed snapshot. Use one `agr`
+version per store; older versions may read stale reservations from the legacy JSON file.
 
 `agr plan` rechecks live `credit_budget.available_credit_usd` against the larger of
 `needed_credit_usd` (average quota credit) and `credit_p80_usd` (its 80% point, in

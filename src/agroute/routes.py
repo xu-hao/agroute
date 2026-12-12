@@ -314,7 +314,7 @@ def record_plan_route(
     owner_session: dict | None = None,
     switched_from: str | None = None,
     close_record: dict | None = None,
-    before_commit=None,
+    reservation_snapshot: bytes | None = None,
 ) -> str:
     """Persist an agr plan execution record (plus optional atomic close record) and return its route_id."""
     if route_id is None:
@@ -377,7 +377,7 @@ def record_plan_route(
         claim(config)
         record["repository_id"] = config.project_identity or config.capture_root.name
         try:
-            append_route_records(config.state_root, batch, before_commit=before_commit)
+            append_route_records(config.state_root, batch, reservation_snapshot=reservation_snapshot)
         except AgRouteError as exc:
             if isinstance(exc.__cause__, sqlite3.Error) or not writable_store(config.state_root):
                 raise store_write_error(config, config.state_root / "routes.sqlite3", exc) from exc

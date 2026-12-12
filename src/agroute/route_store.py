@@ -9,7 +9,6 @@ import json
 import os
 from pathlib import Path
 import sqlite3
-from typing import Callable
 
 from .validation import AgRouteError
 
@@ -66,6 +65,12 @@ def _connect(root: Path, *, writable: bool):
                         PRIMARY KEY(decision_id, mtime_ns, size)
                     )"""
                     )
+                    connection.execute(
+                        """CREATE TABLE IF NOT EXISTS reservation_state (
+                        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+                        payload BLOB NOT NULL
+                    )"""
+                    )
                     connection.commit()
                 except BaseException:
                     connection.rollback()
@@ -102,7 +107,29 @@ def read_route_records(root: Path) -> list[dict]:
         return rows
 
 
-def append_route_records(root: Path, records: list[dict], *, before_commit: Callable[[], None] | None = None) -> None:
+def read_reservation_snapshot(root: Path) -> bytes | None:
+    """Return the committed reservation snapshot, or None for a legacy JSON-only store."""
+    db_path = root / DATABASE
+    if db_path.is_symlink() or not db_path.is_file():
+        return None
+    with _connect(root, writable=False) as db:
+        if db is None:
+            return None
+        if not db.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='reservation_state'"
+        ).fetchone():
+            return None
+        row = db.execute("SELECT payload FROM reservation_state WHERE singleton = 1").fetchone()
+        if row is None:
+            return None
+        if not isinstance(row[0], bytes):
+            raise AgRouteError(f"route store {db_path}: invalid reservation snapshot")
+        return row[0]
+
+
+def append_route_records(
+    root: Path, records: list[dict], *, reservation_snapshot: bytes | None = None,
+) -> None:
     if (root / DATABASE).is_symlink():
         raise AgRouteError(f"route store: refusing symlink at {root / DATABASE}")
     if not writable_store(root):
@@ -114,8 +141,12 @@ def append_route_records(root: Path, records: list[dict], *, before_commit: Call
                 "INSERT INTO route_events(payload) VALUES (?)",
                 [(json.dumps(record, ensure_ascii=False).encode("utf-8"),) for record in records],
             )
-            if before_commit is not None:
-                before_commit()
+            if reservation_snapshot is not None:
+                db.execute(
+                    """INSERT INTO reservation_state(singleton, payload) VALUES (1, ?)
+                    ON CONFLICT(singleton) DO UPDATE SET payload=excluded.payload""",
+                    (reservation_snapshot,),
+                )
             db.commit()
         except BaseException:
             db.rollback()

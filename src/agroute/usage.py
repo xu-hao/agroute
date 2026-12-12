@@ -18,6 +18,7 @@ import time
 from .adapters import get_adapter
 from .discovery import _claude_home, _codex_home
 from .files import atomic_write
+from .route_store import append_route_records, read_reservation_snapshot
 from .state import StoreWriteError, _is_writable_dir, check, claim, identity_locked, store_write_error
 from .validation import (
     AGENTS,
@@ -1444,13 +1445,14 @@ def _validate_reservation_entry(raw: dict, where: str) -> dict:
 
 
 def read_reservations(config) -> list[dict]:
-    """Read and validate `<state_root>/reservations.json`, or return an empty list."""
+    """Read the committed SQLite snapshot, or the legacy JSON baseline."""
     check(config)
-    path = _reservations_path(config)
-    if not path.exists():
+    snapshot = read_reservation_snapshot(config.state_root)
+    path = config.state_root / "routes.sqlite3" if snapshot is not None else _reservations_path(config)
+    if snapshot is None and not path.exists():
         return []
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = json.loads(snapshot if snapshot is not None else path.read_bytes())
     except (OSError, ValueError, UnicodeError) as exc:
         raise AgRouteError(f"reservations store: invalid JSON at {path}: {exc}") from exc
     table(raw, "reservations store")
@@ -1463,14 +1465,21 @@ def read_reservations(config) -> list[dict]:
     return [_validate_reservation_entry(item, f"reservations[{idx}]") for idx, item in enumerate(items)]
 
 
-def _write_reservations(config, reservations: list[dict]) -> None:
-    """Persist `<state_root>/reservations.json` (caller holds `_usage_locked`)."""
+def _reservation_payload(reservations: list[dict]) -> bytes:
     normalized = [_validate_reservation_entry(item, f"reservations[{idx}]") for idx, item in enumerate(reservations)]
+    return (
+        json.dumps({"format": RESERVATIONS_STORE_FORMAT, "reservations": normalized}, indent=2, sort_keys=True) + "\n"
+    ).encode("utf-8")
+
+
+def _write_reservations(config, reservations: list[dict]) -> None:
+    """Persist an existing snapshot, or the legacy JSON baseline, under `_usage_locked`."""
+    payload = _reservation_payload(reservations)
     claim(config)
-    atomic_write(
-        _reservations_path(config),
-        json.dumps({"format": RESERVATIONS_STORE_FORMAT, "reservations": normalized}, indent=2, sort_keys=True) + "\n",
-    )
+    if read_reservation_snapshot(config.state_root) is not None:
+        append_route_records(config.state_root, [], reservation_snapshot=payload)
+    else:
+        atomic_write(_reservations_path(config), payload)
 
 
 def _active_reservations(reservations: list[dict], now_dt) -> list[dict]:
@@ -1490,7 +1499,7 @@ def _active_reservations(reservations: list[dict], now_dt) -> list[dict]:
     return kept
 
 
-def update_plan_reservations_locked(
+def prepare_plan_reservation_snapshot_locked(
     config,
     *,
     replaced_route_id: str | None,
@@ -1502,8 +1511,8 @@ def update_plan_reservations_locked(
     reserved_credit_usd: float | None,
     created_at: str,
     now_dt,
-) -> bool:
-    """Write a replacement release and new reservation together under the usage lock."""
+) -> bytes | None:
+    """Prepare the next reservation snapshot for the route transaction."""
     original = read_reservations(config)
     current = [entry for entry in original if entry["route_id"] != replaced_route_id]
     if pools and reserved_credit_usd is not None and reserved_credit_usd > 0.0:
@@ -1518,9 +1527,8 @@ def update_plan_reservations_locked(
             "pools": deepcopy(pools),
         })
     if current != original:
-        _write_reservations(config, current)
-        return True
-    return False
+        return _reservation_payload(current)
+    return None
 
 
 def _pool_matches_tier_key(pool_group: str, tier_base: str) -> bool:
@@ -1529,8 +1537,6 @@ def _pool_matches_tier_key(pool_group: str, tier_base: str) -> bool:
 
 def _release_reservations_for_patch(config, agent: str, patch: dict) -> None:
     """Release reservations covered by fresh percentage measurements in `patch` (caller holds `_usage_locked`)."""
-    if not _reservations_path(config).exists():
-        return
     current = read_reservations(config)
     if not any(entry["agent"] == agent for entry in current):
         return
@@ -1593,8 +1599,6 @@ def _release_reservations_for_patch(config, agent: str, patch: dict) -> None:
 
 def _clear_reservations(config, targets: list[str]) -> None:
     """Drop all reservations for cleared agents (caller holds `_usage_locked`)."""
-    if not _reservations_path(config).exists():
-        return
     current = read_reservations(config)
     target_set = set(targets)
     kept = [entry for entry in current if entry["agent"] not in target_set]

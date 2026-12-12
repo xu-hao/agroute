@@ -12,6 +12,7 @@ import pytest
 from agroute import AgRouteError, Router, load_config
 from agroute.cli import main
 from agroute.route_store import append_route_records
+from agroute.usage import read_reservations
 from conftest import write_howhard_payload_decision
 
 
@@ -414,7 +415,7 @@ def test_plan_explains_unwritable_sqlite_journal(readonly_git_project, tmp_path,
 
 
 @pytest.mark.parametrize("replaces", [False, True], ids=["new", "replaces"])
-def test_failed_reservation_write_keeps_routes_and_prior_reservations(
+def test_failed_reservation_snapshot_write_keeps_routes_and_credit(
     readonly_git_project, tmp_path, monkeypatch, capsys, replaces,
 ):
     selected, router, decision, decision_file, output_file, args = _selected_plan_probe(
@@ -428,25 +429,29 @@ def test_failed_reservation_write_keeps_routes_and_prior_reservations(
         )
         old_route_id = old["route_id"]
         args.extend(["--replaces", old_route_id])
-    reservations_path = selected / "reservations.json"
-    before_reservations = reservations_path.read_bytes() if reservations_path.exists() else None
+    before_budget = router.candidates("codex", include_agents=["codex"], now="2026-12-01T00:06:00Z")[
+        "candidates"
+    ][0]["credit_budget"]
     decision_id = "2" * 64
     decision_file.write_text(json.dumps({
         "decision_id": decision_id,
         "chosen": {**decision["chosen"], "needed_credit_usd": 1.0},
     }), encoding="utf-8")
-    original_replace = os.replace
+    original_connect = sqlite3.connect
 
-    def deny_reservation(source, target, *args, **kwargs):
-        if Path(target) == reservations_path:
-            raise OSError(30, "Read-only file system", str(target))
-        return original_replace(source, target, *args, **kwargs)
+    class DenySnapshot(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            if sql.strip().startswith("INSERT INTO reservation_state"):
+                raise sqlite3.OperationalError("attempt to write a readonly database")
+            return super().execute(sql, parameters)
 
-    monkeypatch.setattr(os, "replace", deny_reservation)
-    try:
-        status = main(args)
-    except OSError:
-        status = None
+    def deny_snapshot(database, *args, **kwargs):
+        if str(database) == str(selected / "routes.sqlite3") and not kwargs.get("uri"):
+            kwargs["factory"] = DenySnapshot
+        return original_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", deny_snapshot)
+    status = main(args)
     stdout, stderr = capsys.readouterr()
     rows = router.list_routes(all_repos=False, now="2026-12-01T00:06:00Z")["routes"]
     assert status == 1 and stdout == "" and not output_file.exists()
@@ -454,11 +459,13 @@ def test_failed_reservation_write_keeps_routes_and_prior_reservations(
     assert not any(row["decision_id"] == decision_id for row in rows)
     if old_route_id is not None:
         assert next(row for row in rows if row["route_id"] == old_route_id)["route_status"] == "routed"
-    assert (reservations_path.read_bytes() if reservations_path.exists() else None) == before_reservations
+    assert router.candidates("codex", include_agents=["codex"], now="2026-12-01T00:06:00Z")[
+        "candidates"
+    ][0]["credit_budget"] == before_budget
 
 
 @pytest.mark.parametrize("replaces", [False, True], ids=["new", "replaces"])
-def test_failed_route_commit_restores_prior_reservations(
+def test_failed_route_commit_keeps_prior_reservations(
     readonly_git_project, tmp_path, monkeypatch, capsys, replaces,
 ):
     selected, router, decision, decision_file, output_file, args = _selected_plan_probe(
@@ -472,8 +479,9 @@ def test_failed_route_commit_restores_prior_reservations(
         )
         old_route_id = old["route_id"]
         args.extend(["--replaces", old_route_id])
-    reservations_path = selected / "reservations.json"
-    before_reservations = reservations_path.read_bytes() if reservations_path.exists() else None
+    before_budget = router.candidates("codex", include_agents=["codex"], now="2026-12-01T00:06:00Z")[
+        "candidates"
+    ][0]["credit_budget"]
     decision_id = "3" * 64
     decision_file.write_text(json.dumps({
         "decision_id": decision_id,
@@ -504,4 +512,113 @@ def test_failed_route_commit_restores_prior_reservations(
     assert not any(row["decision_id"] == decision_id for row in rows)
     if old_route_id is not None:
         assert next(row for row in rows if row["route_id"] == old_route_id)["route_status"] == "routed"
-    assert (reservations_path.read_bytes() if reservations_path.exists() else None) == before_reservations
+    assert router.candidates("codex", include_agents=["codex"], now="2026-12-01T00:06:00Z")[
+        "candidates"
+    ][0]["credit_budget"] == before_budget
+
+
+def test_readonly_transition_during_commit_preserves_effective_credit(
+    readonly_git_project, tmp_path, monkeypatch,
+):
+    _, worktree, _, _, decision, _ = readonly_git_project
+    selected = tmp_path / "commit-readonly-store"
+    router = Router(project=worktree, state_directory=selected, include_user_config=False)
+    router.usage_set(
+        "codex", session_used_pct=10, session_reset_at="2026-12-01T05:00:00Z",
+        weekly_used_pct=10, weekly_reset_at="2026-12-07T00:00:00Z",
+        now="2026-12-01T00:00:00Z",
+    )
+    old = router.plan(
+        "codex", {**decision, "chosen": {**decision["chosen"], "needed_credit_usd": 1.0}},
+        include_agents=["codex"], now="2026-12-01T00:02:00Z",
+    )
+
+    def credit_budget():
+        cells = router.candidates("codex", include_agents=["codex"], now="2026-12-01T00:03:00Z")["candidates"]
+        return next(cell["credit_budget"] for cell in cells if cell["model"] == decision["chosen"]["model"])
+
+    before_budget = credit_budget()
+    original_connect = sqlite3.connect
+
+    class ReadonlyCommit(sqlite3.Connection):
+        def commit(self):
+            self.commits = getattr(self, "commits", 0) + 1
+            if self.commits == 2:
+                selected.chmod(0o555)
+                raise sqlite3.OperationalError("attempt to write a readonly database")
+            return super().commit()
+
+    def readonly_commit(database, *args, **kwargs):
+        if str(database) == str(selected / "routes.sqlite3") and not kwargs.get("uri"):
+            kwargs["factory"] = ReadonlyCommit
+        return original_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", readonly_commit)
+    try:
+        with pytest.raises(AgRouteError, match="--state-dir"):
+            router.plan(
+                "codex", {**decision, "decision_id": "e" * 64,
+                          "chosen": {**decision["chosen"], "needed_credit_usd": 0.1}},
+                replaces=old["route_id"], include_agents=["codex"], now="2026-12-01T00:03:00Z",
+            )
+    finally:
+        selected.chmod(0o755)
+    assert router.show_route(old["route_id"], all_repos=False)["route_status"] == "routed"
+    assert credit_budget() == before_budget
+    assert not any(
+        row["decision_id"] == "e" * 64
+        for row in router.list_routes(all_repos=False)["routes"]
+    )
+
+
+def test_legacy_reservations_seed_committed_snapshot_and_empty_clear(
+    readonly_git_project, tmp_path,
+):
+    _, worktree, _, _, decision, _ = readonly_git_project
+    selected = tmp_path / "legacy-reservation-store"
+    router = Router(project=worktree, state_directory=selected, include_user_config=False)
+    router.usage_set(
+        "codex", session_used_pct=10, session_reset_at="2026-12-01T05:00:00Z",
+        weekly_used_pct=10, weekly_reset_at="2026-12-07T00:00:00Z",
+        now="2026-12-01T00:00:00Z",
+    )
+
+    def credit_budget():
+        return router.candidates("codex", include_agents=["codex"], now="2026-12-01T00:02:00Z")[
+            "candidates"
+        ][0]["credit_budget"]
+
+    no_reservation_budget = credit_budget()
+    legacy = {
+        "route_id": "route-legacy",
+        "decision_id": "d" * 64,
+        "agent": "codex",
+        "model": "gpt-6.2-sol",
+        "reserved_credit_usd": 1.0,
+        "created_at": "2026-12-01T00:01:00Z",
+        "pools": [{"pool_group": "shared", "window": "session_5h", "reset_at": "2026-12-01T05:00:00Z"}],
+    }
+    legacy_path = selected / "reservations.json"
+    legacy_path.write_text(json.dumps({"format": "agroute-reservations-v1", "reservations": [legacy]}))
+    legacy_bytes = legacy_path.read_bytes()
+    assert [entry["route_id"] for entry in read_reservations(router.config)] == ["route-legacy"]
+    legacy_budget = credit_budget()
+    assert legacy_budget["available_credit_usd"] == no_reservation_budget["available_credit_usd"] - 1.0
+    plan = router.plan(
+        "codex", {**decision, "chosen": {**decision["chosen"], "needed_credit_usd": 0.1}},
+        include_agents=["codex"], now="2026-12-01T00:02:00Z",
+    )
+    assert {entry["route_id"] for entry in read_reservations(router.config)} == {
+        "route-legacy", plan["route_id"],
+    }
+    assert credit_budget()["available_credit_usd"] < legacy_budget["available_credit_usd"]
+    assert legacy_path.read_bytes() == legacy_bytes
+    router.usage_clear("codex")
+    assert read_reservations(router.config) == []
+    assert legacy_path.read_bytes() == legacy_bytes
+    router.usage_set(
+        "codex", session_used_pct=10, session_reset_at="2026-12-01T05:00:00Z",
+        weekly_used_pct=10, weekly_reset_at="2026-12-07T00:00:00Z",
+        now="2026-12-01T00:00:00Z",
+    )
+    assert credit_budget() == no_reservation_budget

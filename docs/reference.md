@@ -422,16 +422,27 @@ For a known credit ceiling `C_credit` and usage percentage `u`, remaining credit
 `round(max(0, C_credit * (100 - u) / 100 - max(C_credit * rho / 100, kappa) - R_inflight), 6)`,
 where `R_inflight` is the sum of active in-flight credit reservations on that pool and window.
 When `agr plan` admits a cell with a positive `needed_credit_usd`, it verifies available credit
-and records an in-flight reservation in `<state_root>/reservations.json` under the usage lock
-across every consumed quota pool (including overlapping pools such as Claude `fable` and
+and records an in-flight reservation under the usage lock across every consumed quota pool
+(including overlapping pools such as Claude `fable` and
 `shared`) so back-to-back launches cannot overcommit the same stale snapshot. A reservation is
 updated with measured spend once a matching `howhard` observation lands before the next probe,
 released when a fresh probe/ingest/set updates that window or `agr usage clear` runs, and
 expires automatically when the window resets or after 5 hours. When active, each window's
 `credit_calibration` metadata reports `reserved_credit_usd`. Raw `used_pct` is never inflated
-by reservations, keeping credit calibration grounded in measured usage deltas. The nominal
-percentage reserve `rho = max(0, 100 - eff_lim)` holds back the configured base cutoff reserve on
-target agents (`eff_lim = target_base_lim` on `shared` else `min(max_tier_used_pct, target_base_lim)`,
+by reservations, keeping credit calibration grounded in measured usage deltas.
+
+Existing `<state_root>/reservations.json` records remain the baseline until the first plan
+that changes reservations commits a snapshot in `<state_root>/routes.sqlite3`. That snapshot
+and the plan or replacement route events commit in one SQLite transaction; a failed plan
+leaves both the previous route and effective reservation intact. After a snapshot commits,
+it is authoritative even when empty. Usage updates, clearing, and route close operations
+update the same snapshot; the old JSON file is left in place without migration or scanning.
+Use one `agr` version per store: older versions read only `reservations.json` and can see
+stale reservations after a newer version commits a SQLite snapshot.
+
+The nominal percentage reserve `rho = max(0, 100 - eff_lim)` holds back the configured base
+cutoff reserve on target agents (`eff_lim = target_base_lim` on `shared` else
+`min(max_tier_used_pct, target_base_lim)`,
 where `target_base_lim` is `max_session_used_pct` for `session_5h` and `max_weekly_used_pct` for
 `weekly_7d`) and stacks `host_reserve_pct` on top of that base cutoff reserve on the current host
 (`host_base_lim = max(0, target_base_lim - host_reserve_pct)`, `eff_lim = host_base_lim` on `shared`
