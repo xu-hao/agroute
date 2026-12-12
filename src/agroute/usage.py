@@ -1473,49 +1473,54 @@ def _write_reservations(config, reservations: list[dict]) -> None:
     )
 
 
-def record_credit_reservation_locked(
+def _active_reservations(reservations: list[dict], now_dt) -> list[dict]:
+    kept = []
+    for entry in reservations:
+        created_dt = parse_timestamp(entry["created_at"])
+        if (now_dt - created_dt).total_seconds() > RESERVATION_TTL_SECONDS:
+            continue
+        rem_pools = [
+            p for p in entry["pools"]
+            if p.get("reset_at") is None or now_dt < parse_timestamp(p["reset_at"])
+        ]
+        if rem_pools:
+            entry = deepcopy(entry)
+            entry["pools"] = rem_pools
+            kept.append(entry)
+    return kept
+
+
+def update_plan_reservations_locked(
     config,
     *,
+    replaced_route_id: str | None,
     route_id: str,
-    decision_id: str | None,
+    decision_id: str,
     agent: str,
     model: str,
     pools: list[dict],
-    reserved_credit_usd: float,
+    reserved_credit_usd: float | None,
     created_at: str,
-    now_dt=None,
-) -> None:
-    """Record a pending in-flight credit reservation while caller holds `_usage_locked`."""
-    if not pools or reserved_credit_usd <= 0.0:
-        return
-    current = read_reservations(config)
-    if now_dt is not None:
-        kept = []
-        for entry in current:
-            created_dt = parse_timestamp(entry["created_at"])
-            if (now_dt - created_dt).total_seconds() > RESERVATION_TTL_SECONDS:
-                continue
-            rem_pools = [
-                p for p in entry["pools"]
-                if p.get("reset_at") is None or now_dt < parse_timestamp(p["reset_at"])
-            ]
-            if rem_pools:
-                entry = deepcopy(entry)
-                entry["pools"] = rem_pools
-                kept.append(entry)
-        current = kept
-    entry = {
-        "route_id": route_id,
-        "agent": agent,
-        "model": model,
-        "reserved_credit_usd": round(float(reserved_credit_usd), 6),
-        "created_at": created_at,
-        "pools": deepcopy(pools),
-    }
-    if decision_id:
-        entry["decision_id"] = decision_id
-    current.append(entry)
-    _write_reservations(config, current)
+    now_dt,
+) -> bool:
+    """Write a replacement release and new reservation together under the usage lock."""
+    original = read_reservations(config)
+    current = [entry for entry in original if entry["route_id"] != replaced_route_id]
+    if pools and reserved_credit_usd is not None and reserved_credit_usd > 0.0:
+        current = _active_reservations(current, now_dt)
+        current.append({
+            "route_id": route_id,
+            "decision_id": decision_id,
+            "agent": agent,
+            "model": model,
+            "reserved_credit_usd": round(float(reserved_credit_usd), 6),
+            "created_at": created_at,
+            "pools": deepcopy(pools),
+        })
+    if current != original:
+        _write_reservations(config, current)
+        return True
+    return False
 
 
 def _pool_matches_tier_key(pool_group: str, tier_base: str) -> bool:

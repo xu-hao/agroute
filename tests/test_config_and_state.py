@@ -1,14 +1,18 @@
 """Tests for configuration validation and worktree-aware state ownership (#2)."""
 
 import json
+import hashlib
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 import tempfile
 import pytest
 
 from agroute import AgRouteError, Router, load_config
 from agroute.cli import main
+from agroute.route_store import append_route_records
+from conftest import write_howhard_payload_decision
 
 
 def test_default_config_loads_in_plain_directory(tmp_path):
@@ -170,6 +174,9 @@ def readonly_git_project(tmp_path, monkeypatch):
     )
     monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(tmp_path / "spool"))
     common = repo / ".git"
+    early_selected = tmp_path / "early-selected-state"
+    early_router = Router(project=worktree, state_directory=early_selected, include_user_config=False)
+    assert early_router.config.project_identity == ""
     router = Router(project=repo, include_user_config=False)
     router.usage_set(
         "codex", session_used_pct=10, session_reset_at="2026-12-01T05:00:00Z",
@@ -180,7 +187,20 @@ def readonly_git_project(tmp_path, monkeypatch):
         "decision_id": "a" * 64,
         "chosen": {"model": "codex/gpt-6.2-sol", "effort": "high"},
     }
-    plan = router.plan("codex", decision, include_agents=["codex"], now="2026-12-01T00:01:00Z")
+    write_howhard_payload_decision(
+        common / "howhard", decision["decision_id"],
+        {"chosen": decision["chosen"], "context": {"task_text": "Canonical planned worker"}},
+        created_at="2026-12-01T00:00:30+00:00",
+    )
+    plan = Router(project=worktree, include_user_config=False).plan(
+        "codex", decision, include_agents=["codex"], now="2026-12-01T00:01:00Z"
+    )
+    selected_router = Router(project=worktree, state_directory=early_selected, include_user_config=False)
+    selected_router.usage_set(
+        "codex", session_used_pct=10, session_reset_at="2026-12-01T05:00:00Z",
+        weekly_used_pct=10, weekly_reset_at="2026-12-07T00:00:00Z",
+        now="2026-12-01T00:00:00Z",
+    )
     before = {path: path.stat().st_mode for path in [common, *common.rglob("*")] if not path.is_symlink()}
     original_access = os.access
     original_open = Path.open
@@ -203,7 +223,7 @@ def readonly_git_project(tmp_path, monkeypatch):
     try:
         for path in before:
             path.chmod(0o555 if path.is_dir() else 0o444)
-        yield repo, worktree, common, plan, decision
+        yield repo, worktree, common, plan, decision, early_router
     finally:
         monkeypatch.setattr(os, "access", original_access)
         monkeypatch.setattr(Path, "open", original_open)
@@ -214,7 +234,7 @@ def readonly_git_project(tmp_path, monkeypatch):
 
 
 def test_readonly_git_worktrees_keep_canonical_store_and_monitoring(readonly_git_project):
-    repo, worktree, common, plan, _ = readonly_git_project
+    repo, worktree, common, plan, _, _ = readonly_git_project
     assert plan["state_root"] == str(common / "agroute")
     for project in (repo, worktree):
         router = Router(project=project, include_user_config=False)
@@ -226,7 +246,7 @@ def test_readonly_git_worktrees_keep_canonical_store_and_monitoring(readonly_git
 
 
 def test_readonly_canonical_store_refuses_plan_without_fallback(readonly_git_project, tmp_path, monkeypatch, capsys):
-    _, worktree, common, _, decision = readonly_git_project
+    _, worktree, common, _, decision, _ = readonly_git_project
     route_db = common / "agroute" / "routes.sqlite3"
     before_routes = route_db.read_bytes()
     decision_file = tmp_path / "decision.json"
@@ -248,7 +268,7 @@ def test_readonly_canonical_store_refuses_plan_without_fallback(readonly_git_pro
 
 
 def test_explicit_store_can_plan_with_readonly_git_identity(readonly_git_project, tmp_path):
-    _, worktree, common, _, decision = readonly_git_project
+    _, worktree, common, _, decision, _ = readonly_git_project
     selected = tmp_path / "selected-state"
     router = Router(project=worktree, state_directory=selected, include_user_config=False)
     assert router.paths()["state_root"] == str(selected)
@@ -270,3 +290,218 @@ def test_explicit_store_can_plan_with_readonly_git_identity(readonly_git_project
     )
     with pytest.raises(AgRouteError, match="belongs to another project"):
         Router(project=worktree, state_directory=foreign, include_user_config=False).usage_show()
+
+
+def test_readonly_local_monitoring_ignores_unregistered_temp_store(
+    readonly_git_project, tmp_path, monkeypatch, capsys,
+):
+    _, worktree, common, plan, _, _ = readonly_git_project
+    project_id = json.loads((common / "agroute-project.json").read_text())["id"]
+    digest = hashlib.sha256(str(common).encode("utf-8")).hexdigest()[:16]
+    old_base = tmp_path / f"agroute-sandbox-{os.getuid()}" / digest
+    old_store = old_base / "agroute"
+    old_store.mkdir(parents=True)
+    (old_base / "agroute-project.json").write_text(
+        json.dumps({"format": "agroute-project-v1", "id": project_id}), encoding="utf-8"
+    )
+    (old_store / "store.json").write_text(
+        json.dumps({"format": "agroute-store-v1", "project": project_id}), encoding="utf-8"
+    )
+    append_route_records(old_store, [{
+        "format": "agroute-route-v1", "route_id": "route-ffffffffffff",
+        "created_at": "2026-12-01T00:00:00Z", "decision_id": "d" * 64,
+        "repository": str(worktree), "repository_id": project_id,
+        "host_agent": "codex", "target_agent": "codex", "execution_mode": "native",
+        "resolved_target": {"agent": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+        "howhard_cell": {"model": "codex/gpt-6.2-sol", "effort": "high"},
+    }])
+
+    monkeypatch.setenv("AGROUTE_DISABLE_SPOOL", "1")
+    monkeypatch.chdir(worktree)
+    assert main([
+        "list", "--current-repo", "--no-user-config", "--now", "2026-12-01T00:04:00Z", "--json",
+    ]) == 0
+    listed = json.loads(capsys.readouterr().out)
+    assert listed["routed_count"] == 1
+    assert listed["observed_count"] == 0
+    assert len(listed["routes"]) == 1
+    row = listed["routes"][0]
+    assert row["route_id"] == plan["route_id"]
+    assert row["route_status"] == "routed"
+    assert row["decision_id"] == plan["decision_id"]
+    assert row["state_root"] == str(common / "agroute")
+
+
+def test_cached_router_recovers_new_identity_before_explicit_plan(readonly_git_project):
+    _, _, common, _, decision, early_router = readonly_git_project
+    assert early_router.config.project_identity == ""
+    plan = early_router.plan(
+        "codex", {**decision, "decision_id": "e" * 64},
+        include_agents=["codex"], now="2026-12-01T00:05:00Z",
+    )
+    assert plan["state_root"] == str(early_router.config.state_root)
+    assert early_router.paths()["project_identity"] == json.loads(
+        (common / "agroute-project.json").read_text()
+    )["id"]
+
+
+def test_config_file_without_state_selection_uses_canonical_git_store(
+    readonly_git_project, tmp_path, monkeypatch, capsys,
+):
+    _, worktree, common, _, decision, _ = readonly_git_project
+    config = worktree / "agroute.toml"
+    old_local_store = worktree / ".agroute"
+    Router(project=worktree, state_directory=old_local_store, include_user_config=False).usage_set(
+        "codex", session_used_pct=10, session_reset_at="2026-12-01T05:00:00Z",
+        weekly_used_pct=10, weekly_reset_at="2026-12-07T00:00:00Z",
+        now="2026-12-01T00:00:00Z",
+    )
+    decision_file = tmp_path / "config-decision.json"
+    decision_file.write_text(json.dumps({**decision, "decision_id": "f" * 64}), encoding="utf-8")
+    monkeypatch.chdir(worktree)
+    status = main([
+        "plan", "--config", str(config), "--host", "codex", "--include-agents", "codex",
+        "--decision", str(decision_file), "--no-user-config", "--now", "2026-12-01T00:06:00Z", "--json",
+    ])
+    stdout, stderr = capsys.readouterr()
+    assert status == 1 and stdout == ""
+    assert str(common / "agroute") in stderr and "--state-dir" in stderr
+    assert Router(config, include_user_config=False).paths()["capture_root"] == str(worktree)
+
+
+def _selected_plan_probe(readonly_git_project, tmp_path, monkeypatch):
+    _, worktree, _, _, decision, _ = readonly_git_project
+    selected = tmp_path / "selected-store"
+    router = Router(project=worktree, state_directory=selected, include_user_config=False)
+    router.usage_set(
+        "codex", session_used_pct=10, session_reset_at="2026-12-01T05:00:00Z",
+        weekly_used_pct=10, weekly_reset_at="2026-12-07T00:00:00Z",
+        now="2026-12-01T00:00:00Z",
+    )
+    decision_file = tmp_path / "selected-decision.json"
+    output_file = tmp_path / "selected-plan.json"
+    monkeypatch.chdir(worktree)
+    args = [
+        "plan", "--host", "codex", "--include-agents", "codex",
+        "--decision", str(decision_file), "--output", str(output_file),
+        "--state-dir", str(selected), "--no-user-config", "--now", "2026-12-01T00:06:00Z", "--json",
+    ]
+    return selected, router, decision, decision_file, output_file, args
+
+
+def test_plan_explains_unwritable_sqlite_journal(readonly_git_project, tmp_path, monkeypatch, capsys):
+    selected, router, decision, decision_file, output_file, args = _selected_plan_probe(
+        readonly_git_project, tmp_path, monkeypatch,
+    )
+    router.plan("codex", decision, include_agents=["codex"], now="2026-12-01T00:02:00Z")
+    journal = selected / "routes.sqlite3-journal"
+    journal.touch()
+    journal.chmod(0o444)
+    try:
+        assert not os.access(journal, os.W_OK)
+        decision_file.write_text(json.dumps({**decision, "decision_id": "1" * 64}), encoding="utf-8")
+        assert main(args) == 1
+        stdout, stderr = capsys.readouterr()
+        assert stdout == "" and not output_file.exists()
+        assert str(selected) in stderr and "--state-dir" in stderr
+        assert not any(
+            row["decision_id"] == "1" * 64
+            for row in router.list_routes(all_repos=False)["routes"]
+        )
+    finally:
+        if journal.exists():
+            journal.chmod(0o644)
+
+
+@pytest.mark.parametrize("replaces", [False, True], ids=["new", "replaces"])
+def test_failed_reservation_write_keeps_routes_and_prior_reservations(
+    readonly_git_project, tmp_path, monkeypatch, capsys, replaces,
+):
+    selected, router, decision, decision_file, output_file, args = _selected_plan_probe(
+        readonly_git_project, tmp_path, monkeypatch,
+    )
+    old_route_id = None
+    if replaces:
+        old = router.plan(
+            "codex", {**decision, "chosen": {**decision["chosen"], "needed_credit_usd": 1.0}},
+            include_agents=["codex"], now="2026-12-01T00:02:00Z",
+        )
+        old_route_id = old["route_id"]
+        args.extend(["--replaces", old_route_id])
+    reservations_path = selected / "reservations.json"
+    before_reservations = reservations_path.read_bytes() if reservations_path.exists() else None
+    decision_id = "2" * 64
+    decision_file.write_text(json.dumps({
+        "decision_id": decision_id,
+        "chosen": {**decision["chosen"], "needed_credit_usd": 1.0},
+    }), encoding="utf-8")
+    original_replace = os.replace
+
+    def deny_reservation(source, target, *args, **kwargs):
+        if Path(target) == reservations_path:
+            raise OSError(30, "Read-only file system", str(target))
+        return original_replace(source, target, *args, **kwargs)
+
+    monkeypatch.setattr(os, "replace", deny_reservation)
+    try:
+        status = main(args)
+    except OSError:
+        status = None
+    stdout, stderr = capsys.readouterr()
+    rows = router.list_routes(all_repos=False, now="2026-12-01T00:06:00Z")["routes"]
+    assert status == 1 and stdout == "" and not output_file.exists()
+    assert str(selected) in stderr and "--state-dir" in stderr
+    assert not any(row["decision_id"] == decision_id for row in rows)
+    if old_route_id is not None:
+        assert next(row for row in rows if row["route_id"] == old_route_id)["route_status"] == "routed"
+    assert (reservations_path.read_bytes() if reservations_path.exists() else None) == before_reservations
+
+
+@pytest.mark.parametrize("replaces", [False, True], ids=["new", "replaces"])
+def test_failed_route_commit_restores_prior_reservations(
+    readonly_git_project, tmp_path, monkeypatch, capsys, replaces,
+):
+    selected, router, decision, decision_file, output_file, args = _selected_plan_probe(
+        readonly_git_project, tmp_path, monkeypatch,
+    )
+    old_route_id = None
+    if replaces:
+        old = router.plan(
+            "codex", {**decision, "chosen": {**decision["chosen"], "needed_credit_usd": 1.0}},
+            include_agents=["codex"], now="2026-12-01T00:02:00Z",
+        )
+        old_route_id = old["route_id"]
+        args.extend(["--replaces", old_route_id])
+    reservations_path = selected / "reservations.json"
+    before_reservations = reservations_path.read_bytes() if reservations_path.exists() else None
+    decision_id = "3" * 64
+    decision_file.write_text(json.dumps({
+        "decision_id": decision_id,
+        "chosen": {**decision["chosen"], "needed_credit_usd": 1.0},
+    }), encoding="utf-8")
+
+    original_connect = sqlite3.connect
+
+    class FailedCommit(sqlite3.Connection):
+        def commit(self):
+            count = getattr(self, "commit_count", 0) + 1
+            self.commit_count = count
+            if count == 2:
+                raise sqlite3.OperationalError("injected route commit failure")
+            return super().commit()
+
+    def fail_route_commit(database, *args, **kwargs):
+        if str(database) == str(selected / "routes.sqlite3") and not kwargs.get("uri"):
+            kwargs["factory"] = FailedCommit
+        return original_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", fail_route_commit)
+    assert main(args) == 1
+    stdout, stderr = capsys.readouterr()
+    assert stdout == "" and not output_file.exists()
+    assert str(selected) in stderr and "--state-dir" in stderr
+    rows = router.list_routes(all_repos=False, now="2026-12-01T00:06:00Z")["routes"]
+    assert not any(row["decision_id"] == decision_id for row in rows)
+    if old_route_id is not None:
+        assert next(row for row in rows if row["route_id"] == old_route_id)["route_status"] == "routed"
+    assert (reservations_path.read_bytes() if reservations_path.exists() else None) == before_reservations

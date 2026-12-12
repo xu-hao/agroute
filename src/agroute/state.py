@@ -94,6 +94,7 @@ def store_write_error(config, path, exc=None):
 
 def require_writable_store(config):
     """Reject a plan that cannot persist its route in the selected store."""
+    check(config)
     if not _is_writable_dir(config.state_root):
         raise store_write_error(config, config.state_root)
     for name in ("usage.lock", "routes.sqlite3"):
@@ -119,14 +120,12 @@ def roots(project, *, explicit=False, state_directory=None):
     chosen_state = state_directory if state_directory is not None else env_state
     if chosen_state is not None:
         store = Path(chosen_state).expanduser().resolve()
-    elif explicit:
-        store = project / ".agroute"
     else:
         store = common / "agroute" if common else project / ".agroute"
     store = store.resolve()
     if project.is_relative_to(store):
         raise AgRouteError("state: directory must not equal or contain the project capture root")
-    if (not explicit or chosen_state is not None) and store.exists():
+    if store.exists():
         validate_store(store)
     return project, store, identity_path, read_identity(identity_path)
 

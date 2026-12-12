@@ -983,8 +983,10 @@ was not measured.
 ## Worktree-aware state ownership
 
 `agr paths --json` reports `capture_root`, `state_root`, `identity_path`, `project_identity`,
-and `config_path`. Fresh zero-config Git worktrees share `<git-common-dir>/agroute` while
-capturing the current checkout root. That store and `<git-common-dir>/agroute-project.json`
+and `config_path`. Git worktrees share `<git-common-dir>/agroute` by default while
+capturing the current checkout root. An explicit `--config PATH` still sets the capture
+root to the config file's directory; it does not select a state store. That store and
+`<git-common-dir>/agroute-project.json`
 remain the canonical paths even when the common Git directory is read-only. Existing routes
 can still be inspected through `agr list` and `agr show`; `agr paths` also works without a
 write. Planning requires a writable selected store and fails with a store-path error and a
@@ -992,7 +994,9 @@ write. Planning requires a writable selected store and fails with a store-path e
 temporary store. A successful plan includes its resolved `state_root` so the caller can
 identify the store holding the route.
 
-Plain folders use local `.agroute`. `--state-dir PATH`
+Plain folders use local `.agroute`. A previous worktree-local `.agroute` store used with
+`--config PATH` can be inspected or selected with `--state-dir <worktree>/.agroute`.
+`--state-dir PATH`
 (or `AGROUTE_STATE_DIR`) selects an intentional store and enforces `agroute-project-v1` and
 `agroute-store-v1` identity checks so another project's store is refused. Without an explicit
 store, quota-credit calibration lives in the user spool instead of `state_root`; see the

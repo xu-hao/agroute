@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+from typing import Callable
 
 from .validation import AgRouteError
 
@@ -101,7 +102,7 @@ def read_route_records(root: Path) -> list[dict]:
         return rows
 
 
-def append_route_records(root: Path, records: list[dict]) -> None:
+def append_route_records(root: Path, records: list[dict], *, before_commit: Callable[[], None] | None = None) -> None:
     if (root / DATABASE).is_symlink():
         raise AgRouteError(f"route store: refusing symlink at {root / DATABASE}")
     if not writable_store(root):
@@ -113,6 +114,8 @@ def append_route_records(root: Path, records: list[dict]) -> None:
                 "INSERT INTO route_events(payload) VALUES (?)",
                 [(json.dumps(record, ensure_ascii=False).encode("utf-8"),) for record in records],
             )
+            if before_commit is not None:
+                before_commit()
             db.commit()
         except BaseException:
             db.rollback()

@@ -90,6 +90,8 @@ agr plan --host agy --decision /tmp/task-decision.json --prompt-file /tmp/task.t
 
 Use `agr paths --json` to confirm the selected `state_root` before planning. Git worktrees
 resolve to the same `<git-common-dir>/agroute` store even when Git metadata is read-only.
+`--config PATH` sets the capture root but does not select a different store. To use an
+existing worktree-local `.agroute` store, pass `--state-dir <worktree>/.agroute` explicitly.
 If that store cannot be written, `agr plan` fails without a plan or route; make it writable
 or deliberately select a writable store with `--state-dir PATH` (or `AGROUTE_STATE_DIR`).
 Do not launch a worker until planning succeeds. The successful plan includes the resolved

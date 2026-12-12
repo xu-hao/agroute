@@ -3,9 +3,11 @@
 ## Unreleased
 
 - Keep each Git project's canonical route store and identity path stable when Git metadata is
-  read-only (#224). `agr paths`, `agr list`, and `agr show` can inspect existing state;
+  read-only (#224). `--config` alone keeps the Git store while a previous worktree-local
+  `.agroute` can be selected with `--state-dir`. `agr paths`, `agr list`, and `agr show` can inspect existing state;
   planning refuses an unwritable selected store with a path and `--state-dir` remedy instead
-  of writing a hidden temporary store. Successful plans now include `state_root`.
+  of writing a hidden temporary store. Route and credit reservation writes fail together
+  without a published plan. Successful plans now include `state_root`.
 
 - **Launch Codex native workers directly from the plan (#225).** `spawn_agent` now
   gets a distinct task name, the selected model and effort with `fork_turns = "none"`,

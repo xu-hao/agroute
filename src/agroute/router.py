@@ -10,6 +10,7 @@ from .adapters import get_adapter
 from .calibration import build_agent_calibration_summary, read_calibration_store
 from .config import load_config, resolve_effective_plan_credit, resolve_plan_monthly_cost, set_agent_plan_in_config
 from .discovery import discover_agent_candidates
+from .files import atomic_write
 from .liveness import capture_process_identity, discover_owner_process, discover_owner_session
 from .price_store import (
     PENDING_FORMAT,
@@ -21,7 +22,7 @@ from .price_store import (
     snapshot_path,
 )
 from .pricing import cell_price, needs_price_resolution
-from .state import require_writable_store
+from .state import require_writable_store, store_write_error
 from .routes import (
     ROUTE_CLOSE_FORMAT,
     attach_plan_route,
@@ -49,11 +50,10 @@ from .usage import (
     parse_native_usage,
     probe_usage,
     read_store,
-    reconcile_reservation_on_close_locked,
-    record_credit_reservation_locked,
     resolve_model_quota,
     routing_freshness_reason,
     usage_warnings,
+    update_plan_reservations_locked,
     visible_agent_state,
 )
 from .validation import (
@@ -1342,33 +1342,54 @@ class Router:
                     _check_credit_fit(locked_budget, locked_reserves, locked_reserved)
                     if locked_budget is not None:
                         result["credit_budget"] = deepcopy(locked_budget)
-                route_id = record_plan_route(
-                    self.config,
-                    result,
-                    locked=True,
-                    route_id=planned_route_id,
-                    task_text=prompt,
-                    owner_process=owner_process,
-                    owner_session=owner_session,
-                    switched_from=replaced_route_id,
-                    close_record=close_record,
-                )
-                if replaced_route_id is not None:
-                    reconcile_reservation_on_close_locked(
-                        self.config, replaced_route_id, close_status="cancelled"
-                    )
-                if needs_reservation:
-                    record_credit_reservation_locked(
+                reservations_path = self.config.state_root / "reservations.json"
+                try:
+                    prior_reservations = reservations_path.read_bytes() if reservations_path.exists() else None
+                except OSError as exc:
+                    raise store_write_error(self.config, reservations_path, exc) from exc
+                reservation_written = False
+
+                def before_route_commit():
+                    nonlocal reservation_written
+                    try:
+                        reservation_written = update_plan_reservations_locked(
+                            self.config,
+                            replaced_route_id=replaced_route_id,
+                            route_id=planned_route_id,
+                            decision_id=decision_id,
+                            agent=target_agent,
+                            model=target_model,
+                            pools=(live_mq.get("reservation_pools") if live_mq is not None else None) or reservation_pools,
+                            reserved_credit_usd=reserved_credit if needs_reservation else None,
+                            created_at=result["evaluated_at"],
+                            now_dt=now_dt,
+                        )
+                    except OSError as exc:
+                        raise store_write_error(self.config, reservations_path, exc) from exc
+
+                try:
+                    route_id = record_plan_route(
                         self.config,
-                        route_id=route_id,
-                        decision_id=decision_id,
-                        agent=target_agent,
-                        model=target_model,
-                        pools=(live_mq.get("reservation_pools") if live_mq is not None else None) or reservation_pools,
-                        reserved_credit_usd=reserved_credit,
-                        created_at=result["evaluated_at"],
-                        now_dt=now_dt,
+                        result,
+                        locked=True,
+                        route_id=planned_route_id,
+                        task_text=prompt,
+                        owner_process=owner_process,
+                        owner_session=owner_session,
+                        switched_from=replaced_route_id,
+                        close_record=close_record,
+                        before_commit=before_route_commit,
                     )
+                except BaseException:
+                    if reservation_written:
+                        try:
+                            if prior_reservations is None:
+                                reservations_path.unlink(missing_ok=True)
+                            else:
+                                atomic_write(reservations_path, prior_reservations)
+                        except OSError as exc:
+                            raise store_write_error(self.config, reservations_path, exc) from exc
+                    raise
                 result["route_id"] = route_id
         else:
             result["route_id"] = record_plan_route(
