@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Keep each Git project's canonical route store and identity path stable when Git metadata is
+  read-only (#224). `agr paths`, `agr list`, and `agr show` can inspect existing state;
+  planning refuses an unwritable selected store with a path and `--state-dir` remedy instead
+  of writing a hidden temporary store. Successful plans now include `state_root`.
+
 ## 0.12.0 — 2026-12-11
 
 - **Inspect active workers in the terminal dashboard (#219).** The `s` state picker gains

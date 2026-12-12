@@ -973,7 +973,15 @@ was not measured.
 
 `agr paths --json` reports `capture_root`, `state_root`, `identity_path`, `project_identity`,
 and `config_path`. Fresh zero-config Git worktrees share `<git-common-dir>/agroute` while
-capturing the current checkout root. Plain folders use local `.agroute`. `--state-dir PATH`
+capturing the current checkout root. That store and `<git-common-dir>/agroute-project.json`
+remain the canonical paths even when the common Git directory is read-only. Existing routes
+can still be inspected through `agr list` and `agr show`; `agr paths` also works without a
+write. Planning requires a writable selected store and fails with a store-path error and a
+`--state-dir` remedy when it cannot persist the route. It never redirects a plan into a
+temporary store. A successful plan includes its resolved `state_root` so the caller can
+identify the store holding the route.
+
+Plain folders use local `.agroute`. `--state-dir PATH`
 (or `AGROUTE_STATE_DIR`) selects an intentional store and enforces `agroute-project-v1` and
 `agroute-store-v1` identity checks so another project's store is refused. Without an explicit
 store, quota-credit calibration lives in the user spool instead of `state_root`; see the

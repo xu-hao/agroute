@@ -88,6 +88,13 @@ howhard pick task --text-file /tmp/task.txt --candidates /tmp/task-candidates.js
 agr plan --host agy --decision /tmp/task-decision.json --prompt-file /tmp/task.txt --output /tmp/task-plan.json --json
 ```
 
+Use `agr paths --json` to confirm the selected `state_root` before planning. Git worktrees
+resolve to the same `<git-common-dir>/agroute` store even when Git metadata is read-only.
+If that store cannot be written, `agr plan` fails without a plan or route; make it writable
+or deliberately select a writable store with `--state-dir PATH` (or `AGROUTE_STATE_DIR`).
+Do not launch a worker until planning succeeds. The successful plan includes the resolved
+`state_root` alongside its route ID.
+
 `agr plan` rechecks live `credit_budget.available_credit_usd` against the larger of
 `needed_credit_usd` (average quota credit) and `credit_p80_usd` (its 80% point, in
 `howhard-decision-v11` rows), and names `credit_p80_usd` in the refusal when that bound is the

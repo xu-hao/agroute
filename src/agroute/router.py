@@ -21,6 +21,7 @@ from .price_store import (
     snapshot_path,
 )
 from .pricing import cell_price, needs_price_resolution
+from .state import require_writable_store
 from .routes import (
     ROUTE_CLOSE_FORMAT,
     attach_plan_route,
@@ -923,6 +924,7 @@ class Router:
         replaces=None,
         now=None,
     ):
+        require_writable_store(self.config)
         replaced_route_id: str | None = None
         if replaces is not None:
             old_rec = resolve_open_plan_route(self.config.state_root, replaces, action="plan --replaces")
@@ -1237,6 +1239,7 @@ class Router:
 
         result = {
             "format": PLAN_FORMAT,
+            "state_root": str(self.config.state_root),
             "evaluated_at": evaluated_iso,
             "host_agent": host,
             "target_agent": target_agent,

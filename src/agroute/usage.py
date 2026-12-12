@@ -18,7 +18,7 @@ import time
 from .adapters import get_adapter
 from .discovery import _claude_home, _codex_home
 from .files import atomic_write
-from .state import check, claim, identity_locked
+from .state import StoreWriteError, _is_writable_dir, check, claim, identity_locked, store_write_error
 from .validation import (
     AGENTS,
     AgRouteAuthError,
@@ -302,9 +302,13 @@ def _migrate_legacy_claude_state(state):
 @contextmanager
 def _usage_locked(config):
     with identity_locked(config):
-        config.state_root.mkdir(parents=True, exist_ok=True)
         lock_path = config.state_root / "usage.lock"
-        with lock_path.open("a+b") as handle:
+        try:
+            config.state_root.mkdir(parents=True, exist_ok=True)
+            handle = lock_path.open("a+b")
+        except OSError as exc:
+            raise store_write_error(config, lock_path, exc) from exc
+        with handle:
             fcntl.flock(handle, fcntl.LOCK_EX)
             try:
                 check(config)
@@ -622,12 +626,12 @@ def _read_raw_store(config):
 
 def read_store(config):
     store, recovered = _read_reconciled_store(config)
-    if recovered:
+    if recovered and _is_writable_dir(config.identity_path.parent):
         try:
             with _usage_locked(config):
                 # Re-read after locking so concurrent updates cannot be overwritten.
                 return _read_store_locked(config)
-        except OSError:
+        except (OSError, StoreWriteError):
             # Passive reads still work when recovery cannot be made durable.
             pass
     return store
