@@ -9,7 +9,7 @@ import re
 
 import pytest
 
-from agroute import Router
+from agroute import AgRouteError, Router
 from agroute.adapters import get_adapter
 from agroute.cli import main
 from agroute.hooks import link_native_launch
@@ -144,6 +144,136 @@ def test_adapters_normalize_alias_and_full_model_id_for_comparison():
 # --- Route token -------------------------------------------------------------------------------
 
 
+def _report_codex_spawn(env, monkeypatch, capsys, route_id, params):
+    router, repo, cfg = env
+    child = f"/root/{params['task_name']}"
+    before = router.show_route(route_id, all_repos=False)
+    assert before["subagent_id"] is None and before["run_state"] == "planned"
+    _hook(monkeypatch, capsys, cfg, "post-tool", "codex", {
+        "session_id": SESSION, "cwd": str(repo), "tool_name": "spawn_agent",
+        "tool_input": params, "tool_response": {"task_name": child},
+    })
+    assert main(["show", route_id, "--config", str(cfg), "--no-user-config", "--current-repo", "--json"]) == 0
+    shown = json.loads(capsys.readouterr().out)
+    assert shown["subagent_id"] == child
+    assert (shown["run_state"], shown["run_evidence"]) == ("running", "model")
+
+
+def test_codex_plan_launches_and_links_same_model_routes(env, monkeypatch, capsys):
+    router, _, _ = env
+    brief = "Inspect the following module.\n" + "α" * 4500 + "\nKeep the final constraint."
+    plans = [_plan(router, "codex", "gpt-6.2-sol", "high", n, prompt=brief, role="Review / Tests!")
+             for n in (1, 2)]
+    names = set()
+    for plan in plans:
+        route_id = plan["route_id"]
+        inv = plan["invocation"]
+        assert inv["tool_name"] == "spawn_agent" and inv["route_token_embedded"] is True
+        params = inv["parameters"]
+        name = params["task_name"]
+        assert name == "review_tests_" + route_id.removeprefix("route-")
+        assert name not in names
+        names.add(name)
+        assert params == {
+            "task_name": name, "message": f"{brief}\n\nagroute-route: {route_id}",
+            "model": "gpt-6.2-sol", "reasoning_effort": "high", "fork_turns": "none",
+        }
+        assert plan["fallback"]["worker_argv"][-2:] == ["--", brief]
+        assert router.show_route(route_id, all_repos=False)["invocation"] == inv
+        _report_codex_spawn(env, monkeypatch, capsys, route_id, params)
+
+
+@pytest.mark.parametrize("role,stem", [("!!!", "task_worker"), ("X" * 128, "x" * 32)])
+def test_codex_task_name_keeps_route_suffix_for_unusable_or_long_roles(env, role, stem):
+    router, _, _ = env
+    plan = _plan(router, "codex", "gpt-6.2-sol", "high", 1, role=role)
+    assert plan["invocation"]["parameters"]["task_name"] == stem + "_" + plan["route_id"].removeprefix("route-")
+
+
+def test_codex_plan_file_keeps_brief_and_quotes_old_token(env, tmp_path, capsys, monkeypatch):
+    router, _, cfg = env
+    prior = _plan(router, "codex", "gpt-6.2-sol", "high", 1)
+    old_token = prior["invocation"]["route_token"]
+    brief = tmp_path / "task.txt"
+    brief.write_text(f"Review this prior launch\n{old_token}\n  Keep these spaces.", encoding="utf-8")
+    decision = tmp_path / "decision.json"
+    decision.write_text(json.dumps({
+        "decision_id": "d" * 64, "chosen": {"model": "codex/gpt-6.2-sol", "effort": "high"},
+    }), encoding="utf-8")
+    assert main(["plan", "--host", "codex", "--decision", str(decision), "--prompt-file", str(brief),
+                 "--role", "ignored", "--subagent-type", "Code Reviewer", "--session-id", SESSION,
+                 "--config", str(cfg), "--no-user-config", "--now", "2026-12-01T00:05:00Z", "--json"]) == 0
+    plan = json.loads(capsys.readouterr().out)
+    params = plan["invocation"]["parameters"]
+    assert params["task_name"].startswith("code_reviewer_") and "agent_type" not in params
+    assert params["message"].startswith(brief.read_text(encoding="utf-8").replace(old_token, "> " + old_token))
+    assert TOKEN_RE.findall(params["message"]) == [plan["route_id"]]
+    _report_codex_spawn(env, monkeypatch, capsys, plan["route_id"], params)
+    assert router.show_route(prior["route_id"], all_repos=False)["subagent_id"] is None
+
+
+def test_codex_promptless_plan_and_continuation_link_with_coordinator_message(env, monkeypatch, capsys):
+    router, _, _ = env
+    first = _plan(router, "codex", "gpt-6.2-sol", "high", 1, prompt=None)
+    _plan(router, "codex", "gpt-6.2-sol", "high", 2)
+    names = set()
+
+    def launch(route_id, inv, expected):
+        assert inv["route_token_embedded"] is False
+        assert inv["route_token"] == f"agroute-route: {route_id}"
+        params = inv["parameters"]
+        name = params["task_name"]
+        assert re.fullmatch("[a-z0-9_]+", name) and name not in names
+        names.add(name)
+        assert params == {"task_name": name, "fork_turns": "none", **expected}
+        assert router.show_route(route_id, all_repos=False)["invocation"] == inv
+        message = "Complete the remaining work.\n\n" + inv["route_token"]
+        _report_codex_spawn(env, monkeypatch, capsys, route_id, {**params, "message": message})
+
+    launch(first["route_id"], first["invocation"], {"model": "gpt-6.2-sol", "reasoning_effort": "high"})
+    switched = router.close_route(first["route_id"], switched_to="codex/fixed", no_effort=True,
+                                  now="2026-12-01T00:10:00Z")
+    launch(switched["continuation_route_id"], switched["continuation_invocation"], {"model": "fixed"})
+
+
+@pytest.mark.parametrize("host,target", [
+    ("claude", "claude/claude-opus-5-5"),
+    ("codex", "codex/gpt-6.2-sol"),
+    ("claude", "codex/gpt-6.2-sol"),
+])
+def test_other_native_and_cli_prompt_validation_stays_strict(env, host, target):
+    router, _, _ = env
+    with pytest.raises(AgRouteError, match="prompt: expected a non-empty trimmed string"):
+        router.plan(host, {"decision_id": "a" * 64, "chosen": {"model": target, "effort": "high"}},
+                    prompt="Do work.\n", now="2026-12-01T00:02:00Z")
+
+
+@pytest.mark.parametrize("field", ["prompt", "message", "both"])
+def test_stored_codex_invocation_without_excerpt_displays_and_links(env, monkeypatch, capsys, field):
+    router, repo, cfg = env
+    route_id = "route-123456abcdef"
+    brief = f"Check the module\n\nagroute-route: {route_id}"
+    params = {"model": "gpt-6.2-sol"}
+    if field in ("prompt", "both"):
+        params.update(agent_type="worker", prompt=brief if field == "prompt" else "Legacy text")
+    if field in ("message", "both"):
+        params.update(task_name="review", fork_turns="none", message=brief)
+    invocation = {"kind": "native_tool", "tool_name": "spawn_agent", "parameters": params}
+    append_route_records(router.config.state_root, [{
+        "format": "agroute-route-v1", "route_id": route_id, "created_at": "2026-12-01T00:02:00Z",
+        "host_agent": "codex", "target_agent": "codex", "execution_mode": "native",
+        "owner_session": {"host": "codex", "session_id": SESSION}, "invocation": invocation,
+        "resolved_target": {"agent": "codex", "model": "gpt-6.2-sol", "effort": "high"},
+    }])
+    shown = router.show_route(route_id, all_repos=False)
+    assert shown["label"] == "Check the module" and shown["invocation"] == invocation
+    _hook(monkeypatch, capsys, cfg, "post-tool", "codex", {
+        "session_id": SESSION, "cwd": str(repo), "tool_name": "spawn_agent",
+        "tool_input": params, "tool_response": {"agent_id": "old-child"},
+    })
+    assert router.show_route(route_id, all_repos=False)["subagent_id"] == "old-child"
+
+
 def test_every_native_invocation_carries_the_route_token(env):
     router, _, _ = env
     claude = _plan(router, "claude", "claude-opus-5-5", "high", 1, prompt="audit the module")
@@ -151,7 +281,7 @@ def test_every_native_invocation_carries_the_route_token(env):
     sub = _plan(router, "agy", "pro", "standard", 3, prompt="survey the repo")
     swarm = _plan(router, "agy", "gemini-4-carbon-medium", "medium", 4, prompt="write the docs")
 
-    for plan, key in ((claude, "prompt"), (codex, "prompt"), (sub, "Prompt"), (swarm, "brief")):
+    for plan, key in ((claude, "prompt"), (codex, "message"), (sub, "Prompt"), (swarm, "brief")):
         invocation = plan["invocation"]
         line = f"agroute-route: {plan['route_id']}"
         assert invocation["route_token"] == line

@@ -304,7 +304,7 @@ def _invocation_summary(invocation: dict | None) -> str:
     if kind == "native_tool":
         tool_name = invocation.get("tool_name", "native")
         params = invocation.get("parameters") or {}
-        compact = {k: v for k, v in params.items() if k not in ("Prompt", "prompt")}
+        compact = {k: v for k, v in params.items() if k not in ("Prompt", "prompt", "message")}
         return f"native_tool {tool_name} {json.dumps(compact, sort_keys=True)}"
     if kind == "cli_command":
         argv = invocation.get("argv") or []

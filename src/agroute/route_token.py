@@ -23,6 +23,11 @@ def route_token_line(route_id: str) -> str:
     return f"{ROUTE_TOKEN_LABEL}: {route_id}"
 
 
+def quote_route_tokens(prompt: str) -> str:
+    """Keep route-token lines in a reused brief as quoted text, invisible to the launch matcher."""
+    return _TOKEN_LINE_RE.sub(r"> \g<0>", prompt)
+
+
 def append_route_token(prompt: str | None, route_id: str) -> str:
     """Return `prompt` with the route token as its own final line (the bare token for no prompt)."""
     line = route_token_line(route_id)
