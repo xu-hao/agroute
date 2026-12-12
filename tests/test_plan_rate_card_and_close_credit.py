@@ -13,6 +13,7 @@ from agroute.adapters import get_adapter
 from agroute.calibration import _collect_telemetry_sources, _load_hh_observations
 from agroute.cli import main
 from agroute.route_store import read_route_records
+from agroute.usage import read_reservations
 
 PLAN_AT = "2026-11-21T01:00:00Z"
 
@@ -199,7 +200,7 @@ def test_plan_with_credit_reservation_persists_the_rate_card(tmp_path):
     decision["chosen"]["needed_credit_usd"] = 0.5
     plan = router.plan("codex", decision, now=PLAN_AT)
 
-    assert (state_dir / "reservations.json").is_file()
+    assert len(read_reservations(router.config)) == 1
     assert plan["rate_card"]["model"] == "codex/gpt-6.2-sol"
     assert plan["rate_card"]["provider"] == "openai"
     assert _stored_route(state_dir, plan["route_id"])["rate_card"] == plan["rate_card"]

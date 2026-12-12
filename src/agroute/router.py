@@ -21,6 +21,7 @@ from .price_store import (
     snapshot_path,
 )
 from .pricing import cell_price, needs_price_resolution
+from .state import require_writable_store
 from .routes import (
     ROUTE_CLOSE_FORMAT,
     attach_plan_route,
@@ -48,11 +49,10 @@ from .usage import (
     parse_native_usage,
     probe_usage,
     read_store,
-    reconcile_reservation_on_close_locked,
-    record_credit_reservation_locked,
     resolve_model_quota,
     routing_freshness_reason,
     usage_warnings,
+    prepare_plan_reservation_snapshot_locked,
     visible_agent_state,
 )
 from .validation import (
@@ -923,6 +923,7 @@ class Router:
         replaces=None,
         now=None,
     ):
+        require_writable_store(self.config)
         replaced_route_id: str | None = None
         if replaces is not None:
             old_rec = resolve_open_plan_route(self.config.state_root, replaces, action="plan --replaces")
@@ -1237,6 +1238,7 @@ class Router:
 
         result = {
             "format": PLAN_FORMAT,
+            "state_root": str(self.config.state_root),
             "evaluated_at": evaluated_iso,
             "host_agent": host,
             "target_agent": target_agent,
@@ -1339,6 +1341,18 @@ class Router:
                     _check_credit_fit(locked_budget, locked_reserves, locked_reserved)
                     if locked_budget is not None:
                         result["credit_budget"] = deepcopy(locked_budget)
+                reservation_snapshot = prepare_plan_reservation_snapshot_locked(
+                    self.config,
+                    replaced_route_id=replaced_route_id,
+                    route_id=planned_route_id,
+                    decision_id=decision_id,
+                    agent=target_agent,
+                    model=target_model,
+                    pools=(live_mq.get("reservation_pools") if live_mq is not None else None) or reservation_pools,
+                    reserved_credit_usd=reserved_credit if needs_reservation else None,
+                    created_at=result["evaluated_at"],
+                    now_dt=now_dt,
+                )
                 route_id = record_plan_route(
                     self.config,
                     result,
@@ -1349,23 +1363,8 @@ class Router:
                     owner_session=owner_session,
                     switched_from=replaced_route_id,
                     close_record=close_record,
+                    reservation_snapshot=reservation_snapshot,
                 )
-                if replaced_route_id is not None:
-                    reconcile_reservation_on_close_locked(
-                        self.config, replaced_route_id, close_status="cancelled"
-                    )
-                if needs_reservation:
-                    record_credit_reservation_locked(
-                        self.config,
-                        route_id=route_id,
-                        decision_id=decision_id,
-                        agent=target_agent,
-                        model=target_model,
-                        pools=(live_mq.get("reservation_pools") if live_mq is not None else None) or reservation_pools,
-                        reserved_credit_usd=reserved_credit,
-                        created_at=result["evaluated_at"],
-                        now_dt=now_dt,
-                    )
                 result["route_id"] = route_id
         else:
             result["route_id"] = record_plan_route(

@@ -2,14 +2,12 @@
 
 from contextlib import contextmanager
 import fcntl
-import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import secrets
 import subprocess
-import tempfile
 
 from .files import atomic_write
 from .validation import AgRouteError
@@ -29,6 +27,10 @@ KNOWN_STORE_ENTRIES = {
     "credit_calibration.json",
     "reservations.json",
 }
+
+
+class StoreWriteError(AgRouteError):
+    """The selected store or its claim cannot be written."""
 
 
 def git_path(root, option):
@@ -82,6 +84,30 @@ def _is_writable_dir(path: Path) -> bool:
     return os.access(cur, os.W_OK)
 
 
+def store_write_error(config, path, exc=None):
+    detail = f" ({path}: {exc})" if exc is not None else f" ({path})"
+    return StoreWriteError(
+        f"state: cannot write selected store {config.state_root}{detail}; "
+        "make it writable or select a writable store with --state-dir PATH (or AGROUTE_STATE_DIR)"
+    )
+
+
+def require_writable_store(config):
+    """Reject a plan that cannot persist its route in the selected store."""
+    check(config)
+    if not _is_writable_dir(config.state_root):
+        raise store_write_error(config, config.state_root)
+    for name in ("usage.lock", "routes.sqlite3"):
+        path = config.state_root / name
+        if path.exists() and not os.access(path, os.W_OK):
+            raise store_write_error(config, path)
+    if not config.project_identity and not _is_writable_dir(config.identity_path.parent):
+        raise AgRouteError(
+            f"state: cannot create project identity at {config.identity_path}; "
+            "make the project Git metadata writable to establish its identity before planning"
+        )
+
+
 def roots(project, *, explicit=False, state_directory=None):
     project = Path(project).resolve()
     common = git_path(project, "--git-common-dir")
@@ -94,28 +120,12 @@ def roots(project, *, explicit=False, state_directory=None):
     chosen_state = state_directory if state_directory is not None else env_state
     if chosen_state is not None:
         store = Path(chosen_state).expanduser().resolve()
-    elif explicit:
-        store = project / ".agroute"
     else:
         store = common / "agroute" if common else project / ".agroute"
     store = store.resolve()
-    if chosen_state is None and common is not None and not _is_writable_dir(common):
-        digest = hashlib.sha256(str(common).encode("utf-8")).hexdigest()[:16]
-        sandbox_base = Path(tempfile.gettempdir()) / f"agroute-sandbox-{os.getuid()}" / digest
-        existing_id = read_identity(identity_path) if identity_path.exists() else ""
-        identity_path = sandbox_base / "agroute-project.json"
-        store = (sandbox_base / "agroute").resolve()
-        if existing_id and not identity_path.exists():
-            try:
-                atomic_write(
-                    identity_path,
-                    json.dumps({"format": "agroute-project-v1", "id": existing_id}, sort_keys=True) + "\n",
-                )
-            except OSError:
-                pass
     if project.is_relative_to(store):
         raise AgRouteError("state: directory must not equal or contain the project capture root")
-    if (not explicit or chosen_state is not None) and store.exists():
+    if store.exists():
         validate_store(store)
     return project, store, identity_path, read_identity(identity_path)
 
@@ -140,9 +150,24 @@ def check(config):
 @contextmanager
 def identity_locked(config):
     check(config)
-    path = config.identity_path.with_suffix(".lock")
-    path.parent.mkdir(parents=True, exist_ok=True)
-    with path.open("a+b") as handle:
+    identity_lock = config.identity_path.with_suffix(".lock")
+    writable_identity_dir = _is_writable_dir(config.identity_path.parent)
+    if not config.project_identity and not writable_identity_dir:
+        raise AgRouteError(
+            f"state: cannot create project identity at {config.identity_path}; "
+            "make the project Git metadata writable to establish its identity before writing state"
+        )
+    # Linux flock permits an exclusive lock on a read-only descriptor. Existing
+    # writers keep using the same project lock when Git metadata becomes read-only.
+    read_only_lock = not writable_identity_dir and identity_lock.exists()
+    path = identity_lock if writable_identity_dir or read_only_lock else config.state_root / "project.lock"
+    try:
+        if not read_only_lock:
+            path.parent.mkdir(parents=True, exist_ok=True)
+        handle = path.open("rb" if read_only_lock else "a+b")
+    except OSError as exc:
+        raise store_write_error(config, path, exc) from exc
+    with handle:
         fcntl.flock(handle, fcntl.LOCK_EX)
         try:
             check(config)
@@ -156,13 +181,23 @@ def claim(config):
     check(config)
     if not config.project_identity:
         config.project_identity = secrets.token_hex(16)
-        atomic_write(
-            config.identity_path,
-            json.dumps({"format": "agroute-project-v1", "id": config.project_identity}, sort_keys=True) + "\n",
-        )
+        try:
+            atomic_write(
+                config.identity_path,
+                json.dumps({"format": "agroute-project-v1", "id": config.project_identity}, sort_keys=True) + "\n",
+            )
+        except OSError as exc:
+            config.project_identity = ""
+            raise AgRouteError(
+                f"state: cannot create project identity at {config.identity_path}: {exc}; "
+                "make the project Git metadata writable before writing state"
+            ) from exc
     path = config.state_root / "store.json"
     if not path.exists():
-        atomic_write(
-            path,
-            json.dumps({"format": "agroute-store-v1", "project": config.project_identity}, sort_keys=True) + "\n",
-        )
+        try:
+            atomic_write(
+                path,
+                json.dumps({"format": "agroute-store-v1", "project": config.project_identity}, sort_keys=True) + "\n",
+            )
+        except OSError as exc:
+            raise store_write_error(config, path, exc) from exc
