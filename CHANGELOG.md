@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.14.0 — 2026-12-13
+
 - Prevent false Antigravity `owner_gone` events when concurrent lock churn makes a multi-chunk
   `/proc/locks` read skip a held presence lock (#240). Both native trackers now share read-only
   descriptor and `fdinfo` verification. When same-UID processes hide their descriptors, up to
