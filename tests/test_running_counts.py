@@ -153,6 +153,16 @@ def test_tracker_scan_events_count_without_hooks(setup, monkeypatch):
     assert _route(snap, rid)["run_source"] == "state:subagent-log"
 
 
+async def _wait_for_tui_snapshot(app, pilot):
+    from textual.widgets import Static
+
+    for _ in range(100):
+        if "loading" not in str(app.query_one("#route-subject", Static).render()):
+            return
+        await pilot.pause(0.1)
+    pytest.fail("TUI snapshot did not finish loading")
+
+
 def test_tui_status_line_separates_counts(setup):
     textual = pytest.importorskip("textual")
     import asyncio
@@ -169,7 +179,7 @@ def test_tui_status_line_separates_counts(setup):
     async def run():
         app = build_app(lambda: router.snapshot(all_repos=False), refresh_interval=3600, probe_factory=None)
         async with app.run_test(size=(220, 40)) as pilot:
-            await pilot.pause(0.3)
+            await _wait_for_tui_snapshot(app, pilot)
             return str(app.query_one("#route-subject", Static).render())
 
     text = asyncio.run(run())
@@ -351,7 +361,7 @@ def test_mounted_tui_route_detail_shows_running_line_unclipped(setup):
     async def run():
         app = build_app(lambda: router.snapshot(all_repos=False), refresh_interval=3600, probe_factory=None)
         async with app.run_test(size=(220, 60)) as pilot:
-            await pilot.pause(0.3)
+            await _wait_for_tui_snapshot(app, pilot)
             detail = app.query_one("#route-detail", Static)
             content = str(detail.render())
             return content, detail.region.height
@@ -404,7 +414,7 @@ def test_mounted_tui_painted_detail_shows_running_line_in_short_terminals(setup,
     async def run():
         app = build_app(lambda: router.snapshot(all_repos=False), refresh_interval=3600, probe_factory=None)
         async with app.run_test(size=size) as pilot:
-            await pilot.pause(0.3)
+            await _wait_for_tui_snapshot(app, pilot)
             detail = app.query_one("#route-detail", Static)
             painted = [
                 "".join(seg.text for seg in detail.render_line(y))

@@ -1452,7 +1452,7 @@ that reads the Antigravity CLI state directory (`$AGROUTE_AGY_STATE_DIR`, defaul
 | `conversation_summaries.db` (`conversation_summaries` table) | per conversation: `status` (`CASCADE_RUN_STATUS_RUNNING` / `_IDLE`), `not_fully_idle`, `killed`, `parent_conversation_id`, `last_modified_time` |
 | `brain/<parent>/.system_generated/subagents/<child>.json` | `state`: `SUBAGENT_STATE_ALIVE` (not killed) or `SUBAGENT_STATE_KILLED`, for `invoke_subagent` children and swarm workers |
 | `brain/<coordinator>/.system_generated/swarm/members.json` | swarm roster name → `conversation_id`, `phase`, `killed`, `applied_model` |
-| `presence/<root conversation>.lock` | `flock`ed by the live `agy` process that owns the conversation tree and released when it exits. It is read through `/proc/locks`. |
+| `presence/<root conversation>.lock` | `flock`ed by the live `agy` process that owns the conversation tree and released when it exits. It is inspected read-only through `/proc/locks` and, when needed, per-process `fd` and `fdinfo` entries. |
 | `brain/<child>/.system_generated/logs/transcript.jsonl` | the launch prompt and model, plus runtime background-task starts and notifications for fully idle rows |
 
 `scan(owner_sessions)` considers children named by matching summary rows, `subagents/` files,
@@ -1468,7 +1468,7 @@ the scan returns before reading the roster.
 | row `IDLE` with `not_fully_idle = 0`, `killed = 0`, and no uncompleted runtime background task (finished, or an unkilled swarm worker parked after its turn) | `ended` | `completed` | `state:conversation_summaries` |
 | active row with `killed = 0`, while the root's presence lock is held | `started` | — | `state:conversation_summaries` |
 | the same, but no process holds the root's presence lock | `ended` | `owner_gone` | `state:presence-lock` |
-| no row and no killed roster entry, an unrecognized `status` without a roster or DB kill, an unreadable or oversized task transcript for a fully idle row, or no readable `/proc/locks` for an otherwise-active row | none (state `unknown`) | | |
+| no row and no killed roster entry, an unrecognized `status` without a roster or DB kill, an unreadable or oversized task transcript for a fully idle row, or lock ownership cannot be verified for an otherwise-active row | none (state `unknown`) | | |
 
 Summary values for the conversation ID, status, parent ID, and timestamp must be SQLite
 `TEXT`. The tracker skips rows with malformed conversation IDs and treats non-`TEXT`
@@ -1500,6 +1500,28 @@ strictly later start, the scan reports the kill at scan time. A kill with a newe
 timestamp uses that timestamp. If an `IDLE` completion has no usable timestamp and its subagent
 file says `SUBAGENT_STATE_KILLED`, the scan emits no completion event: using the later scan time
 could otherwise replace an explicit kill hook under the latest-`at` rule.
+
+Antigravity and Codex inspect locks read-only. A missing lock file establishes that the
+owner is gone. A lock found in `/proc/locks` is held. An unreadable, truncated, or oversized
+(over 4 MiB) snapshot leaves ownership unknown. If a lock is absent from a single atomic
+read, it is unheld. A multi-chunk read can skip entries during lock churn, so both trackers
+first check live same-UID processes' regular-file descriptors and `fdinfo`, including files
+on shared memory.
+
+If some descriptors are inaccessible or no process could be inspected, the trackers share
+up to 20 live `/proc/locks` re-reads per snapshot. The first four are immediate. Each later
+attempt waits 2 ms. A lock seen in any pass counts as held. An atomic read or two identical
+consecutive reads can confirm absence. When the earlier read has multiple chunks and every
+nonfinal chunk ends on a line boundary, the next read can also confirm absence by preserving
+every entry seen before the final chunk. The comparison ignores line numbers and requires
+each such entry to occur at least as often as in the entire earlier read. Changes confined
+to unrelated final-chunk entries therefore need not delay a release.
+
+If no pair stabilizes or a re-read fails or is truncated, unseen locks remain unknown. This fallback
+never resolves a multi-chunk miss for a foreign-owned file, a static locks listing, or a
+known open lock descriptor with missing or unreadable `fdinfo`. Explicit kill evidence
+still takes precedence over unknown lock ownership.
+
 Nested children resolve liveness through their root conversation, because only root
 conversations hold presence locks. The database alone cannot show that the owner has exited:
 in a live probe, a child row kept `not_fully_idle` set for about 100 s after its owning
@@ -1560,7 +1582,7 @@ paths outside the state directory, and never takes a lock or writes to the Codex
 | `state_<N>.sqlite` (`threads` table, highest numeric `<N>`) | every spawned child thread (`id`, `rollout_path`, `source` JSON with `subagent.thread_spawn.parent_thread_id` and `agent_path`, `agent_path`, `cwd`, `model`, `archived`, `created_at`, `updated_at`), excluding non-spawned side-agents (`{"subagent": {"other": "guardian"}}`), plus canonical per-child `cwd` repository scoping |
 | `thread_history_<N>.sqlite` (`thread_turns` table, highest numeric `<N>`, turns ordered by `rollout_ordinal` / `rowid`) | per-turn lifecycle `status` (`inProgress`, `completed`, `interrupted`, `failed`), `started_at`, and `completed_at` |
 | Child `rollout_path` JSONL (`session_meta` + runtime `event_msg` records, read within strict head/tail and per-line byte bounds) | initial launch prompt (`agroute-route: route-<12 hex>` when plaintext, skipping up to 1 MiB of forked parent history before `subagent_history_start_ordinal` within a 512 KiB launch head and 256 KiB per-line cap; any unread/oversized record closes the launch window), plus turn lifecycle fallback (`task_started`, `task_complete`, `turn_aborted`) from a bounded 1 MiB tail window when `thread_history_*.sqlite` is absent or has no row for the child (requiring line 0 to be a readable, non-oversized `session_meta` object with a mapping `payload` and non-negative integer `subagent_history_start_ordinal` when set, refusing fallback if `subagent_history_start_ordinal` cannot be reached within budget, and invalidating prior lifecycle evidence across any unread/oversized record until a subsequent readable lifecycle record re-establishes state) |
-| `thread-writer-locks/<child_id>.lock` | `flock`ed by the live Codex process owning that thread and inspected read-only via `/proc/locks` (bounded to 4 MiB, with bare-inode fallback for btrfs subvolumes) plus per-process `<proc_root>/<pid>/fd` + `fdinfo/<fd>` absence verification whenever `/proc/locks` spans multiple kernel read chunks |
+| `thread-writer-locks/<child_id>.lock` | `flock`ed by the live Codex process owning that thread and inspected read-only via `/proc/locks` (bounded to 4 MiB, with bare-inode fallback for btrfs subvolumes) plus the descriptor checks and bounded live re-reads described above |
 
 `scan(owner_sessions, *, project_root=None)` discovers spawned children and nested descendants of
 `owner_sessions` up to bounded depth (`32`), deduplicated by child thread ID. Repository route loads
@@ -1577,8 +1599,8 @@ in `owner_sessions` (unscoped scans and empty-`cwd` workers of explicit owners r
 | latest turn `failed` | `ended` | `failed` | `state:thread-turns` or `state:codex-rollout` |
 | open turn (`inProgress` or unmatched `task_started`) with `archived = 1` | `ended` | `killed` | `state:codex-threads` |
 | open turn with `archived = 0` and `thread-writer-locks/<id>.lock` held in `/proc/locks` or `<proc_root>/<pid>/fdinfo` | `started` | — | `state:codex-threads` |
-| open turn with `archived = 0` and `thread-writer-locks/<id>.lock` missing or reliably confirmed unheld (absent from a single-chunk `/proc/locks` read, or confirmed unheld across live same-UID `<proc_root>/<pid>/fd` + `fdinfo/<fd>`) | `ended` | `owner_gone` | `state:thread-writer-lock` |
-| missing/unreadable/symlinked/inconsistent database snapshot, unrecognized schema or turn status, missing/malformed/oversized line-0 `session_meta` or unestablished fork boundary, unread/oversized trailing rollout record or gap without a subsequent readable lifecycle `event_msg`, or unreadable/truncated `/proc/locks` or any unreadable same-UID `<proc_root>/<pid>/fd` / `fdinfo` preventing lock verification for an active non-archived open turn | none (state `unknown`) | | |
+| open turn with `archived = 0` and `thread-writer-locks/<id>.lock` missing or reliably confirmed unheld (by an atomic read, same-UID descriptor verification, or stable live re-reads) | `ended` | `owner_gone` | `state:thread-writer-lock` |
+| missing/unreadable/symlinked/inconsistent database snapshot, unrecognized schema or turn status, missing/malformed/oversized line-0 `session_meta` or unestablished fork boundary, unread/oversized trailing rollout record or gap without a subsequent readable lifecycle `event_msg`, or inconclusive lock verification after the applicable checks above for an active non-archived open turn whose lock file exists | none (state `unknown`) | | |
 
 `started` carries the latest turn's start timestamp (`started_at` or rollout `task_started`
 timestamp, falling back to `updated_at` / `created_at`); untimed fallback observations stamp

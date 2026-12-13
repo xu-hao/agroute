@@ -269,16 +269,17 @@ def test_column_fallback_upgrades_when_zstd_restored_and_refuses_symlink(tmp_pat
         cap_met=True,
         needs_review=True,
     )
-    monkeypatch.setattr(route_store, "_decompress_zstd", lambda _blob: None)
-    rows = load_repository_routes(repo, state, "repo")
-    assert len(rows) == 1
-    assert rows[0]["task_type"] == "audit"
-    assert rows[0]["risk_class"] == "critical"
-    assert rows[0]["needs_review"] is True
-    assert rows[0]["label"] == "Fallback column summary"
-    assert rows[0]["forecasts"] == []
+    # Undo only this patch; the shared monkeypatch also isolates provider state paths.
+    with monkeypatch.context() as patch:
+        patch.setattr(route_store, "_decompress_zstd", lambda _blob: None)
+        rows = load_repository_routes(repo, state, "repo")
+        assert len(rows) == 1
+        assert rows[0]["task_type"] == "audit"
+        assert rows[0]["risk_class"] == "critical"
+        assert rows[0]["needs_review"] is True
+        assert rows[0]["label"] == "Fallback column summary"
+        assert rows[0]["forecasts"] == []
 
-    monkeypatch.undo()
     upgraded = load_repository_routes(repo, state, "repo")
     assert len(upgraded[0]["forecasts"]) == 8
 

@@ -1,6 +1,7 @@
 """Shared pytest fixtures."""
 
 import json
+import os
 import shutil
 import tempfile
 import time
@@ -130,6 +131,16 @@ def isolated_env(monkeypatch, tmp_path, request):
     monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(spool_dir))
 
 
+@pytest.fixture
+def scoped_self_proc(tmp_path):
+    """Observe kernel locks and this test process without depending on other processes."""
+    proc = tmp_path / "scoped-self-proc"
+    proc.mkdir()
+    (proc / "locks").symlink_to("/proc/locks")
+    (proc / str(os.getpid())).symlink_to(f"/proc/{os.getpid()}")
+    return proc
+
+
 def write_howhard_payload_decision(
     hh_root,
     decision_id: str,
@@ -192,3 +203,57 @@ def write_howhard_payload_decision(
                 int(needs_review) if isinstance(needs_review, bool) else None,
             ),
         )
+
+
+@pytest.fixture
+def nondumpable_proc(tmp_path, request):
+    """Expose real kernel locks and a same-UID process with inaccessible descriptors."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    def start(targets=(), padding=()):
+        proc = tmp_path / "nondumpable-proc"
+        proc.mkdir()
+        (proc / "locks").symlink_to("/proc/locks")
+        (proc / str(os.getpid())).symlink_to(f"/proc/{os.getpid()}")
+        # Keep targets and subsequent padding on one CPU's lock list so removing
+        # the padding mid-read skips targets in the kernel's seq_file iterator.
+        script = """
+import ctypes, fcntl, os, sys
+os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
+targets = [open(path, 'wb') for path in sys.argv[2:]]
+for file in targets:
+    fcntl.flock(file, fcntl.LOCK_EX)
+for fd in sys.argv[1].split():
+    fcntl.flock(int(fd), fcntl.LOCK_EX)
+assert ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) == 0
+print('ready', flush=True)
+sys.stdin.read()
+"""
+        if not padding:
+            targets = [*targets, *(tmp_path / f"pad-{i}" for i in range(100))]
+        child = subprocess.Popen(
+            [sys.executable, "-c", script, " ".join(map(str, padding)), *targets],
+            pass_fds=padding, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        )
+
+        def stop():
+            with child:
+                child.kill()
+
+        request.addfinalizer(stop)
+        assert child.stdout.readline() == b"ready\n"
+        pid = proc / str(child.pid)
+        pid.symlink_to(f"/proc/{child.pid}")
+        assert pid.stat().st_uid == os.geteuid()
+        try:
+            os.readlink(pid / "fd" / "0")
+        except PermissionError:
+            pass
+        else:
+            pytest.skip("privileged reader can inspect non-dumpable processes")
+        assert len((proc / "locks").read_bytes()) > 4096
+        return proc
+
+    return start

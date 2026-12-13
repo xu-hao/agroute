@@ -264,7 +264,9 @@ def _seed_repo(root: Path) -> tuple[Path, Router]:
     return repo, router
 
 
-def test_codex_tracker_classifies_turn_states_locks_archive_and_ignores_guardian(codex_state: CodexState):
+def test_codex_tracker_classifies_turn_states_locks_archive_and_ignores_guardian(
+    codex_state: CodexState, scoped_self_proc
+):
     codex_state.add_thread(ROOT, source="cli")
     codex_state.hold_lock(ROOT)
 
@@ -336,7 +338,7 @@ def test_codex_tracker_classifies_turn_states_locks_archive_and_ignores_guardian
         ],
     )
 
-    tracker = get_adapter("codex").native_agent_tracker()
+    tracker = get_adapter("codex").native_agent_tracker(proc_root=scoped_self_proc)
     assert tracker is not None
     events = _by_agent(tracker.scan([{"host": "codex", "session_id": ROOT}]))
 
@@ -2536,3 +2538,12 @@ def test_non_codex_comm_eacces_fails_closed_to_unknown(codex_state: CodexState, 
     monkeypatch.setattr(os, "listdir", eacces_on_ssh_agent)
     tracker = get_adapter("codex").native_agent_tracker(state_dir=codex_state.root, proc_root=fake_proc)
     assert tracker.scan([ROOT]) == []
+
+
+def test_codex_nondumpable_peer_does_not_hide_released_lock(codex_state, nondumpable_proc):
+    codex_state.add_thread(ORPHAN_UNHELD, source=_spawn_source(ROOT))
+    codex_state.add_turn(ORPHAN_UNHELD, status="inProgress", started_at=1797120015)
+    codex_state.touch_lock(ORPHAN_UNHELD)
+    tracker = get_adapter("codex").native_agent_tracker(state_dir=codex_state.root, proc_root=nondumpable_proc())
+    event = _by_agent(tracker.scan([ROOT]))[ORPHAN_UNHELD]
+    assert (event["event"], event["reason"]) == ("ended", "owner_gone")
