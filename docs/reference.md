@@ -1030,7 +1030,7 @@ interface and dynamic dispatch registry (`agroute.adapters`). Each supported age
 - `probe_usage`: performs zero-token or RPC rate-limit probing.
 - `resolve_quota_group` & `resolve_quota_pools`: resolves model-specific or multi-provider quota buckets (such as `3p` and `gemini` pools).
 - `rate_card_key`: resolves a candidate cell to its exact built-in {ref}`rate-card <built-in-rate-cards>` catalog key, or `None`.
-- `native_agent_tracker`: `None` when the host has no deterministic instrumentation for its native agents, or a tracker whose `scan(owner_sessions)` returns `agroute-agent-event-v1` records derived from runtime state. Antigravity returns one; see {ref}`antigravity-native-agent-tracking`.
+- `native_agent_tracker`: `None` when the host has no deterministic instrumentation for its native agents, or a tracker whose `scan(owner_sessions)` returns `agroute-agent-event-v1` records derived from runtime state. Antigravity, Claude Code, and Codex each return one; see {ref}`claude-native-subagents`, {ref}`antigravity-native-agent-tracking`, and {ref}`codex-native-subagents`.
 - Optional default-implemented backend hooks (`plan_presets`, `plan_aliases`, `pool_group_alias`, `uses_top_level_fallback_for_pool`, `default_pool_order`, `cli_binary`, `session_env_vars`, `session_payload_keys`, `matches_cli_worker_argv`, `matches_cli_command`, `matches_host_payload`, `native_completion_tools`, `normalize_model`, `native_launch_model`, `native_launch_warning`, `native_prompt_params`, `tag_native_invocation`, `uses_idle_stop_protocol`, `handles_stop_payload`, `migrate_usage_state`, and `matches_model_hint`) that decouple configuration plans, calibration/TUI pool ordering, OS/session liveness, lifecycle hooks, legacy usage store migration, and bare-model inference from hardcoded agent lists.
 
 New agent integrations or mock adapters can be registered dynamically via `register_adapter(adapter)`
@@ -1111,8 +1111,12 @@ not create a howhard capability observation. JSON exposes `route_status`, `outco
     recorded worker session ID, then its recorded `--output-file` stream. It never substitutes
     the coordinator's conversation. Captured streams can omit incoming messages (notably the
     translated Codex stream), and executions without a recorded file or recognizable worker
-    transcript explicitly show no transcript. Codex currently has no deterministic native
-    worker discovery, so unlinked Codex workers cannot appear in Active agents.
+    transcript explicitly show no transcript. Codex native subagents resolve their child
+    rollouts by child thread `agent_id` under `$AGROUTE_CODEX_STATE_DIR` / `$CODEX_HOME` /
+    `~/.codex`, and repository snapshots discover spawned Codex threads from open or closed
+    routes as well as threads whose effective canonical `cwd` lies within the repository, so
+    both routed and unlinked live Codex workers appear in Active agents with bound message logs
+    even without an open plan.
   - **`QUOTAS` view (`u` / `Tab`)**: full-height, cursor-navigable `#quotas` Textual `DataTable`
     with 16 columns (`POOL`, `PLAN`, `ROLE`, `STATUS`, `WIN`, `%USED`, `%RSV(nom)`, `%RSV(eff)`,
     `%LEFT`, `$CAP`, `$USED`, `$RSV(nom)`, `$LIVE`, `$RSV(eff)`, `$LEFT`, and `RESETS`) across multi-pool
@@ -1279,6 +1283,7 @@ verified and model-reported counts:
   reservation once the new plan succeeds. If the replacement plan is refused, the original
   route and its reservation remain unchanged.
 
+(claude-native-subagents)=
 ### Claude Code native subagents (`Agent` tool)
 
 Claude Code `Agent` subagents are tracked from runtime-emitted hooks and runtime-written
@@ -1533,75 +1538,97 @@ hook for a child was observed directly.
 (codex-native-subagents)=
 ### Codex native subagents (`spawn_agent`)
 
-Codex native subagents (`spawn_agent`) stay on the model-based protocol rather than deterministic
-runtime tracking: `CodexAdapter.native_agent_tracker()` returns `None`, `spawn_agent` /
-`close_agent` hooks never emit `agroute-agent-event-v1` records, and open Codex native routes
-remain `run_evidence = "model"`.
+Codex writes deterministic, zero-TTL runtime state for its spawned subagent threads, so `agroute`
+tracks `spawn_agent` children and nested descendants directly from that state without relying on
+model-authored text. `CodexAdapter.native_agent_tracker(state_dir=None, *, proc_root=None)` returns
+a `CodexNativeTracker` (`agroute.native_codex`) that emits `agroute-agent-event-v1` records
+(`host = "codex"`, `agent_id` = child thread ID, `owner_session_id` = parent thread ID,
+`model` = `threads.model`).
 
-For a supplied brief, pass the plan's `invocation.parameters` unchanged to `spawn_agent`.
-Without a brief, including a native `--switched-to` continuation, add only `message` to the
-returned parameters. Use the full assignment, two newlines, then that invocation's
-`route_token` on its own final line. Quote prior token lines with `> `. Use
-`continuation_invocation` and `continuation_route_id` for a switch. Older stored invocations
-with `prompt` remain readable. Re-plan an unlaunched legacy call with `--replaces` to obtain
-current parameters.
+**Runtime state read.** `CodexNativeTracker` resolves its state directory from explicit `state_dir`,
+else `$AGROUTE_CODEX_STATE_DIR`, else `$CODEX_HOME`, else `~/.codex`. It opens SQLite databases
+strictly without creating or mutating `-wal`, `-shm`, or `-journal` files (`?mode=ro&immutable=1`
+when no active WAL/journal sidecar exists, and a read-only snapshot in an ephemeral temporary
+directory when live uncheckpointed `-wal`/`-journal` frames exist), verifying pre/post file and
+SQLite/WAL header fingerprints across reads or copies (retrying up to three attempts on concurrent
+WAL checkpoints/writes and failing closed to unknown rather than reading a torn snapshot). It
+validates required columns before querying, refuses symlinks, malformed thread IDs, and rollout
+paths outside the state directory, and never takes a lock or writes to the Codex directory:
 
-After a successful spawn, check `agr show ROUTE_ID --json` in the same project and state
-directory as the plan. If the route is still `planned` with no `subagent_id`, the host may
-have skipped `PostToolUse`. Report that known success once by piping a JSON object to
-`agr hook post-tool --host codex` using the same configuration and state. Include the
-launch directory in `cwd`, the coordinator's `session_id`, `tool_name = "spawn_agent"`,
-the actual `tool_input` including the exact message and token, and the actual
-`tool_response` with the returned child path (`task_name`) or legacy `agent_id`.
-Never infer a child from the requested name, repeat the launch, or report a failed or
-uncertain call. Check `agr show` again for the returned `subagent_id` and
-`run_state = "running"` with `run_evidence = "model"`. Still record the outcome with
-`howhard observe` or `agr close`.
+| Source | What it gives |
+| --- | --- |
+| `state_<N>.sqlite` (`threads` table, highest numeric `<N>`) | every spawned child thread (`id`, `rollout_path`, `source` JSON with `subagent.thread_spawn.parent_thread_id` and `agent_path`, `agent_path`, `cwd`, `model`, `archived`, `created_at`, `updated_at`), excluding non-spawned side-agents (`{"subagent": {"other": "guardian"}}`), plus canonical per-child `cwd` repository scoping |
+| `thread_history_<N>.sqlite` (`thread_turns` table, highest numeric `<N>`, turns ordered by `rollout_ordinal` / `rowid`) | per-turn lifecycle `status` (`inProgress`, `completed`, `interrupted`, `failed`), `started_at`, and `completed_at` |
+| Child `rollout_path` JSONL (`session_meta` + runtime `event_msg` records, read within strict head/tail and per-line byte bounds) | initial launch prompt (`agroute-route: route-<12 hex>` when plaintext, skipping up to 1 MiB of forked parent history before `subagent_history_start_ordinal` within a 512 KiB launch head and 256 KiB per-line cap; any unread/oversized record closes the launch window), plus turn lifecycle fallback (`task_started`, `task_complete`, `turn_aborted`) from a bounded 1 MiB tail window when `thread_history_*.sqlite` is absent or has no row for the child (requiring line 0 to be a readable, non-oversized `session_meta` object with a mapping `payload` and non-negative integer `subagent_history_start_ordinal` when set, refusing fallback if `subagent_history_start_ordinal` cannot be reached within budget, and invalidating prior lifecycle evidence across any unread/oversized record until a subsequent readable lifecycle record re-establishes state) |
+| `thread-writer-locks/<child_id>.lock` | `flock`ed by the live Codex process owning that thread and inspected read-only via `/proc/locks` (bounded to 4 MiB, with bare-inode fallback for btrfs subvolumes) plus per-process `<proc_root>/<pid>/fd` + `fdinfo/<fd>` absence verification whenever `/proc/locks` spans multiple kernel read chunks |
 
-Observed runtime behavior (`codex-cli 0.174.0`):
+`scan(owner_sessions, *, project_root=None)` discovers spawned children and nested descendants of
+`owner_sessions` up to bounded depth (`32`), deduplicated by child thread ID. Repository route loads
+pass sessions from both open and closed routes and pass `project_root = capture_root` so spawned
+threads whose effective canonical `cwd` (their own `threads.cwd`, or nearest ancestor's `cwd` when
+empty) resolves inside `capture_root` are discovered directly, while any descendant whose non-empty
+canonical `threads.cwd` resolves outside `capture_root` is excluded even when its parent session is
+in `owner_sessions` (unscoped scans and empty-`cwd` workers of explicit owners remain included):
 
-- **Hooks are missing for subagent lifecycle.** `hooks/list` and generated app-server schemas accept
-  `SubagentStart` and `SubagentStop` in config (with plugin `hooks/hooks.json` loaded as
-  `trustStatus = "untrusted"` until trusted), but the Codex binary only compiles runtime event
-  handlers for session, prompt, permission, model request, compact, interrupt, `Bash`/MCP
-  `PostToolUse`, `Stop`, and `SessionEnd` — no `SubagentStart` or `SubagentStop` dispatcher exists,
-  and `PostToolUse` never fires for `spawn_agent` or `close_agent`. Furthermore, `close_agent` is
-  optional (`0` calls across `6,487` recorded session rollouts) and experimental `multi_agent_v2`
-  replaces it with `stop_agent`.
-- **On-disk state lacks a reliable end signal without guessing.** `state_5.sqlite` (`threads` +
-  `thread_spawn_edges`) records child creation reliably (`source` carrying
-  `subagent.thread_spawn.parent_thread_id`, `rollout_path`, `model`, `reasoning_effort`), but
-  `thread_spawn_edges.status` stayed `'open'` on `1,142 / 1,142` edges and `archived` stayed `0` on
-  `1,136 / 1,142` children. Child rollouts usually end turns with `task_complete` (`1,135 / 1,142`)
-  or killed-turn `turn_aborted` (`2 / 1,142`), yet multi-turn children repeat `task_started` ->
-  `task_complete` per turn and `5 / 1,142` abrupt daemon/parent-crash or `codex exec resume`
-  interruptions left open child turns with neither `task_complete` nor `turn_aborted` (even while
-  the resumed parent ran for hours afterward). `thread-writer-locks/*.lock` holds `flock` for all
-  loaded `app-server` threads including multi-day idle tabs, so locks do not distinguish active
-  subagents from idle loaded sessions, and app-server `thread/closed` / `turn/completed` events are
-  transient RPC notifications only.
+| Child turn & lock state | Event | `reason` | `source` |
+| --- | --- | --- | --- |
+| latest turn `completed` (`thread_turns` or rollout `task_complete`), even when an idle daemon tab still holds `thread-writer-locks/<id>.lock` | `ended` | `completed` | `state:thread-turns` or `state:codex-rollout` |
+| latest turn `interrupted` or rollout `turn_aborted` | `ended` | `killed` | `state:thread-turns` or `state:codex-rollout` |
+| latest turn `failed` | `ended` | `failed` | `state:thread-turns` or `state:codex-rollout` |
+| open turn (`inProgress` or unmatched `task_started`) with `archived = 1` | `ended` | `killed` | `state:codex-threads` |
+| open turn with `archived = 0` and `thread-writer-locks/<id>.lock` held in `/proc/locks` or `<proc_root>/<pid>/fdinfo` | `started` | — | `state:codex-threads` |
+| open turn with `archived = 0` and `thread-writer-locks/<id>.lock` missing or reliably confirmed unheld (absent from a single-chunk `/proc/locks` read, or confirmed unheld across live same-UID `<proc_root>/<pid>/fd` + `fdinfo/<fd>`) | `ended` | `owner_gone` | `state:thread-writer-lock` |
+| missing/unreadable/symlinked/inconsistent database snapshot, unrecognized schema or turn status, missing/malformed/oversized line-0 `session_meta` or unestablished fork boundary, unread/oversized trailing rollout record or gap without a subsequent readable lifecycle `event_msg`, or unreadable/truncated `/proc/locks` or any unreadable same-UID `<proc_root>/<pid>/fd` / `fdinfo` preventing lock verification for an active non-archived open turn | none (state `unknown`) | | |
 
-Tool IDs, hook linking, and failure modes:
+`started` carries the latest turn's start timestamp (`started_at` or rollout `task_started`
+timestamp, falling back to `updated_at` / `created_at`); untimed fallback observations stamp
+`at_kind = "scan"` so observation-time semantics survive JSON serialization. Events from a complete
+ordered turn sequence also carry `turn_seq` (`1, 2, ...`), and when a higher-ordinal resumed turn
+shares the same 1-second integer timestamp as the preceding turn's end, its `started` timestamp
+advances monotonically past that prior end (`+1 µs` per resumed turn). During event reduction, all
+sequenced records (`turn_seq >= 1`, timed or untimed) filter first to the highest `turn_seq` so an
+older turn never overrides a newer turn; among surviving records, timed records and untimed
+(`at_kind = "scan"`) records resolve independently to one timed winner and one scan winner, with an
+untimed kill scan confirming an already-killed timed winner at its recorded kill timestamp and
+source and otherwise comparing strictly by `(at, ended_wins_ties)`, yielding identical
+order-independent verdicts across all event permutations and JSON serialization round-trips while
+honoring later same-second kills.
+Terminal turn events carry `completed_at` or the rollout event timestamp, falling back to
+`threads.updated_at` and then `started_at` (clamped only against an observed turn start, never
+against a synthetic `updated_at`). `route_id` is resolved strictly from runtime-written fields, never
+model reply text:
+first an unambiguous `agroute-route: route-<12 hex>` line in the initial launch user/agent message
+of the rollout (before any assistant response, reasoning, or tool call), else `route-<12 hex>` or
+the trailing `_<12 hex>` suffix on the leaf segment of `agent_path` (`threads.agent_path` or
+`source.subagent.thread_spawn.agent_path`, matching `CodexAdapter.tag_native_invocation` when Codex
+encrypts the `spawn_agent` message payload), else `null` (so unlinked live Codex workers appear in
+`running_verified_count`, `unrouted_agents`, and TUI `Active agents`).
 
-- **IDs observed:** Codex `PostToolUse` schemas deliver `session_id` (plus `turn_id`, `tool_name`,
-  `tool_input`, `tool_response`, `transcript_path`, `model`, `cwd`). `multi_agent` v1 `spawn_agent`
-  returns `agent_id` and `nickname`, while `close_agent` takes `id`; `multi_agent_v2` `spawn_agent`
-  returns `{"task_name": "<path>"}` and keeps child UUIDs only in `threads.id` / `SubAgentActivity`.
+**Launch calls, hook backstop, and closure.** For a supplied brief, pass the plan's
+`invocation.parameters` unchanged to `spawn_agent`. Without a brief, including a native
+`--switched-to` continuation, add only `message` to the returned parameters. Use the full
+assignment, two newlines, then that invocation's `route_token` on its own final line. Quote prior
+token lines with `> `. Use `continuation_invocation` and `continuation_route_id` for a switch.
+Older stored invocations with `prompt` remain readable. Re-plan an unlaunched legacy call with
+`--replaces` to obtain current parameters.
+
+Because `codex-cli` does not fire `PostToolUse` on `spawn_agent` or `close_agent` and `close_agent`
+is optional, `CodexNativeTracker` supplies deterministic `run_state` (`running` / `ended` with
+`run_evidence = "deterministic"`) and binds the child thread UUID as `agent_id` for `agr list`,
+`agr show`, and TUI message logs (`g`). If `PostToolUse` is delivered (for example via manual hook
+piping or updated runtime hooks; `hooks/hooks.json` registers `Bash|Agent|spawn_agent|close_agent`):
+
+- **`spawn_agent` (`agr hook post-tool`)**: attaches `subagent_id` (`agent_id` or `task_name`) via
+  `agroute-route-attach-v1` only when a single `agroute-route: route-<12 hex>` token in
+  `tool_input` (`prompt` or `message`) or a unique unlinked open Codex route matches.
 - **`close_agent` (`agr hook post-tool`)**: matches `id` (`agent_id` / `target` / `subagent_id`)
-  against routes carrying `subagent_id` and ends only the matching open route
-  (`reason = "agent_close"`). If the closed agent ID already matches an ended or closed route,
-  `close_agent` changes nothing. Only when no route (open or ended) carries that agent ID does
-  `close_agent` fall back to ending an unlinked open Codex `spawn_agent` route, and only when
-  **exactly one** candidate matches, never picking the newest ambiguous route.
-- **`spawn_agent` (`agr hook post-tool`)**: if delivered (for example via updated runtime hooks or
-  test harnesses; `hooks/hooks.json` registers `Bash|Agent|spawn_agent|close_agent`), attaches
-  `subagent_id` via `agroute-route-attach-v1` only when a single `agroute-route: route-<12 hex>`
-  token in `tool_input` (`prompt` or `message`) or a unique unlinked open Codex route matches.
-- **Failure modes:** because `codex-cli 0.174.0` does not fire `PostToolUse` on `spawn_agent` or
-  `close_agent` and `close_agent` is rarely invoked, the coordinator must report a missing
-  link as above and record `howhard observe` or `agr close` for closure (enforced once on `Stop`
-  when `stop_hook_active` is false); otherwise open Codex routes remain `model`-reported until
-  observed, closed, or marked `stale` at `SessionEnd`.
+  against routes carrying a matching `subagent_id`, `agent_id`, or `agent_path` route suffix and
+  ends only the matching open route (`reason = "agent_close"`). If the closed ID already matches an
+  ended or closed route, `close_agent` changes nothing. Only when no route (open or ended) matches
+  that ID does `close_agent` fall back to ending an unlinked open Codex `spawn_agent` route, and
+  only when **exactly one** candidate matches, never picking the newest ambiguous route.
+- **Outcome recording:** coordinators still record the task outcome and measured usage via
+  `howhard observe` or `agr close` (enforced once on `Stop` when `stop_hook_active` is false).
 
 ### Route storage, migration, and display bounds
 

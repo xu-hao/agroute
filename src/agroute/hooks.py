@@ -13,6 +13,7 @@ from .adapters import get_adapter
 from .config import load_config
 from .liveness import discover_live_cli_worker_process
 from .native_agy import AgyNativeTracker, agent_event, roster_route_id, route_token, valid_conversation_id
+from .native_codex import agent_path_route_id
 from .native_claude import agent_event as claude_agent_event, route_token as claude_route_token
 from .route_store import append_route_records, read_route_records, writable_store
 from .route_token import route_tokens_in
@@ -255,7 +256,7 @@ def link_native_launch(
         if not include_linked:
             if sr not in linked_by_root:
                 linked_by_root[sr] = _linked_route_ids(sr)
-            if route["route_id"] in linked_by_root[sr] or route.get("subagent_id"):
+            if route["route_id"] in linked_by_root[sr] or route.get("subagent_id") or route.get("agent_id"):
                 continue
         matches.append((cr, sr, route))
     ids = tuple(route["route_id"] for _, _, route in matches)
@@ -602,7 +603,7 @@ def _codex_select_single_route(
                 continue
         elif not _session_matches_or_unowned(route, sid):
             continue
-        if unlinked_only and route.get("subagent_id"):
+        if unlinked_only and (route.get("subagent_id") or route.get("agent_id")):
             continue
         if wanted_model and str(route.get("model") or "").strip().lower() != wanted_model:
             continue
@@ -653,7 +654,16 @@ def _handle_codex_close_agent(config, payload: dict, tool_args: dict, sid: str, 
         closed_id = _first_nonempty_str(tool_args, ("id", "agent_id", "agentId", "target", "subagent_id"))
         if closed_id is None:
             closed_id = _first_nonempty_str(_codex_tool_response_dict(payload), ("agent_id", "agentId", "id", "target"))
-        linked_any = [item for item in all_routes if closed_id is not None and item[2].get("subagent_id") == closed_id]
+        closed_route_id = agent_path_route_id(closed_id)
+        linked_any = [
+            item
+            for item in all_routes
+            if closed_id is not None
+            and (
+                closed_id in (item[2].get("subagent_id"), item[2].get("agent_id"))
+                or (closed_route_id is not None and item[2].get("route_id") == closed_route_id)
+            )
+        ]
         if linked_any:
             targets = [item for item in linked_any if item[2].get("route_status") in ("routed", "review")]
         else:
@@ -1081,7 +1091,7 @@ def _stop_reminder(open_items: list[tuple[Path, Path, dict]], *, closing: str) -
         if route.get("execution_mode") == "native":
             if sr not in linked_by_root:
                 linked_by_root[sr] = _linked_route_ids(sr)
-            if rid in linked_by_root[sr] or route.get("subagent_id"):
+            if rid in linked_by_root[sr] or route.get("subagent_id") or route.get("agent_id"):
                 state = "launch linked"
             else:
                 state = (

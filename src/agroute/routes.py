@@ -1090,13 +1090,45 @@ class ScanTime(str):
     """Observation time for an untimed tracker event. Serializes as a normal v1 timestamp."""
 
 
+def _pick_timed_vs_unseq(seq_cand: dict | None, unseq_cand: dict | None) -> dict | None:
+    """Resolve one bucket winner from optional sequenced and unsequenced candidates."""
+    if seq_cand is None:
+        return unseq_cand
+    if unseq_cand is None:
+        return seq_cand
+    s_key = (seq_cand["time_rank"], True, str(seq_cand["reason"] or ""), seq_cand["source"])
+    u_key = (unseq_cand["time_rank"], False, str(unseq_cand["reason"] or ""), unseq_cand["source"])
+    return seq_cand if s_key >= u_key else unseq_cand
+
+
+def _combine_timed_and_scan(timed_cand: dict | None, scan_cand: dict | None) -> dict | None:
+    """Combine authoritative timed state with untimed scan state, preserving recorded kill times."""
+    if timed_cand is None:
+        return scan_cand
+    if scan_cand is None:
+        return timed_cand
+    if (
+        timed_cand["state"] == scan_cand["state"] == "ended"
+        and timed_cand["reason"] == scan_cand["reason"] == "killed"
+    ):
+        return timed_cand
+    t_key = (timed_cand["time_rank"], True, timed_cand["is_seq"], str(timed_cand["reason"] or ""), timed_cand["source"])
+    s_key = (scan_cand["time_rank"], False, scan_cand["is_seq"], str(scan_cand["reason"] or ""), scan_cand["source"])
+    return timed_cand if t_key >= s_key else scan_cand
+
+
 def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
     """Collapse agent events to one state per (host, agent_id).
 
-    Reduce persisted events first, then tracker snapshots. Latest `at` wins, with ties
-    going to `ended`. An untimed kill snapshot confirms an existing kill at its recorded time.
+    Sequenced records (`turn_seq >= 1`, timed or untimed) filter first to the highest `turn_seq`
+    so an older turn can never override a newer turn. Among surviving records (`turn_seq == max_turn`
+    or unsequenced), timed records (`not isinstance(at, ScanTime)` and `at_kind != "scan"`) and
+    untimed scan records (`isinstance(at, ScanTime)` or `at_kind == "scan"`) resolve independently
+    to one timed winner and one scan winner, preserving the timed winner's recorded kill timestamp
+    and source when an untimed kill scan confirms an already-killed timed state and comparing
+    strictly by `(at, ended_wins_ties)` otherwise.
     """
-    states: dict[tuple[str, str], dict] = {}
+    buckets: dict[tuple[str, str], dict] = {}
     for rec in records:
         if rec.get("format") != AGENT_EVENT_FORMAT:
             continue
@@ -1106,44 +1138,114 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
         if event not in ("started", "ended"):
             continue
         key = (host, agent_id)
-        current = states.get(key)
+        bucket = buckets.get(key)
         route_id = rec.get("route_id") if isinstance(rec.get("route_id"), str) and rec.get("route_id") else None
-        if current is None:
-            current = {"host": host, "agent_id": agent_id, "route_id": route_id, "state": None}
-            states[key] = current
-        if current["route_id"] is None:
-            current["route_id"] = route_id
+        if bucket is None:
+            bucket = {
+                "host": host,
+                "agent_id": agent_id,
+                "route_id": route_id,
+                "owner_session_id": None,
+                "model": None,
+                "max_turn": 0,
+                "seq_timed": None,
+                "seq_scan": None,
+                "unseq_timed": None,
+                "unseq_scan": None,
+            }
+            buckets[key] = bucket
+        if bucket["route_id"] is None and route_id is not None:
+            bucket["route_id"] = route_id
         for field in ("owner_session_id", "model"):
-            if current.get(field) is None and isinstance(rec.get(field), str):
-                current[field] = rec[field]
+            if bucket[field] is None and isinstance(rec.get(field), str):
+                bucket[field] = rec[field]
+
         at = rec.get("at")
-        if (
-            isinstance(at, ScanTime)
-            and event == current["state"] == "ended"
-            and rec.get("reason") == current["reason"] == "killed"
-        ):
-            continue
-        rank = (_event_time(at), event == "ended")
-        if current["state"] is None or rank > current["_rank"]:
-            current["state"] = "ended" if event == "ended" else "running"
-            current["_rank"] = rank
-            current["source"] = str(rec.get("source") or "")
-            current["at"] = at
-            current["reason"] = rec.get("reason")
-    for state in states.values():
-        state.pop("_rank", None)
+        is_scan = isinstance(at, ScanTime) or rec.get("at_kind") == "scan"
+        event_dt = _event_time(at)
+        is_ended = event == "ended"
+        source = str(rec.get("source") or "")
+        reason = rec.get("reason")
+        raw_turn = rec.get("turn_seq")
+        rec_turn = raw_turn if type(raw_turn) is int and raw_turn > 0 else None
+        time_rank = (event_dt, is_ended)
+        cand_rank = (event_dt, is_ended, str(reason or ""), source)
+
+        if rec_turn is not None:
+            if rec_turn < bucket["max_turn"]:
+                continue
+            if rec_turn > bucket["max_turn"]:
+                bucket["max_turn"] = rec_turn
+                bucket["seq_timed"] = None
+                bucket["seq_scan"] = None
+            slot = "seq_scan" if is_scan else "seq_timed"
+            prev = bucket[slot]
+            if prev is None or cand_rank > prev["cand_rank"]:
+                bucket[slot] = {
+                    "cand_rank": cand_rank,
+                    "time_rank": time_rank,
+                    "is_scan": is_scan,
+                    "is_seq": True,
+                    "state": "ended" if is_ended else "running",
+                    "source": source,
+                    "at": at,
+                    "reason": reason,
+                }
+        else:
+            slot = "unseq_scan" if is_scan else "unseq_timed"
+            prev = bucket[slot]
+            if prev is None or cand_rank > prev["cand_rank"]:
+                bucket[slot] = {
+                    "cand_rank": cand_rank,
+                    "time_rank": time_rank,
+                    "is_scan": is_scan,
+                    "is_seq": False,
+                    "state": "ended" if is_ended else "running",
+                    "source": source,
+                    "at": at,
+                    "reason": reason,
+                }
+
+    states: dict[tuple[str, str], dict] = {}
+    for key, bucket in buckets.items():
+        timed_winner = _pick_timed_vs_unseq(bucket["seq_timed"], bucket["unseq_timed"])
+        scan_winner = _pick_timed_vs_unseq(bucket["seq_scan"], bucket["unseq_scan"])
+        winner = _combine_timed_and_scan(timed_winner, scan_winner)
+        assert winner is not None
+        state_entry: dict = {
+            "host": bucket["host"],
+            "agent_id": bucket["agent_id"],
+            "route_id": bucket["route_id"],
+            "state": winner["state"],
+            "source": winner["source"],
+            "at": winner["at"],
+            "reason": winner["reason"],
+        }
+        for field in ("owner_session_id", "model"):
+            if bucket[field] is not None:
+                state_entry[field] = bucket[field]
+        states[key] = state_entry
     return states
 
 
-def _tracker_events(owner_sessions_by_host: dict[str, list[dict]]) -> list[dict]:
+def _tracker_events(
+    owner_sessions_by_host: dict[str, list[dict]],
+    *,
+    project_root: Path | None = None,
+) -> list[dict]:
     """Collect runtime-state events from adapter trackers; unrecognized state yields nothing."""
     events: list[dict] = []
     for host in registered_agents():
-        sessions = owner_sessions_by_host.get(host, [])
+        sessions = list(owner_sessions_by_host.get(host, []))
         try:
             tracker_factory = getattr(get_adapter(host), "native_agent_tracker", None)
             tracker = tracker_factory() if callable(tracker_factory) else None
-            scanned = tracker.scan(sessions) if tracker is not None else []
+            if tracker is None:
+                continue
+            if project_root is not None and getattr(tracker, "supports_project_root", False):
+                scanned = tracker.scan(sessions, project_root=project_root)
+            else:
+                scanned = tracker.scan(sessions)
         except Exception:
             continue
         events.extend(e for e in (scanned or []) if isinstance(e, dict))
@@ -1255,14 +1357,20 @@ def load_repository_routes(
         else:
             plan_records.append(item)
 
-    open_sessions: dict[str, list[dict]] = {}
+    tracked_sessions: dict[str, list[dict]] = {}
     for rec in plan_records:
         rid = str(rec.get("route_id") or "")
         sess = session_by_route.get(rid, rec.get("owner_session"))
-        if rid and rid not in close_by_route and isinstance(sess, dict):
-            open_sessions.setdefault(str(rec.get("host_agent") or "agy"), []).append(sess)
+        if rid and isinstance(sess, dict):
+            tracked_sessions.setdefault(str(rec.get("host_agent") or "agy"), []).append(sess)
+    for rec in raw_route_records:
+        if rec.get("format") == AGENT_EVENT_FORMAT:
+            host = rec.get("host")
+            owner_sid = rec.get("owner_session_id")
+            if isinstance(host, str) and host and isinstance(owner_sid, str) and owner_sid:
+                tracked_sessions.setdefault(host, []).append({"host": host, "session_id": owner_sid})
     agent_states = _agent_events_by_agent(
-        raw_route_records + _tracker_events(open_sessions)
+        raw_route_records + _tracker_events(tracked_sessions, project_root=capture_root)
     )
     agents_by_route: dict[str, list[dict]] = {}
     for state in agent_states.values():
@@ -1424,7 +1532,7 @@ def load_repository_routes(
             owner_alive=owner_alive,
             worker_proc=worker_proc,
             worker_alive=worker_alive,
-            launch_linked=route_id in subagent_by_route or route_id in worker_name_by_route,
+            launch_linked=route_id in subagent_by_route or route_id in worker_name_by_route or route_id in agents_by_route,
             agent_states=route_agents,
         )
 
@@ -1470,7 +1578,10 @@ def load_repository_routes(
             "worker_alive": worker_alive,
             "worker_name": worker_name,
             "subagent_id": subagent_by_route.get(route_id),
-            "agent_id": next((a["agent_id"] for a in agents_by_route.get(route_id, []) if a["state"] == "running"), subagent_by_route.get(route_id)),
+            "agent_id": next(
+                (a["agent_id"] for a in agents_by_route.get(route_id, []) if a["state"] == "running"),
+                next((a["agent_id"] for a in agents_by_route.get(route_id, [])), subagent_by_route.get(route_id)),
+            ),
             "owner_session": owner_sess,
             **run_fields,
         }

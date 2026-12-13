@@ -6,6 +6,7 @@ import io
 import json
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 
 import pytest
@@ -15,6 +16,18 @@ from agroute.adapters import CodexAdapter
 from agroute.cli import main
 from agroute.route_store import append_route_records, read_route_records
 from agroute.routes import ROUTE_ATTACH_FORMAT
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_created_test_trees(tmp_path):
+    baseline = set(tmp_path.iterdir())
+    yield
+    for entry in list(tmp_path.iterdir()):
+        if entry not in baseline:
+            if entry.is_symlink() or entry.is_file():
+                entry.unlink(missing_ok=True)
+            elif entry.exists():
+                shutil.rmtree(entry, ignore_errors=True)
 
 
 def _isolate_homes(monkeypatch, tmp_path: Path) -> Path:
@@ -31,6 +44,7 @@ def _isolate_homes(monkeypatch, tmp_path: Path) -> Path:
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(fake_home / ".claude"))
     monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(tmp_path / "spool"))
     for var in (
+        "AGROUTE_CODEX_STATE_DIR",
         "AGROUTE_SESSION_ID",
         "ANTIGRAVITY_CONVERSATION_ID",
         "CODEX_THREAD_ID",
@@ -77,12 +91,17 @@ def _seed_codex_fixture(codex_home: Path) -> None:
 
     parent_rp = rollouts / "rollout-parent-1.jsonl"
     parent_rp.write_text(
-        json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}}) + "\n",
+        json.dumps({"type": "session_meta", "payload": {"id": "parent-1"}})
+        + "\n"
+        + json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}})
+        + "\n",
         encoding="utf-8",
     )
     child_done_rp = rollouts / "rollout-child-done.jsonl"
     child_done_rp.write_text(
-        json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "c1"}})
+        json.dumps({"type": "session_meta", "payload": {"id": "child-done"}})
+        + "\n"
+        + json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "c1"}})
         + "\n"
         + json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "c1"}})
         + "\n",
@@ -90,7 +109,9 @@ def _seed_codex_fixture(codex_home: Path) -> None:
     )
     child_killed_rp = rollouts / "rollout-child-killed.jsonl"
     child_killed_rp.write_text(
-        json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "c2"}})
+        json.dumps({"type": "session_meta", "payload": {"id": "child-killed"}})
+        + "\n"
+        + json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "c2"}})
         + "\n"
         + json.dumps(
             {
@@ -103,7 +124,10 @@ def _seed_codex_fixture(codex_home: Path) -> None:
     )
     child_orphan_rp = rollouts / "rollout-child-orphan.jsonl"
     child_orphan_rp.write_text(
-        json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "c3"}}) + "\n",
+        json.dumps({"type": "session_meta", "payload": {"id": "child-orphan"}})
+        + "\n"
+        + json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "c3"}})
+        + "\n",
         encoding="utf-8",
     )
 
@@ -161,7 +185,7 @@ def _run_hook(monkeypatch, capsys, argv: list[str], payload: object) -> tuple[in
     return rc, json.loads(out) if out else {}
 
 
-def test_codex_adapter_uses_model_protocol_not_deterministic_tracker(tmp_path, monkeypatch):
+def test_codex_adapter_exposes_deterministic_native_tracker(tmp_path, monkeypatch):
     codex_home = _isolate_homes(monkeypatch, tmp_path)
     _seed_codex_fixture(codex_home)
     repo, _, _ = _seed_repo(tmp_path)
@@ -177,7 +201,12 @@ def test_codex_adapter_uses_model_protocol_not_deterministic_tracker(tmp_path, m
 
     adapter = get_adapter("codex")
     assert isinstance(adapter, CodexAdapter)
-    assert adapter.native_agent_tracker() is None
+    tracker = adapter.native_agent_tracker()
+    assert tracker is not None
+    events = {ev["agent_id"]: ev for ev in tracker.scan(["parent-1"])}
+    assert (events["child-done"]["event"], events["child-done"]["reason"]) == ("ended", "completed")
+    assert (events["child-killed"]["event"], events["child-killed"]["reason"]) == ("ended", "killed")
+    assert (events["child-orphan"]["event"], events["child-orphan"]["reason"]) == ("ended", "owner_gone")
     assert not any(
         rec.get("format") == "agroute-agent-event-v1" for rec in read_route_records(router.config.state_root)
     )

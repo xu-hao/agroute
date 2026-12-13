@@ -1225,9 +1225,11 @@ class CodexAdapter(AgentAdapter):
             params["task_name"] += "_" + route_id.removeprefix("route-")
         return super().tag_native_invocation(invocation, route_id)
 
-    def native_agent_tracker(self) -> Any | None:
-        """Codex has no deterministic subagent instrumentation; stay on the model-based protocol."""
-        return None
+    def native_agent_tracker(self, state_dir: Path | None = None, **paths: Any) -> Any:
+        """Track `spawn_agent` subagents from Codex SQLite state, turn status, rollouts, and writer locks."""
+        from .native_codex import CodexNativeTracker
+
+        return CodexNativeTracker(state_dir, **paths)
 
     def migrate_usage_state(self, state: dict, raw: dict) -> None:
         from .usage import _migrate_codex_limit
