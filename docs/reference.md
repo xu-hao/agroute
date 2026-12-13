@@ -1112,8 +1112,9 @@ not create a howhard capability observation. JSON exposes `route_status`, `outco
     translated Codex stream), and executions without a recorded file or recognizable worker
     transcript explicitly show no transcript. Codex native subagents resolve their child
     rollouts by child thread `agent_id` under `$AGROUTE_CODEX_STATE_DIR` / `$CODEX_HOME` /
-    `~/.codex`, so both routed and unlinked live Codex workers appear in Active agents with
-    bound message logs.
+    `~/.codex`, and repository snapshots discover owning Codex sessions from open or closed
+    routes as well as `threads.cwd` within the repository, so both routed and unlinked live
+    Codex workers appear in Active agents with bound message logs even without an open plan.
   - **`QUOTAS` view (`u` / `Tab`)**: full-height, cursor-navigable `#quotas` Textual `DataTable`
     with 16 columns (`POOL`, `PLAN`, `ROLE`, `STATUS`, `WIN`, `%USED`, `%RSV(nom)`, `%RSV(eff)`,
     `%LEFT`, `$CAP`, `$USED`, `$RSV(nom)`, `$LIVE`, `$RSV(eff)`, `$LEFT`, and `RESETS`) across multi-pool
@@ -1526,13 +1527,16 @@ thread IDs, and rollout paths outside the state directory, and never takes a loc
 
 | Source | What it gives |
 | --- | --- |
-| `state_<N>.sqlite` (`threads` table, highest numeric `<N>`) | every spawned child thread (`id`, `rollout_path`, `source` JSON with `subagent.thread_spawn.parent_thread_id` and `agent_path`, `agent_path`, `model`, `archived`, `created_at`, `updated_at`), excluding non-spawned side-agents (`{"subagent": {"other": "guardian"}}`) |
-| `thread_history_<N>.sqlite` (`thread_turns` table, highest numeric `<N>`, latest turn by `rollout_ordinal` / `rowid`) | per-turn lifecycle `status` (`inProgress`, `completed`, `interrupted`, `failed`), `started_at`, and `completed_at` |
-| Child `rollout_path` JSONL (`session_meta` + runtime `event_msg` records) | initial launch prompt (`agroute-route: route-<12 hex>` when plaintext, skipping forked parent history before `subagent_history_start_ordinal`), plus turn lifecycle fallback (`task_started`, `task_complete`, `turn_aborted`) when `thread_history_*.sqlite` is absent or has no row for the child |
+| `state_<N>.sqlite` (`threads` table, highest numeric `<N>`) | every spawned child thread (`id`, `rollout_path`, `source` JSON with `subagent.thread_spawn.parent_thread_id` and `agent_path`, `agent_path`, `cwd`, `model`, `archived`, `created_at`, `updated_at`), excluding non-spawned side-agents (`{"subagent": {"other": "guardian"}}`), plus repository-scoped owner session discovery via `threads.cwd` |
+| `thread_history_<N>.sqlite` (`thread_turns` table, highest numeric `<N>`, turns ordered by `rollout_ordinal` / `rowid`) | per-turn lifecycle `status` (`inProgress`, `completed`, `interrupted`, `failed`), `started_at`, and `completed_at` |
+| Child `rollout_path` JSONL (`session_meta` + runtime `event_msg` records, read within strict head/tail and per-line byte bounds) | initial launch prompt (`agroute-route: route-<12 hex>` when plaintext, skipping up to 1 MiB of forked parent history before `subagent_history_start_ordinal` within a 512 KiB launch head and 256 KiB per-line cap), plus turn lifecycle fallback (`task_started`, `task_complete`, `turn_aborted`) from a bounded 1 MiB tail window when `thread_history_*.sqlite` is absent or has no row for the child |
 | `thread-writer-locks/<child_id>.lock` | `flock`ed by the live Codex process owning that thread and inspected read-only via `/proc/locks` (with bare-inode fallback for btrfs subvolumes) |
 
 `scan(owner_sessions)` discovers spawned children and nested descendants of `owner_sessions` up to
-bounded depth (`32`), deduplicated by child thread ID:
+bounded depth (`32`), deduplicated by child thread ID. Repository route loads pass sessions from
+both open and closed routes and augment them with `discover_owner_sessions(capture_root)` (matching
+`threads.cwd` inside the repository), so unlinked live Codex workers remain visible with zero plans
+or after all routes in the session close:
 
 | Child turn & lock state | Event | `reason` | `source` |
 | --- | --- | --- | --- |
@@ -1542,13 +1546,17 @@ bounded depth (`32`), deduplicated by child thread ID:
 | open turn (`inProgress` or unmatched `task_started`) with `archived = 1` | `ended` | `killed` | `state:codex-threads` |
 | open turn with `archived = 0` and `thread-writer-locks/<id>.lock` held in `/proc/locks` | `started` | — | `state:codex-threads` |
 | open turn with `archived = 0` and `thread-writer-locks/<id>.lock` missing or not held | `ended` | `owner_gone` | `state:thread-writer-lock` |
-| missing/unreadable/symlinked database, unrecognized schema or turn status, no recorded turn yet, or unreadable `/proc/locks` for an active non-archived open turn | none (state `unknown`) | | |
+| missing/unreadable/symlinked database, unrecognized schema or turn status, no recorded turn yet (or an oversized rollout whose 1 MiB tail contains no lifecycle `event_msg`), or unreadable `/proc/locks` for an active non-archived open turn | none (state `unknown`) | | |
 
 `started` carries the latest turn's start timestamp (`started_at` or rollout `task_started`
-timestamp, falling back to `updated_at` / `created_at`), so a multi-turn worker woken after
-completing an earlier turn emits a strictly newer `started` event that supersedes the prior
-`ended`. Terminal turn events carry the turn completion or rollout event timestamp (falling back to
-`updated_at`). `route_id` is resolved strictly from runtime-written fields, never model reply text:
+timestamp, falling back to `updated_at` / `created_at`). When a higher-ordinal resumed turn shares
+the same 1-second integer timestamp as a preceding turn's end, its `started` timestamp advances
+monotonically past the prior turn's end (`+1 µs` per resumed turn, tagged as a resumed-turn start
+for same-second reduction against persisted sub-second end snapshots) so multi-turn wakeups always
+supersede the prior `ended`. Terminal turn events carry `completed_at` or the rollout event
+timestamp, falling back to `threads.updated_at` and then `started_at` (clamped so completion never
+precedes the turn's start). `route_id` is resolved strictly from runtime-written fields, never model
+reply text:
 first an unambiguous `agroute-route: route-<12 hex>` line in the initial launch user/agent message
 of the rollout (before any assistant response, reasoning, or tool call), else `route-<12 hex>` or
 the trailing `_<12 hex>` suffix on the leaf segment of `agent_path` (`threads.agent_path` or

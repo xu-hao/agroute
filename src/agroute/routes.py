@@ -1090,6 +1090,10 @@ class ScanTime(str):
     """Observation time for an untimed tracker event. Serializes as a normal v1 timestamp."""
 
 
+class ResumedTurnTime(str):
+    """Turn-start timestamp for a higher-ordinal resumed turn. Serializes as a normal v1 timestamp."""
+
+
 def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
     """Collapse agent events to one state per (host, agent_id).
 
@@ -1123,8 +1127,17 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
             and rec.get("reason") == current["reason"] == "killed"
         ):
             continue
-        rank = (_event_time(at), event == "ended")
-        if current["state"] is None or rank > current["_rank"]:
+        event_dt = _event_time(at)
+        same_second_resumed = (
+            isinstance(at, ResumedTurnTime)
+            and event == "started"
+            and current["state"] == "ended"
+            and not isinstance(current.get("at"), ResumedTurnTime)
+            and event_dt != datetime.min.replace(tzinfo=timezone.utc)
+            and int(event_dt.timestamp()) == int(_event_time(current.get("at")).timestamp())
+        )
+        rank = (event_dt, event == "ended")
+        if current["state"] is None or same_second_resumed or rank > current["_rank"]:
             current["state"] = "ended" if event == "ended" else "running"
             current["_rank"] = rank
             current["source"] = str(rec.get("source") or "")
@@ -1135,15 +1148,25 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
     return states
 
 
-def _tracker_events(owner_sessions_by_host: dict[str, list[dict]]) -> list[dict]:
+def _tracker_events(
+    owner_sessions_by_host: dict[str, list[dict]],
+    *,
+    project_root: Path | None = None,
+) -> list[dict]:
     """Collect runtime-state events from adapter trackers; unrecognized state yields nothing."""
     events: list[dict] = []
     for host in registered_agents():
-        sessions = owner_sessions_by_host.get(host, [])
+        sessions = list(owner_sessions_by_host.get(host, []))
         try:
             tracker_factory = getattr(get_adapter(host), "native_agent_tracker", None)
             tracker = tracker_factory() if callable(tracker_factory) else None
-            scanned = tracker.scan(sessions) if tracker is not None else []
+            if tracker is None:
+                continue
+            discover_owners = getattr(tracker, "discover_owner_sessions", None)
+            if callable(discover_owners) and project_root is not None:
+                for sid in discover_owners(project_root) or ():
+                    sessions.append({"host": host, "session_id": sid})
+            scanned = tracker.scan(sessions)
         except Exception:
             continue
         events.extend(e for e in (scanned or []) if isinstance(e, dict))
@@ -1255,14 +1278,20 @@ def load_repository_routes(
         else:
             plan_records.append(item)
 
-    open_sessions: dict[str, list[dict]] = {}
+    tracked_sessions: dict[str, list[dict]] = {}
     for rec in plan_records:
         rid = str(rec.get("route_id") or "")
         sess = session_by_route.get(rid, rec.get("owner_session"))
-        if rid and rid not in close_by_route and isinstance(sess, dict):
-            open_sessions.setdefault(str(rec.get("host_agent") or "agy"), []).append(sess)
+        if rid and isinstance(sess, dict):
+            tracked_sessions.setdefault(str(rec.get("host_agent") or "agy"), []).append(sess)
+    for rec in raw_route_records:
+        if rec.get("format") == AGENT_EVENT_FORMAT:
+            host = rec.get("host")
+            owner_sid = rec.get("owner_session_id")
+            if isinstance(host, str) and host and isinstance(owner_sid, str) and owner_sid:
+                tracked_sessions.setdefault(host, []).append({"host": host, "session_id": owner_sid})
     agent_states = _agent_events_by_agent(
-        raw_route_records + _tracker_events(open_sessions)
+        raw_route_records + _tracker_events(tracked_sessions, project_root=capture_root)
     )
     agents_by_route: dict[str, list[dict]] = {}
     for state in agent_states.values():

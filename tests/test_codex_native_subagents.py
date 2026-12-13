@@ -6,6 +6,7 @@ import io
 import json
 from pathlib import Path
 import re
+import shutil
 import sqlite3
 
 import pytest
@@ -15,6 +16,18 @@ from agroute.adapters import CodexAdapter
 from agroute.cli import main
 from agroute.route_store import append_route_records, read_route_records
 from agroute.routes import ROUTE_ATTACH_FORMAT
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_created_test_trees(tmp_path):
+    baseline = set(tmp_path.iterdir())
+    yield
+    for entry in list(tmp_path.iterdir()):
+        if entry not in baseline:
+            if entry.is_symlink() or entry.is_file():
+                entry.unlink(missing_ok=True)
+            elif entry.exists():
+                shutil.rmtree(entry, ignore_errors=True)
 
 
 def _isolate_homes(monkeypatch, tmp_path: Path) -> Path:

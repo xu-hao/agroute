@@ -4,9 +4,11 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import fcntl
+import hashlib
 import json
 import os
 from pathlib import Path
+import shutil
 import sqlite3
 
 import pytest
@@ -42,6 +44,7 @@ CREATE TABLE threads (
     model TEXT,
     reasoning_effort TEXT,
     archived INTEGER NOT NULL DEFAULT 0,
+    cwd TEXT NOT NULL DEFAULT '',
     agent_path TEXT,
     agent_nickname TEXT,
     agent_role TEXT
@@ -106,6 +109,7 @@ class CodexState:
         created_at: int = 1797120000,
         updated_at: int = 1797120060,
         archived: int = 0,
+        cwd: str | Path = "",
         agent_path: str | None = None,
         rollout_records: list[dict] | None = None,
         rollout_path: Path | str | None = None,
@@ -117,9 +121,9 @@ class CodexState:
         with sqlite3.connect(self.state_db) as con:
             con.execute(
                 "INSERT OR REPLACE INTO threads "
-                "(id, rollout_path, created_at, updated_at, source, model, reasoning_effort, archived, agent_path) "
-                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (thread_id, str(rp), created_at, updated_at, source, model, effort, archived, agent_path),
+                "(id, rollout_path, created_at, updated_at, source, model, reasoning_effort, archived, cwd, agent_path) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (thread_id, str(rp), created_at, updated_at, source, model, effort, archived, str(cwd), agent_path),
             )
         return rp
 
@@ -164,6 +168,45 @@ class CodexState:
     def close(self) -> None:
         for tid in list(self._held_fds):
             self.release_lock(tid)
+        _remove_path_tree(self.root)
+
+
+def _remove_path_tree(target: Path) -> None:
+    if target.is_symlink() or target.is_file():
+        target.unlink(missing_ok=True)
+        return
+    if not target.exists():
+        return
+    for dirpath, dirnames, filenames in os.walk(target, topdown=True):
+        dp = Path(dirpath)
+        if not dp.is_symlink():
+            try:
+                dp.chmod(0o700)
+            except OSError:
+                pass
+        for fname in filenames:
+            fp = dp / fname
+            if not fp.is_symlink():
+                try:
+                    fp.chmod(0o600)
+                except OSError:
+                    pass
+    shutil.rmtree(target, ignore_errors=True)
+
+
+@pytest.fixture(autouse=True)
+def _cleanup_created_test_trees(tmp_path):
+    baseline = set(tmp_path.iterdir())
+    spool_dir = tmp_path / "agroute-spool"
+    spool_baseline = set(spool_dir.iterdir()) if spool_dir.is_dir() else set()
+    yield
+    if spool_dir.is_dir():
+        for item in list(spool_dir.iterdir()):
+            if item not in spool_baseline:
+                _remove_path_tree(item)
+    for entry in list(tmp_path.iterdir()):
+        if entry not in baseline:
+            _remove_path_tree(entry)
 
 
 @pytest.fixture
@@ -924,3 +967,499 @@ def test_message_log_reads_codex_child_rollout_by_agent_id(codex_state: CodexSta
     assert len(unrouted) == 1
     assert "ASSISTANT\nUnlinked worker progress" in read_agent_messages(unrouted[0])
     assert read_agent_messages({"host": "codex", "agent_id": "01a26cec-077c-7051-a082-999999999999"}) == MISSING
+
+
+def test_same_second_resumed_turn_outranks_persisted_ended(codex_state: CodexState, tmp_path):
+    _, router = _seed_repo(tmp_path)
+    plan = router.plan(
+        "codex",
+        {"decision_id": "a" * 64, "chosen": {"model": "codex/gpt-5.4", "effort": "high"}},
+        prompt="same-second multi-turn worker",
+        session_id=ROOT,
+        now="2026-12-13T00:00:00Z",
+    )
+    rid = plan["route_id"]
+    task_name = plan["invocation"]["parameters"]["task_name"]
+
+    codex_state.add_thread(
+        LIVE,
+        source=_spawn_source(ROOT, agent_path=f"/root/{task_name}"),
+        agent_path=f"/root/{task_name}",
+        model="gpt-5.4",
+        created_at=1797120060,
+        updated_at=1797120060,
+    )
+    codex_state.add_turn(
+        LIVE,
+        turn_id="t1",
+        ordinal=1,
+        status="completed",
+        started_at=1797120060,
+        completed_at=1797120060,
+    )
+    codex_state.hold_lock(LIVE)
+
+    tracker = get_adapter("codex").native_agent_tracker()
+    first = _by_agent(tracker.scan([ROOT]))[LIVE]
+    assert (first["event"], first["reason"], first["at"]) == ("ended", "completed", format_epoch(1797120060))
+    append_route_records(router.config.state_root, [first])
+
+    # Turn 2 starts in the exact same integer second (1797120060), including after a persisted
+    # sub-second ended record from an earlier rollout snapshot in that same second.
+    append_route_records(
+        router.config.state_root,
+        [dict(first, at="2026-12-13T00:01:00.750000Z")],
+    )
+    codex_state.add_turn(
+        LIVE,
+        turn_id="t2",
+        ordinal=2,
+        status="inProgress",
+        started_at=1797120060,
+        completed_at=None,
+    )
+
+    from agroute.validation import parse_timestamp
+
+    second = _by_agent(tracker.scan([ROOT]))[LIVE]
+    assert (second["event"], second["reason"], second["source"]) == ("started", None, "state:codex-threads")
+    assert parse_timestamp(second["at"]) > parse_timestamp(first["at"])
+
+    snap = router.list_routes(all_repos=False, now="2026-12-13T00:02:00Z")
+    assert snap["running_verified_count"] == 1
+    shown = router.show_route(rid, all_repos=False)
+    assert shown["run_state"] == "running"
+    assert shown["run_evidence"] == "deterministic"
+    assert shown["agent_id"] == LIVE
+
+    # Also verify rollout-fallback same-second wakeup when child has no row in thread_turns.
+    codex_state.add_thread(
+        ROLLOUT_FALLBACK_CHILD,
+        source=_spawn_source(ROOT),
+        rollout_records=[
+            {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "r1", "started_at": 1797120060}},
+            {
+                "type": "event_msg",
+                "payload": {"type": "task_complete", "turn_id": "r1", "started_at": 1797120060, "completed_at": 1797120060},
+            },
+            {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "r2", "started_at": 1797120060}},
+        ],
+    )
+    codex_state.hold_lock(ROLLOUT_FALLBACK_CHILD)
+    rollout_resumed = _by_agent(tracker.scan([ROOT]))[ROLLOUT_FALLBACK_CHILD]
+    assert rollout_resumed["event"] == "started"
+    assert parse_timestamp(rollout_resumed["at"]) > parse_timestamp(format_epoch(1797120060))
+
+
+def test_unlinked_codex_child_discovered_with_zero_plans_and_after_all_routes_closed(
+    codex_state: CodexState, tmp_path
+):
+    repo, router = _seed_repo(tmp_path)
+    other_repo = tmp_path / "unrelated-repo"
+    other_repo.mkdir()
+
+    # 1. Zero route plans in `repo`: ROOT runs in `repo / "subdir"`, while OTHER_ROOT runs in `other_repo`.
+    codex_state.add_thread(ROOT, source="cli", cwd=repo / "subdir")
+    codex_state.add_thread(
+        UNLINKED_LIVE,
+        source=_spawn_source(ROOT, agent_path="/root/zero_plan_worker"),
+        agent_path="/root/zero_plan_worker",
+        model="gpt-5.4-mini",
+        cwd=repo / "subdir",
+    )
+    codex_state.add_turn(UNLINKED_LIVE, status="inProgress", started_at=1797120020)
+    codex_state.hold_lock(UNLINKED_LIVE)
+
+    codex_state.add_thread(OTHER_ROOT, source="cli", cwd=other_repo)
+    codex_state.add_thread(
+        "other-repo-child",
+        source=_spawn_source(OTHER_ROOT, agent_path="/root/other_worker"),
+        cwd=other_repo,
+    )
+    codex_state.add_turn("other-repo-child", status="inProgress", started_at=1797120020)
+    codex_state.hold_lock("other-repo-child")
+
+    zero_plan_snap = router.list_routes(all_repos=False, now="2026-12-13T01:00:00Z")
+    assert zero_plan_snap["routes"] == []
+    assert zero_plan_snap["running_verified_count"] == 1
+    assert [a["agent_id"] for a in zero_plan_snap["unrouted_agents"]] == [UNLINKED_LIVE]
+
+    # 2. Only closed routes in `repo` (even when the session row has empty `cwd`):
+    # closing the session's last route must not drop its still-running unlinked Codex child.
+    closed_owner = "01a261aa-ec4a-7082-a793-000000000099"
+    closed_unlinked = "01a26cec-077c-7051-a082-00000000009a"
+    codex_state.release_lock(UNLINKED_LIVE)
+    codex_state.add_thread(closed_owner, source="cli", cwd="")
+    codex_state.add_thread(
+        closed_unlinked,
+        source=_spawn_source(closed_owner, agent_path="/root/post_close_helper"),
+        cwd="",
+    )
+    codex_state.add_turn(closed_unlinked, status="inProgress", started_at=1797120030)
+    codex_state.hold_lock(closed_unlinked)
+
+    rid = router.plan(
+        "codex",
+        {"decision_id": "b" * 64, "chosen": {"model": "codex/gpt-5.4", "effort": "high"}},
+        prompt="closed route",
+        session_id=closed_owner,
+        now="2026-12-13T00:00:10Z",
+    )["route_id"]
+    router.close_route(rid, status="done", now="2026-12-13T00:00:40Z")
+
+    after_close_snap = router.list_routes(all_repos=False, now="2026-12-13T01:00:00Z")
+    assert after_close_snap["routed_count"] == 0
+    assert after_close_snap["running_verified_count"] == 1
+    assert [a["agent_id"] for a in after_close_snap["unrouted_agents"]] == [closed_unlinked]
+
+
+def test_terminal_turn_without_completed_at_prefers_updated_at_over_started_at(
+    codex_state: CodexState, tmp_path
+):
+    _, router = _seed_repo(tmp_path)
+    cases = [
+        (COMPLETED_LOCKED, "completed", "completed", "c"),
+        (INTERRUPTED, "interrupted", "killed", "d"),
+        (FAILED, "failed", "failed", "e"),
+    ]
+    route_ids: dict[str, str] = {}
+    for child_id, turn_status, _, digit in cases:
+        plan = router.plan(
+            "codex",
+            {"decision_id": digit * 64, "chosen": {"model": "codex/gpt-5.4", "effort": "high"}},
+            prompt=f"terminal-{turn_status}",
+            role=f"worker {digit}",
+            session_id=ROOT,
+            now="2026-12-13T00:00:05Z",
+        )
+        rid = plan["route_id"]
+        route_ids[child_id] = rid
+        task_name = plan["invocation"]["parameters"]["task_name"]
+        codex_state.add_thread(
+            child_id,
+            source=_spawn_source(ROOT, agent_path=f"/root/{task_name}"),
+            agent_path=f"/root/{task_name}",
+            created_at=1797120005,
+            updated_at=1797120085,
+        )
+        codex_state.add_turn(
+            child_id,
+            status=turn_status,
+            started_at=1797120010,
+            completed_at=None,
+        )
+        # Persist a started record after started_at (1797120010) but before updated_at (1797120085).
+        append_route_records(
+            router.config.state_root,
+            [
+                {
+                    "format": "agroute-agent-event-v1",
+                    "host": "codex",
+                    "agent_id": child_id,
+                    "owner_session_id": ROOT,
+                    "event": "started",
+                    "reason": None,
+                    "source": "state:codex-threads",
+                    "at": format_epoch(1797120050),
+                    "route_id": rid,
+                    "model": "gpt-5.4",
+                }
+            ],
+        )
+
+    tracker = get_adapter("codex").native_agent_tracker()
+    events = _by_agent(tracker.scan([ROOT]))
+    for child_id, _, expected_reason, _ in cases:
+        ev = events[child_id]
+        assert (ev["event"], ev["reason"], ev["at"]) == ("ended", expected_reason, format_epoch(1797120085))
+        assert router.show_route(route_ids[child_id], all_repos=False)["run_state"] == "ended"
+
+    assert router.list_routes(all_repos=False, now="2026-12-13T01:00:00Z")["running_verified_count"] == 0
+
+
+def test_oversized_rollout_and_huge_single_line_read_is_strictly_byte_bounded(tmp_path, monkeypatch):
+    state_dir = tmp_path / "codex-oversized"
+    state = CodexState(state_dir, with_history=False)
+    try:
+        huge_rp = state.rollout_file(COMPLETED_LOCKED)
+        huge_rp.parent.mkdir(parents=True, exist_ok=True)
+        # Build a > 6 MiB rollout containing a single 5.5 MiB line without intermediate newlines,
+        # preceded by a plaintext route token in the launch head and followed by task_complete at the tail.
+        with huge_rp.open("wb") as out:
+            out.write(
+                (
+                    json.dumps({"type": "session_meta", "payload": {"id": COMPLETED_LOCKED}})
+                    + "\n"
+                    + json.dumps(
+                        {
+                            "timestamp": "2026-12-13T03:00:00Z",
+                            "type": "event_msg",
+                            "payload": {"type": "task_started", "turn_id": "t1"},
+                        }
+                    )
+                    + "\n"
+                    + json.dumps(
+                        {
+                            "type": "response_item",
+                            "payload": {
+                                "type": "message",
+                                "role": "user",
+                                "content": [{"type": "input_text", "text": "Brief\n\nagroute-route: route-abcdef012345"}],
+                            },
+                        }
+                    )
+                    + "\n"
+                ).encode("utf-8")
+            )
+            out.write(b'{"type":"response_item","payload":{"blob":"')
+            out.write(b"x" * (5500 * 1024))
+            out.write(b'"}}\n')
+            for idx in range(2000):
+                out.write(
+                    (
+                        json.dumps({"type": "response_item", "payload": {"idx": idx, "pad": "p" * 400}}) + "\n"
+                    ).encode("utf-8")
+                )
+            out.write(
+                (
+                    json.dumps(
+                        {
+                            "timestamp": "2026-12-13T03:05:00Z",
+                            "type": "event_msg",
+                            "payload": {"type": "task_complete", "turn_id": "t1"},
+                        }
+                    )
+                    + "\n"
+                ).encode("utf-8")
+            )
+
+        file_size = huge_rp.stat().st_size
+        assert file_size > 6 * 1024 * 1024
+        state.add_thread(COMPLETED_LOCKED, source=_spawn_source(ROOT), rollout_path=huge_rp)
+        state.hold_lock(COMPLETED_LOCKED)
+
+        read_stats = {"total_bytes": 0, "max_chunk": 0}
+        real_open = Path.open
+
+        class CountingHandle:
+            def __init__(self, inner):
+                self._inner = inner
+
+            def read(self, size: int = -1):
+                data = self._inner.read(size)
+                read_stats["total_bytes"] += len(data)
+                read_stats["max_chunk"] = max(read_stats["max_chunk"], len(data))
+                return data
+
+            def readline(self, size: int = -1):
+                data = self._inner.readline(size)
+                read_stats["total_bytes"] += len(data)
+                read_stats["max_chunk"] = max(read_stats["max_chunk"], len(data))
+                return data
+
+            def __iter__(self):
+                return self
+
+            def __next__(self):
+                line = self.readline()
+                if not line:
+                    raise StopIteration
+                return line
+
+            def __getattr__(self, name: str):
+                return getattr(self._inner, name)
+
+            def __enter__(self):
+                self._inner.__enter__()
+                return self
+
+            def __exit__(self, exc_type, exc, tb):
+                return self._inner.__exit__(exc_type, exc, tb)
+
+        def tracked_open(self_path: Path, *args, **kwargs):
+            handle = real_open(self_path, *args, **kwargs)
+            if self_path == huge_rp:
+                return CountingHandle(handle)
+            return handle
+
+        monkeypatch.setattr(Path, "open", tracked_open)
+        tracker = get_adapter("codex").native_agent_tracker(state_dir=state_dir)
+        ev = _by_agent(tracker.scan([ROOT]))[COMPLETED_LOCKED]
+        assert (ev["event"], ev["reason"], ev["at"], ev["route_id"]) == (
+            "ended",
+            "completed",
+            "2026-12-13T03:05:00Z",
+            "route-abcdef012345",
+        )
+        assert read_stats["max_chunk"] <= 262_145
+        assert read_stats["total_bytes"] <= 3 * 1024 * 1024
+
+        # If an oversized rollout's final 1 MiB tail contains no lifecycle event_msg across a
+        # skipped middle gap, the tracker yields unknown (no event) instead of guessing from stale head state.
+        gap_rp = state.rollout_file(ORPHAN_NO_LOCK)
+        with gap_rp.open("wb") as out:
+            out.write(
+                (
+                    json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "g1"}})
+                    + "\n"
+                    + json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "g1"}})
+                    + "\n"
+                ).encode("utf-8")
+            )
+            for idx in range(5000):
+                out.write((json.dumps({"type": "response_item", "payload": {"pad": "z" * 450}}) + "\n").encode("utf-8"))
+        state.add_thread(ORPHAN_NO_LOCK, source=_spawn_source(ROOT), rollout_path=gap_rp)
+        assert ORPHAN_NO_LOCK not in _by_agent(tracker.scan([ROOT]))
+    finally:
+        state.close()
+
+
+def _snapshot_tree_state(root: Path) -> dict[str, tuple[int, int, int, str]]:
+    snap: dict[str, tuple[int, int, int, str]] = {}
+    for path in sorted(root.rglob("*")):
+        rel = path.relative_to(root).as_posix()
+        assert not any(rel.endswith(suffix) for suffix in ("-wal", "-shm", "-journal")), (
+            f"unexpected SQLite sidecar created: {rel}"
+        )
+        st = path.lstat()
+        digest = hashlib.sha256(path.read_bytes()).hexdigest() if path.is_file() and not path.is_symlink() else "dir"
+        snap[rel] = (st.st_mode, st.st_size, st.st_mtime_ns, digest)
+    return snap
+
+
+@pytest.mark.asyncio
+async def test_tui_active_agents_and_strict_no_write_runtime_contract(codex_state: CodexState, tmp_path):
+    pytest.importorskip("textual")
+    from agroute.tui import build_app
+    from textual.widgets import DataTable, Input, Static
+
+    repo, router = _seed_repo(tmp_path)
+    plan = router.plan(
+        "codex",
+        {"decision_id": "f" * 64, "chosen": {"model": "codex/gpt-5.4", "effort": "high"}},
+        prompt="routed tui worker",
+        session_id=ROOT,
+        now="2026-12-13T00:00:00Z",
+    )
+    rid = plan["route_id"]
+    task_name = plan["invocation"]["parameters"]["task_name"]
+
+    codex_state.add_thread(ROOT, source="cli", cwd=repo)
+    codex_state.add_thread(
+        LIVE,
+        source=_spawn_source(ROOT, agent_path=f"/root/{task_name}"),
+        agent_path=f"/root/{task_name}",
+        cwd=repo,
+        rollout_records=[
+            {"timestamp": "2026-12-13T00:01:00Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}},
+            {
+                "timestamp": "2026-12-13T00:01:05Z",
+                "type": "response_item",
+                "payload": {
+                    "type": "message",
+                    "role": "assistant",
+                    "content": [{"type": "output_text", "text": "ROUTED_TUI_LOG_BODY"}],
+                },
+            },
+        ],
+    )
+    codex_state.add_turn(LIVE, status="inProgress", started_at=1797120060)
+    codex_state.hold_lock(LIVE)
+
+    codex_state.add_thread(
+        UNLINKED_LIVE,
+        source=_spawn_source(ROOT, agent_path="/root/tui_unlinked_helper"),
+        agent_path="/root/tui_unlinked_helper",
+        model="gpt-5.4-mini",
+        cwd=repo,
+        rollout_records=[
+            {"timestamp": "2026-12-13T00:02:00Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "u1"}},
+            {
+                "timestamp": "2026-12-13T00:02:05Z",
+                "type": "event_msg",
+                "payload": {"type": "agent_message", "message": "UNLINKED_TUI_LOG_BODY"},
+            },
+        ],
+    )
+    codex_state.add_turn(UNLINKED_LIVE, status="inProgress", started_at=1797120120)
+    codex_state.hold_lock(UNLINKED_LIVE)
+
+    codex_state.add_thread(COMPLETED_LOCKED, source=_spawn_source(ROOT), cwd=repo)
+    codex_state.add_turn(COMPLETED_LOCKED, status="completed", started_at=1797120010, completed_at=1797120040)
+    codex_state.hold_lock(COMPLETED_LOCKED)
+
+    before_writable = _snapshot_tree_state(codex_state.root)
+
+    app = build_app(
+        lambda: router.list_routes(all_repos=False, now="2026-12-13T01:00:00Z"),
+        refresh_interval=60,
+        probe_factory=None,
+    )
+    async with app.run_test(size=(120, 30)) as pilot:
+        await pilot.pause()
+        table = app.query_one("#routes", DataTable)
+        await pilot.press("s")
+        await pilot.pause()
+        app.screen.query_one("#filter-query", Input).value = "Active agents"
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert table.row_count == 2
+        row_keys = [str(r.key.value) for r in table.ordered_rows]
+        assert rid in row_keys
+        assert any(UNLINKED_LIVE in k for k in row_keys)
+
+        # Open bound message log modal via `g` on the selected live Codex worker.
+        await pilot.press("g")
+        await pilot.pause()
+        first_modal = str(app.screen.query_one("#show-body", Static).render())
+        await pilot.press("escape")
+        await pilot.pause()
+        await pilot.press("down")
+        await pilot.pause()
+        await pilot.press("g")
+        await pilot.pause()
+        second_modal = str(app.screen.query_one("#show-body", Static).render())
+        await pilot.press("escape")
+        await pilot.pause()
+        combined_modals = first_modal + "\n" + second_modal
+        assert "ROUTED_TUI_LOG_BODY" in combined_modals
+        assert "UNLINKED_TUI_LOG_BODY" in combined_modals
+
+        # Close the route and complete LIVE: with zero open plans left, UNLINKED_LIVE still shows in TUI Active agents.
+        router.close_route(rid, status="done", now="2026-12-13T00:10:00Z")
+        codex_state.add_turn(LIVE, turn_id="t1", ordinal=2, status="completed", started_at=1797120060, completed_at=1797120600)
+        before_writable = _snapshot_tree_state(codex_state.root)
+        app.action_refresh()
+        await pilot.pause()
+        assert table.row_count == 1
+        await pilot.press("g")
+        await pilot.pause()
+        assert "UNLINKED_TUI_LOG_BODY" in str(app.screen.query_one("#show-body", Static).render())
+        await pilot.press("escape")
+        await pilot.pause()
+
+    # Verify strict no-write contract on writable directory (zero file, mtime, size, or byte changes; zero WAL/SHM).
+    assert _snapshot_tree_state(codex_state.root) == before_writable
+
+    # Also verify strict no-write contract when the entire Codex state tree is read-only.
+    for path in sorted(codex_state.root.rglob("*"), reverse=True):
+        if not path.is_symlink():
+            path.chmod(0o555 if path.is_dir() else 0o444)
+    codex_state.root.chmod(0o555)
+    before_ro = _snapshot_tree_state(codex_state.root)
+    ro_snap = router.list_routes(all_repos=False, now="2026-12-13T01:00:00Z")
+    assert [a["agent_id"] for a in ro_snap["unrouted_agents"]] == [UNLINKED_LIVE]
+    assert _snapshot_tree_state(codex_state.root) == before_ro
+
+
+def test_fixture_teardown_removes_created_codex_runtime_trees(tmp_path):
+    transient_root = tmp_path / "transient-codex-tree"
+    transient = CodexState(transient_root)
+    transient.add_thread(LIVE, source=_spawn_source(ROOT))
+    transient.add_turn(LIVE, status="inProgress", started_at=1797120010)
+    transient.hold_lock(LIVE)
+    assert transient_root.is_dir()
+    transient.close()
+    assert not transient_root.exists()
+

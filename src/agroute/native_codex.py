@@ -4,35 +4,36 @@ Codex records runtime state for every spawned subagent thread without relying on
 
 - `state_<N>.sqlite` (`threads` table, highest numeric `<N>`): child thread `id`, `rollout_path`,
   `source` JSON (`{"subagent": {"thread_spawn": {"parent_thread_id": ..., "agent_path": ...}}}`),
-  `agent_path`, `model`, `archived`, `created_at`, and `updated_at`, separating spawned workers
-  from non-spawned side-agents (`{"subagent": {"other": "guardian"}}`);
-- `thread_history_<N>.sqlite` (`thread_turns` table, latest turn by `rollout_ordinal` / `rowid`),
-  with fallback to runtime `event_msg` lifecycle records (`task_started`, `task_complete`,
-  `turn_aborted`) in the child's `rollout_path` JSONL when `thread_history_*.sqlite` is absent or
-  has no row for the child;
+  `agent_path`, `cwd`, `model`, `archived`, `created_at`, and `updated_at`, separating spawned
+  workers from non-spawned side-agents (`{"subagent": {"other": "guardian"}}`);
+- `thread_history_<N>.sqlite` (`thread_turns` table, turns ordered by `rollout_ordinal` / `rowid`),
+  with bounded head/tail fallback to runtime `event_msg` lifecycle records (`task_started`,
+  `task_complete`, `turn_aborted`) in the child's `rollout_path` JSONL when `thread_history_*.sqlite`
+  is absent or has no row for the child;
 - `thread-writer-locks/<thread_id>.lock`: `flock`ed by the live Codex process owning that thread
   and inspected read-only through `/proc/locks` (never by taking a lock).
 
 Finished (`completed`), interrupted/aborted (`killed`), and failed (`failed`) turns end at their
-turn timestamp even when an idle daemon tab still holds the writer lock. An open turn (`inProgress`
-or unmatched `task_started`) is `killed` if `archived == 1`, `started` while its writer lock is
-held, `owner_gone` when its writer lock is missing or unheld, and unknown (no event) when
-`/proc/locks` cannot be read.
+turn timestamp (falling back to `threads.updated_at`, then `started_at`) even when an idle daemon
+tab still holds the writer lock. An open turn (`inProgress` or unmatched `task_started`) is
+`killed` if `archived == 1`, `started` while its writer lock is held, `owner_gone` when its writer
+lock is missing or unheld, and unknown (no event) when `/proc/locks` cannot be read.
 """
 
 from __future__ import annotations
 
 from collections import deque
 from collections.abc import Iterable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
+from typing import BinaryIO
 
 from .native_agy import _held_lock_keys
-from .routes import AGENT_EVENT_FORMAT, ScanTime
+from .routes import AGENT_EVENT_FORMAT, ResumedTurnTime, ScanTime
 from .validation import format_timestamp
 
 STATE_DIR_ENV = "AGROUTE_CODEX_STATE_DIR"
@@ -61,7 +62,11 @@ _TURN_STATUSES = frozenset({"inProgress", "completed", "interrupted", "failed"})
 
 _MAX_SPAWN_DEPTH = 32
 _LAUNCH_HEAD_LINES = 64
-_LAUNCH_HEAD_BYTES = 1 << 20
+_LAUNCH_HEAD_BYTES = 512 * 1024
+_MAX_FORK_SKIP_BYTES = 1024 * 1024
+_ROLLOUT_TAIL_BYTES = 1024 * 1024
+_MAX_LINE_BYTES = 256 * 1024
+_SKIP_CHUNK_BYTES = 64 * 1024
 _EPOCH_MS_THRESHOLD = 10**12
 
 
@@ -145,12 +150,12 @@ def _db_flag(value: object) -> bool | None:
     return None
 
 
-def _iso_timestamp(value: object) -> str | None:
-    """Normalize a positive Unix epoch (seconds or milliseconds) or ISO-8601 string to UTC ISO."""
+def _parse_dt(value: object) -> datetime | None:
+    """Parse a positive Unix epoch (seconds or milliseconds) or ISO-8601 string to UTC `datetime`."""
     if type(value) in (int, float) and value > 0:
         seconds = float(value) / 1000.0 if value >= _EPOCH_MS_THRESHOLD else float(value)
         try:
-            return format_timestamp(datetime.fromtimestamp(seconds, tz=timezone.utc))
+            return datetime.fromtimestamp(seconds, tz=timezone.utc)
         except (OSError, OverflowError, ValueError):
             return None
     if isinstance(value, bytes):
@@ -164,7 +169,7 @@ def _iso_timestamp(value: object) -> str | None:
     if not raw:
         return None
     if re.fullmatch(r"\d+", raw):
-        return _iso_timestamp(int(raw))
+        return _parse_dt(int(raw))
     match = _DB_TIME_RE.match(raw)
     if not match:
         return None
@@ -175,9 +180,15 @@ def _iso_timestamp(value: object) -> str | None:
         parsed = datetime.fromisoformat(f"{day}T{clock}.{micro}{offset}")
         if parsed.year < 1970:
             return None
-        return format_timestamp(parsed.astimezone(timezone.utc))
+        return parsed.astimezone(timezone.utc)
     except (ValueError, OverflowError):
         return None
+
+
+def _iso_timestamp(value: object) -> str | None:
+    """Normalize a positive Unix epoch or ISO-8601 string to UTC ISO."""
+    parsed = _parse_dt(value)
+    return format_timestamp(parsed) if parsed is not None else None
 
 
 def _highest_numbered_sqlite(directory: Path, pattern: re.Pattern[str]) -> Path | None:
@@ -224,6 +235,21 @@ def _safe_file_within(path: Path, root: Path) -> bool:
         return False
 
 
+def _cwd_matches_project(cwd_str: str, project_root: Path) -> bool:
+    """Return True when `cwd_str` is equal to or inside `project_root`."""
+    raw = cwd_str.strip()
+    if not raw or not os.path.isabs(raw):
+        return False
+    try:
+        proj_abs = Path(os.path.abspath(project_root))
+        proj_real = Path(os.path.realpath(project_root))
+        cwd_abs = Path(os.path.abspath(raw))
+        cwd_real = Path(os.path.realpath(raw))
+        return cwd_abs.is_relative_to(proj_abs) or cwd_real.is_relative_to(proj_real)
+    except (OSError, ValueError):
+        return False
+
+
 def _is_injected_workspace_block(text: str) -> bool:
     """Return True for Codex runtime-injected AGENTS.md / environment_context user blocks."""
     stripped = text.lstrip()
@@ -243,7 +269,7 @@ def _extract_plaintext_blocks(content: object, *, skip_workspace_context: bool =
         if isinstance(item, str):
             text = item
         elif isinstance(item, dict):
-            if item.get("type") == "encrypted_content" or "encrypted_content" in item and "text" not in item:
+            if item.get("type") == "encrypted_content" or ("encrypted_content" in item and "text" not in item):
                 continue
             raw_text = item.get("text")
             text = raw_text if isinstance(raw_text, str) else ""
@@ -281,6 +307,149 @@ def _parse_spawn_source(raw_source: str | None) -> tuple[str, str | None] | None
     return parent_id, agent_path
 
 
+def _drain_to_newline(handle: BinaryIO, budget: int) -> tuple[int, bool, bool]:
+    """Drain remaining bytes of the current line in bounded chunks.
+
+    Returns `(bytes_consumed, reached_newline, hit_eof)`.
+    """
+    consumed = 0
+    while consumed < budget:
+        step = handle.readline(min(_SKIP_CHUNK_BYTES, budget - consumed))
+        if not step:
+            return consumed, False, True
+        consumed += len(step)
+        if step.endswith(b"\n"):
+            return consumed, True, False
+    return consumed, False, False
+
+
+def _read_bounded_line(handle: BinaryIO, budget: int) -> tuple[bytes | None, int, bool]:
+    """Read at most one line within `budget`, refusing to buffer lines larger than `_MAX_LINE_BYTES`.
+
+    Returns `(line_bytes_or_None_if_oversized, bytes_consumed, hit_eof)`.
+    """
+    if budget <= 0:
+        return None, 0, False
+    cap = min(_MAX_LINE_BYTES + 1, budget)
+    chunk = handle.readline(cap)
+    if not chunk:
+        return None, 0, True
+    consumed = len(chunk)
+    if chunk.endswith(b"\n") and consumed <= _MAX_LINE_BYTES:
+        return chunk, consumed, False
+    if not chunk.endswith(b"\n") and consumed < cap and consumed <= _MAX_LINE_BYTES:
+        # `readline(cap)` returned fewer than `cap` bytes without `\n`, which only occurs at EOF.
+        return chunk, consumed, True
+    extra, _, eof = _drain_to_newline(handle, budget - consumed)
+    return None, consumed + extra, eof
+
+
+def _parse_rollout_turn_event(
+    record: dict, current_started_dt: datetime | None
+) -> tuple[dict | None, datetime | None]:
+    """Extract one turn lifecycle dict from an `event_msg` record, if recognized."""
+    if record.get("type") != "event_msg":
+        return None, current_started_dt
+    payload = record.get("payload")
+    if not isinstance(payload, dict):
+        return None, current_started_dt
+    etype = payload.get("type")
+    rec_dt = _parse_dt(record.get("timestamp"))
+    if etype == "task_started":
+        started_dt = rec_dt or _parse_dt(payload.get("started_at"))
+        return (
+            {
+                "status": "inProgress",
+                "started_at": started_dt,
+                "completed_at": None,
+                "source": SOURCE_ROLLOUT,
+            },
+            started_dt,
+        )
+    if etype in ("task_complete", "turn_aborted", "task_failed", "turn_failed"):
+        status = (
+            "completed"
+            if etype == "task_complete"
+            else ("interrupted" if etype == "turn_aborted" else "failed")
+        )
+        started_dt = _parse_dt(payload.get("started_at")) or current_started_dt
+        completed_dt = rec_dt or _parse_dt(payload.get("completed_at"))
+        return (
+            {
+                "status": status,
+                "started_at": started_dt,
+                "completed_at": completed_dt,
+                "source": SOURCE_ROLLOUT,
+            },
+            current_started_dt,
+        )
+    return None, current_started_dt
+
+
+def _resolve_turn_sequence(turns: list[dict], thread: dict) -> dict | None:
+    """Resolve a child's ordered turn sequence into a monotonic latest turn state.
+
+    - Terminal turns without `completed_at` prefer `threads.updated_at` before `started_at`,
+      clamped so completion never precedes the turn's own start.
+    - Higher-ordinal resumed turns (`index > 0`) guarantee a start timestamp strictly greater
+      than the preceding turn's end timestamp even when SQLite stores 1-second integers.
+    """
+    if not turns:
+        return None
+    updated_dt = thread["updated_dt"]
+    created_dt = thread["created_dt"]
+    last_end_dt: datetime | None = None
+    resolved_last: dict | None = None
+
+    for index, raw_turn in enumerate(turns):
+        status = raw_turn.get("status")
+        is_final = index == len(turns) - 1
+        if status not in _TURN_STATUSES:
+            if is_final:
+                return None
+            continue
+
+        raw_start_dt = _parse_dt(raw_turn.get("started_at")) if not isinstance(raw_turn.get("started_at"), datetime) else raw_turn["started_at"]
+        raw_comp_dt = _parse_dt(raw_turn.get("completed_at")) if not isinstance(raw_turn.get("completed_at"), datetime) else raw_turn["completed_at"]
+        is_resumed = index > 0
+
+        start_dt = raw_start_dt
+        if start_dt is None and not is_resumed:
+            start_dt = updated_dt or created_dt
+        if last_end_dt is not None and (start_dt is None or start_dt <= last_end_dt):
+            start_dt = last_end_dt + timedelta(microseconds=1)
+
+        if status in ("completed", "interrupted", "failed"):
+            if raw_comp_dt is not None:
+                end_dt = raw_comp_dt
+            elif is_final and updated_dt is not None:
+                end_dt = updated_dt
+            elif raw_start_dt is not None:
+                end_dt = raw_start_dt
+            else:
+                end_dt = updated_dt or created_dt
+            if start_dt is not None and (end_dt is None or end_dt < start_dt):
+                end_dt = start_dt
+            last_end_dt = end_dt
+            resolved_last = {
+                "status": status,
+                "started_dt": start_dt,
+                "completed_dt": end_dt,
+                "resumed": is_resumed,
+                "source": raw_turn["source"],
+            }
+        else:
+            resolved_last = {
+                "status": "inProgress",
+                "started_dt": start_dt,
+                "completed_dt": None,
+                "resumed": is_resumed,
+                "source": raw_turn["source"],
+            }
+
+    return resolved_last
+
+
 class CodexNativeTracker:
     """Derive `agroute-agent-event-v1` records for Codex native subagents from runtime state."""
 
@@ -290,7 +459,8 @@ class CodexNativeTracker:
 
     # -- SQLite & rollout readers ----------------------------------------------
 
-    def _read_threads(self) -> dict[str, dict] | None:
+    def _read_threads_table(self) -> tuple[dict[str, dict], dict[str, str]] | None:
+        """Return `(spawned_threads, cwd_by_thread_id)` from highest numeric `state_<N>.sqlite`."""
         if self.state_dir.is_symlink() or not self.state_dir.is_dir():
             return None
         db_path = _highest_numbered_sqlite(self.state_dir, _STATE_DB_RE)
@@ -303,11 +473,13 @@ class CodexNativeTracker:
             if not _REQUIRED_THREAD_COLUMNS <= columns:
                 return None
             has_agent_path = "agent_path" in columns
+            has_cwd = "cwd" in columns
             has_created_ms = "created_at_ms" in columns
             has_updated_ms = "updated_at_ms" in columns
             has_archived_at = "archived_at" in columns
 
             agent_path_expr = "typeof(agent_path), agent_path" if has_agent_path else "'null', NULL"
+            cwd_expr = "typeof(cwd), cwd" if has_cwd else "'null', NULL"
             created_ms_expr = "created_at_ms" if has_created_ms else "NULL"
             updated_ms_expr = "updated_at_ms" if has_updated_ms else "NULL"
             archived_at_expr = "archived_at" if has_archived_at else "NULL"
@@ -316,7 +488,7 @@ class CodexNativeTracker:
             rows = db.execute(
                 "SELECT typeof(id), id, typeof(rollout_path), rollout_path, "
                 "created_at, updated_at, typeof(source), source, typeof(model), model, "
-                f"archived, {agent_path_expr}, {created_ms_expr}, {updated_ms_expr}, {archived_at_expr} "
+                f"archived, {agent_path_expr}, {cwd_expr}, {created_ms_expr}, {updated_ms_expr}, {archived_at_expr} "
                 "FROM threads"
             ).fetchall()
         except (sqlite3.Error, OSError):
@@ -326,6 +498,7 @@ class CodexNativeTracker:
                 db.close()
 
         threads: dict[str, dict] = {}
+        cwd_by_tid: dict[str, str] = {}
         for (
             id_t,
             raw_id,
@@ -340,6 +513,8 @@ class CodexNativeTracker:
             archived,
             ap_t,
             raw_ap,
+            cwd_t,
+            raw_cwd,
             created_ms,
             updated_ms,
             archived_at,
@@ -350,17 +525,23 @@ class CodexNativeTracker:
                 source = _decode_db_text(src_t, raw_src)
                 model = _decode_db_text(model_t, raw_model)
                 col_agent_path = _decode_db_text(ap_t, raw_ap)
+                cwd_val = _decode_db_text(cwd_t, raw_cwd)
             except UnicodeDecodeError:
                 continue
             archived_flag = _db_flag(archived)
             if not valid_thread_id(tid) or archived_flag is None or source is None:
                 continue
+            if isinstance(cwd_val, str) and cwd_val.strip():
+                cwd_by_tid[tid] = cwd_val.strip()
             spawn = _parse_spawn_source(source)
             if spawn is None:
                 continue
             parent_id, src_agent_path = spawn
             if parent_id == tid:
                 continue
+            created_dt = _parse_dt(created_ms) or _parse_dt(created_at)
+            updated_dt = _parse_dt(updated_ms) or _parse_dt(updated_at)
+            archived_dt = _parse_dt(archived_at)
             threads[tid] = {
                 "id": tid,
                 "parent": parent_id,
@@ -369,11 +550,45 @@ class CodexNativeTracker:
                 "archived": archived_flag,
                 "col_agent_path": col_agent_path if isinstance(col_agent_path, str) and col_agent_path.strip() else None,
                 "src_agent_path": src_agent_path,
-                "created_at": _iso_timestamp(created_ms) or _iso_timestamp(created_at),
-                "updated_at": _iso_timestamp(updated_ms) or _iso_timestamp(updated_at),
-                "archived_at": _iso_timestamp(archived_at),
+                "created_dt": created_dt,
+                "updated_dt": updated_dt,
+                "archived_dt": archived_dt,
+                "created_at": format_timestamp(created_dt) if created_dt is not None else None,
+                "updated_at": format_timestamp(updated_dt) if updated_dt is not None else None,
+                "archived_at": format_timestamp(archived_dt) if archived_dt is not None else None,
             }
-        return threads
+        return threads, cwd_by_tid
+
+    def _read_threads(self) -> dict[str, dict] | None:
+        loaded = self._read_threads_table()
+        return loaded[0] if loaded is not None else None
+
+    def discover_owner_sessions(self, project_root: Path) -> list[str]:
+        """Discover Codex owner thread IDs whose working directory is inside `project_root`."""
+        loaded = self._read_threads_table()
+        if loaded is None:
+            return []
+        spawned_threads, cwd_by_tid = loaded
+        owners: set[str] = set()
+        for tid, cwd_val in cwd_by_tid.items():
+            if not _cwd_matches_project(cwd_val, project_root):
+                continue
+            if tid not in spawned_threads:
+                owners.add(tid)
+                continue
+            current = tid
+            seen = {current}
+            for _ in range(_MAX_SPAWN_DEPTH):
+                row = spawned_threads.get(current)
+                if row is None:
+                    break
+                parent_id = row["parent"]
+                owners.add(parent_id)
+                if parent_id in seen:
+                    break
+                seen.add(parent_id)
+                current = parent_id
+        return sorted(owners)
 
     def _resolve_child_rollout_path(self, raw_path: str) -> Path | None:
         if not raw_path:
@@ -392,8 +607,8 @@ class CodexNativeTracker:
             return None
         return self._resolve_child_rollout_path(threads[thread_id]["rollout_path"])
 
-    def _read_latest_turns(self) -> tuple[bool, dict[str, dict]] | None:
-        """Return `(history_present, {thread_id: latest_turn})` or `None` if a present history DB is invalid."""
+    def _read_turns_by_thread(self) -> tuple[bool, dict[str, list[dict]]] | None:
+        """Return `(history_present, {thread_id: ordered_turns})` or `None` if a present DB is invalid."""
         db_path = _highest_numbered_sqlite(self.state_dir, _HISTORY_DB_RE)
         if db_path is None:
             return False, {}
@@ -417,7 +632,7 @@ class CodexNativeTracker:
             if db is not None:
                 db.close()
 
-        latest: dict[str, dict] = {}
+        by_thread: dict[str, list[dict]] = {}
         for tid_t, raw_tid, ordinal, rowid, status_t, raw_status, started_at, completed_at in rows:
             try:
                 tid = _decode_db_text(tid_t, raw_tid)
@@ -427,127 +642,104 @@ class CodexNativeTracker:
             if not valid_thread_id(tid) or type(rowid) is not int:
                 continue
             ord_rank = ordinal if type(ordinal) is int else -1
-            rank = (ord_rank, rowid)
-            prev = latest.get(tid)
-            if prev is None or rank >= prev["_rank"]:
-                latest[tid] = {
-                    "_rank": rank,
+            by_thread.setdefault(tid, []).append(
+                {
+                    "_rank": (ord_rank, rowid),
                     "status": status,
-                    "started_at": _iso_timestamp(started_at),
-                    "completed_at": _iso_timestamp(completed_at),
+                    "started_at": _parse_dt(started_at),
+                    "completed_at": _parse_dt(completed_at),
                     "source": SOURCE_TURNS,
                 }
-        for entry in latest.values():
-            entry.pop("_rank", None)
-        return True, latest
+            )
+        for turn_list in by_thread.values():
+            turn_list.sort(key=lambda item: item["_rank"])
+            for item in turn_list:
+                item.pop("_rank", None)
+        return True, by_thread
 
     def _inspect_rollout(
         self, raw_path: str, *, need_turn_state: bool, own_agent_path: str | None = None
-    ) -> tuple[str, str | None, dict | None]:
-        """Inspect a child's rollout JSONL for launch `route_id` token and optional turn lifecycle fallback.
+    ) -> tuple[str, str | None, list[dict]]:
+        """Inspect a child's rollout JSONL within strict byte and line-size bounds.
 
-        Returns `(token_state, token_route_id, turn_dict)` where `token_state` is `"unique"`,
-        `"ambiguous"`, or `"absent"`.
+        Returns `(token_state, token_route_id, ordered_turn_events)` where `token_state` is
+        `"unique"`, `"ambiguous"`, or `"absent"`.
         """
         path = self._resolve_child_rollout_path(raw_path)
         if path is None:
-            return "absent", None, None
+            return "absent", None, []
 
         start_ordinal = 0
         in_launch = True
         launch_lines = 0
-        launch_bytes = 0
         tokens: set[str] = set()
         turn_starts = 0
-        current_started_at: str | None = None
-        latest_turn: dict | None = None
+        current_started_dt: datetime | None = None
+        head_turns: list[dict] = []
 
         try:
+            file_size = path.stat().st_size
             with path.open("rb") as handle:
-                for index, raw in enumerate(handle):
-                    if index == 0:
-                        try:
-                            first = json.loads(raw)
-                        except ValueError:
-                            first = None
-                        if isinstance(first, dict) and first.get("type") == "session_meta":
-                            pl = first.get("payload")
-                            if isinstance(pl, dict):
-                                ord_val = pl.get("subagent_history_start_ordinal")
-                                if type(ord_val) is int and ord_val > 0:
-                                    start_ordinal = ord_val
-                            continue
-                    if index < start_ordinal:
-                        continue
-                    if not in_launch and not need_turn_state:
-                        break
-                    if not in_launch and b"event_msg" not in raw:
-                        continue
+                head_budget = _LAUNCH_HEAD_BYTES
+                first_raw, used, eof = _read_bounded_line(handle, head_budget)
+                head_budget -= used
+                skip_first_record = False
+                if first_raw is not None:
                     try:
-                        record = json.loads(raw)
+                        first_obj = json.loads(first_raw)
                     except ValueError:
-                        continue
+                        first_obj = None
+                    if isinstance(first_obj, dict) and first_obj.get("type") == "session_meta":
+                        skip_first_record = True
+                        pl = first_obj.get("payload")
+                        if isinstance(pl, dict):
+                            ord_val = pl.get("subagent_history_start_ordinal")
+                            if type(ord_val) is int and ord_val > 0:
+                                start_ordinal = ord_val
+
+                if start_ordinal > 1 and not eof:
+                    skip_budget = _MAX_FORK_SKIP_BYTES
+                    skipped_lines = 1
+                    while skipped_lines < start_ordinal and skip_budget > 0:
+                        used_skip, reached_nl, eof = _drain_to_newline(handle, skip_budget)
+                        skip_budget -= used_skip
+                        if reached_nl:
+                            skipped_lines += 1
+                        if eof or not reached_nl:
+                            break
+                    if skipped_lines < start_ordinal:
+                        in_launch = False
+
+                def consume_launch_and_head_turn(raw_line: bytes) -> None:
+                    nonlocal in_launch, launch_lines, turn_starts, current_started_dt
+                    try:
+                        record = json.loads(raw_line)
+                    except ValueError:
+                        return
                     if not isinstance(record, dict):
-                        continue
+                        return
+
+                    turn_ev, current_started_dt = _parse_rollout_turn_event(record, current_started_dt)
+                    if turn_ev is not None:
+                        if turn_ev["status"] == "inProgress":
+                            turn_starts += 1
+                            if turn_starts > 1:
+                                in_launch = False
+                        else:
+                            in_launch = False
+                        head_turns.append(turn_ev)
+
+                    if not in_launch:
+                        return
+
+                    launch_lines += 1
+                    if launch_lines > _LAUNCH_HEAD_LINES:
+                        in_launch = False
+                        return
 
                     rtype = record.get("type")
                     payload = record.get("payload")
                     pl = payload if isinstance(payload, dict) else {}
-                    rec_ts = _iso_timestamp(record.get("timestamp"))
-
-                    if rtype == "event_msg":
-                        etype = pl.get("type")
-                        if etype == "task_started":
-                            turn_starts += 1
-                            if turn_starts > 1:
-                                in_launch = False
-                            started_iso = rec_ts or _iso_timestamp(pl.get("started_at"))
-                            current_started_at = started_iso
-                            latest_turn = {
-                                "status": "inProgress",
-                                "started_at": started_iso,
-                                "completed_at": None,
-                                "source": SOURCE_ROLLOUT,
-                            }
-                        elif etype == "task_complete":
-                            in_launch = False
-                            started_iso = _iso_timestamp(pl.get("started_at")) or current_started_at
-                            completed_iso = rec_ts or _iso_timestamp(pl.get("completed_at")) or started_iso
-                            latest_turn = {
-                                "status": "completed",
-                                "started_at": started_iso,
-                                "completed_at": completed_iso,
-                                "source": SOURCE_ROLLOUT,
-                            }
-                        elif etype == "turn_aborted":
-                            in_launch = False
-                            started_iso = _iso_timestamp(pl.get("started_at")) or current_started_at
-                            completed_iso = rec_ts or _iso_timestamp(pl.get("completed_at")) or started_iso
-                            latest_turn = {
-                                "status": "interrupted",
-                                "started_at": started_iso,
-                                "completed_at": completed_iso,
-                                "source": SOURCE_ROLLOUT,
-                            }
-                        elif etype in ("task_failed", "turn_failed"):
-                            in_launch = False
-                            started_iso = _iso_timestamp(pl.get("started_at")) or current_started_at
-                            completed_iso = rec_ts or _iso_timestamp(pl.get("completed_at")) or started_iso
-                            latest_turn = {
-                                "status": "failed",
-                                "started_at": started_iso,
-                                "completed_at": completed_iso,
-                                "source": SOURCE_ROLLOUT,
-                            }
-
-                    if not in_launch:
-                        continue
-
-                    launch_lines += 1
-                    launch_bytes += len(raw)
-                    if launch_lines > _LAUNCH_HEAD_LINES or launch_bytes > _LAUNCH_HEAD_BYTES:
-                        in_launch = False
-                        continue
 
                     if (
                         (
@@ -575,7 +767,7 @@ class CodexNativeTracker:
                         or rtype == "item.completed"
                     ):
                         in_launch = False
-                        continue
+                        return
 
                     if rtype == "response_item" and pl.get("type") == "agent_message":
                         for block in _extract_plaintext_blocks(pl.get("content")):
@@ -590,14 +782,64 @@ class CodexNativeTracker:
                             val = pl.get(key)
                             if isinstance(val, str) and not _is_injected_workspace_block(val):
                                 tokens.update(_TOKEN_LINE_RE.findall(val))
+
+                if first_raw is not None and not skip_first_record and start_ordinal == 0:
+                    consume_launch_and_head_turn(first_raw)
+
+                while in_launch and not eof and head_budget > 0:
+                    raw_line, used, eof = _read_bounded_line(handle, head_budget)
+                    head_budget -= used
+                    if raw_line is None:
+                        continue
+                    consume_launch_and_head_turn(raw_line)
+
+                turns = list(head_turns)
+                if need_turn_state and not eof:
+                    head_end_offset = handle.tell()
+                    if head_end_offset < file_size:
+                        remaining_file = file_size - head_end_offset
+                        skipped_gap = remaining_file > _ROLLOUT_TAIL_BYTES
+                        if skipped_gap:
+                            handle.seek(file_size - _ROLLOUT_TAIL_BYTES)
+                            tail_budget = _ROLLOUT_TAIL_BYTES
+                            used_partial, reached_nl, tail_eof = _drain_to_newline(handle, tail_budget)
+                            tail_budget -= used_partial
+                            if not reached_nl:
+                                tail_eof = True
+                        else:
+                            tail_budget = remaining_file + _SKIP_CHUNK_BYTES
+                            tail_eof = False
+
+                        tail_turns: list[dict] = []
+                        while not tail_eof and tail_budget > 0:
+                            raw_line, used, tail_eof = _read_bounded_line(handle, tail_budget)
+                            tail_budget -= used
+                            if raw_line is None or b"event_msg" not in raw_line:
+                                continue
+                            try:
+                                record = json.loads(raw_line)
+                            except ValueError:
+                                continue
+                            if not isinstance(record, dict):
+                                continue
+                            turn_ev, current_started_dt = _parse_rollout_turn_event(
+                                record, current_started_dt
+                            )
+                            if turn_ev is not None:
+                                tail_turns.append(turn_ev)
+
+                        if skipped_gap:
+                            turns = head_turns + tail_turns if tail_turns else []
+                        else:
+                            turns.extend(tail_turns)
         except OSError:
-            return "absent", None, None
+            return "absent", None, []
 
         if len(tokens) == 1:
-            return "unique", next(iter(tokens)), latest_turn
+            return "unique", next(iter(tokens)), turns
         if len(tokens) > 1:
-            return "ambiguous", None, latest_turn
-        return "absent", None, latest_turn
+            return "ambiguous", None, turns
+        return "absent", None, turns
 
     def _resolve_route_id(self, thread: dict, token_state: str, token_route: str | None) -> str | None:
         if token_state == "unique":
@@ -675,7 +917,7 @@ class CodexNativeTracker:
         threads = self._read_threads()
         if threads is None:
             return []
-        turns_result = self._read_latest_turns()
+        turns_result = self._read_turns_by_thread()
         if turns_result is None:
             return []
         _, turns_by_thread = turns_result
@@ -691,60 +933,31 @@ class CodexNativeTracker:
 
         for child_id in descendants:
             thread = threads[child_id]
-            db_turn = turns_by_thread.get(child_id)
-            token_state, token_route, rollout_turn = self._inspect_rollout(
+            db_turns = turns_by_thread.get(child_id)
+            token_state, token_route, rollout_turns = self._inspect_rollout(
                 thread["rollout_path"],
-                need_turn_state=db_turn is None,
+                need_turn_state=not db_turns,
                 own_agent_path=thread["col_agent_path"] or thread["src_agent_path"],
             )
-            turn = db_turn if db_turn is not None else rollout_turn
+            turn = _resolve_turn_sequence(db_turns if db_turns else rollout_turns, thread)
             if turn is None:
                 continue
-            status = turn.get("status")
-            if status not in _TURN_STATUSES:
-                continue
-
+            status = turn["status"]
             route_id = self._resolve_route_id(thread, token_state, token_route)
             parent_id = thread["parent"]
             model = thread["model"]
             turn_source = str(turn.get("source") or SOURCE_THREADS)
 
-            if status == "completed":
-                at = turn.get("completed_at") or turn.get("started_at") or thread["updated_at"] or thread["created_at"] or scan_at
+            if status in ("completed", "interrupted", "failed"):
+                reason = "completed" if status == "completed" else ("killed" if status == "interrupted" else "failed")
+                end_dt = turn["completed_dt"]
+                at: str = format_timestamp(end_dt) if end_dt is not None else scan_at
                 events.append(
                     agent_event(
                         agent_id=child_id,
                         owner_session_id=parent_id,
                         event="ended",
-                        reason="completed",
-                        source=turn_source,
-                        at=at,
-                        route_id=route_id,
-                        model=model,
-                    )
-                )
-            elif status == "interrupted":
-                at = turn.get("completed_at") or turn.get("started_at") or thread["updated_at"] or thread["created_at"] or scan_at
-                events.append(
-                    agent_event(
-                        agent_id=child_id,
-                        owner_session_id=parent_id,
-                        event="ended",
-                        reason="killed",
-                        source=turn_source,
-                        at=at,
-                        route_id=route_id,
-                        model=model,
-                    )
-                )
-            elif status == "failed":
-                at = turn.get("completed_at") or turn.get("started_at") or thread["updated_at"] or thread["created_at"] or scan_at
-                events.append(
-                    agent_event(
-                        agent_id=child_id,
-                        owner_session_id=parent_id,
-                        event="ended",
-                        reason="failed",
+                        reason=reason,
                         source=turn_source,
                         at=at,
                         route_id=route_id,
@@ -752,8 +965,9 @@ class CodexNativeTracker:
                     )
                 )
             elif status == "inProgress":
+                start_iso = format_timestamp(turn["started_dt"]) if turn["started_dt"] is not None else None
                 if thread["archived"]:
-                    at = thread["archived_at"] or thread["updated_at"] or turn.get("started_at") or scan_at
+                    at = thread["archived_at"] or thread["updated_at"] or start_iso or scan_at
                     events.append(
                         agent_event(
                             agent_id=child_id,
@@ -776,7 +990,13 @@ class CodexNativeTracker:
                 if held is None:
                     continue
                 if held:
-                    at = turn.get("started_at") or thread["updated_at"] or thread["created_at"] or scan_at
+                    raw_at = start_iso or thread["updated_at"] or thread["created_at"]
+                    if raw_at is None:
+                        at = scan_at
+                    elif turn["resumed"]:
+                        at = ResumedTurnTime(raw_at)
+                    else:
+                        at = raw_at
                     events.append(
                         agent_event(
                             agent_id=child_id,
@@ -789,7 +1009,16 @@ class CodexNativeTracker:
                         )
                     )
                 else:
-                    at = thread["updated_at"] or turn.get("started_at") or thread["created_at"] or scan_at
+                    owner_gone_dt = thread["updated_dt"]
+                    if turn["started_dt"] is not None and (
+                        owner_gone_dt is None or owner_gone_dt < turn["started_dt"]
+                    ):
+                        owner_gone_dt = turn["started_dt"]
+                    at = (
+                        format_timestamp(owner_gone_dt)
+                        if owner_gone_dt is not None
+                        else (thread["created_at"] or scan_at)
+                    )
                     events.append(
                         agent_event(
                             agent_id=child_id,
