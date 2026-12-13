@@ -56,6 +56,8 @@ _TASK_START = "Tool is running as a background task with task id:"
 _TASK_END_MARKERS = ("finished with result:", "was canceled with result:", "exited with", "failed with")
 _TASK_PROGRESS = "background command is still running"
 _TASK_DESCRIPTION_RE = re.compile(r"(?m)^[ \t]*Task Description:[ \t]*([^\r\n]*)")
+_MESSAGE_CONTENT_RE = re.compile(r"(?:^|[ \t])content=")
+_MESSAGE_SENDER_RE = re.compile(r"(?:^|[ \t])sender=([^ \t\r\n]+)")
 
 
 def default_state_dir() -> Path:
@@ -362,7 +364,7 @@ class AgyNativeTracker:
         if data is None or len(data) > _TRANSCRIPT_TASK_BYTES:
             return None
         start_re = re.compile(re.escape(_TASK_START) + r"\s*" + re.escape(conversation_id) + r"/task-(\d+)(?=\s|$)")
-        sender_re = re.compile(r"(?:^|\s)sender=" + re.escape(conversation_id) + r"/task-(\d+)(?=\s|$)")
+        sender_re = re.compile(re.escape(conversation_id) + r"/task-(\d+)")
         tasks: dict[str, bool] = {}
         for line in data.splitlines():
             try:
@@ -379,10 +381,27 @@ class AgyNativeTracker:
                     description = _TASK_DESCRIPTION_RE.search(content, match.end())
                     tasks[match.group(1)] = bool(description and description.group(1).startswith("Timer:"))
             elif step.get("source") == "SYSTEM" and step.get("type") == "SYSTEM_MESSAGE":
-                match = sender_re.search(content)
+                # Only the first runtime header is authoritative. Text following its
+                # content= field, including quoted headers on later lines, is message data.
+                message = content.lstrip()
+                if message.startswith("<SYSTEM_MESSAGE>"):
+                    message = message[len("<SYSTEM_MESSAGE>"):].lstrip()
+                if not message.startswith("[Message]"):
+                    continue
+                fields = message[len("[Message]"):]
+                if fields and fields[0] not in " \t":
+                    continue
+                header_line = fields.partition("\n")[0]
+                body_marker = _MESSAGE_CONTENT_RE.search(header_line)
+                if body_marker is None:
+                    continue
+                senders = _MESSAGE_SENDER_RE.findall(header_line[:body_marker.start()])
+                if len(senders) != 1:
+                    continue
+                match = sender_re.fullmatch(senders[0])
                 if not match or match.group(1) not in tasks:
                     continue
-                text = content[match.end():].lower()
+                text = fields[body_marker.end():].lower()
                 ends = [position for marker in _TASK_END_MARKERS if (position := text.find(marker)) >= 0]
                 progress = text.find(_TASK_PROGRESS)
                 # A progress update can include old output with a termination phrase, and a

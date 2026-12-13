@@ -1463,11 +1463,13 @@ The subagent file alone does not establish a kill when the row is missing or has
 status. An active row is `RUNNING`, `IDLE` with `not_fully_idle = 1`, or `IDLE` with
 `not_fully_idle = 0` and an uncompleted background task in the child's transcript. For the last
 case the tracker matches runtime `GENERIC` / `RUNNING` tool-execution steps to subsequent
-`SYSTEM` / `SYSTEM_MESSAGE` task notifications by the child's task ID. A termination or
-cancellation closes the task; a progress notification does not. A one-shot `Timer:` also ends
-when its firing message arrives, but a recurring task remains active after a notification.
-Model responses and user text do not create or close tasks. The task scan ignores malformed
-JSON lines and symlinks and examines at most 16 MiB per transcript, plus one byte to detect
+`SYSTEM` / `SYSTEM_MESSAGE` task notifications. It reads the task sender from the first runtime
+`[Message]` header before `content=`, and checks termination or progress markers only in the
+message body. Text in another sender's message cannot close the task by quoting a task sender.
+A termination or cancellation closes the task; a progress notification does not. A one-shot
+`Timer:` also ends when its firing message arrives, but a recurring task remains active after a
+notification. Model responses and user text do not create or close tasks. The task scan ignores
+malformed JSON lines and symlinks and examines at most 16 MiB per transcript, plus one byte to detect
 truncation; a transcript exceeding that limit or an unreadable transcript leaves the fully idle
 row unknown. A missing transcript or an ignored symlink supplies no background-task evidence.
 

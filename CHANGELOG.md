@@ -4,8 +4,9 @@
 
 - **Keep Antigravity children active while background tasks run (#234).** Fully idle database
   rows now use runtime task launches and completion notifications before reporting a child as
-  completed. Presence-lock liveness and explicit kills still take precedence, and
-  `manage_subagents kill_all` includes children waiting on an uncompleted task.
+  completed. Only the runtime message header identifies the task sender, so quoted task IDs in
+  other messages cannot end it. Presence-lock liveness and explicit kills still take precedence,
+  and `manage_subagents kill_all` includes children waiting on an uncompleted task.
 
 ## 0.13.0 — 2026-12-12
 
