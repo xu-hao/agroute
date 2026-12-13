@@ -1151,17 +1151,24 @@ def test_agy_dev_shm_presence_recovered_from_fdinfo(tmp_path):
             state.close()
 
 
-def test_agy_real_proc_locks_midread_churn_recovers_held_presence(agy_state, tmp_path, monkeypatch):
+@pytest.mark.parametrize("hidden", [False, True], ids=["visible", "nondumpable"])
+def test_agy_real_proc_locks_midread_churn_recovers_held_presence(
+    agy_state, tmp_path, monkeypatch, nondumpable_proc, hidden
+):
     from agroute.native_agy import AgyNativeTracker
 
     roots, children, inodes, padding = [], [], set(), []
     original_open, original_read, original_text = os.open, os.read, Path.read_text
+    passes = []
     active = {}
+    targets = []
+    affinity = os.sched_getaffinity(0)
     scoped = tmp_path / "scoped-proc"
     scoped.mkdir()
     (scoped / "locks").symlink_to("/proc/locks")
     (scoped / str(os.getpid())).symlink_to(f"/proc/{os.getpid()}")
     try:
+        os.sched_setaffinity(0, {min(affinity)})
         for i in range(210):
             root = f"11111111-0000-4000-8000-{i + 1000:012d}"
             child = f"22222222-0000-4000-8000-{i + 1000:012d}"
@@ -1169,17 +1176,23 @@ def test_agy_real_proc_locks_midread_churn_recovers_held_presence(agy_state, tmp
             children.append(child)
             agy_state.conversation(root, status=RUN)
             agy_state.conversation(child, status=RUN, parent=root)
-            agy_state.hold(root)
-            inodes.add((agy_state.root / "presence" / f"{root}.lock").stat().st_ino)
+            targets.append(agy_state.root / "presence" / f"{root}.lock")
+            if not hidden:
+                agy_state.hold(root)
         for i in range(120):
             fd = original_open(tmp_path / f"padding-{i}", os.O_CREAT | os.O_RDWR, 0o600)
             padding.append(fd)
-            fcntl.flock(fd, fcntl.LOCK_EX)
+            if not hidden:
+                fcntl.flock(fd, fcntl.LOCK_EX)
+        if hidden:
+            scoped = nondumpable_proc(targets, padding)
+        inodes.update(path.stat().st_ino for path in targets)
 
         def open_hook(path, flags, *args, **kwargs):
             fd = original_open(path, flags, *args, **kwargs)
             if os.path.realpath(path) == "/proc/locks":
                 active[fd] = {"seen": set(), "released": False, "bytes": 0}
+                passes.append(active[fd])
             return fd
 
         def read_hook(fd, size):
@@ -1192,7 +1205,7 @@ def test_agy_real_proc_locks_midread_churn_recovers_held_presence(agy_state, tmp
                         parts = field.split(":")
                         if len(parts) == 3 and parts[2].isdigit() and int(parts[2]) in inodes:
                             info["seen"].add(int(parts[2]))
-                if not info["released"] and len(info["seen"]) >= 125:
+                if info is passes[0] and not info["released"] and len(info["seen"]) >= 60:
                     for pad in padding:
                         fcntl.flock(pad, fcntl.LOCK_UN)
                     info["released"] = True
@@ -1214,12 +1227,13 @@ def test_agy_real_proc_locks_midread_churn_recovers_held_presence(agy_state, tmp
         monkeypatch.setattr(os, "read", read_hook)
         monkeypatch.setattr(Path, "read_text", text_hook)
         events = _by_agent(AgyNativeTracker(agy_state.root, proc_root=scoped).scan(roots))
-        assert len(active) == 1
-        observed = next(iter(active.values()))
+        observed = passes[0]
         assert observed["released"] and observed["bytes"] > 4096
         assert len(observed["seen"]) < len(inodes), "churn must actually skip a live lock"
         assert all(events[child]["event"] == "started" for child in children)
+        assert len(passes) in (range(2, 5) if hidden else (1,))
     finally:
+        os.sched_setaffinity(0, affinity)
         for fd in padding:
             fcntl.flock(fd, fcntl.LOCK_UN)
             os.close(fd)
@@ -1271,3 +1285,57 @@ def test_agy_foreign_owned_lock_on_multichunk_miss_is_unknown(agy_state, tmp_pat
     proc = _large_proc_fixture(tmp_path)
     monkeypatch.setattr(os, "geteuid", lambda: os.stat(agy_state.root).st_uid + 1)
     assert RUNNING not in _by_agent(AgyNativeTracker(agy_state.root, proc_root=proc).scan([ROOT]))
+
+
+@pytest.mark.parametrize("churn", [False, True])
+def test_agy_nondumpable_peer_and_released_presence(agy_state, nondumpable_proc, scan_released_lock, churn):
+    from agroute.native_agy import AgyNativeTracker
+
+    _seed(agy_state)
+    agy_state.release(ROOT)
+    agy_state.conversation(BACKGROUND, status=RUN, parent=ROOT, killed=True)
+    tracker = AgyNativeTracker(agy_state.root, proc_root=nondumpable_proc())
+    events = _by_agent(scan_released_lock(tracker, ROOT, RUNNING, churn=churn))
+    if churn:
+        assert RUNNING not in events
+    else:
+        assert (events[RUNNING]["event"], events[RUNNING]["reason"]) == ("ended", "owner_gone")
+    for child in (BACKGROUND, KILLED, SWARM_KILLED):
+        assert (events[child]["event"], events[child]["reason"]) == ("ended", "killed")
+
+
+@pytest.mark.parametrize("blocked", ["foreign", "fdinfo", "missing-fdinfo", "failed-reread"])
+def test_agy_live_proc_miss_stays_unknown_on_incomplete_evidence(agy_state, nondumpable_proc, monkeypatch, blocked):
+    from agroute.native_agy import AgyNativeTracker
+
+    agy_state.conversation(ROOT, status=RUN)
+    agy_state.conversation(RUNNING, status=RUN, parent=ROOT)
+    proc = nondumpable_proc()
+    original_open, original_text = os.open, Path.read_text
+    opens = 0
+
+    def open_hook(path, flags, *args, **kwargs):
+        nonlocal opens
+        if path == proc / "locks":
+            opens += 1
+            if blocked == "failed-reread" and opens == 2:
+                raise OSError("re-read failed")
+        return original_open(path, flags, *args, **kwargs)
+
+    with (agy_state.root / "presence" / f"{ROOT}.lock").open("wb") as lock:
+        info = proc / str(os.getpid()) / "fdinfo" / str(lock.fileno())
+
+        def read_text(path, *args, **kwargs):
+            if path == info and blocked == "fdinfo":
+                raise PermissionError
+            if path == info and blocked == "missing-fdinfo":
+                raise FileNotFoundError
+            return original_text(path, *args, **kwargs)
+
+        if blocked == "foreign":
+            uid = os.geteuid()
+            monkeypatch.setattr(os, "geteuid", lambda: uid + 1)
+        monkeypatch.setattr(os, "open", open_hook)
+        monkeypatch.setattr(Path, "read_text", read_text)
+        assert RUNNING not in _by_agent(AgyNativeTracker(agy_state.root, proc_root=proc).scan([ROOT]))
+        assert opens == (2 if blocked == "failed-reread" else 1)

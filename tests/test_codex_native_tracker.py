@@ -2538,3 +2538,12 @@ def test_non_codex_comm_eacces_fails_closed_to_unknown(codex_state: CodexState, 
     monkeypatch.setattr(os, "listdir", eacces_on_ssh_agent)
     tracker = get_adapter("codex").native_agent_tracker(state_dir=codex_state.root, proc_root=fake_proc)
     assert tracker.scan([ROOT]) == []
+
+
+def test_codex_nondumpable_peer_does_not_hide_released_lock(codex_state, nondumpable_proc, scan_released_lock):
+    codex_state.add_thread(ORPHAN_UNHELD, source=_spawn_source(ROOT))
+    codex_state.add_turn(ORPHAN_UNHELD, status="inProgress", started_at=1797120015)
+    codex_state.touch_lock(ORPHAN_UNHELD)
+    tracker = get_adapter("codex").native_agent_tracker(state_dir=codex_state.root, proc_root=nondumpable_proc())
+    event = _by_agent(scan_released_lock(tracker, ROOT, ORPHAN_UNHELD))[ORPHAN_UNHELD]
+    assert (event["event"], event["reason"]) == ("ended", "owner_gone")

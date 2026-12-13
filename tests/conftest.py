@@ -203,3 +203,109 @@ def write_howhard_payload_decision(
                 int(needs_review) if isinstance(needs_review, bool) else None,
             ),
         )
+
+
+@pytest.fixture
+def nondumpable_proc(tmp_path, request):
+    """Expose real kernel locks and a same-UID process with inaccessible descriptors."""
+    import subprocess
+    import sys
+    from pathlib import Path
+
+    def start(targets=(), padding=()):
+        proc = tmp_path / "nondumpable-proc"
+        proc.mkdir()
+        (proc / "locks").symlink_to("/proc/locks")
+        (proc / str(os.getpid())).symlink_to(f"/proc/{os.getpid()}")
+        # Keep targets and subsequent padding on one CPU's lock list so removing
+        # the padding mid-read skips targets in the kernel's seq_file iterator.
+        script = """
+import ctypes, fcntl, os, sys
+os.sched_setaffinity(0, {min(os.sched_getaffinity(0))})
+targets = [open(path, 'wb') for path in sys.argv[2:]]
+for file in targets:
+    fcntl.flock(file, fcntl.LOCK_EX)
+for fd in sys.argv[1].split():
+    fcntl.flock(int(fd), fcntl.LOCK_EX)
+assert ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) == 0
+print('ready', flush=True)
+sys.stdin.read()
+"""
+        if not padding:
+            targets = [*targets, *(tmp_path / f"pad-{i}" for i in range(100))]
+        child = subprocess.Popen(
+            [sys.executable, "-c", script, " ".join(map(str, padding)), *targets],
+            pass_fds=padding, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        )
+
+        def stop():
+            with child:
+                child.kill()
+
+        request.addfinalizer(stop)
+        assert child.stdout.readline() == b"ready\n"
+        pid = proc / str(child.pid)
+        pid.symlink_to(f"/proc/{child.pid}")
+        assert pid.stat().st_uid == os.geteuid()
+        try:
+            os.readlink(pid / "fd" / "0")
+        except PermissionError:
+            pass
+        else:
+            pytest.skip("privileged reader can inspect non-dumpable processes")
+        assert len((proc / "locks").read_bytes()) > 4096
+        return proc
+
+    return start
+
+
+@pytest.fixture
+def scan_released_lock(monkeypatch, tmp_path):
+    """Check actual kernel bytes so ambient churn cannot masquerade as a stable scan."""
+    import fcntl
+
+    def scan(tracker, owner, child, *, churn=False):
+        original_open, original_read = os.open, os.read
+        passes = []
+        locks_fd = None
+
+        def open_hook(path, flags, *args, **kwargs):
+            nonlocal locks_fd
+            if path != tracker.proc_root / "locks":
+                return original_open(path, flags, *args, **kwargs)
+            if churn:
+                fcntl.flock(toggle, fcntl.LOCK_UN if len(passes) % 2 else fcntl.LOCK_EX)
+            passes.append(bytearray())
+            locks_fd = original_open(path, flags, *args, **kwargs)
+            return locks_fd
+
+        def read_hook(fd, size):
+            nonlocal locks_fd
+            chunk = original_read(fd, size)
+            if fd == locks_fd:
+                passes[-1].extend(chunk)
+                if not chunk:
+                    locks_fd = None
+            return chunk
+
+        with (tmp_path / "toggle").open("wb") as toggle, monkeypatch.context() as patch:
+            patch.setattr(os, "open", open_hook)
+            patch.setattr(os, "read", read_hook)
+            for _ in range(10):
+                passes.clear()
+                events = list(tracker.scan([owner]))
+                assert 2 <= len(passes) <= 4
+                assert all(len(data) > 4096 for data in passes)
+                assert all(a != b for a, b in zip(passes[:-2], passes[1:-1]))
+                if passes[-2] == passes[-1]:
+                    assert not churn
+                    return events
+                # All four passes changed. This scan must be unknown even when
+                # the churn came from the host. Seek a stable pair in a fresh scan.
+                assert len(passes) == 4
+                assert all(event["agent_id"] != child for event in events)
+                if churn:
+                    return events
+        pytest.fail("no consecutive stable kernel snapshots in ten scans")
+
+    return scan

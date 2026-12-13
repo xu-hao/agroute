@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+from functools import cached_property
 import os
 from pathlib import Path
 import stat
+from typing import NamedTuple
 
 _PROC_LOCKS_READ_CHUNK_BYTES = 64 * 1024
 _PROC_LOCKS_ATOMIC_SINGLE_READ_MAX = 3584
@@ -127,8 +129,8 @@ class _ProcFdLockIndex:
             unreadable_candidate=unreadable_candidate,
         )
 
-    def confirm_lock_held(self, st: os.stat_result) -> bool | None:
-        if self.my_uid is not None and st.st_uid != self.my_uid:
+    def confirm_lock_held(self, st: os.stat_result, locks: ProcLocksSnapshot) -> bool | None:
+        if st.st_uid != self.my_uid:
             return None
         want_key = (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino)
         want_ino = st.st_ino
@@ -153,43 +155,96 @@ class _ProcFdLockIndex:
                 if key is not None and (key == want_key or key[2] == want_ino):
                     return True
 
-        if fdinfo_error or self.unreadable_candidate or not self.inspected_any_pid:
+        if fdinfo_error:
             return None
+        if self.unreadable_candidate or not self.inspected_any_pid:
+            return locks.confirm_via_rereads(st)
         return False
 
 
-class ProcLocksSnapshot:
-    """Observed `<proc_root>/locks` keys with lazy `<proc_root>/<pid>/fdinfo` absence verification."""
+class _LocksRead(NamedTuple):
+    raw: bytes
+    chunk_count: int
+    is_live_procfs: bool
 
-    def __init__(
-        self,
-        proc_root: Path,
-        keys: set[tuple[int, int, int]],
-        inodes: set[int],
-        *,
-        single_atomic_read: bool,
-    ) -> None:
+    @property
+    def single_atomic_read(self) -> bool:
+        return self.chunk_count <= 1 and len(self.raw) <= _PROC_LOCKS_ATOMIC_SINGLE_READ_MAX
+
+
+class _ObservedLocks:
+    def __init__(self, raw: bytes) -> None:
+        self.keys: set[tuple[int, int, int]] = set()
+        self.inodes: set[int] = set()
+        for line in raw.decode("ascii", errors="replace").splitlines():
+            key = _parse_lock_line_key(line)
+            if key is not None:
+                self.keys.add(key)
+                self.inodes.add(key[2])
+
+    def contains(self, st: os.stat_result) -> bool:
+        device = (os.major(st.st_dev), os.minor(st.st_dev))
+        if (*device, st.st_ino) in self.keys:
+            return True
+        # Btrfs subvolumes can report a different device in stat() than in /proc/locks.
+        return st.st_ino in self.inodes and not any(k[:2] == device for k in self.keys)
+
+
+class ProcLocksSnapshot(_ObservedLocks):
+    """One scan's initial observations and lazy verification of multi-chunk misses."""
+
+    def __init__(self, proc_root: Path, first: _LocksRead) -> None:
         self.proc_root = proc_root
-        self.keys = keys
-        self.inodes = inodes
-        self.single_atomic_read = single_atomic_read
+        self.first = first
+        super().__init__(first.raw)
+        self.single_atomic_read = first.single_atomic_read
+        self.is_live_procfs = first.is_live_procfs
         self._fd_index: _ProcFdLockIndex | None = None
 
     def confirm_via_fdinfo(self, st: os.stat_result) -> bool | None:
         if self._fd_index is None:
             self._fd_index = _ProcFdLockIndex.build(self.proc_root)
-        return self._fd_index.confirm_lock_held(st)
+        return self._fd_index.confirm_lock_held(st, self)
+
+    @cached_property
+    def _rereads(self) -> tuple[list[_ObservedLocks], bool]:
+        # Keep later evidence separate so another file cannot bypass its UID or fdinfo checks.
+        # Match btrfs device visibility per pass, even if a device appears in a later pass.
+        # Compare consecutive kernel reads before spending time parsing their rows.
+        passes: list[bytes] = []
+        stable = False
+        previous = self.first.raw
+        for _ in range(3):
+            current = _read_locks_once(self.proc_root / "locks")
+            if current is None or not current.is_live_procfs:
+                break
+            if current.raw == previous:
+                stable = True
+                break
+            passes.append(current.raw)
+            if current.single_atomic_read:
+                stable = True
+                break
+            previous = current.raw
+        return [_ObservedLocks(raw) for raw in passes], stable
+
+    def confirm_via_rereads(self, st: os.stat_result) -> bool | None:
+        if not self.is_live_procfs:
+            return None
+        observed, stable = self._rereads
+        if any(snapshot.contains(st) for snapshot in observed):
+            return True
+        return False if stable else None
 
 
-def read_proc_locks(proc_root: Path) -> ProcLocksSnapshot | None:
-    """Read `<proc_root>/locks` up to `_MAX_PROC_LOCKS_BYTES`, or `None` if unreadable/truncated."""
-    locks_path = proc_root / "locks"
+def _read_locks_once(locks_path: Path) -> _LocksRead | None:
     fd = -1
     chunk_count = 0
     total_bytes = 0
     chunks: list[bytes] = []
     try:
         fd = os.open(locks_path, os.O_RDONLY)
+        st = os.fstat(fd)
         while True:
             chunk = os.read(fd, _PROC_LOCKS_READ_CHUNK_BYTES)
             if not chunk:
@@ -202,7 +257,8 @@ def read_proc_locks(proc_root: Path) -> ProcLocksSnapshot | None:
         data = b"".join(chunks)
         if data and not data.endswith(b"\n"):
             return None
-        text = data.decode("ascii", errors="replace")
+        is_live_procfs = stat.S_ISREG(st.st_mode) and st.st_size == 0 and total_bytes > 0
+        return _LocksRead(data, chunk_count, is_live_procfs)
     except OSError:
         return None
     finally:
@@ -212,17 +268,11 @@ def read_proc_locks(proc_root: Path) -> ProcLocksSnapshot | None:
             except OSError:
                 pass
 
-    keys: set[tuple[int, int, int]] = set()
-    inodes: set[int] = set()
-    for line in text.splitlines():
-        key = _parse_lock_line_key(line)
-        if key is not None:
-            keys.add(key)
-            inodes.add(key[2])
-    single_atomic_read = chunk_count == 0 or (
-        chunk_count == 1 and total_bytes <= _PROC_LOCKS_ATOMIC_SINGLE_READ_MAX
-    )
-    return ProcLocksSnapshot(proc_root, keys, inodes, single_atomic_read=single_atomic_read)
+
+def read_proc_locks(proc_root: Path) -> ProcLocksSnapshot | None:
+    """Read a bounded initial snapshot, or return None if unreadable or truncated."""
+    first = _read_locks_once(proc_root / "locks")
+    return ProcLocksSnapshot(proc_root, first) if first is not None else None
 
 
 def lock_held(lock_path: Path, locks: ProcLocksSnapshot | None) -> bool | None:
@@ -235,12 +285,7 @@ def lock_held(lock_path: Path, locks: ProcLocksSnapshot | None) -> bool | None:
         return None
     if locks is None:
         return None
-    key = (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino)
-    if key in locks.keys:
-        return True
-    # Btrfs subvolumes can report a different device in stat() than in /proc/locks.
-    same_device = any((k[0], k[1]) == (key[0], key[1]) for k in locks.keys)
-    if not same_device and st.st_ino in locks.inodes:
+    if locks.contains(st):
         return True
     if locks.single_atomic_read:
         return False
