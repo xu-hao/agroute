@@ -23,17 +23,20 @@ lock is missing or unheld, and unknown (no event) when `/proc/locks` cannot be r
 from __future__ import annotations
 
 from collections import deque
-from collections.abc import Iterable
+from collections.abc import Iterable, Iterator
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 import json
 import os
 from pathlib import Path
 import re
+import shutil
 import sqlite3
+import tempfile
 from typing import BinaryIO
 
 from .native_agy import _held_lock_keys
-from .routes import AGENT_EVENT_FORMAT, ResumedTurnTime, ScanTime
+from .routes import AGENT_EVENT_FORMAT, ScanTime
 from .validation import format_timestamp
 
 STATE_DIR_ENV = "AGROUTE_CODEX_STATE_DIR"
@@ -44,13 +47,13 @@ SOURCE_TURNS = "state:thread-turns"
 SOURCE_ROLLOUT = "state:codex-rollout"
 SOURCE_LOCK = "state:thread-writer-lock"
 
-_STATE_DB_RE = re.compile(r"^state_(\d+)\.sqlite$")
-_HISTORY_DB_RE = re.compile(r"^thread_history_(\d+)\.sqlite$")
-_THREAD_ID_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$")
+_STATE_DB_RE = re.compile(r"state_(\d+)\.sqlite")
+_HISTORY_DB_RE = re.compile(r"thread_history_(\d+)\.sqlite")
+_THREAD_ID_RE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}")
 _TOKEN_LINE_RE = re.compile(r"^[ \t]*agroute-route:[ \t]*(route-[0-9a-f]{12})[ \t]*$", re.MULTILINE)
 _LEAF_ROUTE_ID_RE = re.compile(r"(?<![0-9a-z])(route-[0-9a-f]{12})(?![0-9a-f])")
-_LEAF_SUFFIX_RE = re.compile(r"_([0-9a-f]{12})$")
-_DB_TIME_RE = re.compile(r"^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})?$")
+_LEAF_SUFFIX_RE = re.compile(r"_([0-9a-f]{12})\Z")
+_DB_TIME_RE = re.compile(r"(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})(?:\.(\d+))?(Z|[+-]\d{2}:\d{2})?")
 
 _REQUIRED_THREAD_COLUMNS = frozenset(
     {"id", "rollout_path", "created_at", "updated_at", "source", "model", "archived"}
@@ -81,7 +84,7 @@ def default_state_dir() -> Path:
 
 def valid_thread_id(value: object) -> bool:
     """Return True when `value` is a safe Codex thread identifier."""
-    return isinstance(value, str) and bool(_THREAD_ID_RE.match(value))
+    return isinstance(value, str) and bool(_THREAD_ID_RE.fullmatch(value))
 
 
 def agent_path_route_id(agent_path: object) -> str | None:
@@ -93,7 +96,10 @@ def agent_path_route_id(agent_path: object) -> str | None:
     """
     if not isinstance(agent_path, str):
         return None
-    stripped = agent_path.strip().rstrip("/")
+    stripped = agent_path.strip()
+    if "\n" in stripped or "\r" in stripped:
+        return None
+    stripped = stripped.rstrip("/")
     if not stripped:
         return None
     leaf = stripped.rsplit("/", 1)[-1]
@@ -120,9 +126,10 @@ def agent_event(
     reason: str | None = None,
     route_id: str | None = None,
     model: str | None = None,
+    turn_seq: int | None = None,
 ) -> dict:
     """Build one `agroute-agent-event-v1` record for a Codex native subagent."""
-    return {
+    rec = {
         "format": AGENT_EVENT_FORMAT,
         "host": "codex",
         "agent_id": agent_id,
@@ -134,6 +141,9 @@ def agent_event(
         "route_id": route_id,
         "model": model,
     }
+    if type(turn_seq) is int and turn_seq > 0:
+        rec["turn_seq"] = turn_seq
+    return rec
 
 
 def _decode_db_text(storage_type: bytes, value: object) -> str | None:
@@ -170,7 +180,7 @@ def _parse_dt(value: object) -> datetime | None:
         return None
     if re.fullmatch(r"\d+", raw):
         return _parse_dt(int(raw))
-    match = _DB_TIME_RE.match(raw)
+    match = _DB_TIME_RE.fullmatch(raw)
     if not match:
         return None
     day, clock, frac, zone = match.groups()
@@ -199,13 +209,70 @@ def _highest_numbered_sqlite(directory: Path, pattern: re.Pattern[str]) -> Path 
         return None
     best: tuple[int, str, Path] | None = None
     for entry in entries:
-        match = pattern.match(entry.name)
+        match = pattern.fullmatch(entry.name)
         if match is None:
             continue
         candidate = (int(match.group(1)), entry.name, entry)
         if best is None or candidate[:2] > best[:2]:
             best = candidate
     return best[2] if best is not None else None
+
+
+@contextmanager
+def _open_sqlite_zero_write(db_path: Path) -> Iterator[sqlite3.Connection | None]:
+    """Open `db_path` strictly without creating or mutating `-wal`, `-shm`, or `-journal` in place.
+
+    - Refuses symlinked databases and symlinked `-wal` / `-shm` / `-journal` sidecars.
+    - When no non-empty `-wal` or `-journal` sidecar exists, opens `?mode=ro&immutable=1` directly
+      so SQLite never creates `-wal` or `-shm` on cleanly closed WAL-mode databases.
+    - When a live non-empty `-wal` or `-journal` sidecar exists, copies the DB and active sidecars
+      read-only into an ephemeral temporary directory and queries the isolated copy so committed
+      uncheckpointed WAL frames remain visible while leaving `db_path.parent` 100% untouched.
+    """
+    if db_path.is_symlink() or not db_path.is_file():
+        yield None
+        return
+
+    active_sidecars: list[tuple[str, Path]] = []
+    for suffix in ("-wal", "-shm", "-journal"):
+        sidecar = db_path.with_name(db_path.name + suffix)
+        if sidecar.is_symlink():
+            yield None
+            return
+        if suffix in ("-wal", "-journal"):
+            try:
+                if sidecar.is_file() and sidecar.stat().st_size > 0:
+                    active_sidecars.append((suffix, sidecar))
+            except OSError:
+                yield None
+                return
+
+    if not active_sidecars:
+        con: sqlite3.Connection | None = None
+        try:
+            con = sqlite3.connect(
+                f"{db_path.resolve().as_uri()}?mode=ro&immutable=1",
+                uri=True,
+                timeout=2.0,
+            )
+            yield con
+        finally:
+            if con is not None:
+                con.close()
+        return
+
+    with tempfile.TemporaryDirectory(prefix="agroute-codex-ro-") as tmp_dir:
+        snap_db = Path(tmp_dir) / db_path.name
+        con = None
+        try:
+            shutil.copyfile(db_path, snap_db)
+            for suffix, sidecar in active_sidecars:
+                shutil.copyfile(sidecar, Path(tmp_dir) / (db_path.name + suffix))
+            con = sqlite3.connect(f"{snap_db.as_uri()}?mode=ro", uri=True, timeout=2.0)
+            yield con
+        finally:
+            if con is not None:
+                con.close()
 
 
 def _safe_file_within(path: Path, root: Path) -> bool:
@@ -236,16 +303,14 @@ def _safe_file_within(path: Path, root: Path) -> bool:
 
 
 def _cwd_matches_project(cwd_str: str, project_root: Path) -> bool:
-    """Return True when `cwd_str` is equal to or inside `project_root`."""
+    """Return True when `cwd_str` resolves canonically inside or equal to `project_root`."""
     raw = cwd_str.strip()
     if not raw or not os.path.isabs(raw):
         return False
     try:
-        proj_abs = Path(os.path.abspath(project_root))
         proj_real = Path(os.path.realpath(project_root))
-        cwd_abs = Path(os.path.abspath(raw))
         cwd_real = Path(os.path.realpath(raw))
-        return cwd_abs.is_relative_to(proj_abs) or cwd_real.is_relative_to(proj_real)
+        return cwd_real.is_relative_to(proj_real)
     except (OSError, ValueError):
         return False
 
@@ -354,11 +419,14 @@ def _parse_rollout_turn_event(
     if not isinstance(payload, dict):
         return None, current_started_dt
     etype = payload.get("type")
+    raw_turn_id = payload.get("turn_id")
+    turn_id = raw_turn_id if isinstance(raw_turn_id, str) and raw_turn_id else None
     rec_dt = _parse_dt(record.get("timestamp"))
     if etype == "task_started":
         started_dt = rec_dt or _parse_dt(payload.get("started_at"))
         return (
             {
+                "turn_id": turn_id,
                 "status": "inProgress",
                 "started_at": started_dt,
                 "completed_at": None,
@@ -376,6 +444,7 @@ def _parse_rollout_turn_event(
         completed_dt = rec_dt or _parse_dt(payload.get("completed_at"))
         return (
             {
+                "turn_id": turn_id,
                 "status": status,
                 "started_at": started_dt,
                 "completed_at": completed_dt,
@@ -386,13 +455,16 @@ def _parse_rollout_turn_event(
     return None, current_started_dt
 
 
-def _resolve_turn_sequence(turns: list[dict], thread: dict) -> dict | None:
+def _resolve_turn_sequence(
+    turns: list[dict], thread: dict, *, exact_sequence: bool = True
+) -> dict | None:
     """Resolve a child's ordered turn sequence into a monotonic latest turn state.
 
-    - Terminal turns without `completed_at` prefer `threads.updated_at` before `started_at`,
-      clamped so completion never precedes the turn's own start.
+    - Terminal turns without `completed_at` prefer `threads.updated_at` before `started_at`.
+    - Completion is clamped only against an observed `started_at` (or preceding turn end), never
+      against a synthetic `threads.updated_at` fallback when `started_at` is missing.
     - Higher-ordinal resumed turns (`index > 0`) guarantee a start timestamp strictly greater
-      than the preceding turn's end timestamp even when SQLite stores 1-second integers.
+      than the preceding turn's end timestamp when SQLite truncates both to the same second.
     """
     if not turns:
         return None
@@ -409,15 +481,21 @@ def _resolve_turn_sequence(turns: list[dict], thread: dict) -> dict | None:
                 return None
             continue
 
-        raw_start_dt = _parse_dt(raw_turn.get("started_at")) if not isinstance(raw_turn.get("started_at"), datetime) else raw_turn["started_at"]
-        raw_comp_dt = _parse_dt(raw_turn.get("completed_at")) if not isinstance(raw_turn.get("completed_at"), datetime) else raw_turn["completed_at"]
-        is_resumed = index > 0
+        raw_start_dt = (
+            raw_turn["started_at"]
+            if isinstance(raw_turn.get("started_at"), datetime)
+            else _parse_dt(raw_turn.get("started_at"))
+        )
+        raw_comp_dt = (
+            raw_turn["completed_at"]
+            if isinstance(raw_turn.get("completed_at"), datetime)
+            else _parse_dt(raw_turn.get("completed_at"))
+        )
+        turn_seq = (index + 1) if exact_sequence else None
 
-        start_dt = raw_start_dt
-        if start_dt is None and not is_resumed:
-            start_dt = updated_dt or created_dt
-        if last_end_dt is not None and (start_dt is None or start_dt <= last_end_dt):
-            start_dt = last_end_dt + timedelta(microseconds=1)
+        floor_start_dt = raw_start_dt
+        if last_end_dt is not None and (floor_start_dt is None or floor_start_dt <= last_end_dt):
+            floor_start_dt = last_end_dt + timedelta(microseconds=1)
 
         if status in ("completed", "interrupted", "failed"):
             if raw_comp_dt is not None:
@@ -428,22 +506,23 @@ def _resolve_turn_sequence(turns: list[dict], thread: dict) -> dict | None:
                 end_dt = raw_start_dt
             else:
                 end_dt = updated_dt or created_dt
-            if start_dt is not None and (end_dt is None or end_dt < start_dt):
-                end_dt = start_dt
+            if floor_start_dt is not None and (end_dt is None or end_dt < floor_start_dt):
+                end_dt = floor_start_dt
             last_end_dt = end_dt
             resolved_last = {
                 "status": status,
-                "started_dt": start_dt,
+                "started_dt": floor_start_dt,
                 "completed_dt": end_dt,
-                "resumed": is_resumed,
+                "turn_seq": turn_seq,
                 "source": raw_turn["source"],
             }
         else:
+            open_start_dt = floor_start_dt if floor_start_dt is not None else (updated_dt or created_dt)
             resolved_last = {
                 "status": "inProgress",
-                "started_dt": start_dt,
+                "started_dt": open_start_dt,
                 "completed_dt": None,
-                "resumed": is_resumed,
+                "turn_seq": turn_seq,
                 "source": raw_turn["source"],
             }
 
@@ -452,6 +531,8 @@ def _resolve_turn_sequence(turns: list[dict], thread: dict) -> dict | None:
 
 class CodexNativeTracker:
     """Derive `agroute-agent-event-v1` records for Codex native subagents from runtime state."""
+
+    supports_project_root = True
 
     def __init__(self, state_dir: Path | None = None, *, proc_root: Path | None = None) -> None:
         self.state_dir = Path(state_dir) if state_dir is not None else default_state_dir()
@@ -464,38 +545,36 @@ class CodexNativeTracker:
         if self.state_dir.is_symlink() or not self.state_dir.is_dir():
             return None
         db_path = _highest_numbered_sqlite(self.state_dir, _STATE_DB_RE)
-        if db_path is None or db_path.is_symlink() or not db_path.is_file():
+        if db_path is None:
             return None
-        db = None
         try:
-            db = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
-            columns = {row[1] for row in db.execute("PRAGMA table_info(threads)")}
-            if not _REQUIRED_THREAD_COLUMNS <= columns:
-                return None
-            has_agent_path = "agent_path" in columns
-            has_cwd = "cwd" in columns
-            has_created_ms = "created_at_ms" in columns
-            has_updated_ms = "updated_at_ms" in columns
-            has_archived_at = "archived_at" in columns
+            with _open_sqlite_zero_write(db_path) as db:
+                if db is None:
+                    return None
+                columns = {row[1] for row in db.execute("PRAGMA table_info(threads)")}
+                if not _REQUIRED_THREAD_COLUMNS <= columns:
+                    return None
+                has_agent_path = "agent_path" in columns
+                has_cwd = "cwd" in columns
+                has_created_ms = "created_at_ms" in columns
+                has_updated_ms = "updated_at_ms" in columns
+                has_archived_at = "archived_at" in columns
 
-            agent_path_expr = "typeof(agent_path), agent_path" if has_agent_path else "'null', NULL"
-            cwd_expr = "typeof(cwd), cwd" if has_cwd else "'null', NULL"
-            created_ms_expr = "created_at_ms" if has_created_ms else "NULL"
-            updated_ms_expr = "updated_at_ms" if has_updated_ms else "NULL"
-            archived_at_expr = "archived_at" if has_archived_at else "NULL"
+                agent_path_expr = "typeof(agent_path), agent_path" if has_agent_path else "'null', NULL"
+                cwd_expr = "typeof(cwd), cwd" if has_cwd else "'null', NULL"
+                created_ms_expr = "created_at_ms" if has_created_ms else "NULL"
+                updated_ms_expr = "updated_at_ms" if has_updated_ms else "NULL"
+                archived_at_expr = "archived_at" if has_archived_at else "NULL"
 
-            db.text_factory = bytes
-            rows = db.execute(
-                "SELECT typeof(id), id, typeof(rollout_path), rollout_path, "
-                "created_at, updated_at, typeof(source), source, typeof(model), model, "
-                f"archived, {agent_path_expr}, {cwd_expr}, {created_ms_expr}, {updated_ms_expr}, {archived_at_expr} "
-                "FROM threads"
-            ).fetchall()
+                db.text_factory = bytes
+                rows = db.execute(
+                    "SELECT typeof(id), id, typeof(rollout_path), rollout_path, "
+                    "created_at, updated_at, typeof(source), source, typeof(model), model, "
+                    f"archived, {agent_path_expr}, {cwd_expr}, {created_ms_expr}, {updated_ms_expr}, {archived_at_expr} "
+                    "FROM threads"
+                ).fetchall()
         except (sqlite3.Error, OSError):
             return None
-        finally:
-            if db is not None:
-                db.close()
 
         threads: dict[str, dict] = {}
         cwd_by_tid: dict[str, str] = {}
@@ -563,32 +642,38 @@ class CodexNativeTracker:
         loaded = self._read_threads_table()
         return loaded[0] if loaded is not None else None
 
-    def discover_owner_sessions(self, project_root: Path) -> list[str]:
-        """Discover Codex owner thread IDs whose working directory is inside `project_root`."""
-        loaded = self._read_threads_table()
-        if loaded is None:
-            return []
-        spawned_threads, cwd_by_tid = loaded
-        owners: set[str] = set()
-        for tid, cwd_val in cwd_by_tid.items():
-            if not _cwd_matches_project(cwd_val, project_root):
-                continue
-            if tid not in spawned_threads:
-                owners.add(tid)
-                continue
-            current = tid
-            seen = {current}
-            for _ in range(_MAX_SPAWN_DEPTH):
-                row = spawned_threads.get(current)
-                if row is None:
-                    break
-                parent_id = row["parent"]
-                owners.add(parent_id)
-                if parent_id in seen:
-                    break
-                seen.add(parent_id)
-                current = parent_id
-        return sorted(owners)
+    def _effective_cwd(
+        self, tid: str, threads: dict[str, dict], cwd_by_tid: dict[str, str]
+    ) -> tuple[str | None, bool]:
+        """Return `(effective_cwd, valid_depth)` for spawned thread `tid`, walking ancestors up to `_MAX_SPAWN_DEPTH`."""
+        own_cwd = cwd_by_tid.get(tid)
+        current = tid
+        seen = {current}
+        for _ in range(_MAX_SPAWN_DEPTH):
+            row = threads.get(current)
+            if row is None:
+                return own_cwd, True
+            parent_id = row["parent"]
+            if parent_id in seen:
+                return None, False
+            if own_cwd is None and parent_id in cwd_by_tid:
+                own_cwd = cwd_by_tid[parent_id]
+            if parent_id not in threads:
+                return own_cwd, True
+            seen.add(parent_id)
+            current = parent_id
+        return None, False
+
+    def _discover_project_threads(
+        self, project_root: Path, threads: dict[str, dict], cwd_by_tid: dict[str, str]
+    ) -> list[str]:
+        """Discover spawned threads whose effective canonical `cwd` lies inside `project_root`."""
+        matched: list[str] = []
+        for tid in sorted(threads):
+            eff_cwd, valid_depth = self._effective_cwd(tid, threads, cwd_by_tid)
+            if valid_depth and eff_cwd is not None and _cwd_matches_project(eff_cwd, project_root):
+                matched.append(tid)
+        return matched
 
     def _resolve_child_rollout_path(self, raw_path: str) -> Path | None:
         if not raw_path:
@@ -612,62 +697,75 @@ class CodexNativeTracker:
         db_path = _highest_numbered_sqlite(self.state_dir, _HISTORY_DB_RE)
         if db_path is None:
             return False, {}
-        if db_path.is_symlink() or not db_path.is_file():
-            return None
-        db = None
         try:
-            db = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
-            columns = {row[1] for row in db.execute("PRAGMA table_info(thread_turns)")}
-            if not _REQUIRED_TURN_COLUMNS <= columns:
-                return None
-            db.text_factory = bytes
-            rows = db.execute(
-                "SELECT typeof(thread_id), thread_id, rollout_ordinal, rowid, "
-                "typeof(status), status, started_at, completed_at "
-                "FROM thread_turns"
-            ).fetchall()
+            with _open_sqlite_zero_write(db_path) as db:
+                if db is None:
+                    return None
+                columns = {row[1] for row in db.execute("PRAGMA table_info(thread_turns)")}
+                if not _REQUIRED_TURN_COLUMNS <= columns:
+                    return None
+                turn_id_expr = "typeof(turn_id), turn_id" if "turn_id" in columns else "'null', NULL"
+                db.text_factory = bytes
+                rows = db.execute(
+                    "SELECT typeof(thread_id), thread_id, rollout_ordinal, rowid, "
+                    f"typeof(status), status, started_at, completed_at, {turn_id_expr} "
+                    "FROM thread_turns"
+                ).fetchall()
         except (sqlite3.Error, OSError):
             return None
-        finally:
-            if db is not None:
-                db.close()
 
-        by_thread: dict[str, list[dict]] = {}
-        for tid_t, raw_tid, ordinal, rowid, status_t, raw_status, started_at, completed_at in rows:
+        raw_by_thread: dict[str, list[dict]] = {}
+        for tid_t, raw_tid, ordinal, rowid, status_t, raw_status, started_at, completed_at, turn_id_t, raw_turn_id in rows:
             try:
                 tid = _decode_db_text(tid_t, raw_tid)
                 status = _decode_db_text(status_t, raw_status)
+                turn_id = _decode_db_text(turn_id_t, raw_turn_id)
             except UnicodeDecodeError:
                 continue
             if not valid_thread_id(tid) or type(rowid) is not int:
                 continue
             ord_rank = ordinal if type(ordinal) is int else -1
-            by_thread.setdefault(tid, []).append(
+            raw_by_thread.setdefault(tid, []).append(
                 {
                     "_rank": (ord_rank, rowid),
+                    "turn_id": turn_id if isinstance(turn_id, str) and turn_id else None,
                     "status": status,
                     "started_at": _parse_dt(started_at),
                     "completed_at": _parse_dt(completed_at),
                     "source": SOURCE_TURNS,
                 }
             )
-        for turn_list in by_thread.values():
+        by_thread: dict[str, list[dict]] = {}
+        for tid, turn_list in raw_by_thread.items():
             turn_list.sort(key=lambda item: item["_rank"])
+            deduped: list[dict] = []
+            index_by_turn_id: dict[str, int] = {}
             for item in turn_list:
                 item.pop("_rank", None)
+                t_id = item.get("turn_id")
+                if isinstance(t_id, str) and t_id in index_by_turn_id:
+                    prev = deduped[index_by_turn_id[t_id]]
+                    if item["started_at"] is None:
+                        item["started_at"] = prev["started_at"]
+                    deduped[index_by_turn_id[t_id]] = item
+                else:
+                    if isinstance(t_id, str):
+                        index_by_turn_id[t_id] = len(deduped)
+                    deduped.append(item)
+            by_thread[tid] = deduped
         return True, by_thread
 
     def _inspect_rollout(
         self, raw_path: str, *, need_turn_state: bool, own_agent_path: str | None = None
-    ) -> tuple[str, str | None, list[dict]]:
+    ) -> tuple[str, str | None, list[dict], bool]:
         """Inspect a child's rollout JSONL within strict byte and line-size bounds.
 
-        Returns `(token_state, token_route_id, ordered_turn_events)` where `token_state` is
-        `"unique"`, `"ambiguous"`, or `"absent"`.
+        Returns `(token_state, token_route_id, ordered_turn_events, exact_turn_sequence)` where
+        `token_state` is `"unique"`, `"ambiguous"`, or `"absent"`.
         """
         path = self._resolve_child_rollout_path(raw_path)
         if path is None:
-            return "absent", None, []
+            return "absent", None, [], True
 
         start_ordinal = 0
         in_launch = True
@@ -675,7 +773,8 @@ class CodexNativeTracker:
         tokens: set[str] = set()
         turn_starts = 0
         current_started_dt: datetime | None = None
-        head_turns: list[dict] = []
+        turns: list[dict] = []
+        exact_sequence = True
 
         try:
             file_size = path.stat().st_size
@@ -684,7 +783,10 @@ class CodexNativeTracker:
                 first_raw, used, eof = _read_bounded_line(handle, head_budget)
                 head_budget -= used
                 skip_first_record = False
-                if first_raw is not None:
+                if first_raw is None and used > 0:
+                    in_launch = False
+                    exact_sequence = False
+                elif first_raw is not None:
                     try:
                         first_obj = json.loads(first_raw)
                     except ValueError:
@@ -697,7 +799,9 @@ class CodexNativeTracker:
                             if type(ord_val) is int and ord_val > 0:
                                 start_ordinal = ord_val
 
-                if start_ordinal > 1 and not eof:
+                if start_ordinal > 1:
+                    if eof:
+                        return "absent", None, [], False
                     skip_budget = _MAX_FORK_SKIP_BYTES
                     skipped_lines = 1
                     while skipped_lines < start_ordinal and skip_budget > 0:
@@ -708,15 +812,40 @@ class CodexNativeTracker:
                         if eof or not reached_nl:
                             break
                     if skipped_lines < start_ordinal:
-                        in_launch = False
+                        # Cannot establish where inherited parent history ends within budget.
+                        return "absent", None, [], False
+
+                def append_rollout_turn(turn_ev: dict) -> None:
+                    if (
+                        turn_ev["status"] != "inProgress"
+                        and turns
+                        and turns[-1]["status"] == "inProgress"
+                        and (
+                            turn_ev.get("turn_id") is None
+                            or turns[-1].get("turn_id") in (None, turn_ev.get("turn_id"))
+                        )
+                    ):
+                        if turn_ev["started_at"] is None:
+                            turn_ev["started_at"] = turns[-1]["started_at"]
+                        turns[-1] = turn_ev
+                    else:
+                        turns.append(turn_ev)
 
                 def consume_launch_and_head_turn(raw_line: bytes) -> None:
-                    nonlocal in_launch, launch_lines, turn_starts, current_started_dt
+                    nonlocal in_launch, launch_lines, turn_starts, current_started_dt, exact_sequence
                     try:
                         record = json.loads(raw_line)
                     except ValueError:
+                        in_launch = False
+                        if turns:
+                            exact_sequence = False
+                        turns.clear()
                         return
                     if not isinstance(record, dict):
+                        in_launch = False
+                        if turns:
+                            exact_sequence = False
+                        turns.clear()
                         return
 
                     turn_ev, current_started_dt = _parse_rollout_turn_event(record, current_started_dt)
@@ -727,7 +856,7 @@ class CodexNativeTracker:
                                 in_launch = False
                         else:
                             in_launch = False
-                        head_turns.append(turn_ev)
+                        append_rollout_turn(turn_ev)
 
                     if not in_launch:
                         return
@@ -790,16 +919,24 @@ class CodexNativeTracker:
                     raw_line, used, eof = _read_bounded_line(handle, head_budget)
                     head_budget -= used
                     if raw_line is None:
-                        continue
+                        if used > 0:
+                            # An unread/oversized record closes the launch window and invalidates
+                            # earlier lifecycle evidence until a subsequent readable lifecycle record.
+                            in_launch = False
+                            if turns:
+                                exact_sequence = False
+                            turns.clear()
+                        break
                     consume_launch_and_head_turn(raw_line)
 
-                turns = list(head_turns)
                 if need_turn_state and not eof:
                     head_end_offset = handle.tell()
                     if head_end_offset < file_size:
                         remaining_file = file_size - head_end_offset
                         skipped_gap = remaining_file > _ROLLOUT_TAIL_BYTES
                         if skipped_gap:
+                            exact_sequence = False
+                            turns.clear()
                             handle.seek(file_size - _ROLLOUT_TAIL_BYTES)
                             tail_budget = _ROLLOUT_TAIL_BYTES
                             used_partial, reached_nl, tail_eof = _drain_to_newline(handle, tail_budget)
@@ -810,36 +947,42 @@ class CodexNativeTracker:
                             tail_budget = remaining_file + _SKIP_CHUNK_BYTES
                             tail_eof = False
 
-                        tail_turns: list[dict] = []
                         while not tail_eof and tail_budget > 0:
                             raw_line, used, tail_eof = _read_bounded_line(handle, tail_budget)
                             tail_budget -= used
-                            if raw_line is None or b"event_msg" not in raw_line:
+                            if raw_line is None:
+                                if used > 0:
+                                    if turns:
+                                        exact_sequence = False
+                                    turns.clear()
+                                continue
+                            if b"event_msg" not in raw_line:
                                 continue
                             try:
                                 record = json.loads(raw_line)
                             except ValueError:
+                                if turns:
+                                    exact_sequence = False
+                                turns.clear()
                                 continue
                             if not isinstance(record, dict):
+                                if turns:
+                                    exact_sequence = False
+                                turns.clear()
                                 continue
                             turn_ev, current_started_dt = _parse_rollout_turn_event(
                                 record, current_started_dt
                             )
                             if turn_ev is not None:
-                                tail_turns.append(turn_ev)
-
-                        if skipped_gap:
-                            turns = head_turns + tail_turns if tail_turns else []
-                        else:
-                            turns.extend(tail_turns)
+                                append_rollout_turn(turn_ev)
         except OSError:
-            return "absent", None, []
+            return "absent", None, [], True
 
         if len(tokens) == 1:
-            return "unique", next(iter(tokens)), turns
+            return "unique", next(iter(tokens)), turns, exact_sequence
         if len(tokens) > 1:
-            return "ambiguous", None, turns
-        return "absent", None, turns
+            return "ambiguous", None, turns, exact_sequence
+        return "absent", None, turns, exact_sequence
 
     def _resolve_route_id(self, thread: dict, token_state: str, token_route: str | None) -> str | None:
         if token_state == "unique":
@@ -901,7 +1044,13 @@ class CodexNativeTracker:
 
     # -- public API -------------------------------------------------------------
 
-    def scan(self, owner_sessions: Iterable[str | dict], *, now: datetime | None = None) -> list[dict]:
+    def scan(
+        self,
+        owner_sessions: Iterable[str | dict],
+        *,
+        now: datetime | None = None,
+        project_root: Path | None = None,
+    ) -> list[dict]:
         """Return `agroute-agent-event-v1` records for spawned Codex subagents of `owner_sessions`."""
         owners: dict[str, None] = {}
         for session in owner_sessions or ():
@@ -911,18 +1060,22 @@ class CodexNativeTracker:
                 session = session.get("session_id")
             if valid_thread_id(session):
                 owners[session] = None
-        if not owners:
+        if not owners and project_root is None:
             return []
 
-        threads = self._read_threads()
-        if threads is None:
+        loaded = self._read_threads_table()
+        if loaded is None:
             return []
+        threads, cwd_by_tid = loaded
         turns_result = self._read_turns_by_thread()
         if turns_result is None:
             return []
         _, turns_by_thread = turns_result
 
-        descendants = self._discover_descendants(owners.keys(), threads)
+        descendants_set = set(self._discover_descendants(owners.keys(), threads)) if owners else set()
+        if project_root is not None:
+            descendants_set.update(self._discover_project_threads(project_root, threads, cwd_by_tid))
+        descendants = sorted(descendants_set)
         if not descendants:
             return []
 
@@ -934,12 +1087,17 @@ class CodexNativeTracker:
         for child_id in descendants:
             thread = threads[child_id]
             db_turns = turns_by_thread.get(child_id)
-            token_state, token_route, rollout_turns = self._inspect_rollout(
+            token_state, token_route, rollout_turns, exact_rollout_seq = self._inspect_rollout(
                 thread["rollout_path"],
                 need_turn_state=not db_turns,
                 own_agent_path=thread["col_agent_path"] or thread["src_agent_path"],
             )
-            turn = _resolve_turn_sequence(db_turns if db_turns else rollout_turns, thread)
+            if db_turns:
+                turn = _resolve_turn_sequence(db_turns, thread, exact_sequence=True)
+            else:
+                turn = _resolve_turn_sequence(
+                    rollout_turns, thread, exact_sequence=exact_rollout_seq
+                )
             if turn is None:
                 continue
             status = turn["status"]
@@ -947,6 +1105,7 @@ class CodexNativeTracker:
             parent_id = thread["parent"]
             model = thread["model"]
             turn_source = str(turn.get("source") or SOURCE_THREADS)
+            turn_seq = turn.get("turn_seq")
 
             if status in ("completed", "interrupted", "failed"):
                 reason = "completed" if status == "completed" else ("killed" if status == "interrupted" else "failed")
@@ -962,6 +1121,7 @@ class CodexNativeTracker:
                         at=at,
                         route_id=route_id,
                         model=model,
+                        turn_seq=turn_seq,
                     )
                 )
             elif status == "inProgress":
@@ -978,6 +1138,7 @@ class CodexNativeTracker:
                             at=at,
                             route_id=route_id,
                             model=model,
+                            turn_seq=turn_seq,
                         )
                     )
                     continue
@@ -990,13 +1151,7 @@ class CodexNativeTracker:
                 if held is None:
                     continue
                 if held:
-                    raw_at = start_iso or thread["updated_at"] or thread["created_at"]
-                    if raw_at is None:
-                        at = scan_at
-                    elif turn["resumed"]:
-                        at = ResumedTurnTime(raw_at)
-                    else:
-                        at = raw_at
+                    at = start_iso or thread["updated_at"] or thread["created_at"] or scan_at
                     events.append(
                         agent_event(
                             agent_id=child_id,
@@ -1006,6 +1161,7 @@ class CodexNativeTracker:
                             at=at,
                             route_id=route_id,
                             model=model,
+                            turn_seq=turn_seq,
                         )
                     )
                 else:
@@ -1029,6 +1185,7 @@ class CodexNativeTracker:
                             at=at,
                             route_id=route_id,
                             model=model,
+                            turn_seq=turn_seq,
                         )
                     )
 

@@ -1090,10 +1090,6 @@ class ScanTime(str):
     """Observation time for an untimed tracker event. Serializes as a normal v1 timestamp."""
 
 
-class ResumedTurnTime(str):
-    """Turn-start timestamp for a higher-ordinal resumed turn. Serializes as a normal v1 timestamp."""
-
-
 def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
     """Collapse agent events to one state per (host, agent_id).
 
@@ -1128,23 +1124,26 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
         ):
             continue
         event_dt = _event_time(at)
-        same_second_resumed = (
-            isinstance(at, ResumedTurnTime)
-            and event == "started"
-            and current["state"] == "ended"
-            and not isinstance(current.get("at"), ResumedTurnTime)
-            and event_dt != datetime.min.replace(tzinfo=timezone.utc)
-            and int(event_dt.timestamp()) == int(_event_time(current.get("at")).timestamp())
-        )
+        raw_turn = rec.get("turn_seq")
+        rec_turn = raw_turn if type(raw_turn) is int and raw_turn > 0 else None
+        cur_turn = current.get("_turn_seq")
         rank = (event_dt, event == "ended")
-        if current["state"] is None or same_second_resumed or rank > current["_rank"]:
+        if current["state"] is not None and rec_turn is not None and cur_turn is not None and rec_turn != cur_turn:
+            if rec_turn < cur_turn:
+                continue
+            should_update = True
+        else:
+            should_update = current["state"] is None or rank > current["_rank"]
+        if should_update:
             current["state"] = "ended" if event == "ended" else "running"
             current["_rank"] = rank
+            current["_turn_seq"] = rec_turn
             current["source"] = str(rec.get("source") or "")
             current["at"] = at
             current["reason"] = rec.get("reason")
     for state in states.values():
         state.pop("_rank", None)
+        state.pop("_turn_seq", None)
     return states
 
 
@@ -1162,11 +1161,10 @@ def _tracker_events(
             tracker = tracker_factory() if callable(tracker_factory) else None
             if tracker is None:
                 continue
-            discover_owners = getattr(tracker, "discover_owner_sessions", None)
-            if callable(discover_owners) and project_root is not None:
-                for sid in discover_owners(project_root) or ():
-                    sessions.append({"host": host, "session_id": sid})
-            scanned = tracker.scan(sessions)
+            if project_root is not None and getattr(tracker, "supports_project_root", False):
+                scanned = tracker.scan(sessions, project_root=project_root)
+            else:
+                scanned = tracker.scan(sessions)
         except Exception:
             continue
         events.extend(e for e in (scanned or []) if isinstance(e, dict))
