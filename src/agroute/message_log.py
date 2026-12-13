@@ -3,13 +3,13 @@
 from __future__ import annotations
 
 import json
-import os
 from pathlib import Path
 import re
 
 from .exec_channel import load_channel_meta
 from .native_agy import default_state_dir, valid_conversation_id
 from .native_claude import default_projects_dir
+from .native_codex import CodexNativeTracker, default_state_dir as default_codex_state_dir
 
 _SAFE_ID = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
 _MAX_BYTES = 4 * 1024 * 1024
@@ -53,8 +53,16 @@ def _source(row: dict) -> tuple[Path | None, str]:
 
 def _session_transcript(host: str, session: str) -> tuple[Path, str] | None:
     if host == "codex":
-        root = Path(os.environ.get("CODEX_HOME") or Path.home() / ".codex") / "sessions"
-        matches = list(root.glob(f"**/rollout-*-{session}.jsonl"))
+        codex_root = default_codex_state_dir()
+        matches = [
+            path
+            for subdir in ("sessions", "archived_sessions")
+            for path in (codex_root / subdir).glob(f"**/rollout-*-{session}.jsonl")
+        ]
+        if not matches:
+            rollout = CodexNativeTracker(codex_root).rollout_path(session)
+            if rollout is not None:
+                matches = [rollout]
         source = "codex-native"
     elif host == "claude":
         matches = list(default_projects_dir().glob(f"*/{session}.jsonl"))

@@ -44,6 +44,7 @@ def isolated_env(monkeypatch, tmp_path, request):
     monkeypatch.setenv("XDG_RUNTIME_DIR", runtime_dir)
     # Antigravity native-agent tracking reads this runtime state directory; never the real one.
     monkeypatch.setenv("AGROUTE_AGY_STATE_DIR", str(tmp_path / "agy-state"))
+    monkeypatch.delenv("AGROUTE_CODEX_STATE_DIR", raising=False)
 
     codex_home = tmp_path / "codex-home"
     codex_home.mkdir(parents=True, exist_ok=True)

@@ -1415,7 +1415,7 @@ def load_repository_routes(
             owner_alive=owner_alive,
             worker_proc=worker_proc,
             worker_alive=worker_alive,
-            launch_linked=route_id in subagent_by_route or route_id in worker_name_by_route,
+            launch_linked=route_id in subagent_by_route or route_id in worker_name_by_route or route_id in agents_by_route,
             agent_states=agents_by_route.get(route_id, []),
         )
 
@@ -1461,7 +1461,10 @@ def load_repository_routes(
             "worker_alive": worker_alive,
             "worker_name": worker_name,
             "subagent_id": subagent_by_route.get(route_id),
-            "agent_id": next((a["agent_id"] for a in agents_by_route.get(route_id, []) if a["state"] == "running"), subagent_by_route.get(route_id)),
+            "agent_id": next(
+                (a["agent_id"] for a in agents_by_route.get(route_id, []) if a["state"] == "running"),
+                next((a["agent_id"] for a in agents_by_route.get(route_id, [])), subagent_by_route.get(route_id)),
+            ),
             "owner_session": owner_sess,
             **run_fields,
         }

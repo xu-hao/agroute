@@ -31,6 +31,7 @@ def _isolate_homes(monkeypatch, tmp_path: Path) -> Path:
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(fake_home / ".claude"))
     monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(tmp_path / "spool"))
     for var in (
+        "AGROUTE_CODEX_STATE_DIR",
         "AGROUTE_SESSION_ID",
         "ANTIGRAVITY_CONVERSATION_ID",
         "CODEX_THREAD_ID",
@@ -161,7 +162,7 @@ def _run_hook(monkeypatch, capsys, argv: list[str], payload: object) -> tuple[in
     return rc, json.loads(out) if out else {}
 
 
-def test_codex_adapter_uses_model_protocol_not_deterministic_tracker(tmp_path, monkeypatch):
+def test_codex_adapter_exposes_deterministic_native_tracker(tmp_path, monkeypatch):
     codex_home = _isolate_homes(monkeypatch, tmp_path)
     _seed_codex_fixture(codex_home)
     repo, _, _ = _seed_repo(tmp_path)
@@ -177,7 +178,12 @@ def test_codex_adapter_uses_model_protocol_not_deterministic_tracker(tmp_path, m
 
     adapter = get_adapter("codex")
     assert isinstance(adapter, CodexAdapter)
-    assert adapter.native_agent_tracker() is None
+    tracker = adapter.native_agent_tracker()
+    assert tracker is not None
+    events = {ev["agent_id"]: ev for ev in tracker.scan(["parent-1"])}
+    assert (events["child-done"]["event"], events["child-done"]["reason"]) == ("ended", "completed")
+    assert (events["child-killed"]["event"], events["child-killed"]["reason"]) == ("ended", "killed")
+    assert (events["child-orphan"]["event"], events["child-orphan"]["reason"]) == ("ended", "owner_gone")
     assert not any(
         rec.get("format") == "agroute-agent-event-v1" for rec in read_route_records(router.config.state_root)
     )

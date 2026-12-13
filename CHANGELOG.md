@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Track Codex native subagents deterministically from runtime state (#235).**
+  `CodexAdapter.native_agent_tracker()` now returns `CodexNativeTracker`, combining
+  `state_<N>.sqlite` (`threads`, ignoring guardian side-agents and discovering nested
+  descendants), `thread_history_<N>.sqlite` (`thread_turns` with child rollout `event_msg`
+  fallback), and read-only `/proc/locks` checks on `thread-writer-locks/<id>.lock` to classify
+  live `inProgress` workers (`started`), crashed orphans (`owner_gone`), completed idle daemon
+  tabs (`completed`), interrupted/aborted or archived open turns (`killed`), and failed turns
+  (`failed`), including multi-turn wakeups. Routes link from plaintext launch tokens or the
+  `_<12hex>` suffix on `agent_path` when Codex encrypts `spawn_agent` messages, unlinked live
+  workers appear in `running_verified_count`, `unrouted_agents`, and TUI `Active agents`, and
+  `read_agent_messages()` resolves Codex child rollouts by child thread `agent_id`.
+
 ## 0.13.0 — 2026-12-12
 
 - Keep each Git project's canonical route store and identity path stable when Git metadata is
