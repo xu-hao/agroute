@@ -1238,7 +1238,8 @@ verified and model-reported counts:
 - **Automatic `owner_process` fallback**: `agr plan` also walks parent PIDs past transient
   shell/launcher wrappers (`sh -c`, `bash -c`, `uv`, etc.) to record `{pid, start_token,
   boot_id}` for hard OS crashes or reboots (`--pid <PID>` overrides). Combined command
-  options such as `bash -lc` are transient; interactive shells remain eligible owners. If
+  options such as `bash -lc` are transient; interactive shells, including those using
+  `--rcfile` or `--init-file`, remain eligible owners. If
   no durable ancestor exists or the visible process tree indicates a PID namespace rather
   than a host owner, automatic discovery leaves `owner_process` unset. Namespace detection
   compares the caller’s PID with its `NSpid` values and checks visible PID 1 evidence, including

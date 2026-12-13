@@ -256,6 +256,8 @@ def _is_transient_wrapper(entry: dict) -> bool:
             if option == "-" or not option.startswith(("-", "+")):
                 return True
             if option.startswith("--"):
+                if option in ("--rcfile", "--init-file"):
+                    next(args, None)
                 continue
             if option.startswith("-") and "c" in option[1:]:
                 return True

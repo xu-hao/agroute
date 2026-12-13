@@ -2,10 +2,10 @@
 
 ## Unreleased
 
-- Fix owner discovery through combined shell command flags and managed daemons, avoid
-  recording transient or detectable namespace-local owners, and keep routes open when
-  verified native agents and live workers remain open across owner exits or worker resumes
-  (#233).
+- Fix owner discovery through combined shell command flags and managed daemons, while
+  preserving interactive shells with rc-file options. Avoid recording transient or detectable
+  namespace-local owners, and keep routes open when verified native agents or live workers
+  outlive their owner or a native agent resumes after a worker ends (#233).
 
 ## 0.13.0 — 2026-12-12
 

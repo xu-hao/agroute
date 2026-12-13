@@ -271,3 +271,21 @@ def test_two_native_agents_count_with_expired_worker(env, monkeypatch):
     } for n in (1, 2)])
     snapshot = router.snapshot(all_repos=False, now="2026-12-01T01:30:00Z")
     assert snapshot["running_verified_count"] == 2
+
+
+@pytest.mark.parametrize("options,expected", [
+    (["--rcfile", "/dev/null", "-i"], 11),
+    (["--init-file", "/tmp/rc"], 11),
+    (["-O", "globstar", "-i"], 11),
+    (["+O", "globstar", "-i"], 11),
+    (["--rcfile", "/dev/null", "-c", "agr plan"], 10),
+    (["--init-file", "/dev/null", "-lc", "agr plan"], 10),
+    (["-O", "globstar", "-c", "agr plan"], 10),
+])
+def test_shell_options_with_arguments_preserve_owner_selection(tmp_path, options, expected):
+    proc = tmp_path / "proc"
+    _proc(proc, 1, 0, ["systemd"])
+    _proc(proc, 10, 1, ["codex", "app-server", "--managed-daemon"])
+    _proc(proc, 11, 10, ["bash", *options])
+    _proc(proc, 12, 11, ["agr", "plan"])
+    assert discover_owner_process(12, proc_root=proc) == capture_process_identity(expected, proc_root=proc)
