@@ -1093,10 +1093,12 @@ class ScanTime(str):
 def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
     """Collapse agent events to one state per (host, agent_id).
 
-    Reduce persisted events first, then tracker snapshots. Latest `at` wins, with ties
-    going to `ended`. An untimed kill snapshot confirms an existing kill at its recorded time.
+    Sequenced turn records (`turn_seq >= 1`) resolve an authoritative turn state by
+    `(turn_seq, at, ended_wins_ties)`. Unsequenced records (hooks, kills, legacy events) resolve
+    independently by `(at, ended_wins_ties)`, preserving untimed `ScanTime` kill confirmations.
+    When both exist for an agent, they compare strictly by `(at, ended_wins_ties)`.
     """
-    states: dict[tuple[str, str], dict] = {}
+    buckets: dict[tuple[str, str], dict] = {}
     for rec in records:
         if rec.get("format") != AGENT_EVENT_FORMAT:
             continue
@@ -1106,44 +1108,94 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
         if event not in ("started", "ended"):
             continue
         key = (host, agent_id)
-        current = states.get(key)
+        bucket = buckets.get(key)
         route_id = rec.get("route_id") if isinstance(rec.get("route_id"), str) and rec.get("route_id") else None
-        if current is None:
-            current = {"host": host, "agent_id": agent_id, "route_id": route_id, "state": None}
-            states[key] = current
-        if current["route_id"] is None:
-            current["route_id"] = route_id
+        if bucket is None:
+            bucket = {
+                "host": host,
+                "agent_id": agent_id,
+                "route_id": route_id,
+                "owner_session_id": None,
+                "model": None,
+                "seq": None,
+                "unseq": None,
+            }
+            buckets[key] = bucket
+        if bucket["route_id"] is None and route_id is not None:
+            bucket["route_id"] = route_id
         for field in ("owner_session_id", "model"):
-            if current.get(field) is None and isinstance(rec.get(field), str):
-                current[field] = rec[field]
+            if bucket[field] is None and isinstance(rec.get(field), str):
+                bucket[field] = rec[field]
+
         at = rec.get("at")
-        if (
-            isinstance(at, ScanTime)
-            and event == current["state"] == "ended"
-            and rec.get("reason") == current["reason"] == "killed"
-        ):
-            continue
         event_dt = _event_time(at)
+        is_ended = event == "ended"
+        source = str(rec.get("source") or "")
+        reason = rec.get("reason")
         raw_turn = rec.get("turn_seq")
         rec_turn = raw_turn if type(raw_turn) is int and raw_turn > 0 else None
-        cur_turn = current.get("_turn_seq")
-        rank = (event_dt, event == "ended")
-        if current["state"] is not None and rec_turn is not None and cur_turn is not None and rec_turn != cur_turn:
-            if rec_turn < cur_turn:
-                continue
-            should_update = True
+        time_rank = (event_dt, is_ended)
+
+        if rec_turn is not None:
+            seq_rank = (rec_turn, event_dt, is_ended)
+            prev_seq = bucket["seq"]
+            if prev_seq is None or seq_rank > prev_seq["seq_rank"]:
+                bucket["seq"] = {
+                    "seq_rank": seq_rank,
+                    "time_rank": time_rank,
+                    "state": "ended" if is_ended else "running",
+                    "source": source,
+                    "at": at,
+                    "reason": reason,
+                }
         else:
-            should_update = current["state"] is None or rank > current["_rank"]
-        if should_update:
-            current["state"] = "ended" if event == "ended" else "running"
-            current["_rank"] = rank
-            current["_turn_seq"] = rec_turn
-            current["source"] = str(rec.get("source") or "")
-            current["at"] = at
-            current["reason"] = rec.get("reason")
-    for state in states.values():
-        state.pop("_rank", None)
-        state.pop("_turn_seq", None)
+            prev_unseq = bucket["unseq"]
+            if (
+                prev_unseq is not None
+                and isinstance(at, ScanTime)
+                and event == prev_unseq["state"] == "ended"
+                and reason == prev_unseq["reason"] == "killed"
+            ):
+                continue
+            if prev_unseq is None or time_rank > prev_unseq["time_rank"]:
+                bucket["unseq"] = {
+                    "time_rank": time_rank,
+                    "state": "ended" if is_ended else "running",
+                    "source": source,
+                    "at": at,
+                    "reason": reason,
+                }
+
+    states: dict[tuple[str, str], dict] = {}
+    for key, bucket in buckets.items():
+        seq_cand = bucket["seq"]
+        unseq_cand = bucket["unseq"]
+        if seq_cand is None:
+            winner = unseq_cand
+        elif unseq_cand is None:
+            winner = seq_cand
+        elif (
+            isinstance(seq_cand["at"], ScanTime)
+            and seq_cand["state"] == unseq_cand["state"] == "ended"
+            and seq_cand["reason"] == unseq_cand["reason"] == "killed"
+        ):
+            winner = unseq_cand
+        else:
+            winner = seq_cand if seq_cand["time_rank"] > unseq_cand["time_rank"] else unseq_cand
+        assert winner is not None
+        state_entry: dict = {
+            "host": bucket["host"],
+            "agent_id": bucket["agent_id"],
+            "route_id": bucket["route_id"],
+            "state": winner["state"],
+            "source": winner["source"],
+            "at": winner["at"],
+            "reason": winner["reason"],
+        }
+        for field in ("owner_session_id", "model"):
+            if bucket[field] is not None:
+                state_entry[field] = bucket[field]
+        states[key] = state_entry
     return states
 
 

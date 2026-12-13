@@ -16,15 +16,14 @@ Codex records runtime state for every spawned subagent thread without relying on
 Finished (`completed`), interrupted/aborted (`killed`), and failed (`failed`) turns end at their
 turn timestamp (falling back to `threads.updated_at`, then `started_at`) even when an idle daemon
 tab still holds the writer lock. An open turn (`inProgress` or unmatched `task_started`) is
-`killed` if `archived == 1`, `started` while its writer lock is held, `owner_gone` when its writer
-lock is missing or unheld, and unknown (no event) when `/proc/locks` cannot be read.
+`killed` if `archived == 1`, `started` while its writer lock is held, `owner_gone` only when lock
+absence is reliably confirmed, and unknown (no event) when lock ownership cannot be verified.
 """
 
 from __future__ import annotations
 
-from collections import deque
-from collections.abc import Iterable, Iterator
-from contextlib import contextmanager
+from collections import Counter, deque
+from collections.abc import Callable, Iterable
 from datetime import datetime, timedelta, timezone
 import json
 import os
@@ -33,10 +32,12 @@ import re
 import shutil
 import sqlite3
 import tempfile
-from typing import BinaryIO
+from typing import BinaryIO, TypeVar
 
 from .routes import AGENT_EVENT_FORMAT, ScanTime
 from .validation import format_timestamp
+
+T = TypeVar("T")
 
 STATE_DIR_ENV = "AGROUTE_CODEX_STATE_DIR"
 CODEX_HOME_ENV = "CODEX_HOME"
@@ -63,34 +64,68 @@ _REQUIRED_TURN_COLUMNS = frozenset(
 _TURN_STATUSES = frozenset({"inProgress", "completed", "interrupted", "failed"})
 
 _MAX_SPAWN_DEPTH = 32
+_MAX_SQLITE_SNAPSHOT_ATTEMPTS = 3
 _LAUNCH_HEAD_LINES = 64
 _LAUNCH_HEAD_BYTES = 512 * 1024
 _MAX_FORK_SKIP_BYTES = 1024 * 1024
 _ROLLOUT_TAIL_BYTES = 1024 * 1024
 _MAX_LINE_BYTES = 256 * 1024
 _SKIP_CHUNK_BYTES = 64 * 1024
-_PROC_LOCKS_READ_BYTES = 4 << 20
+_PROC_LOCKS_CHUNK_BYTES = 4096
+_PROC_LOCKS_STAGGER_BYTES = 2048
+_PROC_LOCKS_MIN_OVERLAP_ANCHORS = 4
+_MAX_PROC_LOCKS_ATTEMPTS = 4
+_MAX_PROC_LOCKS_BYTES = 16 << 20
 _EPOCH_MS_THRESHOLD = 10**12
 
 
-def _held_lock_keys(proc_root: Path) -> tuple[set[tuple[int, int, int]], set[int]] | None:
-    """`(major, minor, inode)` and bare inodes in `<proc_root>/locks`, or `None` if unreadable.
+_LockChunk = tuple[list[str], bool, bool]
 
-    Uses a single large unbuffered `os.read` syscall so Linux `seq_file` (`fs/locks.c`) snapshots
-    the global lock list in one atomic kernel traversal instead of splitting across 8 KiB buffered
-    reads where concurrent head lock churn can shift `*pos` and skip an active lock.
-    """
-    locks_path = proc_root / "locks"
+
+def _parse_lock_line_key(line: str) -> tuple[int, int, int] | None:
+    """Extract `(major, minor, inode)` from a `/proc/locks` line."""
+    for field in line.split():
+        parts = field.split(":")
+        if len(parts) != 3:
+            continue
+        try:
+            return (int(parts[0], 16), int(parts[1], 16), int(parts[2]))
+        except ValueError:
+            continue
+    return None
+
+
+def _read_proc_locks_pass(
+    locks_path: Path, *, stagger_bytes: int = 0
+) -> tuple[set[tuple[int, int, int]], set[int], list[_LockChunk]] | None:
+    """Read `<proc_root>/locks` into per-`os.read` line-aligned chunks, or `None` if unreadable."""
     fd = -1
+    total_bytes = 0
+    offset = 0
+    raw_chunks: list[bytes] = []
     try:
         fd = os.open(locks_path, os.O_RDONLY)
-        chunks: list[bytes] = []
+        first_req = stagger_bytes if stagger_bytes > 0 else _PROC_LOCKS_CHUNK_BYTES
         while True:
-            chunk = os.read(fd, _PROC_LOCKS_READ_BYTES)
+            req = first_req if not raw_chunks else _PROC_LOCKS_CHUNK_BYTES
+            chunk = os.read(fd, req)
             if not chunk:
                 break
-            chunks.append(chunk)
-        text = b"".join(chunks).decode("ascii", errors="replace")
+            if not chunk.endswith(b"\n"):
+                nl = chunk.rfind(b"\n")
+                if nl < 0:
+                    if len(chunk) >= req:
+                        return None
+                else:
+                    chunk = chunk[: nl + 1]
+                    os.lseek(fd, offset + len(chunk), os.SEEK_SET)
+            elif stagger_bytes > 0 and not raw_chunks:
+                os.lseek(fd, len(chunk), os.SEEK_SET)
+            offset += len(chunk)
+            total_bytes += len(chunk)
+            if total_bytes > _MAX_PROC_LOCKS_BYTES:
+                return None
+            raw_chunks.append(chunk)
     except OSError:
         return None
     finally:
@@ -99,21 +134,125 @@ def _held_lock_keys(proc_root: Path) -> tuple[set[tuple[int, int, int]], set[int
                 os.close(fd)
             except OSError:
                 pass
+
+    if not raw_chunks:
+        return set(), set(), [([], True, True)]
+
     keys: set[tuple[int, int, int]] = set()
     inodes: set[int] = set()
-    for line in text.splitlines():
-        for field in line.split():
-            parts = field.split(":")
-            if len(parts) != 3:
+    chunks: list[_LockChunk] = []
+    count = len(raw_chunks)
+    for idx, raw in enumerate(raw_chunks):
+        text = raw.decode("ascii", errors="replace")
+        recs: list[str] = []
+        for line in text.splitlines():
+            if ":" not in line:
                 continue
-            try:
-                key = (int(parts[0], 16), int(parts[1], 16), int(parts[2]))
-            except ValueError:
+            desc = line.split(":", 1)[1].strip()
+            key = _parse_lock_line_key(desc)
+            if key is None:
                 continue
+            recs.append(desc)
             keys.add(key)
             inodes.add(key[2])
-            break
-    return keys, inodes
+        chunks.append((recs, idx == 0, idx == count - 1))
+    return keys, inodes, chunks
+
+
+def _atomic_chunk_chain_covers_bof_to_eof(
+    first_chunks: list[_LockChunk], second_chunks: list[_LockChunk]
+) -> bool:
+    """Verify an unbroken forward chain of overlapping single-read chunks from BOF to EOF."""
+    pool = [*first_chunks, *second_chunks]
+    for _, is_bof, is_eof in pool:
+        if is_bof and is_eof:
+            return True
+
+    counts = [Counter(recs) for recs, _, _ in pool]
+    index_maps = [
+        {rec: idx for idx, rec in enumerate(recs) if cnt[rec] == 1}
+        for (recs, _, _), cnt in zip(pool, counts)
+    ]
+
+    best_entry: dict[int, int] = {}
+    queue: deque[int] = deque()
+    for idx, (_, is_bof, _) in enumerate(pool):
+        if is_bof:
+            best_entry[idx] = 0
+            queue.append(idx)
+
+    while queue:
+        i = queue.popleft()
+        recs_i, _, is_eof_i = pool[i]
+        entry_i = best_entry[i]
+        if is_eof_i:
+            return True
+        map_i = index_maps[i]
+        for j, (recs_j, _, _) in enumerate(pool):
+            if j == i:
+                continue
+            map_j = index_maps[j]
+            min_anchors = min(_PROC_LOCKS_MIN_OVERLAP_ANCHORS, len(recs_i), len(recs_j))
+            if min_anchors <= 0:
+                continue
+            shared_i = [rec for rec in recs_i if rec in map_i and rec in map_j]
+            if len(shared_i) < min_anchors:
+                continue
+            shared_j = [rec for rec in recs_j if rec in map_i and rec in map_j]
+            if shared_i != shared_j:
+                continue
+            anchor = shared_i[-1]
+            if map_i[anchor] < entry_i:
+                continue
+            next_entry = map_j[anchor]
+            if j not in best_entry or next_entry < best_entry[j]:
+                best_entry[j] = next_entry
+                queue.append(j)
+    return False
+
+
+class _ProcLocksSnapshot:
+    """Observed `/proc/locks` keys with lazy staggered-seam absence verification."""
+
+    def __init__(self, locks_path: Path, keys: set[tuple[int, int, int]], inodes: set[int], chunks: list[_LockChunk]):
+        self.locks_path = locks_path
+        self.keys = keys
+        self.inodes = inodes
+        self.chunks = chunks
+        self.verified_absence = any(is_bof and is_eof for _, is_bof, is_eof in chunks)
+        self._verification_attempted = self.verified_absence
+
+    def ensure_absence_verified(self) -> bool:
+        """Confirm multi-chunk absence via staggered half-page overlapping `/proc/locks` reads."""
+        if self._verification_attempted:
+            return self.verified_absence
+        self._verification_attempted = True
+        prev_chunks = self.chunks
+        for attempt in range(_MAX_PROC_LOCKS_ATTEMPTS):
+            stagger = _PROC_LOCKS_STAGGER_BYTES if attempt % 2 == 0 else 0
+            res = _read_proc_locks_pass(self.locks_path, stagger_bytes=stagger)
+            if res is None:
+                self.verified_absence = False
+                return False
+            k, ino, curr_chunks = res
+            self.keys.update(k)
+            self.inodes.update(ino)
+            if _atomic_chunk_chain_covers_bof_to_eof(prev_chunks, curr_chunks):
+                self.verified_absence = True
+                return True
+            prev_chunks = curr_chunks
+        self.verified_absence = False
+        return False
+
+
+def _held_lock_keys(proc_root: Path) -> _ProcLocksSnapshot | None:
+    """Snapshot `<proc_root>/locks`, or `None` if unreadable."""
+    locks_path = proc_root / "locks"
+    res = _read_proc_locks_pass(locks_path, stagger_bytes=0)
+    if res is None:
+        return None
+    keys, inodes, chunks = res
+    return _ProcLocksSnapshot(locks_path, keys, inodes, chunks)
 
 
 def default_state_dir() -> Path:
@@ -261,61 +400,129 @@ def _highest_numbered_sqlite(directory: Path, pattern: re.Pattern[str]) -> Path 
     return best[2] if best is not None else None
 
 
-@contextmanager
-def _open_sqlite_zero_write(db_path: Path) -> Iterator[sqlite3.Connection | None]:
-    """Open `db_path` strictly without creating or mutating `-wal`, `-shm`, or `-journal` in place.
+def _file_version_stamp(path: Path, *, head_bytes: int, tail_bytes: int = 0) -> tuple[object, ...] | None:
+    """Capture `(dev, ino, size, mtime_ns, head, tail)` of a regular non-symlink file."""
+    if path.is_symlink() or not path.is_file():
+        return None
+    fd = -1
+    try:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        fd = os.open(path, flags)
+        st = os.fstat(fd)
+        head = os.read(fd, head_bytes) if head_bytes > 0 else b""
+        tail = b""
+        if tail_bytes > 0 and st.st_size > 0:
+            os.lseek(fd, max(0, st.st_size - tail_bytes), os.SEEK_SET)
+            tail = os.read(fd, tail_bytes)
+        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, head, tail)
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
 
-    - Refuses symlinked databases and symlinked `-wal` / `-shm` / `-journal` sidecars.
-    - When no non-empty `-wal` or `-journal` sidecar exists, opens `?mode=ro&immutable=1` directly
-      so SQLite never creates `-wal` or `-shm` on cleanly closed WAL-mode databases.
-    - When a live non-empty `-wal` or `-journal` sidecar exists, copies the DB and active sidecars
-      read-only into an ephemeral temporary directory and queries the isolated copy so committed
-      uncheckpointed WAL frames remain visible while leaving `db_path.parent` 100% untouched.
-    """
-    if db_path.is_symlink() or not db_path.is_file():
-        yield None
-        return
 
+def _sqlite_state_fingerprint(
+    db_path: Path,
+) -> tuple[tuple[object, ...], list[tuple[str, Path]]] | None:
+    """Capture a consistency stamp for `db_path` + its `-wal`/`-journal` sidecars."""
+    db_stamp = _file_version_stamp(db_path, head_bytes=100)
+    if db_stamp is None:
+        return None
     active_sidecars: list[tuple[str, Path]] = []
+    sidecar_stamps: list[tuple[str, tuple[object, ...] | None]] = []
     for suffix in ("-wal", "-shm", "-journal"):
         sidecar = db_path.with_name(db_path.name + suffix)
         if sidecar.is_symlink():
-            yield None
-            return
-        if suffix in ("-wal", "-journal"):
+            return None
+        if suffix not in ("-wal", "-journal"):
+            continue
+        try:
+            exists = sidecar.is_file()
+        except OSError:
+            return None
+        if not exists:
+            sidecar_stamps.append((suffix, None))
+            continue
+        stamp = _file_version_stamp(sidecar, head_bytes=32, tail_bytes=24)
+        if stamp is None:
+            return None
+        size = stamp[2]
+        if isinstance(size, int) and size > 0:
+            active_sidecars.append((suffix, sidecar))
+            sidecar_stamps.append((suffix, stamp))
+        else:
+            sidecar_stamps.append((suffix, None))
+    return (db_stamp, tuple(sidecar_stamps)), active_sidecars
+
+
+def _query_sqlite_zero_write(
+    db_path: Path, query_fn: Callable[[sqlite3.Connection], T | None]
+) -> T | None:
+    """Query `db_path` with zero writes to `db_path.parent` and optimistic snapshot verification.
+
+    Verifies that main-DB and WAL/journal headers, sizes, inodes, and frame tails remain unchanged
+    across the read or copy, retrying up to `_MAX_SQLITE_SNAPSHOT_ATTEMPTS` on concurrent
+    checkpoints/writes and returning `None` rather than a torn cross-checkpoint view.
+    """
+    for _ in range(_MAX_SQLITE_SNAPSHOT_ATTEMPTS):
+        pre = _sqlite_state_fingerprint(db_path)
+        if pre is None:
+            return None
+        pre_stamp, active_sidecars = pre
+
+        if not active_sidecars:
+            con: sqlite3.Connection | None = None
             try:
-                if sidecar.is_file() and sidecar.stat().st_size > 0:
-                    active_sidecars.append((suffix, sidecar))
+                con = sqlite3.connect(
+                    f"{db_path.resolve().as_uri()}?mode=ro&immutable=1",
+                    uri=True,
+                    timeout=2.0,
+                )
+                result = query_fn(con)
+            except (sqlite3.Error, OSError):
+                return None
+            finally:
+                if con is not None:
+                    con.close()
+            post = _sqlite_state_fingerprint(db_path)
+            if post is None:
+                return None
+            if post[0] == pre_stamp:
+                return result
+            continue
+
+        with tempfile.TemporaryDirectory(prefix="agroute-codex-ro-") as tmp_dir:
+            snap_db = Path(tmp_dir) / db_path.name
+            con = None
+            try:
+                shutil.copyfile(db_path, snap_db)
+                for suffix, sidecar in active_sidecars:
+                    shutil.copyfile(sidecar, Path(tmp_dir) / (db_path.name + suffix))
+            except FileNotFoundError:
+                # A sidecar disappeared during checkpoint truncation; retry for a fresh stamp.
+                continue
             except OSError:
-                yield None
-                return
+                return None
 
-    if not active_sidecars:
-        con: sqlite3.Connection | None = None
-        try:
-            con = sqlite3.connect(
-                f"{db_path.resolve().as_uri()}?mode=ro&immutable=1",
-                uri=True,
-                timeout=2.0,
-            )
-            yield con
-        finally:
-            if con is not None:
-                con.close()
-        return
+            post = _sqlite_state_fingerprint(db_path)
+            if post is None:
+                return None
+            if post[0] != pre_stamp:
+                continue
 
-    with tempfile.TemporaryDirectory(prefix="agroute-codex-ro-") as tmp_dir:
-        snap_db = Path(tmp_dir) / db_path.name
-        con = None
-        try:
-            shutil.copyfile(db_path, snap_db)
-            for suffix, sidecar in active_sidecars:
-                shutil.copyfile(sidecar, Path(tmp_dir) / (db_path.name + suffix))
-            con = sqlite3.connect(f"{snap_db.as_uri()}?mode=ro", uri=True, timeout=2.0)
-            yield con
-        finally:
-            if con is not None:
-                con.close()
+            try:
+                con = sqlite3.connect(f"{snap_db.as_uri()}?mode=ro", uri=True, timeout=2.0)
+                return query_fn(con)
+            except (sqlite3.Error, OSError):
+                return None
+            finally:
+                if con is not None:
+                    con.close()
+    return None
 
 
 def _safe_file_within(path: Path, root: Path) -> bool:
@@ -590,33 +797,26 @@ class CodexNativeTracker:
         db_path = _highest_numbered_sqlite(self.state_dir, _STATE_DB_RE)
         if db_path is None:
             return None
-        try:
-            with _open_sqlite_zero_write(db_path) as db:
-                if db is None:
-                    return None
-                columns = {row[1] for row in db.execute("PRAGMA table_info(threads)")}
-                if not _REQUIRED_THREAD_COLUMNS <= columns:
-                    return None
-                has_agent_path = "agent_path" in columns
-                has_cwd = "cwd" in columns
-                has_created_ms = "created_at_ms" in columns
-                has_updated_ms = "updated_at_ms" in columns
-                has_archived_at = "archived_at" in columns
 
-                agent_path_expr = "typeof(agent_path), agent_path" if has_agent_path else "'null', NULL"
-                cwd_expr = "typeof(cwd), cwd" if has_cwd else "'null', NULL"
-                created_ms_expr = "created_at_ms" if has_created_ms else "NULL"
-                updated_ms_expr = "updated_at_ms" if has_updated_ms else "NULL"
-                archived_at_expr = "archived_at" if has_archived_at else "NULL"
+        def fetch_rows(db: sqlite3.Connection) -> list[tuple] | None:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(threads)")}
+            if not _REQUIRED_THREAD_COLUMNS <= columns:
+                return None
+            agent_path_expr = "typeof(agent_path), agent_path" if "agent_path" in columns else "'null', NULL"
+            cwd_expr = "typeof(cwd), cwd" if "cwd" in columns else "'null', NULL"
+            created_ms_expr = "created_at_ms" if "created_at_ms" in columns else "NULL"
+            updated_ms_expr = "updated_at_ms" if "updated_at_ms" in columns else "NULL"
+            archived_at_expr = "archived_at" if "archived_at" in columns else "NULL"
+            db.text_factory = bytes
+            return db.execute(
+                "SELECT typeof(id), id, typeof(rollout_path), rollout_path, "
+                "created_at, updated_at, typeof(source), source, typeof(model), model, "
+                f"archived, {agent_path_expr}, {cwd_expr}, {created_ms_expr}, {updated_ms_expr}, {archived_at_expr} "
+                "FROM threads"
+            ).fetchall()
 
-                db.text_factory = bytes
-                rows = db.execute(
-                    "SELECT typeof(id), id, typeof(rollout_path), rollout_path, "
-                    "created_at, updated_at, typeof(source), source, typeof(model), model, "
-                    f"archived, {agent_path_expr}, {cwd_expr}, {created_ms_expr}, {updated_ms_expr}, {archived_at_expr} "
-                    "FROM threads"
-                ).fetchall()
-        except (sqlite3.Error, OSError):
+        rows = _query_sqlite_zero_write(db_path, fetch_rows)
+        if rows is None:
             return None
 
         threads: dict[str, dict] = {}
@@ -686,9 +886,15 @@ class CodexNativeTracker:
         return loaded[0] if loaded is not None else None
 
     def _effective_cwd(
-        self, tid: str, threads: dict[str, dict], cwd_by_tid: dict[str, str]
+        self, tid: str, threads: dict[str, dict], cwd_by_tid: dict[str, str], *, include_root: bool
     ) -> tuple[str | None, bool]:
-        """Return `(effective_cwd, valid_depth)` for spawned thread `tid`, walking ancestors up to `_MAX_SPAWN_DEPTH`."""
+        """Return `(effective_cwd, valid_depth)` for spawned thread `tid`.
+
+        When `include_root` is True (zero-plan discovery), inherits `cwd` all the way from the
+        non-spawned root thread. When False (explicit-owner filtering), checks only the spawned
+        subagent chain so empty-`cwd` workers inherit explicit-owner scope while any non-empty
+        subagent `cwd` is enforced against `project_root`.
+        """
         own_cwd = cwd_by_tid.get(tid)
         current = tid
         seen = {current}
@@ -699,10 +905,12 @@ class CodexNativeTracker:
             parent_id = row["parent"]
             if parent_id in seen:
                 return None, False
+            if parent_id not in threads:
+                if include_root and own_cwd is None and parent_id in cwd_by_tid:
+                    own_cwd = cwd_by_tid[parent_id]
+                return own_cwd, True
             if own_cwd is None and parent_id in cwd_by_tid:
                 own_cwd = cwd_by_tid[parent_id]
-            if parent_id not in threads:
-                return own_cwd, True
             seen.add(parent_id)
             current = parent_id
         return None, False
@@ -713,7 +921,9 @@ class CodexNativeTracker:
         """Discover spawned threads whose effective canonical `cwd` lies inside `project_root`."""
         matched: list[str] = []
         for tid in sorted(threads):
-            eff_cwd, valid_depth = self._effective_cwd(tid, threads, cwd_by_tid)
+            eff_cwd, valid_depth = self._effective_cwd(
+                tid, threads, cwd_by_tid, include_root=True
+            )
             if valid_depth and eff_cwd is not None and _cwd_matches_project(eff_cwd, project_root):
                 matched.append(tid)
         return matched
@@ -740,21 +950,21 @@ class CodexNativeTracker:
         db_path = _highest_numbered_sqlite(self.state_dir, _HISTORY_DB_RE)
         if db_path is None:
             return False, {}
-        try:
-            with _open_sqlite_zero_write(db_path) as db:
-                if db is None:
-                    return None
-                columns = {row[1] for row in db.execute("PRAGMA table_info(thread_turns)")}
-                if not _REQUIRED_TURN_COLUMNS <= columns:
-                    return None
-                turn_id_expr = "typeof(turn_id), turn_id" if "turn_id" in columns else "'null', NULL"
-                db.text_factory = bytes
-                rows = db.execute(
-                    "SELECT typeof(thread_id), thread_id, rollout_ordinal, rowid, "
-                    f"typeof(status), status, started_at, completed_at, {turn_id_expr} "
-                    "FROM thread_turns"
-                ).fetchall()
-        except (sqlite3.Error, OSError):
+
+        def fetch_rows(db: sqlite3.Connection) -> list[tuple] | None:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(thread_turns)")}
+            if not _REQUIRED_TURN_COLUMNS <= columns:
+                return None
+            turn_id_expr = "typeof(turn_id), turn_id" if "turn_id" in columns else "'null', NULL"
+            db.text_factory = bytes
+            return db.execute(
+                "SELECT typeof(thread_id), thread_id, rollout_ordinal, rowid, "
+                f"typeof(status), status, started_at, completed_at, {turn_id_expr} "
+                "FROM thread_turns"
+            ).fetchall()
+
+        rows = _query_sqlite_zero_write(db_path, fetch_rows)
+        if rows is None:
             return None
 
         raw_by_thread: dict[str, list[dict]] = {}
@@ -825,22 +1035,25 @@ class CodexNativeTracker:
                 head_budget = _LAUNCH_HEAD_BYTES
                 first_raw, used, eof = _read_bounded_line(handle, head_budget)
                 head_budget -= used
+                if first_raw is None:
+                    # Empty or oversized first record: cannot verify whether session_meta declares
+                    # a fork boundary (`subagent_history_start_ordinal`), so refuse tail parsing.
+                    return "absent", None, [], False
+                try:
+                    first_obj = json.loads(first_raw)
+                except ValueError:
+                    return "absent", None, [], False
+                if not isinstance(first_obj, dict):
+                    return "absent", None, [], False
+
                 skip_first_record = False
-                if first_raw is None and used > 0:
-                    in_launch = False
-                    exact_sequence = False
-                elif first_raw is not None:
-                    try:
-                        first_obj = json.loads(first_raw)
-                    except ValueError:
-                        first_obj = None
-                    if isinstance(first_obj, dict) and first_obj.get("type") == "session_meta":
-                        skip_first_record = True
-                        pl = first_obj.get("payload")
-                        if isinstance(pl, dict):
-                            ord_val = pl.get("subagent_history_start_ordinal")
-                            if type(ord_val) is int and ord_val > 0:
-                                start_ordinal = ord_val
+                if first_obj.get("type") == "session_meta":
+                    skip_first_record = True
+                    pl = first_obj.get("payload")
+                    if isinstance(pl, dict):
+                        ord_val = pl.get("subagent_history_start_ordinal")
+                        if type(ord_val) is int and ord_val > 0:
+                            start_ordinal = ord_val
 
                 if start_ordinal > 1:
                     if eof:
@@ -955,7 +1168,7 @@ class CodexNativeTracker:
                             if isinstance(val, str) and not _is_injected_workspace_block(val):
                                 tokens.update(_TOKEN_LINE_RE.findall(val))
 
-                if first_raw is not None and not skip_first_record and start_ordinal == 0:
+                if not skip_first_record and start_ordinal == 0:
                     consume_launch_and_head_turn(first_raw)
 
                 while in_launch and not eof and head_budget > 0:
@@ -1038,8 +1251,17 @@ class CodexNativeTracker:
             return None
         return col_route or src_route
 
-    def _writer_lock_held(self, child_id: str, locks: tuple[set[tuple[int, int, int]], set[int]]) -> bool | None:
-        """Return True if held, False if missing/unheld, or None if the lock path is a symlink."""
+    @staticmethod
+    def _matches_snapshot(st: os.stat_result, locks: _ProcLocksSnapshot) -> bool:
+        key = (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino)
+        if key in locks.keys:
+            return True
+        # Btrfs subvolumes can report a different device in `stat()` than in `/proc/locks`.
+        same_device = any((k[0], k[1]) == (key[0], key[1]) for k in locks.keys)
+        return not same_device and st.st_ino in locks.inodes
+
+    def _writer_lock_held(self, child_id: str, locks: _ProcLocksSnapshot) -> bool | None:
+        """Return True if held, False if reliably absent/unheld, or None if unknown."""
         locks_dir = self.state_dir / "thread-writer-locks"
         if locks_dir.is_symlink():
             return None
@@ -1052,12 +1274,14 @@ class CodexNativeTracker:
             return False
         except OSError:
             return None
-        keys, inodes = locks
-        if (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino) in keys:
+        if self._matches_snapshot(st, locks):
             return True
-        # Btrfs subvolumes can report a different device in `stat()` than in `/proc/locks`.
-        same_device = any((k[0], k[1]) == (os.major(st.st_dev), os.minor(st.st_dev)) for k in keys)
-        return not same_device and st.st_ino in inodes
+        if locks.verified_absence:
+            return False
+        verified = locks.ensure_absence_verified()
+        if self._matches_snapshot(st, locks):
+            return True
+        return False if verified else None
 
     def _discover_descendants(self, owners: Iterable[str], threads: dict[str, dict]) -> list[str]:
         """Discover spawned children and nested descendants of `owners` up to `_MAX_SPAWN_DEPTH`."""
@@ -1115,7 +1339,18 @@ class CodexNativeTracker:
             return []
         _, turns_by_thread = turns_result
 
-        descendants_set = set(self._discover_descendants(owners.keys(), threads)) if owners else set()
+        descendants_set: set[str] = set()
+        if owners:
+            for cid in self._discover_descendants(owners.keys(), threads):
+                if project_root is not None:
+                    sub_cwd, valid_depth = self._effective_cwd(
+                        cid, threads, cwd_by_tid, include_root=False
+                    )
+                    if not valid_depth or (
+                        sub_cwd is not None and not _cwd_matches_project(sub_cwd, project_root)
+                    ):
+                        continue
+                descendants_set.add(cid)
         if project_root is not None:
             descendants_set.update(self._discover_project_threads(project_root, threads, cwd_by_tid))
         descendants = sorted(descendants_set)
@@ -1123,7 +1358,7 @@ class CodexNativeTracker:
             return []
 
         scan_at = ScanTime(format_timestamp(now if now is not None else datetime.now(timezone.utc)))
-        locks: tuple[set[tuple[int, int, int]], set[int]] | None = None
+        locks: _ProcLocksSnapshot | None = None
         locks_loaded = False
         events: list[dict] = []
 

@@ -6,6 +6,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 import fcntl
 import hashlib
+import itertools
 import json
 import os
 from pathlib import Path
@@ -1788,8 +1789,8 @@ def test_valid_thread_id_rejects_trailing_newline(codex_state: CodexState):
 
 
 def test_proc_locks_atomic_read_under_concurrent_head_churn_above_8k(codex_state: CodexState, tmp_path):
-    # Acquire 5 live child writer locks FIRST, then push them across Python's 8192-byte buffered
-    # read boundary while a separate OS process churns a head lock in /proc/locks.
+    # Acquire 5 live child writer locks FIRST, then push them across /proc/locks multi-read
+    # boundaries while a separate OS process churns a head lock in /proc/locks.
     children = [f"01a26cec-077c-7051-a082-00000000040{i}" for i in range(5)]
     for cid in children:
         codex_state.add_thread(cid, source=_spawn_source(ROOT))
@@ -1846,6 +1847,358 @@ def test_proc_locks_atomic_read_under_concurrent_head_churn_above_8k(codex_state
                 fcntl.flock(fd, fcntl.LOCK_UN)
             finally:
                 os.close(fd)
+
+
+def test_wal_snapshot_detects_concurrent_checkpoint_between_db_and_wal_copy(tmp_path, monkeypatch):
+    wal_dir = tmp_path / "codex-wal-race"
+    wal_state = CodexState(wal_dir, with_history=False)
+    writer = None
+    try:
+        with closing(sqlite3.connect(wal_state.state_db)) as con:
+            assert con.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
+            con.commit()
+
+        rp_a = wal_state.write_rollout(
+            LIVE,
+            [
+                {"timestamp": "2026-12-13T05:00:00Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "a1"}},
+                {"timestamp": "2026-12-13T05:01:00Z", "type": "event_msg", "payload": {"type": "task_complete", "turn_id": "a1"}},
+            ],
+        )
+        rp_b = wal_state.write_rollout(
+            COMPLETED_LOCKED,
+            [
+                {"timestamp": "2026-12-13T05:00:00Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "b1"}},
+                {"timestamp": "2026-12-13T05:02:00Z", "type": "event_msg", "payload": {"type": "task_complete", "turn_id": "b1"}},
+            ],
+        )
+
+        # Commit row A (LIVE) into the uncheckpointed -wal.
+        writer = sqlite3.connect(wal_state.state_db)
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute(
+            "INSERT INTO threads (id, rollout_path, created_at, updated_at, source, model, reasoning_effort, archived, cwd) "
+            "VALUES (?, ?, 1797120000, 1797120060, ?, 'gpt-5.4', 'high', 0, '')",
+            (LIVE, str(rp_a), _spawn_source(ROOT)),
+        )
+        writer.commit()
+
+        real_copyfile = shutil.copyfile
+        inject_count = {"n": 0, "limit": 1}
+
+        def racing_copyfile(src, dst, *args, **kwargs):
+            res = real_copyfile(src, dst, *args, **kwargs)
+            if Path(src) == wal_state.state_db and inject_count["n"] < inject_count["limit"]:
+                inject_count["n"] += 1
+                # Between copying main DB and copying -wal: checkpoint+truncate A into main DB,
+                # then commit B into the truncated -wal so (old DB copy + new WAL copy) is torn (has B without A).
+                assert writer is not None
+                writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                writer.execute(
+                    "INSERT OR REPLACE INTO threads "
+                    "(id, rollout_path, created_at, updated_at, source, model, reasoning_effort, archived, cwd) "
+                    "VALUES (?, ?, 1797120000, ?, ?, 'gpt-5.4', 'high', 0, '')",
+                    (COMPLETED_LOCKED, str(rp_b), 1797120070 + inject_count["n"], _spawn_source(ROOT)),
+                )
+                writer.commit()
+            return res
+
+        monkeypatch.setattr(shutil, "copyfile", racing_copyfile)
+        tracker = get_adapter("codex").native_agent_tracker(state_dir=wal_dir)
+
+        # 1. Transient checkpoint on attempt 1: retry observes consistent state containing BOTH A and B.
+        events = _by_agent(tracker.scan([ROOT]))
+        assert LIVE in events and COMPLETED_LOCKED in events
+
+        # 2. Continuous checkpoint across every retry attempt: fails closed to [] rather than returning torn state.
+        extra_rp = wal_state.write_rollout(
+            INTERRUPTED,
+            [
+                {"timestamp": "2026-12-13T05:00:00Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "c1"}},
+                {"timestamp": "2026-12-13T05:03:00Z", "type": "event_msg", "payload": {"type": "turn_aborted", "turn_id": "c1"}},
+            ],
+        )
+        writer.execute(
+            "INSERT INTO threads (id, rollout_path, created_at, updated_at, source, model, reasoning_effort, archived, cwd) "
+            "VALUES (?, ?, 1797120000, 1797120090, ?, 'gpt-5.4', 'high', 0, '')",
+            (INTERRUPTED, str(extra_rp), _spawn_source(ROOT)),
+        )
+        writer.commit()
+        inject_count["n"] = 0
+        inject_count["limit"] = 99
+        assert tracker.scan([ROOT]) == []
+    finally:
+        if writer is not None:
+            writer.close()
+        wal_state.close()
+
+
+def test_proc_locks_short_reads_verify_overlapping_seams_and_fail_closed_on_unverified_churn(
+    codex_state: CodexState, tmp_path, monkeypatch
+):
+    import agroute.native_codex as nc
+
+    codex_state.add_thread(LIVE, source=_spawn_source(ROOT))
+    codex_state.add_turn(LIVE, status="inProgress", started_at=1797120010)
+    live_lock = codex_state.hold_lock(LIVE)
+    live_st = live_lock.stat()
+    live_desc = f"FLOCK  ADVISORY  WRITE 500 {os.major(live_st.st_dev):02x}:{os.minor(live_st.st_dev):02x}:{live_st.st_ino} 0 EOF"
+
+    codex_state.add_thread(ORPHAN_UNHELD, source=_spawn_source(ROOT))
+    codex_state.add_turn(ORPHAN_UNHELD, status="inProgress", started_at=1797120015)
+    codex_state.touch_lock(ORPHAN_UNHELD)
+
+    # 1. Multi-chunk (> 4 KiB) regular locks file omitting ORPHAN_UNHELD: staggered passes stitch
+    # an unbroken BOF->EOF overlap chain and deterministically confirm LIVE=started, ORPHAN=owner_gone.
+    fake_proc = tmp_path / "multichunk-proc"
+    fake_proc.mkdir()
+    pad_lines = [
+        f"{idx}: FLOCK  ADVISORY  WRITE 99999 fd:01:{9000000 + idx} 0 EOF\n" for idx in range(1, 300)
+    ]
+    pad_lines.insert(80, f"81: {live_desc}\n")
+    full_text = "".join(pad_lines)
+    assert len(full_text.encode("ascii")) > 12 * 1024
+    (fake_proc / "locks").write_text(full_text, encoding="ascii")
+
+    mc_tracker = get_adapter("codex").native_agent_tracker(state_dir=codex_state.root, proc_root=fake_proc)
+    mc_events = _by_agent(mc_tracker.scan([ROOT]))
+    assert mc_events[LIVE]["event"] == "started"
+    assert (mc_events[ORPHAN_UNHELD]["event"], mc_events[ORPHAN_UNHELD]["reason"]) == ("ended", "owner_gone")
+
+    # 2. Pass 0 misses LIVE at a 4 KiB seam due to concurrent head shift, and staggered Pass 1
+    # recovers LIVE inside the overlapping half-page chunk while verifying ORPHAN_UNHELD absence.
+    orig_read_pass = nc._read_proc_locks_pass
+    pass_calls = [0]
+
+    def seam_miss_then_staggered_recover(locks_path, *, stagger_bytes=0):
+        pass_calls[0] += 1
+        res = orig_read_pass(locks_path, stagger_bytes=stagger_bytes)
+        assert res is not None
+        if pass_calls[0] == 1:
+            keys, inodes, chunks = res
+            live_key = (os.major(live_st.st_dev), os.minor(live_st.st_dev), live_st.st_ino)
+            stripped_chunks = [
+                ([r for r in recs if r != live_desc], is_bof, is_eof)
+                for recs, is_bof, is_eof in chunks
+            ]
+            return keys - {live_key}, inodes - {live_st.st_ino}, stripped_chunks
+        return res
+
+    monkeypatch.setattr(nc, "_read_proc_locks_pass", seam_miss_then_staggered_recover)
+    recovered_events = _by_agent(mc_tracker.scan([ROOT]))
+    assert pass_calls[0] >= 2
+    assert recovered_events[LIVE]["event"] == "started"
+    assert (recovered_events[ORPHAN_UNHELD]["event"], recovered_events[ORPHAN_UNHELD]["reason"]) == (
+        "ended",
+        "owner_gone",
+    )
+
+    # 3. Unverified multi-chunk churn (no BOF->EOF overlapping seam chain across attempts) fails closed
+    # to unknown (no event) rather than falsely emitting owner_gone.
+    churn_call = [0]
+
+    def unverified_churn_pass(locks_path, *, stagger_bytes=0):
+        churn_call[0] += 1
+        base = churn_call[0] * 10000
+        c0 = ([f"FLOCK  ADVISORY  WRITE 99999 fd:01:{base + i} 0 EOF" for i in range(40)], True, False)
+        c1 = ([f"FLOCK  ADVISORY  WRITE 99999 fd:01:{base + 500 + i} 0 EOF" for i in range(40)], False, True)
+        return set(), set(), [c0, c1]
+
+    monkeypatch.setattr(nc, "_read_proc_locks_pass", unverified_churn_pass)
+    assert mc_tracker.scan([ROOT]) == []
+    monkeypatch.setattr(nc, "_read_proc_locks_pass", orig_read_pass)
+
+    # 4. Real Linux /proc with 360 disposable held locks forcing real procfs short reads (~4 KiB per read):
+    pad_dir = tmp_path / "real-360-locks"
+    pad_dir.mkdir()
+    pad_fds: list[int] = []
+    try:
+        for idx in range(360):
+            fd = os.open(pad_dir / f"real-{idx}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            pad_fds.append(fd)
+        pfd = os.open("/proc/locks", os.O_RDONLY)
+        try:
+            first_read = len(os.read(pfd, 1 << 20))
+            second_read = len(os.read(pfd, 1 << 20))
+        finally:
+            os.close(pfd)
+        assert 0 < first_read < 8192 and second_read > 0  # confirms real Linux procfs short read
+
+        real_events = _by_agent(get_adapter("codex").native_agent_tracker().scan([ROOT]))
+        assert real_events[LIVE]["event"] == "started"
+        assert (real_events[ORPHAN_UNHELD]["event"], real_events[ORPHAN_UNHELD]["reason"]) == ("ended", "owner_gone")
+    finally:
+        for fd in pad_fds:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
+
+def test_oversized_session_meta_hiding_fork_boundary_yields_unknown(tmp_path):
+    state_dir = tmp_path / "codex-oversized-meta"
+    state = CodexState(state_dir, with_history=False)
+    try:
+        meta_child = "01a26cec-077c-7051-a082-000000000501"
+        rp = state.write_rollout(
+            meta_child,
+            [
+                {
+                    "type": "session_meta",
+                    "payload": {
+                        "id": meta_child,
+                        "parent_thread_id": ROOT,
+                        "forked_from_id": ROOT,
+                        "subagent_history_start_ordinal": 3,
+                        "base_instructions": "B" * (300 * 1024),
+                    },
+                },
+                {"timestamp": "2026-12-13T05:00:00Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "parent-t1"}},
+            ],
+        )
+        state.add_thread(meta_child, source=_spawn_source(ROOT), rollout_path=rp)
+        state.hold_lock(meta_child)
+        assert get_adapter("codex").native_agent_tracker(state_dir=state_dir).scan([ROOT]) == []
+    finally:
+        state.close()
+
+
+def test_mixed_sequenced_and_unsequenced_events_reduce_identically_in_all_permutations(
+    codex_state: CodexState, tmp_path
+):
+    from agroute.routes import _agent_events_by_agent
+
+    _, router = _seed_repo(tmp_path)
+    plan = router.plan(
+        "codex",
+        {"decision_id": "7" * 64, "chosen": {"model": "codex/gpt-5.4", "effort": "high"}},
+        prompt="3-record order independence",
+        session_id=ROOT,
+        now="2026-12-13T00:00:00Z",
+    )
+    rid = plan["route_id"]
+    task_name = plan["invocation"]["parameters"]["task_name"]
+
+    turn1_end = {
+        "format": "agroute-agent-event-v1",
+        "host": "codex",
+        "agent_id": LIVE,
+        "owner_session_id": ROOT,
+        "event": "ended",
+        "reason": "completed",
+        "source": "state:codex-rollout",
+        "at": "2026-12-13T00:01:00.950000Z",
+        "route_id": rid,
+        "model": "gpt-5.4",
+        "turn_seq": 1,
+    }
+    unseq_kill = {
+        "format": "agroute-agent-event-v1",
+        "host": "codex",
+        "agent_id": LIVE,
+        "owner_session_id": ROOT,
+        "event": "ended",
+        "reason": "killed",
+        "source": "hook:PostToolUse:close_agent",
+        "at": "2026-12-13T00:01:00.900000Z",
+        "route_id": rid,
+        "model": "gpt-5.4",
+    }
+    turn2_coarse_start = {
+        "format": "agroute-agent-event-v1",
+        "host": "codex",
+        "agent_id": LIVE,
+        "owner_session_id": ROOT,
+        "event": "started",
+        "reason": None,
+        "source": "state:codex-threads",
+        "at": "2026-12-13T00:01:00.100000Z",
+        "route_id": rid,
+        "model": "gpt-5.4",
+        "turn_seq": 2,
+    }
+
+    # 1. All 6 permutations of [turn1 @ .950 (seq=1), kill @ .900 (unseq), turn2 @ .100 (seq=2)]
+    # must reduce to ended/killed identically in-memory and after JSON round-trip.
+    for perm in itertools.permutations([turn1_end, unseq_kill, turn2_coarse_start], 3):
+        records = list(perm)
+        in_mem = _agent_events_by_agent(records)[("codex", LIVE)]
+        round_tripped = _agent_events_by_agent(json.loads(json.dumps(records)))[("codex", LIVE)]
+        assert in_mem == round_tripped
+        assert (in_mem["state"], in_mem["reason"]) == ("ended", "killed")
+
+    # Verify the persisted-events-first order through Router.list_routes / show_route as well.
+    append_route_records(router.config.state_root, [turn1_end, unseq_kill])
+    codex_state.add_thread(
+        LIVE,
+        source=_spawn_source(ROOT, agent_path=f"/root/{task_name}"),
+        agent_path=f"/root/{task_name}",
+        created_at=1797120060,
+        updated_at=1797120060,
+    )
+    codex_state.add_turn(LIVE, turn_id="t1", ordinal=1, status="completed", started_at=1797120059, completed_at=1797120059)
+    codex_state.add_turn(LIVE, turn_id="t2", ordinal=2, status="inProgress", started_at="2026-12-13T00:01:00.100000Z")
+    codex_state.hold_lock(LIVE)
+    assert router.show_route(rid, all_repos=False)["run_state"] == "ended"
+    assert router.list_routes(all_repos=False, now="2026-12-13T00:02:00Z")["running_verified_count"] == 0
+
+    # 2. When Turn 2 starts strictly AFTER the unsequenced kill (.920 > .900), all 6 permutations reduce to running.
+    turn2_later_start = dict(turn2_coarse_start, at="2026-12-13T00:01:00.920000Z")
+    for perm in itertools.permutations([turn1_end, unseq_kill, turn2_later_start], 3):
+        records = list(perm)
+        in_mem = _agent_events_by_agent(records)[("codex", LIVE)]
+        round_tripped = _agent_events_by_agent(json.loads(json.dumps(records)))[("codex", LIVE)]
+        assert in_mem == round_tripped
+        assert in_mem["state"] == "running"
+
+
+def test_scoped_scan_with_known_owner_excludes_foreign_cwd_children_while_preserving_empty_cwd(
+    codex_state: CodexState, tmp_path
+):
+    repo_a, router_a = _seed_repo(tmp_path)
+    repo_b = tmp_path / "foreign-repo-b"
+    repo_b.mkdir()
+
+    codex_state.add_thread(ROOT, source="cli", cwd=repo_a)
+    for cid, child_cwd in (
+        ("child-repo-a", repo_a),
+        ("child-repo-b", repo_b),
+        ("child-empty-cwd", ""),
+    ):
+        codex_state.add_thread(cid, source=_spawn_source(ROOT), cwd=child_cwd)
+        codex_state.add_turn(cid, status="inProgress", started_at=1797120020)
+        codex_state.hold_lock(cid)
+
+    tracker = get_adapter("codex").native_agent_tracker()
+    # Unscoped scan returns all descendants of explicit owner ROOT.
+    assert set(_by_agent(tracker.scan([ROOT]))) == {"child-repo-a", "child-repo-b", "child-empty-cwd"}
+    # Repository-scoped scan with known owner excludes foreign-cwd child while keeping matching & empty-cwd children.
+    assert set(_by_agent(tracker.scan([ROOT], project_root=repo_a))) == {"child-repo-a", "child-empty-cwd"}
+
+    # Even with zero plans, a persisted agent event in repo_a supplies ROOT as a known owner;
+    # Router.list_routes on repo_a must NOT leak child-repo-b.
+    append_route_records(
+        router_a.config.state_root,
+        [
+            {
+                "format": "agroute-agent-event-v1",
+                "host": "codex",
+                "agent_id": "historical-done-child",
+                "owner_session_id": ROOT,
+                "event": "ended",
+                "reason": "completed",
+                "source": "state:thread-turns",
+                "at": "2026-12-13T00:00:05Z",
+                "route_id": None,
+                "model": "gpt-5.4",
+            }
+        ],
+    )
+    snap_a = router_a.list_routes(all_repos=False, now="2026-12-13T01:00:00Z")
+    assert snap_a["running_verified_count"] == 2
+    assert sorted(a["agent_id"] for a in snap_a["unrouted_agents"]) == ["child-empty-cwd", "child-repo-a"]
+
 
 
 

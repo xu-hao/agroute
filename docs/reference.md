@@ -1525,23 +1525,26 @@ a `CodexNativeTracker` (`agroute.native_codex`) that emits `agroute-agent-event-
 else `$AGROUTE_CODEX_STATE_DIR`, else `$CODEX_HOME`, else `~/.codex`. It opens SQLite databases
 strictly without creating or mutating `-wal`, `-shm`, or `-journal` files (`?mode=ro&immutable=1`
 when no active WAL/journal sidecar exists, and a read-only snapshot in an ephemeral temporary
-directory when live uncheckpointed `-wal`/`-journal` frames exist), validates required columns
-before querying, refuses symlinks, malformed thread IDs, and rollout paths outside the state
-directory, and never takes a lock or writes to the Codex directory:
+directory when live uncheckpointed `-wal`/`-journal` frames exist), verifying pre/post file and
+SQLite/WAL header fingerprints across reads or copies (retrying up to three attempts on concurrent
+WAL checkpoints/writes and failing closed to unknown rather than reading a torn snapshot). It
+validates required columns before querying, refuses symlinks, malformed thread IDs, and rollout
+paths outside the state directory, and never takes a lock or writes to the Codex directory:
 
 | Source | What it gives |
 | --- | --- |
 | `state_<N>.sqlite` (`threads` table, highest numeric `<N>`) | every spawned child thread (`id`, `rollout_path`, `source` JSON with `subagent.thread_spawn.parent_thread_id` and `agent_path`, `agent_path`, `cwd`, `model`, `archived`, `created_at`, `updated_at`), excluding non-spawned side-agents (`{"subagent": {"other": "guardian"}}`), plus canonical per-child `cwd` repository scoping |
 | `thread_history_<N>.sqlite` (`thread_turns` table, highest numeric `<N>`, turns ordered by `rollout_ordinal` / `rowid`) | per-turn lifecycle `status` (`inProgress`, `completed`, `interrupted`, `failed`), `started_at`, and `completed_at` |
-| Child `rollout_path` JSONL (`session_meta` + runtime `event_msg` records, read within strict head/tail and per-line byte bounds) | initial launch prompt (`agroute-route: route-<12 hex>` when plaintext, skipping up to 1 MiB of forked parent history before `subagent_history_start_ordinal` within a 512 KiB launch head and 256 KiB per-line cap; any unread/oversized record closes the launch window), plus turn lifecycle fallback (`task_started`, `task_complete`, `turn_aborted`) from a bounded 1 MiB tail window when `thread_history_*.sqlite` is absent or has no row for the child (invalidating prior lifecycle evidence across any unread/oversized record until a subsequent readable lifecycle record re-establishes state, and yielding unknown if `subagent_history_start_ordinal` cannot be reached within budget) |
-| `thread-writer-locks/<child_id>.lock` | `flock`ed by the live Codex process owning that thread and inspected read-only via `/proc/locks` (with bare-inode fallback for btrfs subvolumes) |
+| Child `rollout_path` JSONL (`session_meta` + runtime `event_msg` records, read within strict head/tail and per-line byte bounds) | initial launch prompt (`agroute-route: route-<12 hex>` when plaintext, skipping up to 1 MiB of forked parent history before `subagent_history_start_ordinal` within a 512 KiB launch head and 256 KiB per-line cap; any unread/oversized record closes the launch window), plus turn lifecycle fallback (`task_started`, `task_complete`, `turn_aborted`) from a bounded 1 MiB tail window when `thread_history_*.sqlite` is absent or has no row for the child (refusing fallback when line 0 `session_meta` is missing, malformed, or exceeds 256 KiB or when `subagent_history_start_ordinal` cannot be reached within budget, and invalidating prior lifecycle evidence across any unread/oversized record until a subsequent readable lifecycle record re-establishes state) |
+| `thread-writer-locks/<child_id>.lock` | `flock`ed by the live Codex process owning that thread and inspected read-only via `/proc/locks` (with bare-inode fallback for btrfs subvolumes, confirming multi-chunk absence via staggered half-page overlapping `/proc/locks` reads that stitch an unbroken BOF-to-EOF chain of single-read atomic kernel chunks) |
 
 `scan(owner_sessions, *, project_root=None)` discovers spawned children and nested descendants of
 `owner_sessions` up to bounded depth (`32`), deduplicated by child thread ID. Repository route loads
 pass sessions from both open and closed routes and pass `project_root = capture_root` so spawned
 threads whose effective canonical `cwd` (their own `threads.cwd`, or nearest ancestor's `cwd` when
-empty) resolves inside `capture_root` are discovered directly without pulling in sibling children
-from other repositories:
+empty) resolves inside `capture_root` are discovered directly, while any descendant whose non-empty
+canonical `threads.cwd` resolves outside `capture_root` is excluded even when its parent session is
+in `owner_sessions` (unscoped scans and empty-`cwd` workers of explicit owners remain included):
 
 | Child turn & lock state | Event | `reason` | `source` |
 | --- | --- | --- | --- |
@@ -1550,21 +1553,22 @@ from other repositories:
 | latest turn `failed` | `ended` | `failed` | `state:thread-turns` or `state:codex-rollout` |
 | open turn (`inProgress` or unmatched `task_started`) with `archived = 1` | `ended` | `killed` | `state:codex-threads` |
 | open turn with `archived = 0` and `thread-writer-locks/<id>.lock` held in `/proc/locks` | `started` | — | `state:codex-threads` |
-| open turn with `archived = 0` and `thread-writer-locks/<id>.lock` missing or not held | `ended` | `owner_gone` | `state:thread-writer-lock` |
-| missing/unreadable/symlinked database, unrecognized schema or turn status, unestablished fork boundary, unread/oversized trailing rollout record or gap without a subsequent readable lifecycle `event_msg`, or unreadable `/proc/locks` for an active non-archived open turn | none (state `unknown`) | | |
+| open turn with `archived = 0` and `thread-writer-locks/<id>.lock` missing or reliably confirmed unheld (absent from a single-chunk `/proc/locks` read, or absent across staggered half-page overlapping `/proc/locks` reads forming a verified BOF-to-EOF atomic chunk chain) | `ended` | `owner_gone` | `state:thread-writer-lock` |
+| missing/unreadable/symlinked/inconsistent database snapshot, unrecognized schema or turn status, unreadable/oversized `session_meta` or unestablished fork boundary, unread/oversized trailing rollout record or gap without a subsequent readable lifecycle `event_msg`, or unreadable/unverified `/proc/locks` preventing lock verification for an active non-archived open turn | none (state `unknown`) | | |
 
 `started` carries the latest turn's start timestamp (`started_at` or rollout `task_started`
 timestamp, falling back to `updated_at` / `created_at`). Events from a complete ordered turn sequence
 also carry `turn_seq` (`1, 2, ...`), and when a higher-ordinal resumed turn shares the same 1-second
 integer timestamp as the preceding turn's end, its `started` timestamp advances monotonically past
-that prior end (`+1 µs` per resumed turn). During event reduction, higher `turn_seq` records
-supersede lower `turn_seq` records while events within the same turn (or external hook/kill events
-without `turn_seq`) compare strictly by timestamp (`ended` winning ties), preserving identical
-verdicts across JSON serialization round-trips and honoring later same-second kills. Terminal turn
-events carry `completed_at` or the rollout event timestamp, falling back to `threads.updated_at` and
-then `started_at` (clamped only against an observed turn start, never against a synthetic
-`updated_at`). `route_id` is resolved strictly from runtime-written fields, never model
-reply text:
+that prior end (`+1 µs` per resumed turn). During event reduction, sequenced records resolve the
+authoritative turn state by `(turn_seq, at, ended_wins_ties)` and unsequenced records (hooks,
+external kills) resolve independently by `(at, ended_wins_ties)`; when both exist, the two winners
+compare strictly by `(at, ended_wins_ties)`, yielding identical order-independent verdicts across
+all event permutations and JSON serialization round-trips while honoring later same-second kills.
+Terminal turn events carry `completed_at` or the rollout event timestamp, falling back to
+`threads.updated_at` and then `started_at` (clamped only against an observed turn start, never
+against a synthetic `updated_at`). `route_id` is resolved strictly from runtime-written fields, never
+model reply text:
 first an unambiguous `agroute-route: route-<12 hex>` line in the initial launch user/agent message
 of the rollout (before any assistant response, reasoning, or tool call), else `route-<12 hex>` or
 the trailing `_<12 hex>` suffix on the leaf segment of `agent_path` (`threads.agent_path` or
