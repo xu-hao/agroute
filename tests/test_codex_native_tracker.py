@@ -11,6 +11,8 @@ import os
 from pathlib import Path
 import shutil
 import sqlite3
+import subprocess
+import sys
 
 import pytest
 
@@ -1783,5 +1785,67 @@ def test_valid_thread_id_rejects_trailing_newline(codex_state: CodexState):
     codex_state.add_turn(LIVE, status="completed", started_at=1797120010, completed_at=1797120020)
     tracker = get_adapter("codex").native_agent_tracker()
     assert tracker.scan(["child\n", f"{ROOT}\n"]) == []
+
+
+def test_proc_locks_atomic_read_under_concurrent_head_churn_above_8k(codex_state: CodexState, tmp_path):
+    # Acquire 5 live child writer locks FIRST, then push them across Python's 8192-byte buffered
+    # read boundary while a separate OS process churns a head lock in /proc/locks.
+    children = [f"01a26cec-077c-7051-a082-00000000040{i}" for i in range(5)]
+    for cid in children:
+        codex_state.add_thread(cid, source=_spawn_source(ROOT))
+        codex_state.add_turn(cid, status="inProgress", started_at=1797120010)
+        codex_state.hold_lock(cid)
+
+    pad_dir = tmp_path / "pad-locks"
+    pad_dir.mkdir()
+    pad_fds: list[int] = []
+    churn_file = pad_dir / "churn.lock"
+    proc: subprocess.Popen[bytes] | None = None
+    try:
+        current_lines = len(Path("/proc/locks").read_text(encoding="ascii", errors="replace").splitlines())
+        # Place the 5 target locks right across the 8192-byte boundary (~line 110..118).
+        needed_pad = max(10, 115 - current_lines)
+        for idx in range(needed_pad):
+            fd = os.open(pad_dir / f"pad-{idx}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            pad_fds.append(fd)
+
+        proc = subprocess.Popen(
+            [
+                sys.executable,
+                "-c",
+                (
+                    "import fcntl, os, sys\n"
+                    "p = sys.argv[1]\n"
+                    "print('ready', flush=True)\n"
+                    "while True:\n"
+                    "    fd = os.open(p, os.O_RDWR | os.O_CREAT, 0o600)\n"
+                    "    fcntl.flock(fd, fcntl.LOCK_EX)\n"
+                    "    fcntl.flock(fd, fcntl.LOCK_UN)\n"
+                    "    os.close(fd)\n"
+                ),
+                str(churn_file),
+            ],
+            stdout=subprocess.PIPE,
+        )
+        assert proc.stdout is not None
+        assert proc.stdout.readline().strip() == b"ready"
+
+        tracker = get_adapter("codex").native_agent_tracker()
+        for _ in range(120):
+            events = _by_agent(tracker.scan([ROOT]))
+            assert all(events[cid]["event"] == "started" for cid in children)
+    finally:
+        if proc is not None:
+            proc.kill()
+            proc.wait(timeout=5)
+            if proc.stdout is not None:
+                proc.stdout.close()
+        for fd in pad_fds:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            finally:
+                os.close(fd)
+
 
 

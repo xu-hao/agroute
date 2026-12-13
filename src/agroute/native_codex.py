@@ -35,7 +35,6 @@ import sqlite3
 import tempfile
 from typing import BinaryIO
 
-from .native_agy import _held_lock_keys
 from .routes import AGENT_EVENT_FORMAT, ScanTime
 from .validation import format_timestamp
 
@@ -70,7 +69,51 @@ _MAX_FORK_SKIP_BYTES = 1024 * 1024
 _ROLLOUT_TAIL_BYTES = 1024 * 1024
 _MAX_LINE_BYTES = 256 * 1024
 _SKIP_CHUNK_BYTES = 64 * 1024
+_PROC_LOCKS_READ_BYTES = 4 << 20
 _EPOCH_MS_THRESHOLD = 10**12
+
+
+def _held_lock_keys(proc_root: Path) -> tuple[set[tuple[int, int, int]], set[int]] | None:
+    """`(major, minor, inode)` and bare inodes in `<proc_root>/locks`, or `None` if unreadable.
+
+    Uses a single large unbuffered `os.read` syscall so Linux `seq_file` (`fs/locks.c`) snapshots
+    the global lock list in one atomic kernel traversal instead of splitting across 8 KiB buffered
+    reads where concurrent head lock churn can shift `*pos` and skip an active lock.
+    """
+    locks_path = proc_root / "locks"
+    fd = -1
+    try:
+        fd = os.open(locks_path, os.O_RDONLY)
+        chunks: list[bytes] = []
+        while True:
+            chunk = os.read(fd, _PROC_LOCKS_READ_BYTES)
+            if not chunk:
+                break
+            chunks.append(chunk)
+        text = b"".join(chunks).decode("ascii", errors="replace")
+    except OSError:
+        return None
+    finally:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+    keys: set[tuple[int, int, int]] = set()
+    inodes: set[int] = set()
+    for line in text.splitlines():
+        for field in line.split():
+            parts = field.split(":")
+            if len(parts) != 3:
+                continue
+            try:
+                key = (int(parts[0], 16), int(parts[1], 16), int(parts[2]))
+            except ValueError:
+                continue
+            keys.add(key)
+            inodes.add(key[2])
+            break
+    return keys, inodes
 
 
 def default_state_dir() -> Path:
