@@ -1,6 +1,7 @@
 """Shared pytest fixtures."""
 
 import json
+import os
 import shutil
 import tempfile
 import time
@@ -128,6 +129,16 @@ def isolated_env(monkeypatch, tmp_path, request):
         encoding="utf-8",
     )
     monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(spool_dir))
+
+
+@pytest.fixture
+def scoped_self_proc(tmp_path):
+    """Observe kernel locks and this test process without depending on other processes."""
+    proc = tmp_path / "scoped-self-proc"
+    proc.mkdir()
+    (proc / "locks").symlink_to("/proc/locks")
+    (proc / str(os.getpid())).symlink_to(f"/proc/{os.getpid()}")
+    return proc
 
 
 def write_howhard_payload_decision(

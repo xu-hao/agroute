@@ -185,7 +185,7 @@ def _run_hook(monkeypatch, capsys, argv: list[str], payload: object) -> tuple[in
     return rc, json.loads(out) if out else {}
 
 
-def test_codex_adapter_exposes_deterministic_native_tracker(tmp_path, monkeypatch):
+def test_codex_adapter_exposes_deterministic_native_tracker(tmp_path, monkeypatch, scoped_self_proc):
     codex_home = _isolate_homes(monkeypatch, tmp_path)
     _seed_codex_fixture(codex_home)
     repo, _, _ = _seed_repo(tmp_path)
@@ -201,7 +201,7 @@ def test_codex_adapter_exposes_deterministic_native_tracker(tmp_path, monkeypatc
 
     adapter = get_adapter("codex")
     assert isinstance(adapter, CodexAdapter)
-    tracker = adapter.native_agent_tracker()
+    tracker = adapter.native_agent_tracker(proc_root=scoped_self_proc)
     assert tracker is not None
     events = {ev["agent_id"]: ev for ev in tracker.scan(["parent-1"])}
     assert (events["child-done"]["event"], events["child-done"]["reason"]) == ("ended", "completed")

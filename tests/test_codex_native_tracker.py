@@ -264,7 +264,9 @@ def _seed_repo(root: Path) -> tuple[Path, Router]:
     return repo, router
 
 
-def test_codex_tracker_classifies_turn_states_locks_archive_and_ignores_guardian(codex_state: CodexState):
+def test_codex_tracker_classifies_turn_states_locks_archive_and_ignores_guardian(
+    codex_state: CodexState, scoped_self_proc
+):
     codex_state.add_thread(ROOT, source="cli")
     codex_state.hold_lock(ROOT)
 
@@ -336,7 +338,7 @@ def test_codex_tracker_classifies_turn_states_locks_archive_and_ignores_guardian
         ],
     )
 
-    tracker = get_adapter("codex").native_agent_tracker()
+    tracker = get_adapter("codex").native_agent_tracker(proc_root=scoped_self_proc)
     assert tracker is not None
     events = _by_agent(tracker.scan([{"host": "codex", "session_id": ROOT}]))
 

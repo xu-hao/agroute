@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Prevent false Antigravity `owner_gone` events when concurrent lock churn makes a multi-chunk
+  `/proc/locks` read skip a held presence lock (#240). Both native trackers now share read-only
+  descriptor and `fdinfo` verification, and uncertain ownership remains unknown while explicit
+  kills still take precedence.
+
 - **Track Codex native subagents deterministically from runtime state (#235).**
   `CodexAdapter.native_agent_tracker()` now returns `CodexNativeTracker`, combining
   `state_<N>.sqlite` (`threads`, ignoring guardian side-agents and discovering nested

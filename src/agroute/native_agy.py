@@ -32,6 +32,7 @@ import sqlite3
 import stat
 from typing import Iterable
 
+from .proc_locks import ProcLocksSnapshot, lock_held, read_proc_locks
 from .routes import AGENT_EVENT_FORMAT, ScanTime
 
 STATE_DIR_ENV = "AGROUTE_AGY_STATE_DIR"
@@ -162,29 +163,6 @@ def _read_json(path: Path) -> dict | None:
     except (OSError, ValueError, UnicodeError):
         return None
     return data if isinstance(data, dict) else None
-
-
-def _held_lock_keys(proc_root: Path) -> tuple[set[tuple[int, int, int]], set[int]] | None:
-    """`(major, minor, inode)` and bare inodes of every lock in `<proc_root>/locks`, or `None` if unreadable."""
-    try:
-        text = (proc_root / "locks").read_text(encoding="ascii", errors="replace")
-    except OSError:
-        return None
-    keys: set[tuple[int, int, int]] = set()
-    inodes: set[int] = set()
-    for line in text.splitlines():
-        for field in line.split():
-            parts = field.split(":")
-            if len(parts) != 3:
-                continue
-            try:
-                key = (int(parts[0], 16), int(parts[1], 16), int(parts[2]))
-            except ValueError:
-                continue
-            keys.add(key)
-            inodes.add(key[2])
-            break
-    return keys, inodes
 
 
 class AgyNativeTracker:
@@ -424,18 +402,8 @@ class AgyNativeTracker:
             current = parent
         return None
 
-    def _owner_alive(self, root: str, locks: tuple[set, set]) -> bool:
-        lock_path = self.state_dir / "presence" / f"{root}.lock"
-        try:
-            st = lock_path.stat()
-        except OSError:
-            return False
-        keys, inodes = locks
-        if (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino) in keys:
-            return True
-        # Some filesystems (btrfs subvolumes) report a different device in `stat` than in `/proc/locks`.
-        same_device = any((k[0], k[1]) == (os.major(st.st_dev), os.minor(st.st_dev)) for k in keys)
-        return not same_device and st.st_ino in inodes
+    def _owner_alive(self, root: str, locks: ProcLocksSnapshot | None) -> bool | None:
+        return lock_held(self.state_dir / "presence" / f"{root}.lock", locks)
 
     # -- public API -------------------------------------------------------------
 
@@ -462,7 +430,7 @@ class AgyNativeTracker:
             return []
         scan_at = ScanTime(_iso(now if now is not None else datetime.now(timezone.utc)))
         summaries = self._summaries()
-        locks = _held_lock_keys(self.proc_root)
+        locks = read_proc_locks(self.proc_root)
         if summaries is None:
             return []
         events: list[dict] = []
@@ -473,7 +441,7 @@ class AgyNativeTracker:
             children |= set(subagents) | set(members)
             children.discard(owner)
             root = self._root_of(owner, summaries)
-            alive = self._owner_alive(root, locks) if root is not None and locks is not None else None
+            alive = self._owner_alive(root, locks) if root is not None else None
             for child in sorted(children):
                 if not valid_conversation_id(child):
                     continue

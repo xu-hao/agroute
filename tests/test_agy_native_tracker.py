@@ -196,9 +196,11 @@ def test_agy_tracker_classifies_children_from_runtime_state(agy_state):
     assert ROOT not in events and DEAD_ROOT not in events
 
 
-def test_agy_tracker_reports_owner_gone_once_the_process_releases_its_lock(agy_state):
+def test_agy_tracker_reports_owner_gone_once_the_process_releases_its_lock(agy_state, scoped_self_proc):
+    from agroute.native_agy import AgyNativeTracker
+
     _seed(agy_state)
-    tracker = get_adapter("agy").native_agent_tracker()
+    tracker = AgyNativeTracker(agy_state.root, proc_root=scoped_self_proc)
     assert _by_agent(tracker.scan([ROOT]))[RUNNING]["event"] == "started"
 
     agy_state.release(ROOT)
@@ -301,7 +303,7 @@ def test_agy_only_one_shot_timer_fires_on_nonterminal_notification(agy_state, de
     assert (event["event"], event["reason"]) == (("ended", "completed") if is_timer else ("started", None))
 
 
-def test_agy_idle_background_liveness_uses_root_lock_and_unknown_proc(agy_state, tmp_path):
+def test_agy_idle_background_liveness_uses_root_lock_and_unknown_proc(agy_state, tmp_path, scoped_self_proc):
     _seed_idle_task(agy_state)
     _task_launch(agy_state)
     assert _task_event(agy_state)["event"] == "started"
@@ -311,7 +313,7 @@ def test_agy_idle_background_liveness_uses_root_lock_and_unknown_proc(agy_state,
     assert _task_event(agy_state, proc_root=fake_proc) is None
 
     agy_state.release(ROOT)
-    event = _task_event(agy_state)
+    event = _task_event(agy_state, proc_root=scoped_self_proc)
     assert (event["event"], event["reason"], event["source"]) == ("ended", "owner_gone", "state:presence-lock")
 
 
@@ -330,7 +332,7 @@ def test_agy_idle_swarm_worker_waiting_on_background_task_stays_started(agy_stat
         "started", ROSTER_ROUTE, "gemini-4-hydrogen-medium")
 
 
-def test_agy_nested_idle_background_uses_the_root_presence_lock(agy_state):
+def test_agy_nested_idle_background_uses_the_root_presence_lock(agy_state, scoped_self_proc):
     from agroute.native_agy import AgyNativeTracker
 
     agy_state.conversation(ROOT, status=RUN)
@@ -338,7 +340,7 @@ def test_agy_nested_idle_background_uses_the_root_presence_lock(agy_state):
     agy_state.conversation(RUNNING, status=RUN, parent=ROOT)
     agy_state.conversation(BACKGROUND, status=IDLE, parent=RUNNING)
     _task_launch(agy_state)
-    tracker = AgyNativeTracker(agy_state.root)
+    tracker = AgyNativeTracker(agy_state.root, proc_root=scoped_self_proc)
     assert _by_agent(tracker.scan([RUNNING]))[BACKGROUND]["event"] == "started"
 
     agy_state.release(ROOT)
@@ -1070,3 +1072,202 @@ def test_agy_summary_flags_reject_non_boolean_text(agy_state):
 
     assert BACKGROUND not in events
     assert KILLED not in events
+
+
+def _large_proc_fixture(tmp_path):
+    proc = tmp_path / "proc-fixture"
+    (proc / "500" / "fd").mkdir(parents=True)
+    (proc / "500" / "fdinfo").mkdir()
+    (proc / "500" / "comm").write_text("ssh-agent\n", encoding="ascii")
+    lines = "".join(f"{i}: FLOCK ADVISORY WRITE 99999 fd:01:{9000000+i} 0 EOF\n" for i in range(200))
+    assert len(lines) > 8192
+    (proc / "locks").write_text(lines, encoding="ascii")
+    return proc
+
+
+def test_agy_multichunk_unheld_presence_is_owner_gone(agy_state, tmp_path):
+    from agroute.native_agy import AgyNativeTracker
+
+    agy_state.conversation(ROOT, status=RUN)
+    agy_state.conversation(RUNNING, status=RUN, parent=ROOT)
+    (agy_state.root / "presence" / f"{ROOT}.lock").touch()
+    proc = _large_proc_fixture(tmp_path)
+    event = _by_agent(AgyNativeTracker(agy_state.root, proc_root=proc).scan([ROOT]))[RUNNING]
+    assert (event["event"], event["reason"]) == ("ended", "owner_gone")
+
+
+@pytest.mark.parametrize("blocked", ["fd", "fdinfo", "missing-fdinfo"])
+def test_agy_multichunk_inaccessible_candidate_is_unknown_but_kills_win(agy_state, tmp_path, monkeypatch, blocked):
+    import errno
+    from agroute.native_agy import AgyNativeTracker
+
+    _seed(agy_state)
+    agy_state.conversation(BACKGROUND, status=RUN, parent=ROOT, killed=True)
+    proc = _large_proc_fixture(tmp_path)
+    lock = agy_state.root / "presence" / f"{ROOT}.lock"
+    (proc / "500" / "fd" / "3").symlink_to(lock)
+    info = proc / "500" / "fdinfo" / "3"
+    if blocked != "missing-fdinfo":
+        info.write_text("pos:\t0\n", encoding="ascii")
+    original_listdir = os.listdir
+    original_read_text = Path.read_text
+
+    def listdir(path):
+        if blocked == "fd" and Path(path) == proc / "500" / "fd":
+            raise PermissionError(errno.EACCES, "denied")
+        return original_listdir(path)
+
+    def read_text(path, *args, **kwargs):
+        if blocked == "fdinfo" and path == info:
+            raise PermissionError(errno.EPERM, "denied")
+        return original_read_text(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "listdir", listdir)
+    monkeypatch.setattr(Path, "read_text", read_text)
+    events = _by_agent(AgyNativeTracker(agy_state.root, proc_root=proc).scan([ROOT]))
+    assert RUNNING not in events
+    for child in (BACKGROUND, KILLED, SWARM_KILLED):
+        assert (events[child]["event"], events[child]["reason"]) == ("ended", "killed")
+
+
+def test_agy_dev_shm_presence_recovered_from_fdinfo(tmp_path):
+    import tempfile
+    from agroute.native_agy import AgyNativeTracker
+
+    with tempfile.TemporaryDirectory(prefix="agroute-agy-shm-", dir="/dev/shm") as shm:
+        state = AgyState(Path(shm))
+        try:
+            state.conversation(ROOT, status=RUN)
+            state.conversation(RUNNING, status=RUN, parent=ROOT)
+            state.hold(ROOT)
+            proc = _large_proc_fixture(tmp_path)
+            (proc / "500" / "fd" / "3").symlink_to(state.root / "presence" / f"{ROOT}.lock")
+            info = Path(f"/proc/{os.getpid()}/fdinfo/{state._locks[ROOT]}").read_text(encoding="ascii")
+            assert "lock:" in info
+            (proc / "500" / "fdinfo" / "3").write_text(info, encoding="ascii")
+            event = _by_agent(AgyNativeTracker(state.root, proc_root=proc).scan([ROOT]))[RUNNING]
+            assert event["event"] == "started"
+        finally:
+            state.close()
+
+
+def test_agy_real_proc_locks_midread_churn_recovers_held_presence(agy_state, tmp_path, monkeypatch):
+    from agroute.native_agy import AgyNativeTracker
+
+    roots, children, inodes, padding = [], [], set(), []
+    original_open, original_read, original_text = os.open, os.read, Path.read_text
+    active = {}
+    scoped = tmp_path / "scoped-proc"
+    scoped.mkdir()
+    (scoped / "locks").symlink_to("/proc/locks")
+    (scoped / str(os.getpid())).symlink_to(f"/proc/{os.getpid()}")
+    try:
+        for i in range(210):
+            root = f"11111111-0000-4000-8000-{i + 1000:012d}"
+            child = f"22222222-0000-4000-8000-{i + 1000:012d}"
+            roots.append(root)
+            children.append(child)
+            agy_state.conversation(root, status=RUN)
+            agy_state.conversation(child, status=RUN, parent=root)
+            agy_state.hold(root)
+            inodes.add((agy_state.root / "presence" / f"{root}.lock").stat().st_ino)
+        for i in range(120):
+            fd = original_open(tmp_path / f"padding-{i}", os.O_CREAT | os.O_RDWR, 0o600)
+            padding.append(fd)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+
+        def open_hook(path, flags, *args, **kwargs):
+            fd = original_open(path, flags, *args, **kwargs)
+            if os.path.realpath(path) == "/proc/locks":
+                active[fd] = {"seen": set(), "released": False, "bytes": 0}
+            return fd
+
+        def read_hook(fd, size):
+            chunk = original_read(fd, size)
+            info = active.get(fd)
+            if info is not None and chunk:
+                info["bytes"] += len(chunk)
+                for line in chunk.decode("ascii", "replace").splitlines():
+                    for field in line.split():
+                        parts = field.split(":")
+                        if len(parts) == 3 and parts[2].isdigit() and int(parts[2]) in inodes:
+                            info["seen"].add(int(parts[2]))
+                if not info["released"] and len(info["seen"]) >= 125:
+                    for pad in padding:
+                        fcntl.flock(pad, fcntl.LOCK_UN)
+                    info["released"] = True
+            return chunk
+
+        def text_hook(path, *args, **kwargs):
+            if path == scoped / "locks":
+                fd = os.open(path, os.O_RDONLY)
+                try:
+                    chunks = []
+                    while chunk := os.read(fd, 65536):
+                        chunks.append(chunk)
+                    return b"".join(chunks).decode("ascii", "replace")
+                finally:
+                    os.close(fd)
+            return original_text(path, *args, **kwargs)
+
+        monkeypatch.setattr(os, "open", open_hook)
+        monkeypatch.setattr(os, "read", read_hook)
+        monkeypatch.setattr(Path, "read_text", text_hook)
+        events = _by_agent(AgyNativeTracker(agy_state.root, proc_root=scoped).scan(roots))
+        assert len(active) == 1
+        observed = next(iter(active.values()))
+        assert observed["released"] and observed["bytes"] > 4096
+        assert len(observed["seen"]) < len(inodes), "churn must actually skip a live lock"
+        assert all(events[child]["event"] == "started" for child in children)
+    finally:
+        for fd in padding:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+            os.close(fd)
+
+
+def test_agy_missing_lock_is_owner_gone_even_if_proc_locks_unreadable(agy_state, tmp_path):
+    from agroute.native_agy import AgyNativeTracker
+
+    agy_state.conversation(ROOT, status=RUN)
+    agy_state.conversation(RUNNING, status=RUN, parent=ROOT)
+    proc = tmp_path / "empty-proc"
+    proc.mkdir()
+    event = _by_agent(AgyNativeTracker(agy_state.root, proc_root=proc).scan([ROOT]))[RUNNING]
+    assert (event["event"], event["reason"]) == ("ended", "owner_gone")
+
+
+def test_agy_truncated_proc_locks_and_inaccessible_lock_are_unknown(agy_state, tmp_path, monkeypatch):
+    import errno
+    from agroute.native_agy import AgyNativeTracker
+
+    agy_state.conversation(ROOT, status=RUN)
+    agy_state.conversation(RUNNING, status=RUN, parent=ROOT)
+    lock = agy_state.root / "presence" / f"{ROOT}.lock"
+    lock.touch()
+    proc = tmp_path / "truncated-proc"
+    proc.mkdir()
+    (proc / "locks").write_text("1: FLOCK ADVISORY WRITE 123 00:00:123", encoding="ascii")
+    tracker = AgyNativeTracker(agy_state.root, proc_root=proc)
+    assert RUNNING not in _by_agent(tracker.scan([ROOT]))
+
+    (proc / "locks").write_text("", encoding="ascii")
+    original_stat = Path.stat
+
+    def denied(path, *args, **kwargs):
+        if path == lock:
+            raise PermissionError(errno.EACCES, "denied")
+        return original_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "stat", denied)
+    assert RUNNING not in _by_agent(tracker.scan([ROOT]))
+
+
+def test_agy_foreign_owned_lock_on_multichunk_miss_is_unknown(agy_state, tmp_path, monkeypatch):
+    from agroute.native_agy import AgyNativeTracker
+
+    agy_state.conversation(ROOT, status=RUN)
+    agy_state.conversation(RUNNING, status=RUN, parent=ROOT)
+    (agy_state.root / "presence" / f"{ROOT}.lock").touch()
+    proc = _large_proc_fixture(tmp_path)
+    monkeypatch.setattr(os, "geteuid", lambda: os.stat(agy_state.root).st_uid + 1)
+    assert RUNNING not in _by_agent(AgyNativeTracker(agy_state.root, proc_root=proc).scan([ROOT]))
