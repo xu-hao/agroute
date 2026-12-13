@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Keep Antigravity children active while background tasks run (#234).** Fully idle database
+  rows now use runtime task launches and completion notifications before reporting a child as
+  completed. Presence-lock liveness and explicit kills still take precedence, and
+  `manage_subagents kill_all` includes children waiting on an uncompleted task.
+
 ## 0.13.0 — 2026-12-12
 
 - Keep each Git project's canonical route store and identity path stable when Git metadata is
