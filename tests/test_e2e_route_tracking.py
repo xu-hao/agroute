@@ -214,17 +214,18 @@ class World:
         os.close(fd)
         self.fds.remove(fd)
 
-    def agy_worker(self, child, *, route, swarm=True, status=IDLE):
-        self.agy_conversation(AGY_ROOT)
-        if not any(self.agy / "presence" / f"{AGY_ROOT}.lock" == Path(os.readlink(f"/proc/self/fd/{fd}")) for fd in self.fds):
-            self.hold(self.agy / "presence" / f"{AGY_ROOT}.lock")
-        self.agy_conversation(child, parent=AGY_ROOT, status=status)
-        system = self.agy / "brain" / AGY_ROOT / ".system_generated"
+    def agy_worker(self, child, *, route, swarm=True, status=IDLE, parent_session=AGY_ROOT):
+        self.agy_conversation(parent_session)
+        presence = self.agy / "presence" / f"{parent_session}.lock"
+        if not any(presence == Path(os.readlink(f"/proc/self/fd/{fd}")) for fd in self.fds):
+            self.hold(presence)
+        self.agy_conversation(child, parent=parent_session, status=status)
+        system = self.agy / "brain" / parent_session / ".system_generated"
         if swarm:
             d = system / "swarm"
             d.mkdir(parents=True, exist_ok=True)
             (d / "members.json").write_text(json.dumps({"title": "", "members": {
-                "coordinator": {"conversation_id": AGY_ROOT, "role": "coordinator", "phase": "RUNNING", "killed": False},
+                "coordinator": {"conversation_id": parent_session, "role": "coordinator", "phase": "RUNNING", "killed": False},
                 f"worker-{route}": {"conversation_id": child, "role": "worker", "phase": "RUNNING", "killed": False, "applied_model": "gemini-4-carbon-high"}}}))
         else:
             d = system / "subagents"
@@ -308,8 +309,37 @@ def _route(snapshot, route_id):
     return next(row for row in snapshot["routes"] if row["route_id"] == route_id)
 
 
+def _gated_codex_binary(world):
+    binary = world.root / "bin"
+    binary.mkdir(exist_ok=True)
+    fake = binary / "codex"
+    fixture_dir = Path(__file__).parent / "fixtures"
+    fake.write_text(f"#!{sys.executable}\nimport os, sys, time\nfrom pathlib import Path\n"
+        f"sys.path.insert(0, {str(fixture_dir)!r})\n"
+        "import fake_host_worker\n"
+        "from types import SimpleNamespace\n"
+        "real_sleep = time.sleep\n"
+        "def gated_sleep(_seconds):\n"
+        "    gate = Path(os.environ['FAKE_GATE_DIR'])\n"
+        "    turn = os.environ['FAKE_TURN']\n"
+        "    (gate / f'turn-{turn}-started').touch()\n"
+        "    deadline = time.monotonic() + 120\n"
+        "    while not (gate / f'release-turn-{turn}').exists():\n"
+        "        if time.monotonic() > deadline:\n"
+        "            raise TimeoutError(f'turn {turn} was never released')\n"
+        "        real_sleep(0.01)\n"
+        "fake_host_worker.STEPS = 1\n"
+        "fake_host_worker.time = SimpleNamespace(sleep=gated_sleep)\n"
+        "raise SystemExit(fake_host_worker.main('codex'))\n")
+    fake.chmod(0o755)
+    gate = world.root / "worker-gate"
+    gate.mkdir(exist_ok=True)
+    return binary, gate
+
+
 async def _tui(world, *, routed, running, reported=0, active_ids=(), log_text=(), observed=False,
-               need_outcome=None):
+               need_outcome=None, initial_routes=None, hidden_routes=None, active_routes=None,
+               exact_active_agents=None):
     app = build_app(lambda: world.snapshot(), refresh_interval=60, probe_factory=None)
     async with app.run_test(size=(150, 32)) as pilot:
         await pilot.pause()
@@ -319,8 +349,14 @@ async def _tui(world, *, routed, running, reported=0, active_ids=(), log_text=()
             assert f"{need_outcome} need outcome" in subject
         table = app.query_one("#routes", DataTable)
         initial = table.row_count
+        if initial_routes is not None:
+            assert {str(row.key.value) for row in table.ordered_rows} == set(initial_routes)
+            assert initial == len(initial_routes)
         await pilot.press("h")
         await pilot.pause()
+        if hidden_routes is not None:
+            assert {str(row.key.value) for row in table.ordered_rows} == set(hidden_routes)
+            assert table.row_count == len(hidden_routes)
         assert table.row_count < initial if observed else table.row_count <= initial
         await pilot.press("s")
         await pilot.pause()
@@ -330,6 +366,11 @@ async def _tui(world, *, routed, running, reported=0, active_ids=(), log_text=()
         await pilot.pause()
         assert "Active agents" in str(app.query_one("#route-subject", Static).render())
         keys = [str(row.key.value) for row in table.ordered_rows]
+        if active_routes is not None:
+            assert set(keys) == set(active_routes)
+            assert table.row_count == len(active_routes)
+        if exact_active_agents is not None:
+            assert {key: app._rows[key].get("agent_id") for key in keys} == exact_active_agents
         for agent in active_ids:
             assert any(str(app._rows[key].get("agent_id") or "").endswith(agent) for key in keys), (agent, keys)
         modals = []
@@ -351,7 +392,8 @@ async def test_multisession_matrix_public_cli_snapshot_and_tui(world):
     # Independent coordinator sessions: swarm, invoke_subagent, CLI, Codex, Claude,
     # an idle coordinator, and a direct howhard decision with no route.
     swarm = world.plan("agy", session=AGY_ROOT, role="Swarm")
-    invoke = world.plan("agy", session="11111111-0000-4000-8000-000000000010", role="Invoke")
+    invoke_root = "11111111-0000-4000-8000-000000000010"
+    invoke = world.plan("agy", session=invoke_root, role="Invoke")
     cli_plan = world.plan("agy", "codex", session="11111111-0000-4000-8000-000000000020")
     codex = world.plan("codex", session=ROOT)
     claude = world.plan("claude", session="claude-root")
@@ -370,22 +412,23 @@ async def test_multisession_matrix_public_cli_snapshot_and_tui(world):
     world.cli("attach", codex["route_id"], "--session-id", ROOT, "--host", "codex", "--json")
 
     world.agy_worker("22222222-0000-4000-8000-000000000001", route=swarm["route_id"])
-    world.agy_worker("22222222-0000-4000-8000-000000000002", route=invoke["route_id"], swarm=False, status=RUN)
+    world.agy_worker("22222222-0000-4000-8000-000000000002", route=invoke["route_id"],
+                     swarm=False, status=RUN, parent_session=invoke_root)
+    assert (world.agy / "presence" / f"{AGY_ROOT}.lock").exists()
+    assert (world.agy / "presence" / f"{invoke_root}.lock").exists()
+    assert (world.agy / "brain" / invoke_root / ".system_generated" / "subagents" /
+            "22222222-0000-4000-8000-000000000002.json").exists()
     world.codex_child("01a26cec-077c-7051-a082-000000000011", route=codex["route_id"], encrypted=True)
-    binary = world.root / "bin"
-    binary.mkdir()
-    fake = binary / "codex"
-    fixture_dir = Path(__file__).parent / "fixtures"
-    fake.write_text(f"#!{sys.executable}\nimport sys\nsys.path.insert(0, {str(fixture_dir)!r})\n"
-        "import fake_host_worker\nraise SystemExit(fake_host_worker.main('codex'))\n")
-    fake.chmod(0o755)
-    env = {**os.environ, "PATH": f"{binary}:{os.environ['PATH']}", "FAKE_STEPS": "100000",
-           "FAKE_STEP_S": "0.1", "FAKE_LOG": str(world.root / "matrix-worker.jsonl")}
+    binary, gate = _gated_codex_binary(world)
+    env = {**os.environ, "PATH": f"{binary}:{os.environ['PATH']}",
+           "FAKE_GATE_DIR": str(gate), "FAKE_TURN": "matrix",
+           "FAKE_LOG": str(world.root / "matrix-worker.jsonl")}
     proc = subprocess.Popen([sys.executable, "-m", "agroute", "exec", cli_plan["route_id"],
         "--output-file", str(world.root / "matrix-worker-output.jsonl"), *world.flags],
         cwd=world.repo, env=env, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
         stderr=subprocess.PIPE, start_new_session=True, text=True)
     world.procs.append(proc)
+    _wait_until(lambda: (gate / "turn-matrix-started").exists())
     _wait_until(lambda: world.row(cli_plan["route_id"])["run_state"] == "running")
     # Claude's runtime hook supplies a deterministic live Agent event.
     world.cli("hook", "post-tool", "--host", "claude", payload={
@@ -408,6 +451,8 @@ async def test_multisession_matrix_public_cli_snapshot_and_tui(world):
     assert snap["unrouted_agents"] == []
     assert _route(snap, swarm["route_id"])["run_state"] == "running"
     assert _route(snap, invoke["route_id"])["run_state"] == "running"
+    assert _route(snap, swarm["route_id"])["owner_session"]["session_id"] == AGY_ROOT
+    assert _route(snap, invoke["route_id"])["owner_session"]["session_id"] == invoke_root
     assert _route(snap, codex["route_id"])["run_state"] == "running"
     assert _route(snap, cli_plan["route_id"])["run_state"] == "running"
     assert _route(snap, claude["route_id"])["run_state"] == "running"
@@ -424,9 +469,28 @@ async def test_multisession_matrix_public_cli_snapshot_and_tui(world):
     for plan in (swarm, invoke, cli_plan, codex, claude):
         assert plan["route_id"] in text
     assert direct in text
+    live_routes = {p["route_id"] for p in (swarm, invoke, cli_plan, codex, claude)}
+    live_agents = {
+        swarm["route_id"]: "22222222-0000-4000-8000-000000000001",
+        invoke["route_id"]: "22222222-0000-4000-8000-000000000002",
+        cli_plan["route_id"]: None,
+        codex["route_id"]: "01a26cec-077c-7051-a082-000000000011",
+        claude["route_id"]: "claude-worker",
+    }
+    assert {rid: _route(snap, rid)["agent_id"] for rid in live_routes} == live_agents
+    assert _route(snap, cli_plan["route_id"])["execution_mode"] == "cli"
+    assert _route(snap, cli_plan["route_id"])["worker_alive"] is True
+    assert {idle["route_id"], direct}.isdisjoint(live_routes)
     await _tui(world, routed=snap["routed_count"], running=snap["running_verified_count"],
-               reported=snap["running_reported_count"], active_ids=("000000000011", "000000000001"),
+               reported=snap["running_reported_count"],
+               active_ids=tuple(agent for agent in live_agents.values() if agent is not None),
+               initial_routes=live_routes | {idle["route_id"], direct},
+               hidden_routes=live_routes, active_routes=live_routes,
+               exact_active_agents=live_agents,
                log_text=("CODEX_E2E_LOG", "AGY_E2E_LOG"), observed=True)
+    assert proc.poll() is None
+    (gate / "release-turn-matrix").touch()
+    assert proc.wait(timeout=20) == 0, proc.stderr.read()
 
 
 @pytest.mark.asyncio
@@ -589,31 +653,49 @@ def test_real_bash_lc_plan_keeps_daemon_owner_and_codex_hook(world):
     assert world.row(plan["route_id"])["subagent_id"] == "child-shell"
 
 
-@pytest.mark.parametrize("namespace", [False, True])
-def test_transient_or_namespaced_cli_plan_has_no_ephemeral_owner(world, monkeypatch, namespace):
+def test_transient_or_namespaced_cli_plan_has_no_ephemeral_owner(world, monkeypatch):
     from agroute import router as router_module
     from agroute.liveness import discover_owner_process
 
-    proc = world.root / "owner-proc"
-    proc.mkdir()
-    (proc / "self").mkdir()
-    (proc / "self" / "status").write_text("Name:\tagr\nNSpid:\t9000\t11\n" if namespace else "Name:\tagr\nNSpid:\t11\n")
-    _fake_proc(proc, 1, 0, ["sandbox-init" if namespace else "systemd"])
-    _fake_proc(proc, 11, 1, ["bash", "-lc", "agr plan"])
-    _fake_proc(proc, 12, 11, ["agr", "plan"], nspid="9000 12" if namespace else None)
-    monkeypatch.setattr(router_module, "discover_owner_process", lambda pid: discover_owner_process(12, proc_root=proc))
-    plan = world.plan("codex")
-    assert plan.get("owner_process") is None
-    assert world.row(plan["route_id"])["route_status"] == "routed"
-    world.cli("hook", "post-tool", "--host", "codex", payload={
-        "session_id": ROOT, "cwd": str(world.repo), "tool_name": "spawn_agent",
-        "tool_input": plan["invocation"]["parameters"], "tool_response": {"agent_id": "child-fallback"},
-    })
-    child = "01a26cec-077c-7051-a082-000000000041"
-    world.codex_child(child, route=plan["route_id"])
-    assert world.row(plan["route_id"])["run_state"] == "running"
-    world.turn(child, status="completed", ordinal=2, completed=1797120120)
-    assert world.row(plan["route_id"])["run_state"] == "ended"
+    def fixture(name, *, init, persistent):
+        proc = world.root / name
+        proc.mkdir()
+        (proc / "self").mkdir()
+        (proc / "self" / "status").write_text("Name:\tagr\nNSpid:\t12\n")
+        _fake_proc(proc, 1, 0, [init])
+        parent = 10 if persistent else 1
+        if persistent:
+            _fake_proc(proc, 10, 1, ["bash", "-i"])
+        _fake_proc(proc, 11, parent, ["bash", "-lc", "agr plan"])
+        _fake_proc(proc, 12, 11, ["agr", "plan"])
+        return proc
+
+    transient = fixture("transient-proc", init="systemd", persistent=False)
+    host = fixture("host-proc", init="systemd", persistent=True)
+    namespace = fixture("namespace-proc", init="sandbox-init", persistent=True)
+    assert discover_owner_process(12, proc_root=transient) is None
+    host_owner = discover_owner_process(12, proc_root=host)
+    assert host_owner is not None and host_owner["pid"] == 10
+    assert discover_owner_process(12, proc_root=namespace) is None
+    for proc, expected, suffix in ((transient, None, "41"), (host, 10, "42"),
+                                   (namespace, None, "43")):
+        monkeypatch.setattr(router_module, "discover_owner_process",
+                            lambda pid, proc=proc: discover_owner_process(12, proc_root=proc))
+        plan = world.plan("codex")
+        owner = plan.get("owner_process")
+        assert (owner or {}).get("pid") == expected
+        if expected is None:
+            assert world.row(plan["route_id"])["route_status"] == "routed"
+        world.cli("hook", "post-tool", "--host", "codex", payload={
+            "session_id": ROOT, "cwd": str(world.repo), "tool_name": "spawn_agent",
+            "tool_input": plan["invocation"]["parameters"],
+            "tool_response": {"agent_id": f"child-fallback-{suffix}"},
+        })
+        child = f"01a26cec-077c-7051-a082-0000000000{suffix}"
+        world.codex_child(child, route=plan["route_id"])
+        assert world.row(plan["route_id"])["run_state"] == "running"
+        world.turn(child, status="completed", ordinal=2, completed=1797120120)
+        assert world.row(plan["route_id"])["run_state"] == "ended"
 
 
 @pytest.mark.asyncio
@@ -671,19 +753,70 @@ def _tree_fingerprint(root):
         hashlib.sha256(p.read_bytes()).hexdigest()) for p in root.rglob("*") if p.is_file()}
 
 
+def _tree_entries(root):
+    return {str(p.relative_to(root)) for p in root.rglob("*")}
+
+
 @pytest.mark.asyncio
 async def test_wal_mode_codex_list_and_tui_are_strictly_read_only(world):
     plan = world.plan("codex")
     child = "01a26cec-077c-7051-a082-000000000051"
     world.codex_child(child, route=plan["route_id"])
+    # Closed WAL databases have no sidecars. A read-only source directory makes
+    # even temporary -wal/-shm creation fail, including creation then deletion.
     for path in (world.state_db, world.history_db):
         with closing(sqlite3.connect(path)) as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-    before = _tree_fingerprint(world.codex)
-    assert world.cli("list", "--json")["running_verified_count"] == 1
-    await _tui(world, routed=1, running=1, active_ids=(child,))
-    assert _tree_fingerprint(world.codex) == before
+    assert not any(Path(str(path) + suffix).exists() for path in (world.state_db, world.history_db)
+                   for suffix in ("-wal", "-shm"))
+    before = (_tree_entries(world.codex), _tree_fingerprint(world.codex))
+    world.codex.chmod(0o555)
+    try:
+        assert world.cli("list", "--json")["running_verified_count"] == 1
+        await _tui(world, routed=1, running=1, active_ids=(child,))
+        assert (_tree_entries(world.codex), _tree_fingerprint(world.codex)) == before
+    finally:
+        world.codex.chmod(0o755)
+
+    # Keep both writers open while committing a second child. Immutable reads of
+    # the main DB cannot see it; normal reads and the public scanner must use WAL.
+    wal_child = "01a26cec-077c-7051-a082-000000000053"
+    rollout = world.codex / "sessions" / "2026" / "12" / "13" / f"rollout-2026-12-13T00-00-00-{wal_child}.jsonl"
+    agent_path = "/root/wal_helper"
+    rollout.write_text("".join(json.dumps(record) + "\n" for record in (
+        {"type": "session_meta", "payload": {"id": wal_child, "agent_path": agent_path}},
+        {"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1", "started_at": 1797120060}},
+        {"type": "response_item", "payload": {"type": "message", "role": "assistant",
+            "content": [{"type": "output_text", "text": "WAL_ONLY_E2E_LOG"}]}},
+    )))
+    world.hold(world.codex / "thread-writer-locks" / f"{wal_child}.lock")
+    with closing(sqlite3.connect(world.state_db)) as state, closing(sqlite3.connect(world.history_db)) as history:
+        for db in (state, history):
+            assert db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+            db.execute("PRAGMA wal_autocheckpoint=0")
+        source = json.dumps({"subagent": {"thread_spawn": {
+            "parent_thread_id": ROOT, "depth": 1, "agent_path": agent_path}}})
+        state.execute("INSERT INTO threads (id,rollout_path,created_at,updated_at,source,model,reasoning_effort,cwd,agent_path) VALUES (?,?,?,?,?,?,?,?,?)",
+                      (wal_child, str(rollout), 1797120005, 1797120060, source,
+                       "gpt-5.4", "high", str(world.repo), agent_path))
+        state.commit()
+        history.execute("INSERT INTO thread_turns (thread_id,turn_id,rollout_ordinal,status,started_at) VALUES (?,?,?,?,?)",
+                        (wal_child, "t1", 1, "inProgress", 1797120060))
+        history.commit()
+        for path, table, key in ((world.state_db, "threads", "id"),
+                                 (world.history_db, "thread_turns", "thread_id")):
+            wal = Path(str(path) + "-wal")
+            assert wal.exists() and wal.stat().st_size > 32
+            with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True)) as main_only:
+                assert main_only.execute(f"SELECT count(*) FROM {table} WHERE {key}=?", (wal_child,)).fetchone()[0] == 0
+        before = (_tree_entries(world.codex), _tree_fingerprint(world.codex))
+        listing = world.cli("list", "--json")
+        assert listing["running_verified_count"] == 2
+        assert {a["agent_id"] for a in listing["unrouted_agents"]} == {wal_child}
+        await _tui(world, routed=1, running=2, active_ids=(child, wal_child),
+                   log_text=("WAL_ONLY_E2E_LOG",))
+        assert (_tree_entries(world.codex), _tree_fingerprint(world.codex)) == before
 
 
 @pytest.mark.asyncio
@@ -715,21 +848,15 @@ async def test_real_agr_exec_resume_transitions_and_logs(world, monkeypatch):
     unlinked = "01a26cec-077c-7051-a082-000000000071"
     world.codex_child(unlinked, log="RESUME_BASELINE_LOG")
     assert world.snapshot()["running_verified_count"] == 1
-    binary = world.root / "bin"
-    binary.mkdir()
-    fake = binary / "codex"
-    fixture_dir = Path(__file__).parent / "fixtures"
-    fake.write_text(f"#!{sys.executable}\nimport sys\nsys.path.insert(0, {str(fixture_dir)!r})\n"
-        "import fake_host_worker\nraise SystemExit(fake_host_worker.main('codex'))\n")
-    fake.chmod(0o755)
+    binary, gate = _gated_codex_binary(world)
     monkeypatch.setenv("PATH", f"{binary}:{os.environ['PATH']}")
-    monkeypatch.setenv("FAKE_STEPS", "80")
-    monkeypatch.setenv("FAKE_STEP_S", "0.05")
+    monkeypatch.setenv("FAKE_GATE_DIR", str(gate))
     worker_log = world.root / "worker.jsonl"
     monkeypatch.setenv("FAKE_LOG", str(worker_log))
     output = world.root / "exec-output.jsonl"
 
-    def start(*extra, input_text=None):
+    def start(turn, *extra, input_text=None):
+        monkeypatch.setenv("FAKE_TURN", str(turn))
         proc = subprocess.Popen([sys.executable, "-m", "agroute", "exec", rid,
             "--output-file", str(output), *extra, *world.flags], cwd=world.repo,
             env=os.environ.copy(), stdin=subprocess.PIPE if input_text is not None else subprocess.DEVNULL,
@@ -741,23 +868,36 @@ async def test_real_agr_exec_resume_transitions_and_logs(world, monkeypatch):
             proc.stdin = None
         return proc
 
-    first = start()
+    first = start(1)
+    _wait_until(lambda: (gate / "turn-1-started").exists())
     _wait_until(lambda: world.row(rid)["run_state"] == "running")
+    assert world.row(rid)["run_state"] == "running"
     assert world.snapshot()["running_verified_count"] == 2
     assert world.cli("list", "--json")["running_verified_count"] == 2
+    assert "running: 2 verified" in world.cli("list")
+    await _tui(world, routed=1, running=2, active_ids=(unlinked,))
+    assert first.poll() is None
+    (gate / "release-turn-1").touch()
     assert first.wait(timeout=20) == 0, first.stderr.read()
     assert world.row(rid)["run_state"] == "ended"
     assert world.snapshot()["running_verified_count"] == 1
     assert world.cli("list", "--json")["running_verified_count"] == 1
     assert "Do the task" in output.read_text()
-    second = start("--resume", input_text="Follow up")
+    await _tui(world, routed=0, running=1, active_ids=(unlinked,), observed=True)
+    second = start(2, "--resume", input_text="Follow up")
+    _wait_until(lambda: (gate / "turn-2-started").exists())
     def resumed_running():
         if second.poll() is not None:
             raise AssertionError(f"resumed agr exec exited {second.returncode}: {second.stderr.read()}")
         return world.row(rid)["run_state"] == "running"
     _wait_until(resumed_running)
+    assert world.row(rid)["run_state"] == "running"
     assert world.snapshot()["running_verified_count"] == 2
     assert world.cli("list", "--json")["running_verified_count"] == 2
+    assert "running: 2 verified" in world.cli("list")
+    await _tui(world, routed=1, running=2, active_ids=(unlinked,))
+    assert second.poll() is None
+    (gate / "release-turn-2").touch()
     assert second.wait(timeout=20) == 0, second.stderr.read()
     assert world.row(rid)["run_state"] == "ended"
     assert world.snapshot()["running_verified_count"] == 1
