@@ -1231,7 +1231,7 @@ def test_agy_real_proc_locks_midread_churn_recovers_held_presence(
         assert observed["released"] and observed["bytes"] > 4096
         assert len(observed["seen"]) < len(inodes), "churn must actually skip a live lock"
         assert all(events[child]["event"] == "started" for child in children)
-        assert len(passes) in (range(2, 5) if hidden else (1,))
+        assert len(passes) in (range(2, 22) if hidden else (1,))
     finally:
         os.sched_setaffinity(0, affinity)
         for fd in padding:
@@ -1287,17 +1287,70 @@ def test_agy_foreign_owned_lock_on_multichunk_miss_is_unknown(agy_state, tmp_pat
     assert RUNNING not in _by_agent(AgyNativeTracker(agy_state.root, proc_root=proc).scan([ROOT]))
 
 
-@pytest.mark.parametrize("churn", [False, True])
-def test_agy_nondumpable_peer_and_released_presence(agy_state, nondumpable_proc, scan_released_lock, churn):
+@pytest.fixture(params=[False, True], ids=["stable", "shrinking-prefix"])
+def released_lock_proc(nondumpable_proc, tmp_path, monkeypatch, request):
+    """Optionally drop a real lock from the preceding prefix before every re-read."""
+    from contextlib import ExitStack
+
+    if not request.param:
+        yield nondumpable_proc(), None
+        return
+
+    with ExitStack() as stack:
+        padding = [stack.enter_context((tmp_path / f"pad-{i}").open("wb")) for i in range(140)]
+        proc = nondumpable_proc(padding=[file.fileno() for file in padding])
+        by_inode = {os.fstat(file.fileno()).st_ino: file for file in padding}
+        original_open, original_read = os.open, os.read
+        locks_fd = None
+        chunks = []
+        removed = []
+
+        def open_hook(path, flags, *args, **kwargs):
+            nonlocal locks_fd
+            if path != proc / "locks":
+                return original_open(path, flags, *args, **kwargs)
+            if chunks:
+                prefix = b"".join(chunks[:-1])
+                for line in prefix.splitlines():
+                    fields = line.split()
+                    if fields[1] == b"FLOCK":
+                        inode = int(fields[5].split(b":")[-1])
+                        if inode in by_inode:
+                            fcntl.flock(by_inode.pop(inode), fcntl.LOCK_UN)
+                            removed.append(inode)
+                            break
+                else:
+                    pytest.fail("no padding lock in the preceding prefix")
+                chunks.clear()
+            locks_fd = original_open(path, flags, *args, **kwargs)
+            return locks_fd
+
+        def read_hook(fd, size):
+            nonlocal locks_fd
+            chunk = original_read(fd, size)
+            if fd == locks_fd:
+                if chunk:
+                    chunks.append(chunk)
+                else:
+                    locks_fd = None
+            return chunk
+
+        monkeypatch.setattr(os, "open", open_hook)
+        monkeypatch.setattr(os, "read", read_hook)
+        yield proc, removed
+
+
+def test_agy_nondumpable_peer_and_released_presence(agy_state, released_lock_proc):
     from agroute.native_agy import AgyNativeTracker
 
     _seed(agy_state)
     agy_state.release(ROOT)
     agy_state.conversation(BACKGROUND, status=RUN, parent=ROOT, killed=True)
-    tracker = AgyNativeTracker(agy_state.root, proc_root=nondumpable_proc())
-    events = _by_agent(scan_released_lock(tracker, ROOT, RUNNING, churn=churn))
-    if churn:
+    proc, removed = released_lock_proc
+    events = _by_agent(AgyNativeTracker(agy_state.root, proc_root=proc).scan([ROOT]))
+    if removed is not None:
         assert RUNNING not in events
+        assert len(removed) == 20
     else:
         assert (events[RUNNING]["event"], events[RUNNING]["reason"]) == ("ended", "owner_gone")
     for child in (BACKGROUND, KILLED, SWARM_KILLED):
@@ -1339,3 +1392,64 @@ def test_agy_live_proc_miss_stays_unknown_on_incomplete_evidence(agy_state, nond
         monkeypatch.setattr(Path, "read_text", read_text)
         assert RUNNING not in _by_agent(AgyNativeTracker(agy_state.root, proc_root=proc).scan([ROOT]))
         assert opens == (2 if blocked == "failed-reread" else 1)
+
+
+@pytest.mark.parametrize("change, expected", [
+    ("add-tail", False), ("remove-tail", False), ("renumber", False), ("remove-prefix", None),
+    ("remove-duplicate", None), ("split-line", None), ("held-on-reread", True),
+])
+def test_lock_prefix_stability(tmp_path, monkeypatch, change, expected):
+    from agroute.proc_locks import lock_held, read_proc_locks
+
+    lock = tmp_path / "released"
+    lock.touch()
+    st = lock.stat()
+    proc = tmp_path / "proc"
+    proc.mkdir()
+    listing = proc / "locks"
+    listing.symlink_to("/proc/locks")
+    prefix = b"1: FLOCK ADVISORY WRITE 500 00:01:123 0 EOF\n"
+    tail = b"2: POSIX ADVISORY READ 501 00:01:456 0 EOF\n"
+    extra = b"3: POSIX ADVISORY READ 502 00:01:789 0 EOF\n"
+    before = (prefix, tail)
+    after = (prefix, tail + extra)
+    if change == "remove-tail":
+        before, after = after, before
+    elif change == "renumber":
+        after = (extra, prefix.replace(b"1:", b"4:", 1) + tail)
+    elif change == "remove-prefix":
+        after = (tail, extra)
+    elif change == "remove-duplicate":
+        before = (prefix, prefix.replace(b"1:", b"2:", 1) + extra)
+    elif change == "split-line":
+        before = (prefix[:-2], prefix[-2:] + tail)
+    elif change == "held-on-reread":
+        key = f"{os.major(st.st_dev):x}:{os.minor(st.st_dev):x}:{st.st_ino}"
+        after = (prefix, f"2: FLOCK ADVISORY WRITE 500 {key} 0 EOF\n".encode())
+
+    # Script two kernel passes. A third open fails, so only a preserved prefix
+    # can establish absence. No descriptors are visible in this scoped root.
+    original_open, original_read = os.open, os.read
+    passes = iter([before, after])
+    locks_fd = None
+    chunks = None
+    opens = 0
+
+    def open_hook(path, flags, *args, **kwargs):
+        nonlocal locks_fd, chunks, opens
+        if path != listing:
+            return original_open(path, flags, *args, **kwargs)
+        opens += 1
+        if opens > 2:
+            raise OSError("no further observation")
+        chunks = iter(next(passes))
+        locks_fd = original_open(path, flags, *args, **kwargs)
+        return locks_fd
+
+    def read_hook(fd, size):
+        return next(chunks, b"") if fd == locks_fd else original_read(fd, size)
+
+    monkeypatch.setattr(os, "open", open_hook)
+    monkeypatch.setattr(os, "read", read_hook)
+    assert lock_held(lock, read_proc_locks(proc)) is expected
+    assert opens == (3 if expected is None else 2)

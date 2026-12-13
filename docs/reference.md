@@ -1508,11 +1508,16 @@ read, it is unheld. A multi-chunk read can skip entries during lock churn, so bo
 first check live same-UID processes' regular-file descriptors and `fdinfo`, including files
 on shared memory.
 
-If some descriptors are inaccessible or no process could be inspected, the trackers can
-re-read live `/proc/locks` up to three more times per scan. They share those results across
-eligible lock checks. A lock seen in any pass counts as held. Absence is confirmed only
-when a pass fits in one atomic read or two consecutive snapshots are byte-for-byte identical.
-Continued churn or a failed or truncated re-read leaves an unseen lock unknown. This fallback
+If some descriptors are inaccessible or no process could be inspected, the trackers share
+up to 20 live `/proc/locks` re-reads per snapshot. The first four are immediate. Each later
+attempt waits 2 ms. A lock seen in any pass counts as held. An atomic read or two identical
+consecutive reads can confirm absence. When the earlier read has multiple chunks and every
+nonfinal chunk ends on a line boundary, the next read can also confirm absence by preserving
+every entry seen before the final chunk. The comparison ignores line numbers and requires
+each such entry to occur at least as often as in the entire earlier read. Changes confined
+to unrelated final-chunk entries therefore need not delay a release.
+
+If no pair stabilizes or a re-read fails or is truncated, unseen locks remain unknown. This fallback
 never resolves a multi-chunk miss for a foreign-owned file, a static locks listing, or a
 known open lock descriptor with missing or unreadable `fdinfo`. Explicit kill evidence
 still takes precedence over unknown lock ownership.

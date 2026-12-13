@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from collections import Counter
 from functools import cached_property
 import os
 from pathlib import Path
 import stat
+import time
 from typing import NamedTuple
 
 _PROC_LOCKS_READ_CHUNK_BYTES = 64 * 1024
@@ -164,12 +166,34 @@ class _ProcFdLockIndex:
 
 class _LocksRead(NamedTuple):
     raw: bytes
-    chunk_count: int
+    chunks: tuple[bytes, ...]
     is_live_procfs: bool
 
     @property
     def single_atomic_read(self) -> bool:
-        return self.chunk_count <= 1 and len(self.raw) <= _PROC_LOCKS_ATOMIC_SINGLE_READ_MAX
+        return len(self.chunks) <= 1 and len(self.raw) <= _PROC_LOCKS_ATOMIC_SINGLE_READ_MAX
+
+
+def _strip_line_numbers(raw: bytes) -> list[str]:
+    entries = []
+    for line in raw.decode("ascii", "replace").splitlines():
+        _, separator, entry = line.partition(":")
+        entries.append((entry if separator else line).strip())
+    return entries
+
+
+def _prefix_preserved(previous: _LocksRead, current: _LocksRead) -> bool:
+    """Check for losses before a seq_file boundary that could have skipped a lock."""
+    if current.raw == previous.raw:
+        return True
+    prefix = previous.chunks[:-1]
+    if not prefix or not all(chunk.endswith(b"\n") for chunk in prefix):
+        return False
+    # A duplicate in the last chunk must not mask a loss from an earlier chunk.
+    entries = set(_strip_line_numbers(b"".join(prefix)))
+    before = Counter(_strip_line_numbers(previous.raw))
+    after = Counter(_strip_line_numbers(current.raw))
+    return all(after[entry] >= before[entry] for entry in entries)
 
 
 class _ObservedLocks:
@@ -210,22 +234,21 @@ class ProcLocksSnapshot(_ObservedLocks):
     def _rereads(self) -> tuple[list[_ObservedLocks], bool]:
         # Keep later evidence separate so another file cannot bypass its UID or fdinfo checks.
         # Match btrfs device visibility per pass, even if a device appears in a later pass.
-        # Compare consecutive kernel reads before spending time parsing their rows.
         passes: list[bytes] = []
         stable = False
-        previous = self.first.raw
-        for _ in range(3):
+        previous = self.first
+        for attempt in range(20):
+            if attempt >= 4:
+                time.sleep(0.002)
             current = _read_locks_once(self.proc_root / "locks")
             if current is None or not current.is_live_procfs:
                 break
-            if current.raw == previous:
-                stable = True
-                break
+            # Include the stabilizing pass too. A recovered lock always wins.
             passes.append(current.raw)
-            if current.single_atomic_read:
+            if current.single_atomic_read or _prefix_preserved(previous, current):
                 stable = True
                 break
-            previous = current.raw
+            previous = current
         return [_ObservedLocks(raw) for raw in passes], stable
 
     def confirm_via_rereads(self, st: os.stat_result) -> bool | None:
@@ -239,7 +262,6 @@ class ProcLocksSnapshot(_ObservedLocks):
 
 def _read_locks_once(locks_path: Path) -> _LocksRead | None:
     fd = -1
-    chunk_count = 0
     total_bytes = 0
     chunks: list[bytes] = []
     try:
@@ -249,7 +271,6 @@ def _read_locks_once(locks_path: Path) -> _LocksRead | None:
             chunk = os.read(fd, _PROC_LOCKS_READ_CHUNK_BYTES)
             if not chunk:
                 break
-            chunk_count += 1
             total_bytes += len(chunk)
             if total_bytes > _MAX_PROC_LOCKS_BYTES:
                 return None
@@ -258,7 +279,7 @@ def _read_locks_once(locks_path: Path) -> _LocksRead | None:
         if data and not data.endswith(b"\n"):
             return None
         is_live_procfs = stat.S_ISREG(st.st_mode) and st.st_size == 0 and total_bytes > 0
-        return _LocksRead(data, chunk_count, is_live_procfs)
+        return _LocksRead(data, tuple(chunks), is_live_procfs)
     except OSError:
         return None
     finally:
