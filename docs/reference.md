@@ -1048,11 +1048,12 @@ uses only `decision_id`; keep howhard's `--id` as a human-readable execution ID.
 The `ROUTE` column belongs to agroute: `routed` and `review` are open (see "Running state"
 below for which open routes are actually running); `stale` marks an
 unobserved, unclosed route whose owning conversation (`owner_session`) ended or whose
-recorded owning OS process (`owner_process`) has exited;
+recorded owning OS process (`owner_process`) has exited without a verified live worker;
   `done`, `switched`, and `cancelled` are terminal (a route whose worker execution has
 finished via `swarm` `kill`, `manage_subagents` `kill` / `kill_all`,
 `close_agent`, `agr exec` CLI exit, or
-exited `worker_process` before `howhard observe` or `agr close` also displays `done` /
+exited `worker_process` before `howhard observe` or `agr close`, without a verified running
+native agent, also displays `done` /
 `done*` with `OUTCOME = —`, removing finished workers from `routed_count` while keeping the
 route open for observation, closure, and credit calibration). Compact displays mark completed plans
 with `needs_review` or `cap_met == false` as `done*`, preserving the review warning after
@@ -1240,7 +1241,14 @@ verified and model-reported counts:
     for any open routes of `session_id` when a session exits or clears.
 - **Automatic `owner_process` fallback**: `agr plan` also walks parent PIDs past transient
   shell/launcher wrappers (`sh -c`, `bash -c`, `uv`, etc.) to record `{pid, start_token,
-  boot_id}` for hard OS crashes or reboots (`--pid <PID>` overrides).
+  boot_id}` for hard OS crashes or reboots (`--pid <PID>` overrides). Combined command
+  options such as `bash -lc` are transient; interactive shells, including those using
+  `--rcfile` or `--init-file`, remain eligible owners. If
+  no durable ancestor exists or the visible process tree indicates a PID namespace rather
+  than a host owner, automatic discovery leaves `owner_process` unset. Namespace detection
+  compares the caller’s PID with its `NSpid` values and checks visible PID 1 evidence, including
+  known host init systems. A nested child viewed through host procfs can still use a visible
+  host ancestor. Isolation is not always identifiable from procfs.
 - **Explicit rebinding (`agr attach`)** works on open routes. The command
   `agr attach <route_id> [--pid <PID> | --owner-pid <PID>] [--worker-pid <PID>]
   [--session-id <ID>] [--host <AGENT>] [--json]` (`Router.attach_route`) appends one
@@ -1261,7 +1269,11 @@ verified and model-reported counts:
   - `--session-id` binds `owner_session`. `--host` selects the session's host agent.
 - **Non-terminal `stale` status**: when an unclosed, unobserved route receives an
   `agroute-route-stale-v1` event or its `owner_process` is no longer running, `route_status`
-  becomes `"stale"`. If a late `howhard` observation or `agr close` arrives afterward, the
+  becomes `"stale"`, except that a deterministically running native agent or a live,
+  unended wrapped worker keeps the route open when only its owner process has exited. A
+  verified native agent also keeps a route open after an older wrapped worker has exited,
+  regardless of owner liveness; a native start newer than a route-ended event reopens it.
+  Explicit stale events still apply. If a late `howhard` observation or `agr close` arrives afterward, the
   route still transitions to `done` / `switched` / `cancelled`.
 - **Atomic supersession (`agr plan --replaces <route_id>`)**: when re-planning inside a
   running session after a launch failure or HTTP 429, `--replaces <route_id>`
@@ -1441,7 +1453,7 @@ that reads the Antigravity CLI state directory (`$AGROUTE_AGY_STATE_DIR`, defaul
 | `brain/<parent>/.system_generated/subagents/<child>.json` | `state`: `SUBAGENT_STATE_ALIVE` (not killed) or `SUBAGENT_STATE_KILLED`, for `invoke_subagent` children and swarm workers |
 | `brain/<coordinator>/.system_generated/swarm/members.json` | swarm roster name → `conversation_id`, `phase`, `killed`, `applied_model` |
 | `presence/<root conversation>.lock` | `flock`ed by the live `agy` process that owns the conversation tree and released when it exits. It is read through `/proc/locks`. |
-| `brain/<child>/.system_generated/logs/transcript.jsonl` (first steps only) | the launch prompt, which holds the route token, and the model the host ran |
+| `brain/<child>/.system_generated/logs/transcript.jsonl` | the launch prompt and model, plus runtime background-task starts and notifications for fully idle rows |
 
 `scan(owner_sessions)` considers children named by matching summary rows, `subagents/` files,
 or the swarm roster. A killed roster entry can establish a child's end when its summary row
@@ -1452,11 +1464,11 @@ the scan returns before reading the roster.
 | --- | --- | --- | --- |
 | roster `phase = KILLED` / `killed` | `ended` | `killed` | `state:swarm-members` |
 | row `killed = 1` | `ended` | `killed` | `state:conversation_summaries` |
-| subagent `SUBAGENT_STATE_KILLED` with a row showing `killed = 0` and `RUNNING`, or `killed = 0`, `IDLE`, and `not_fully_idle = 1` | `ended` | `killed` | `state:subagents` |
-| row `IDLE` with `not_fully_idle = 0` and `killed = 0` (finished, or an unkilled swarm worker parked after its turn) | `ended` | `completed` | `state:conversation_summaries` |
-| row with `killed = 0` and status `RUNNING`, or `killed = 0`, status `IDLE`, and `not_fully_idle = 1`, while the root's presence lock is held | `started` | — | `state:conversation_summaries` |
+| subagent `SUBAGENT_STATE_KILLED` with an otherwise active row | `ended` | `killed` | `state:subagents` |
+| row `IDLE` with `not_fully_idle = 0`, `killed = 0`, and no uncompleted runtime background task (finished, or an unkilled swarm worker parked after its turn) | `ended` | `completed` | `state:conversation_summaries` |
+| active row with `killed = 0`, while the root's presence lock is held | `started` | — | `state:conversation_summaries` |
 | the same, but no process holds the root's presence lock | `ended` | `owner_gone` | `state:presence-lock` |
-| no row and no killed roster entry, an unrecognized `status` without a roster or DB kill, or no readable `/proc/locks` for an otherwise-active row | none (state `unknown`) | | |
+| no row and no killed roster entry, an unrecognized `status` without a roster or DB kill, an unreadable or oversized task transcript for a fully idle row, or no readable `/proc/locks` for an otherwise-active row | none (state `unknown`) | | |
 
 Summary values for the conversation ID, status, parent ID, and timestamp must be SQLite
 `TEXT`. The tracker skips rows with malformed conversation IDs and treats non-`TEXT`
@@ -1465,10 +1477,21 @@ statuses, parent IDs, and timestamps as absent.
 The scan resolves evidence in this order: a killed swarm roster member, a DB row with `killed = 1`,
 `SUBAGENT_STATE_KILLED` when the DB row is active, an `IDLE` completion, then active-row liveness.
 The subagent file alone does not establish a kill when the row is missing or has an unrecognized
-status. An `IDLE` row with `not_fully_idle = 0` and `killed = 0` is completed; `not_fully_idle = 1`
-means the child is still working on a background task. `at` is the row's `last_modified_time`,
-which the runtime writes. A swarm worker that a later message wakes therefore reports a newer
-`started`. The event reducer keeps the record with the latest `at`, and `ended` wins equal-time
+status. An active row is `RUNNING`, `IDLE` with `not_fully_idle = 1`, or `IDLE` with
+`not_fully_idle = 0` and an uncompleted background task in the child's transcript. For the last
+case the tracker matches runtime `GENERIC` / `RUNNING` tool-execution steps to subsequent
+`SYSTEM` / `SYSTEM_MESSAGE` task notifications. It reads the task sender from the first runtime
+`[Message]` header before `content=`, and checks termination or progress markers only in the
+message body. Text in another sender's message cannot close the task by quoting a task sender.
+A termination or cancellation closes the task; a progress notification does not. A one-shot
+`Timer:` also ends when its firing message arrives, but a recurring task remains active after a
+notification. Model responses and user text do not create or close tasks. The task scan ignores
+malformed JSON lines and symlinks and examines at most 16 MiB per transcript, plus one byte to detect
+truncation; a transcript exceeding that limit or an unreadable transcript leaves the fully idle
+row unknown. A missing transcript or an ignored symlink supplies no background-task evidence.
+
+`at` is the row's `last_modified_time`, which the runtime writes. A swarm worker that a later
+message wakes therefore reports a newer `started`. The event reducer keeps the record with the latest `at`, and `ended` wins equal-time
 ties. Antigravity leaves some rows, `RUNNING` ones included, at Go's zero time
 (`0001-01-01 00:00:00`). That value is not a real timestamp, so rows without a usable timestamp
 normally report the scan time. A kill observed this way keeps the recorded kill time if the
@@ -1497,7 +1520,8 @@ The `source` is `hook:PostToolUse:<tool>` and `at` is the hook time:
 - `manage_subagents` `Action = "kill"` → `ended` / `killed` for each listed ID. `"kill_all"`
   does the same for each child in the conversation's `subagents/` directory whose
   `conversation_summaries.db` row belongs to that conversation and shows it is still working
-  (`killed = 0` and either `RUNNING` or `IDLE` with `not_fully_idle = 1`). For rows with
+  (`killed = 0` and either `RUNNING`, `IDLE` with `not_fully_idle = 1`, or `IDLE` with an
+  uncompleted runtime background task). For rows with
   `killed = 1`, the hook records a kill at hook time unless the latest recorded event in that
   store already ended the child as `killed`. A later `started` event makes the child eligible
   again. A swarm member already marked `killed` / `phase = KILLED` is excluded because the

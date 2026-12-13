@@ -51,6 +51,9 @@ _TRANSIENT_WRAPPERS = frozenset(
     }
 )
 _SHELL_NAMES = frozenset({"sh", "bash", "dash", "zsh", "ksh", "fish"})
+_HOST_INIT_NAMES = frozenset({
+    "systemd", "init", "launchd", "openrc-init", "runit", "s6-svscan", "dinit", "shepherd",
+})
 
 
 def _read_boot_id(proc: Path) -> str | None:
@@ -245,12 +248,42 @@ def _is_transient_wrapper(entry: dict) -> bool:
         return True
     if base in _SHELL_NAMES:
         argv = entry.get("argv") or []
-        # Non-interactive command wrapper (`bash -c ...` or `sh script.sh`), vs interactive `-bash` / `zsh`.
-        if "-c" in argv[1:]:
-            return True
-        if len(argv) >= 2 and not argv[1].startswith("-"):
-            return True
+        # Options such as -o consume the next argument; after -- an operand is a script.
+        args = iter(argv[1:])
+        for option in args:
+            if option == "--":
+                return next(args, None) is not None
+            if option == "-" or not option.startswith(("-", "+")):
+                return True
+            if option.startswith("--"):
+                if option in ("--rcfile", "--init-file"):
+                    next(args, None)
+                continue
+            if option.startswith("-") and "c" in option[1:]:
+                return True
+            if "o" in option[1:] or "O" in option[1:]:
+                next(args, None)
     return False
+
+
+def _namespace_local_processes(proc: Path, start_pid: int) -> bool:
+    """Reject local PIDs when procfs identifies a different PID view."""
+    try:
+        status = (proc / "self" / "status").read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        status = ""
+    for line in status.splitlines():
+        if line.startswith("NSpid:"):
+            try:
+                pids = [int(value) for value in line.split()[1:]]
+            except ValueError:
+                break
+            if (len(pids) > 1 and pids[0] != os.getpid() == pids[-1]
+                    and start_pid in (os.getpid(), os.getppid())):
+                return True
+            break
+    init = _parse_proc_entry(proc, 1, _read_boot_id(proc))
+    return init is not None and _binary_base(init).lower() not in _HOST_INIT_NAMES
 
 
 def discover_owner_process(start_pid: int | None = None, *, proc_root: Path | None = None) -> dict | None:
@@ -268,6 +301,12 @@ def discover_owner_process(start_pid: int | None = None, *, proc_root: Path | No
         chain.append(entry)
         cur = int(entry.get("ppid") or 0)
 
+    proc = proc_root if proc_root is not None else Path("/proc")
+    if (proc_root is not None or proc.is_dir()) and _namespace_local_processes(
+        proc, os.getpid() if start_pid is None else start_pid
+    ):
+        return None
+
     if not chain:
         return capture_process_identity(os.getpid() if start_pid is None else start_pid, proc_root=proc_root)
 
@@ -277,14 +316,10 @@ def discover_owner_process(start_pid: int | None = None, *, proc_root: Path | No
             return _to_identity(entry)
 
     for entry in chain:
-        if not _is_transient_wrapper(entry) and not _is_daemon_agent(entry):
-            return _to_identity(entry)
-
-    for entry in chain:
         if not _is_transient_wrapper(entry):
             return _to_identity(entry)
 
-    return _to_identity(chain[0])
+    return None
 
 
 def discover_owner_session(
