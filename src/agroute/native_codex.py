@@ -31,6 +31,7 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import stat
 import tempfile
 from typing import BinaryIO, TypeVar
 
@@ -76,18 +77,6 @@ _PROC_LOCKS_ATOMIC_SINGLE_READ_MAX = 3584
 _MAX_PROC_LOCKS_BYTES = 4 << 20
 _EPOCH_MS_THRESHOLD = 10**12
 
-_NON_CODEX_PRIVILEGED_DAEMONS = frozenset(
-    {
-        "systemd",
-        "(sd-pam)",
-        "sshd",
-        "gpg-agent",
-        "ssh-agent",
-        "dbus-daemon",
-        "polkitd",
-    }
-)
-
 
 def _parse_lock_line_key(line: str) -> tuple[int, int, int] | None:
     """Extract `(major, minor, inode)` from a `/proc/locks` or `fdinfo` `lock:` line."""
@@ -102,43 +91,18 @@ def _parse_lock_line_key(line: str) -> tuple[int, int, int] | None:
     return None
 
 
-def _proc_state_and_names(pid_dir: Path) -> tuple[str, set[str]]:
-    """Return `(task_state, lowercased_names)` for `<proc_root>/<pid>` if readable."""
-    state = ""
-    names: set[str] = set()
+def _proc_task_state(pid_dir: Path) -> str:
+    """Return the single-letter task state from `<proc_root>/<pid>/stat`, or `""` if unavailable."""
     try:
         raw_stat = (pid_dir / "stat").read_text(encoding="utf-8", errors="replace")
-        lp = raw_stat.find("(")
         rp = raw_stat.rfind(")")
-        if 0 <= lp < rp:
-            comm_stat = raw_stat[lp + 1 : rp].strip().lower()
-            if comm_stat:
-                names.add(comm_stat)
+        if rp >= 0:
             rest = raw_stat[rp + 1 :].split()
             if rest:
-                state = rest[0]
+                return rest[0]
     except OSError:
         pass
-    try:
-        comm = (pid_dir / "comm").read_text(encoding="utf-8", errors="replace").strip().lower()
-        if comm:
-            names.add(comm)
-    except OSError:
-        pass
-    try:
-        raw_cmd = (pid_dir / "cmdline").read_bytes()
-        if raw_cmd:
-            first_arg = raw_cmd.split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip()
-            if first_arg:
-                base = os.path.basename(first_arg).lower()
-                if base:
-                    names.add(base)
-                tok0 = os.path.basename(first_arg.split()[0].rstrip(":")).lower()
-                if tok0:
-                    names.add(tok0)
-    except OSError:
-        pass
-    return state, names
+    return ""
 
 
 def _read_norm_proc_text(path: Path) -> str | None:
@@ -210,17 +174,9 @@ class _ProcFdLockIndex:
             if my_uid is not None and my_uid != 0 and pid_st.st_uid != my_uid:
                 continue
 
-            state, names = _proc_state_and_names(entry)
-            if state in ("Z", "X"):
+            if _proc_task_state(entry) in ("Z", "X"):
                 # Kernel `exit_files()` closes all FDs and releases flocks before `EXIT_ZOMBIE`.
                 continue
-
-            is_non_codex_daemon = (
-                bool(names)
-                and not any("codex" in name for name in names)
-                and bool(names & _NON_CODEX_PRIVILEGED_DAEMONS)
-            )
-            candidate_if_unreadable = not is_non_codex_daemon
 
             fd_dir = entry / "fd"
             try:
@@ -228,7 +184,7 @@ class _ProcFdLockIndex:
             except (FileNotFoundError, ProcessLookupError):
                 continue
             except OSError:
-                if candidate_if_unreadable and not is_foreign_container(entry):
+                if not is_foreign_container(entry):
                     unreadable_candidate = True
                 continue
 
@@ -240,18 +196,20 @@ class _ProcFdLockIndex:
                 except (FileNotFoundError, ProcessLookupError):
                     continue
                 except OSError:
-                    if candidate_if_unreadable and not is_foreign_container(entry):
+                    if not is_foreign_container(entry):
                         unreadable_candidate = True
                     continue
-                if target.startswith(("socket:", "pipe:", "anon_inode:", "/dev/")):
+                if target.startswith(("socket:", "pipe:", "anon_inode:", "memfd:")):
                     continue
                 try:
                     fd_st = fd_link.stat()
                 except (FileNotFoundError, ProcessLookupError):
                     continue
                 except OSError:
-                    if candidate_if_unreadable and not is_foreign_container(entry):
+                    if not is_foreign_container(entry):
                         unreadable_candidate = True
+                    continue
+                if not stat.S_ISREG(fd_st.st_mode):
                     continue
                 fds_by_dev_ino.setdefault((fd_st.st_dev, fd_st.st_ino), []).append((entry, fd_name))
 
@@ -425,6 +383,8 @@ def agent_event(
         "route_id": route_id,
         "model": model,
     }
+    if isinstance(at, ScanTime):
+        rec["at_kind"] = "scan"
     if type(turn_seq) is int and turn_seq > 0:
         rec["turn_seq"] = turn_seq
     return rec

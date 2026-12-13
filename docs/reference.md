@@ -1554,19 +1554,20 @@ in `owner_sessions` (unscoped scans and empty-`cwd` workers of explicit owners r
 | open turn (`inProgress` or unmatched `task_started`) with `archived = 1` | `ended` | `killed` | `state:codex-threads` |
 | open turn with `archived = 0` and `thread-writer-locks/<id>.lock` held in `/proc/locks` or `<proc_root>/<pid>/fdinfo` | `started` | — | `state:codex-threads` |
 | open turn with `archived = 0` and `thread-writer-locks/<id>.lock` missing or reliably confirmed unheld (absent from a single-chunk `/proc/locks` read, or confirmed unheld across live same-UID `<proc_root>/<pid>/fd` + `fdinfo/<fd>`) | `ended` | `owner_gone` | `state:thread-writer-lock` |
-| missing/unreadable/symlinked/inconsistent database snapshot, unrecognized schema or turn status, missing/malformed/oversized line-0 `session_meta` or unestablished fork boundary, unread/oversized trailing rollout record or gap without a subsequent readable lifecycle `event_msg`, or unreadable/truncated `/proc/locks` or unreadable candidate `<proc_root>/<pid>/fd` / `fdinfo` preventing lock verification for an active non-archived open turn | none (state `unknown`) | | |
+| missing/unreadable/symlinked/inconsistent database snapshot, unrecognized schema or turn status, missing/malformed/oversized line-0 `session_meta` or unestablished fork boundary, unread/oversized trailing rollout record or gap without a subsequent readable lifecycle `event_msg`, or unreadable/truncated `/proc/locks` or any unreadable same-UID `<proc_root>/<pid>/fd` / `fdinfo` preventing lock verification for an active non-archived open turn | none (state `unknown`) | | |
 
 `started` carries the latest turn's start timestamp (`started_at` or rollout `task_started`
-timestamp, falling back to `updated_at` / `created_at`). Events from a complete ordered turn sequence
-also carry `turn_seq` (`1, 2, ...`), and when a higher-ordinal resumed turn shares the same 1-second
-integer timestamp as the preceding turn's end, its `started` timestamp advances monotonically past
-that prior end (`+1 µs` per resumed turn). During event reduction, timed records first resolve an
-authoritative timed winner from sequenced (`(turn_seq, at, ended_wins_ties)`) and unsequenced
-(`(at, ended_wins_ties)`) records, while untimed live-scan (`ScanTime`) records resolve
-independently; an untimed kill scan confirms an already-killed timed winner at its recorded kill
-timestamp, and otherwise compares strictly by `(at, ended_wins_ties)`, yielding identical
-order-independent verdicts across all event permutations and JSON serialization round-trips while
-honoring later same-second kills.
+timestamp, falling back to `updated_at` / `created_at`); untimed fallback observations stamp
+`at_kind = "scan"` so observation-time semantics survive JSON serialization. Events from a complete
+ordered turn sequence also carry `turn_seq` (`1, 2, ...`), and when a higher-ordinal resumed turn
+shares the same 1-second integer timestamp as the preceding turn's end, its `started` timestamp
+advances monotonically past that prior end (`+1 µs` per resumed turn). During event reduction, all
+sequenced records (`turn_seq >= 1`, timed or untimed) reduce first to the highest `turn_seq` so an
+older turn never overrides a newer turn; timed records and untimed (`at_kind = "scan"`) records then
+resolve independently, with an untimed kill scan confirming an already-killed timed winner at its
+recorded kill timestamp and otherwise comparing strictly by `(at, ended_wins_ties)`, yielding
+identical order-independent verdicts across all event permutations and JSON serialization
+round-trips while honoring later same-second kills.
 Terminal turn events carry `completed_at` or the rollout event timestamp, falling back to
 `threads.updated_at` and then `started_at` (clamped only against an observed turn start, never
 against a synthetic `updated_at`). `route_id` is resolved strictly from runtime-written fields, never

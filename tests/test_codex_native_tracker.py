@@ -772,7 +772,9 @@ def test_unreadable_proc_locks_symlinks_btrfs_inode_fallback_and_bad_schema(
     # out-of-tree rollout paths must never be read during rollout fallback.
     outside = tmp_path / "outside-rollout.jsonl"
     outside.write_text(
-        json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "x1"}})
+        json.dumps({"type": "session_meta", "payload": {"id": "outside-rp"}})
+        + "\n"
+        + json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "x1"}})
         + "\n"
         + json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "x1"}})
         + "\n",
@@ -1313,7 +1315,9 @@ def test_oversized_rollout_and_huge_single_line_read_is_strictly_byte_bounded(tm
         with gap_rp.open("wb") as out:
             out.write(
                 (
-                    json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "g1"}})
+                    json.dumps({"type": "session_meta", "payload": {"id": ORPHAN_NO_LOCK}})
+                    + "\n"
+                    + json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "g1"}})
                     + "\n"
                     + json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "g1"}})
                     + "\n"
@@ -2292,6 +2296,8 @@ def test_scoped_scan_with_known_owner_excludes_foreign_cwd_children_while_preser
 
 def test_scantime_kill_confirmation_after_resumed_turn_is_order_and_json_invariant():
     import itertools
+    from agroute.native_agy import agent_event as agy_agent_event
+    from agroute.native_codex import agent_event as codex_agent_event
     from agroute.routes import ScanTime, _agent_events_by_agent
 
     old_kill = {
@@ -2306,36 +2312,31 @@ def test_scantime_kill_confirmation_after_resumed_turn_is_order_and_json_invaria
         "route_id": None,
         "model": "gpt-5.4",
     }
-    resumed_start = {
-        "format": "agroute-agent-event-v1",
-        "host": "codex",
-        "agent_id": LIVE,
-        "owner_session_id": ROOT,
-        "event": "started",
-        "reason": None,
-        "source": "state:codex-threads",
-        "at": "2026-12-13T00:00:02Z",
-        "route_id": None,
-        "model": "gpt-5.4",
-        "turn_seq": 2,
-    }
-    scan_kill = {
-        "format": "agroute-agent-event-v1",
-        "host": "codex",
-        "agent_id": LIVE,
-        "owner_session_id": ROOT,
-        "event": "ended",
-        "reason": "killed",
-        "source": "state:codex-threads",
-        "at": ScanTime("2026-12-13T00:00:03Z"),
-        "route_id": None,
-        "model": "gpt-5.4",
-    }
+    resumed_start = codex_agent_event(
+        agent_id=LIVE,
+        owner_session_id=ROOT,
+        event="started",
+        source="state:codex-threads",
+        at="2026-12-13T00:00:02Z",
+        route_id=None,
+        model="gpt-5.4",
+        turn_seq=2,
+    )
+    scan_kill = codex_agent_event(
+        agent_id=LIVE,
+        owner_session_id=ROOT,
+        event="ended",
+        reason="killed",
+        source="state:codex-threads",
+        at=ScanTime("2026-12-13T00:00:03Z"),
+        route_id=None,
+        model="gpt-5.4",
+    )
 
     # 1. When a worker resumed at t=2 after an old kill at t=1, a live untimed kill scan at t=3
     # must end the worker across ALL 6 permutations and identically after JSON round-trip.
     for perm in itertools.permutations([old_kill, resumed_start, scan_kill]):
-        direct = _agent_events_by_agent(list(perm))[( "codex", LIVE)]
+        direct = _agent_events_by_agent(list(perm))[("codex", LIVE)]
         roundtripped = _agent_events_by_agent(json.loads(json.dumps(list(perm))))[("codex", LIVE)]
         assert direct["state"] == "ended"
         assert direct["reason"] == "killed"
@@ -2344,10 +2345,156 @@ def test_scantime_kill_confirmation_after_resumed_turn_is_order_and_json_invaria
         assert roundtripped["reason"] == "killed"
         assert roundtripped["at"] == "2026-12-13T00:00:03Z"
 
-    # 2. Issue #209 preservation: when the authoritative timed state is already ended/killed (t=1),
-    # an untimed ScanTime kill confirmation (t=3) preserves the recorded kill time in both orders.
+    # 2. Issue #209 preservation across BOTH memory and JSON round-trip:
+    # when the authoritative timed state is already ended/killed (t=1), an untimed Codex scan kill
+    # confirmation (t=3, serialized with `at_kind = "scan"`) preserves the recorded kill timestamp
+    # AND source in both orders, both in memory and after JSON round-trip.
     for pair in ([old_kill, scan_kill], [scan_kill, old_kill]):
-        confirmed = _agent_events_by_agent(pair)[("codex", LIVE)]
+        for payload in (pair, json.loads(json.dumps(pair))):
+            confirmed = _agent_events_by_agent(payload)[("codex", LIVE)]
+            assert confirmed["state"] == "ended"
+            assert confirmed["reason"] == "killed"
+            assert confirmed["at"] == "2026-12-13T00:00:01Z"
+            assert confirmed["source"] == "hook:PostToolUse:close_agent"
+
+    agy_old_kill = agy_agent_event(
+        agent_id=LIVE,
+        owner_session_id=ROOT,
+        event="ended",
+        reason="killed",
+        source="hook:PostToolUse:swarm",
+        at="2026-12-13T00:00:01Z",
+    )
+    agy_scan_kill = agy_agent_event(
+        agent_id=LIVE,
+        owner_session_id=ROOT,
+        event="ended",
+        reason="killed",
+        source="state:conversation_summaries",
+        at=ScanTime("2026-12-13T00:00:03Z"),
+    )
+    for pair in ([agy_old_kill, agy_scan_kill], [agy_scan_kill, agy_old_kill]):
+        confirmed = _agent_events_by_agent(pair)[("agy", LIVE)]
         assert confirmed["state"] == "ended"
         assert confirmed["reason"] == "killed"
         assert confirmed["at"] == "2026-12-13T00:00:01Z"
+        assert confirmed["source"] == "hook:PostToolUse:swarm"
+
+
+def test_older_untimed_turn_seq_never_overrides_newer_timed_turn_across_orders_or_json():
+    import itertools
+    from agroute.native_codex import agent_event as codex_agent_event
+    from agroute.routes import ScanTime, _agent_events_by_agent
+
+    old_kill = {
+        "format": "agroute-agent-event-v1",
+        "host": "codex",
+        "agent_id": LIVE,
+        "owner_session_id": ROOT,
+        "event": "ended",
+        "reason": "killed",
+        "source": "hook:PostToolUse:close_agent",
+        "at": "2026-12-13T00:00:01Z",
+        "route_id": None,
+        "model": "gpt-5.4",
+    }
+    turn3_start = codex_agent_event(
+        agent_id=LIVE,
+        owner_session_id=ROOT,
+        event="started",
+        source="state:codex-threads",
+        at="2026-12-13T00:00:02Z",
+        model="gpt-5.4",
+        turn_seq=3,
+    )
+    turn2_scan_kill = codex_agent_event(
+        agent_id=LIVE,
+        owner_session_id=ROOT,
+        event="ended",
+        reason="killed",
+        source="state:codex-threads",
+        at=ScanTime("2026-12-13T00:00:03Z"),
+        model="gpt-5.4",
+        turn_seq=2,
+    )
+    for records in (
+        [turn3_start, turn2_scan_kill],
+        [turn2_scan_kill, turn3_start],
+        *itertools.permutations([old_kill, turn3_start, turn2_scan_kill]),
+    ):
+        for payload in (list(records), json.loads(json.dumps(list(records)))):
+            verdict = _agent_events_by_agent(payload)[("codex", LIVE)]
+            assert verdict["state"] == "running"
+            assert verdict["at"] == "2026-12-13T00:00:02Z"
+
+
+def test_dev_shm_writer_lock_recovered_via_fdinfo(tmp_path):
+    import tempfile
+
+    assert Path("/dev/shm").is_dir()
+    shm_root = Path(tempfile.mkdtemp(prefix="agroute-codex-shm-", dir="/dev/shm"))
+    shm_state: CodexState | None = None
+    try:
+        shm_state = CodexState(shm_root)
+        shm_state.add_thread(LIVE, source=_spawn_source(ROOT))
+        shm_state.add_turn(LIVE, status="inProgress", started_at=1797120010)
+        live_lock = shm_state.hold_lock(LIVE)
+        held_fd = shm_state._held_fds[LIVE]
+        real_fdinfo = Path(f"/proc/{os.getpid()}/fdinfo/{held_fd}").read_text(encoding="ascii")
+        assert "lock:" in real_fdinfo
+
+        fake_proc = tmp_path / "shm-fdinfo-proc"
+        (fake_proc / "400" / "fd").mkdir(parents=True)
+        (fake_proc / "400" / "fdinfo").mkdir(parents=True)
+        (fake_proc / "400" / "comm").write_text("codex\n", encoding="ascii")
+
+        pad_lines = "".join(
+            f"{idx}: FLOCK  ADVISORY  WRITE 99999 fd:01:{9000000 + idx} 0 EOF\n" for idx in range(1, 200)
+        )
+        assert len(pad_lines.encode("ascii")) > 8192
+        (fake_proc / "locks").write_text(pad_lines, encoding="ascii")
+
+        os.symlink(live_lock, fake_proc / "400" / "fd" / "3")
+        (fake_proc / "400" / "fdinfo" / "3").write_text(real_fdinfo, encoding="ascii")
+
+        tracker = get_adapter("codex").native_agent_tracker(state_dir=shm_root, proc_root=fake_proc)
+        events = _by_agent(tracker.scan([ROOT]))
+        assert events[LIVE]["event"] == "started"
+    finally:
+        if shm_state is not None:
+            shm_state.close()
+        shutil.rmtree(shm_root, ignore_errors=True)
+
+
+def test_non_codex_comm_eacces_fails_closed_to_unknown(codex_state: CodexState, tmp_path, monkeypatch):
+    import errno
+
+    codex_state.add_thread(ORPHAN_UNHELD, source=_spawn_source(ROOT))
+    codex_state.add_turn(ORPHAN_UNHELD, status="inProgress", started_at=1797120015)
+    codex_state.touch_lock(ORPHAN_UNHELD)
+
+    fake_proc = tmp_path / "non-codex-eacces-proc"
+    (fake_proc / "400" / "fd").mkdir(parents=True)
+    (fake_proc / "400" / "fdinfo").mkdir(parents=True)
+    (fake_proc / "400" / "comm").write_text("codex\n", encoding="ascii")
+    (fake_proc / "500" / "fd").mkdir(parents=True)
+    (fake_proc / "500" / "fdinfo").mkdir(parents=True)
+    (fake_proc / "500" / "comm").write_text("ssh-agent\n", encoding="ascii")
+
+    pad_lines = "".join(
+        f"{idx}: FLOCK  ADVISORY  WRITE 99999 fd:01:{9000000 + idx} 0 EOF\n" for idx in range(1, 200)
+    )
+    assert len(pad_lines.encode("ascii")) > 8192
+    (fake_proc / "locks").write_text(pad_lines, encoding="ascii")
+
+    orig_listdir = os.listdir
+    blocked_fd_dir = fake_proc / "500" / "fd"
+
+    def eacces_on_ssh_agent(target_dir):
+        if Path(target_dir) == blocked_fd_dir:
+            raise PermissionError(errno.EACCES, "Permission denied", str(target_dir))
+        return orig_listdir(target_dir)
+
+    monkeypatch.setattr(os, "listdir", eacces_on_ssh_agent)
+    tracker = get_adapter("codex").native_agent_tracker(state_dir=codex_state.root, proc_root=fake_proc)
+    assert tracker.scan([ROOT]) == []
