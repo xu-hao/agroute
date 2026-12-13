@@ -112,7 +112,7 @@ def test_dead_owner_does_not_override_live_worker(env, monkeypatch, worker, need
                         "worker_process": capture_process_identity(os.getpid())})
     append_route_records(router.config.state_root, records)
     if worker.startswith("native"):
-        monkeypatch.setattr(routes, "_tracker_events", lambda sessions: [{
+        monkeypatch.setattr(routes, "_tracker_events", lambda sessions, **_: [{
             "format": "agroute-agent-event-v1", "host": "codex", "agent_id": "child",
             "route_id": rid, "event": "started", "source": "tracker:test", "at": "2026-12-01T01:00:00Z",
         }])
@@ -222,7 +222,7 @@ def test_running_native_with_expired_worker_is_open_for_any_owner(env, monkeypat
                         "owner_process": capture_process_identity(os.getpid())})
     records.append({"format": "agroute-route-attach-v1", "route_id": rid, "worker_process": dead})
     append_route_records(router.config.state_root, records)
-    monkeypatch.setattr(routes, "_tracker_events", lambda sessions: [{
+    monkeypatch.setattr(routes, "_tracker_events", lambda sessions, **_: [{
         "format": "agroute-agent-event-v1", "host": "codex", "agent_id": "child",
         "route_id": rid, "event": "started", "source": "tracker:test", "at": "2026-12-01T01:00:00Z",
     }])
@@ -265,7 +265,7 @@ def test_two_native_agents_count_with_expired_worker(env, monkeypatch):
     append_route_records(router.config.state_root, [
         {"format": "agroute-route-attach-v1", "route_id": rid, "owner_process": dead, "worker_process": dead},
     ])
-    monkeypatch.setattr(routes, "_tracker_events", lambda sessions: [{
+    monkeypatch.setattr(routes, "_tracker_events", lambda sessions, **_: [{
         "format": "agroute-agent-event-v1", "host": "codex", "agent_id": f"child-{n}",
         "route_id": rid, "event": "started", "source": "tracker:test", "at": "2026-12-01T01:00:00Z",
     } for n in (1, 2)])
