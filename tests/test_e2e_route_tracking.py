@@ -343,6 +343,8 @@ async def _tui(world, *, routed, running, reported=0, active_ids=(), log_text=()
     app = build_app(lambda: world.snapshot(), refresh_interval=60, probe_factory=None)
     async with app.run_test(size=(150, 32)) as pilot:
         await pilot.pause()
+        await app.workers.wait_for_complete()
+        await pilot.pause()
         subject = str(app.query_one("#route-subject", Static).render())
         assert f"{routed} routed · {running} running · {reported} reported" in subject
         if need_outcome is not None:
@@ -385,6 +387,19 @@ async def _tui(world, *, routed, running, reported=0, active_ids=(), log_text=()
         for phrase in log_text:
             assert phrase in "\n".join(modals)
         return keys
+
+
+@pytest.mark.asyncio
+async def test_tui_waits_for_slow_snapshot(world, monkeypatch):
+    world.codex_child("01a26cec-077c-7051-a082-000000000052")
+    snapshot = world.snapshot()
+
+    def slow_snapshot():
+        time.sleep(0.15)
+        return snapshot
+
+    monkeypatch.setattr(world, "snapshot", slow_snapshot)
+    await _tui(world, routed=0, running=1)
 
 
 @pytest.mark.asyncio
