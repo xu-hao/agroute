@@ -1,6 +1,6 @@
 """Configurable local agent router with native usage-limit filtering and howhard integration."""
 
-__version__ = "0.13.0"
+__version__ = "0.14.0"
 
 from .adapters import AgentAdapter, get_adapter, list_adapters, register_adapter
 from .config import load_config
