@@ -11,7 +11,7 @@ Codex records runtime state for every spawned subagent thread without relying on
   `task_complete`, `turn_aborted`) in the child's `rollout_path` JSONL when `thread_history_*.sqlite`
   is absent or has no row for the child;
 - `thread-writer-locks/<thread_id>.lock`: `flock`ed by the live Codex process owning that thread
-  and inspected read-only through `/proc/locks` (never by taking a lock).
+  and inspected read-only through `/proc/locks` and `/proc/<pid>/fdinfo` (never by taking a lock).
 
 Finished (`completed`), interrupted/aborted (`killed`), and failed (`failed`) turns end at their
 turn timestamp (falling back to `threads.updated_at`, then `started_at`) even when an idle daemon
@@ -22,7 +22,7 @@ absence is reliably confirmed, and unknown (no event) when lock ownership cannot
 
 from __future__ import annotations
 
-from collections import Counter, deque
+from collections import deque
 from collections.abc import Callable, Iterable
 from datetime import datetime, timedelta, timezone
 import json
@@ -71,19 +71,26 @@ _MAX_FORK_SKIP_BYTES = 1024 * 1024
 _ROLLOUT_TAIL_BYTES = 1024 * 1024
 _MAX_LINE_BYTES = 256 * 1024
 _SKIP_CHUNK_BYTES = 64 * 1024
-_PROC_LOCKS_CHUNK_BYTES = 4096
-_PROC_LOCKS_STAGGER_BYTES = 2048
-_PROC_LOCKS_MIN_OVERLAP_ANCHORS = 4
-_MAX_PROC_LOCKS_ATTEMPTS = 4
-_MAX_PROC_LOCKS_BYTES = 16 << 20
+_PROC_LOCKS_READ_CHUNK_BYTES = 64 * 1024
+_PROC_LOCKS_ATOMIC_SINGLE_READ_MAX = 3584
+_MAX_PROC_LOCKS_BYTES = 4 << 20
 _EPOCH_MS_THRESHOLD = 10**12
 
-
-_LockChunk = tuple[list[str], bool, bool]
+_NON_CODEX_PRIVILEGED_DAEMONS = frozenset(
+    {
+        "systemd",
+        "(sd-pam)",
+        "sshd",
+        "gpg-agent",
+        "ssh-agent",
+        "dbus-daemon",
+        "polkitd",
+    }
+)
 
 
 def _parse_lock_line_key(line: str) -> tuple[int, int, int] | None:
-    """Extract `(major, minor, inode)` from a `/proc/locks` line."""
+    """Extract `(major, minor, inode)` from a `/proc/locks` or `fdinfo` `lock:` line."""
     for field in line.split():
         parts = field.split(":")
         if len(parts) != 3:
@@ -95,37 +102,239 @@ def _parse_lock_line_key(line: str) -> tuple[int, int, int] | None:
     return None
 
 
-def _read_proc_locks_pass(
-    locks_path: Path, *, stagger_bytes: int = 0
-) -> tuple[set[tuple[int, int, int]], set[int], list[_LockChunk]] | None:
-    """Read `<proc_root>/locks` into per-`os.read` line-aligned chunks, or `None` if unreadable."""
+def _proc_state_and_names(pid_dir: Path) -> tuple[str, set[str]]:
+    """Return `(task_state, lowercased_names)` for `<proc_root>/<pid>` if readable."""
+    state = ""
+    names: set[str] = set()
+    try:
+        raw_stat = (pid_dir / "stat").read_text(encoding="utf-8", errors="replace")
+        lp = raw_stat.find("(")
+        rp = raw_stat.rfind(")")
+        if 0 <= lp < rp:
+            comm_stat = raw_stat[lp + 1 : rp].strip().lower()
+            if comm_stat:
+                names.add(comm_stat)
+            rest = raw_stat[rp + 1 :].split()
+            if rest:
+                state = rest[0]
+    except OSError:
+        pass
+    try:
+        comm = (pid_dir / "comm").read_text(encoding="utf-8", errors="replace").strip().lower()
+        if comm:
+            names.add(comm)
+    except OSError:
+        pass
+    try:
+        raw_cmd = (pid_dir / "cmdline").read_bytes()
+        if raw_cmd:
+            first_arg = raw_cmd.split(b"\x00", 1)[0].decode("utf-8", errors="replace").strip()
+            if first_arg:
+                base = os.path.basename(first_arg).lower()
+                if base:
+                    names.add(base)
+                tok0 = os.path.basename(first_arg.split()[0].rstrip(":")).lower()
+                if tok0:
+                    names.add(tok0)
+    except OSError:
+        pass
+    return state, names
+
+
+def _read_norm_proc_text(path: Path) -> str | None:
+    try:
+        return " ".join(path.read_text(encoding="utf-8", errors="replace").split())
+    except OSError:
+        return None
+
+
+class _ProcFdLockIndex:
+    """Read-only per-scan `<proc_root>/<pid>/fd` + `fdinfo/<fd>` lock verifier immune to `/proc/locks` churn."""
+
+    def __init__(
+        self,
+        *,
+        my_uid: int | None,
+        fds_by_dev_ino: dict[tuple[int, int], list[tuple[Path, str]]],
+        inspected_any_pid: bool,
+        unreadable_candidate: bool,
+    ) -> None:
+        self.my_uid = my_uid
+        self.fds_by_dev_ino = fds_by_dev_ino
+        self.inspected_any_pid = inspected_any_pid
+        self.unreadable_candidate = unreadable_candidate
+
+    @classmethod
+    def build(cls, proc_root: Path) -> _ProcFdLockIndex:
+        my_uid = os.geteuid() if hasattr(os, "geteuid") else None
+        fds_by_dev_ino: dict[tuple[int, int], list[tuple[Path, str]]] = {}
+        try:
+            entries = list(proc_root.iterdir())
+        except OSError:
+            return cls(
+                my_uid=my_uid,
+                fds_by_dev_ino=fds_by_dev_ino,
+                inspected_any_pid=False,
+                unreadable_candidate=True,
+            )
+
+        self_uid_map = _read_norm_proc_text(proc_root / "self" / "uid_map")
+        in_child_user_ns = self_uid_map is not None and self_uid_map != "0 0 4294967295"
+        self_cgroup = _read_norm_proc_text(proc_root / "self" / "cgroup") if in_child_user_ns else None
+
+        def is_foreign_container(pid_dir: Path) -> bool:
+            if not in_child_user_ns:
+                return False
+            p_uid_map = _read_norm_proc_text(pid_dir / "uid_map")
+            if p_uid_map is not None and p_uid_map != self_uid_map:
+                return True
+            if self_cgroup is not None:
+                p_cgroup = _read_norm_proc_text(pid_dir / "cgroup")
+                if p_cgroup is not None and p_cgroup != self_cgroup:
+                    return True
+            return False
+
+        inspected_any_pid = False
+        unreadable_candidate = False
+
+        for entry in entries:
+            if not entry.name.isdigit():
+                continue
+            try:
+                pid_st = entry.stat()
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except OSError:
+                unreadable_candidate = True
+                continue
+            if my_uid is not None and my_uid != 0 and pid_st.st_uid != my_uid:
+                continue
+
+            state, names = _proc_state_and_names(entry)
+            if state in ("Z", "X"):
+                # Kernel `exit_files()` closes all FDs and releases flocks before `EXIT_ZOMBIE`.
+                continue
+
+            is_non_codex_daemon = (
+                bool(names)
+                and not any("codex" in name for name in names)
+                and bool(names & _NON_CODEX_PRIVILEGED_DAEMONS)
+            )
+            candidate_if_unreadable = not is_non_codex_daemon
+
+            fd_dir = entry / "fd"
+            try:
+                fd_names = os.listdir(fd_dir)
+            except (FileNotFoundError, ProcessLookupError):
+                continue
+            except OSError:
+                if candidate_if_unreadable and not is_foreign_container(entry):
+                    unreadable_candidate = True
+                continue
+
+            inspected_any_pid = True
+            for fd_name in fd_names:
+                fd_link = fd_dir / fd_name
+                try:
+                    target = os.readlink(fd_link)
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                except OSError:
+                    if candidate_if_unreadable and not is_foreign_container(entry):
+                        unreadable_candidate = True
+                    continue
+                if target.startswith(("socket:", "pipe:", "anon_inode:", "/dev/")):
+                    continue
+                try:
+                    fd_st = fd_link.stat()
+                except (FileNotFoundError, ProcessLookupError):
+                    continue
+                except OSError:
+                    if candidate_if_unreadable and not is_foreign_container(entry):
+                        unreadable_candidate = True
+                    continue
+                fds_by_dev_ino.setdefault((fd_st.st_dev, fd_st.st_ino), []).append((entry, fd_name))
+
+        return cls(
+            my_uid=my_uid,
+            fds_by_dev_ino=fds_by_dev_ino,
+            inspected_any_pid=inspected_any_pid,
+            unreadable_candidate=unreadable_candidate,
+        )
+
+    def confirm_lock_held(self, st: os.stat_result) -> bool | None:
+        if self.my_uid is not None and self.my_uid != 0 and st.st_uid != self.my_uid:
+            return None
+        want_key = (os.major(st.st_dev), os.minor(st.st_dev), st.st_ino)
+        want_ino = st.st_ino
+        fdinfo_error = False
+
+        for pid_dir, fd_name in self.fds_by_dev_ino.get((st.st_dev, st.st_ino), ()):
+            fdinfo_path = pid_dir / "fdinfo" / fd_name
+            try:
+                fdinfo_text = fdinfo_path.read_text(encoding="ascii", errors="replace")
+            except (FileNotFoundError, ProcessLookupError):
+                if os.path.lexists(pid_dir / "fd" / fd_name):
+                    fdinfo_error = True
+                continue
+            except OSError:
+                fdinfo_error = True
+                continue
+
+            for line in fdinfo_text.splitlines():
+                if not line.startswith("lock:"):
+                    continue
+                key = _parse_lock_line_key(line)
+                if key is not None and (key == want_key or key[2] == want_ino):
+                    return True
+
+        if fdinfo_error or self.unreadable_candidate or not self.inspected_any_pid:
+            return None
+        return False
+
+
+class _ProcLocksSnapshot:
+    """Observed `<proc_root>/locks` keys with lazy `<proc_root>/<pid>/fdinfo` absence verification."""
+
+    def __init__(
+        self,
+        proc_root: Path,
+        keys: set[tuple[int, int, int]],
+        inodes: set[int],
+        *,
+        single_atomic_read: bool,
+    ) -> None:
+        self.proc_root = proc_root
+        self.keys = keys
+        self.inodes = inodes
+        self.single_atomic_read = single_atomic_read
+        self._fd_index: _ProcFdLockIndex | None = None
+
+    def confirm_via_fdinfo(self, st: os.stat_result) -> bool | None:
+        if self._fd_index is None:
+            self._fd_index = _ProcFdLockIndex.build(self.proc_root)
+        return self._fd_index.confirm_lock_held(st)
+
+
+def _held_lock_keys(proc_root: Path) -> _ProcLocksSnapshot | None:
+    """Read `<proc_root>/locks` up to `_MAX_PROC_LOCKS_BYTES`, or `None` if unreadable/truncated."""
+    locks_path = proc_root / "locks"
     fd = -1
+    chunk_count = 0
     total_bytes = 0
-    offset = 0
-    raw_chunks: list[bytes] = []
+    chunks: list[bytes] = []
     try:
         fd = os.open(locks_path, os.O_RDONLY)
-        first_req = stagger_bytes if stagger_bytes > 0 else _PROC_LOCKS_CHUNK_BYTES
         while True:
-            req = first_req if not raw_chunks else _PROC_LOCKS_CHUNK_BYTES
-            chunk = os.read(fd, req)
+            chunk = os.read(fd, _PROC_LOCKS_READ_CHUNK_BYTES)
             if not chunk:
                 break
-            if not chunk.endswith(b"\n"):
-                nl = chunk.rfind(b"\n")
-                if nl < 0:
-                    if len(chunk) >= req:
-                        return None
-                else:
-                    chunk = chunk[: nl + 1]
-                    os.lseek(fd, offset + len(chunk), os.SEEK_SET)
-            elif stagger_bytes > 0 and not raw_chunks:
-                os.lseek(fd, len(chunk), os.SEEK_SET)
-            offset += len(chunk)
+            chunk_count += 1
             total_bytes += len(chunk)
             if total_bytes > _MAX_PROC_LOCKS_BYTES:
                 return None
-            raw_chunks.append(chunk)
+            chunks.append(chunk)
+        text = b"".join(chunks).decode("ascii", errors="replace")
     except OSError:
         return None
     finally:
@@ -135,124 +344,17 @@ def _read_proc_locks_pass(
             except OSError:
                 pass
 
-    if not raw_chunks:
-        return set(), set(), [([], True, True)]
-
     keys: set[tuple[int, int, int]] = set()
     inodes: set[int] = set()
-    chunks: list[_LockChunk] = []
-    count = len(raw_chunks)
-    for idx, raw in enumerate(raw_chunks):
-        text = raw.decode("ascii", errors="replace")
-        recs: list[str] = []
-        for line in text.splitlines():
-            if ":" not in line:
-                continue
-            desc = line.split(":", 1)[1].strip()
-            key = _parse_lock_line_key(desc)
-            if key is None:
-                continue
-            recs.append(desc)
+    for line in text.splitlines():
+        key = _parse_lock_line_key(line)
+        if key is not None:
             keys.add(key)
             inodes.add(key[2])
-        chunks.append((recs, idx == 0, idx == count - 1))
-    return keys, inodes, chunks
-
-
-def _atomic_chunk_chain_covers_bof_to_eof(
-    first_chunks: list[_LockChunk], second_chunks: list[_LockChunk]
-) -> bool:
-    """Verify an unbroken forward chain of overlapping single-read chunks from BOF to EOF."""
-    pool = [*first_chunks, *second_chunks]
-    for _, is_bof, is_eof in pool:
-        if is_bof and is_eof:
-            return True
-
-    counts = [Counter(recs) for recs, _, _ in pool]
-    index_maps = [
-        {rec: idx for idx, rec in enumerate(recs) if cnt[rec] == 1}
-        for (recs, _, _), cnt in zip(pool, counts)
-    ]
-
-    best_entry: dict[int, int] = {}
-    queue: deque[int] = deque()
-    for idx, (_, is_bof, _) in enumerate(pool):
-        if is_bof:
-            best_entry[idx] = 0
-            queue.append(idx)
-
-    while queue:
-        i = queue.popleft()
-        recs_i, _, is_eof_i = pool[i]
-        entry_i = best_entry[i]
-        if is_eof_i:
-            return True
-        map_i = index_maps[i]
-        for j, (recs_j, _, _) in enumerate(pool):
-            if j == i:
-                continue
-            map_j = index_maps[j]
-            min_anchors = min(_PROC_LOCKS_MIN_OVERLAP_ANCHORS, len(recs_i), len(recs_j))
-            if min_anchors <= 0:
-                continue
-            shared_i = [rec for rec in recs_i if rec in map_i and rec in map_j]
-            if len(shared_i) < min_anchors:
-                continue
-            shared_j = [rec for rec in recs_j if rec in map_i and rec in map_j]
-            if shared_i != shared_j:
-                continue
-            anchor = shared_i[-1]
-            if map_i[anchor] < entry_i:
-                continue
-            next_entry = map_j[anchor]
-            if j not in best_entry or next_entry < best_entry[j]:
-                best_entry[j] = next_entry
-                queue.append(j)
-    return False
-
-
-class _ProcLocksSnapshot:
-    """Observed `/proc/locks` keys with lazy staggered-seam absence verification."""
-
-    def __init__(self, locks_path: Path, keys: set[tuple[int, int, int]], inodes: set[int], chunks: list[_LockChunk]):
-        self.locks_path = locks_path
-        self.keys = keys
-        self.inodes = inodes
-        self.chunks = chunks
-        self.verified_absence = any(is_bof and is_eof for _, is_bof, is_eof in chunks)
-        self._verification_attempted = self.verified_absence
-
-    def ensure_absence_verified(self) -> bool:
-        """Confirm multi-chunk absence via staggered half-page overlapping `/proc/locks` reads."""
-        if self._verification_attempted:
-            return self.verified_absence
-        self._verification_attempted = True
-        prev_chunks = self.chunks
-        for attempt in range(_MAX_PROC_LOCKS_ATTEMPTS):
-            stagger = _PROC_LOCKS_STAGGER_BYTES if attempt % 2 == 0 else 0
-            res = _read_proc_locks_pass(self.locks_path, stagger_bytes=stagger)
-            if res is None:
-                self.verified_absence = False
-                return False
-            k, ino, curr_chunks = res
-            self.keys.update(k)
-            self.inodes.update(ino)
-            if _atomic_chunk_chain_covers_bof_to_eof(prev_chunks, curr_chunks):
-                self.verified_absence = True
-                return True
-            prev_chunks = curr_chunks
-        self.verified_absence = False
-        return False
-
-
-def _held_lock_keys(proc_root: Path) -> _ProcLocksSnapshot | None:
-    """Snapshot `<proc_root>/locks`, or `None` if unreadable."""
-    locks_path = proc_root / "locks"
-    res = _read_proc_locks_pass(locks_path, stagger_bytes=0)
-    if res is None:
-        return None
-    keys, inodes, chunks = res
-    return _ProcLocksSnapshot(locks_path, keys, inodes, chunks)
+    single_atomic_read = chunk_count == 0 or (
+        chunk_count == 1 and total_bytes <= _PROC_LOCKS_ATOMIC_SINGLE_READ_MAX
+    )
+    return _ProcLocksSnapshot(proc_root, keys, inodes, single_atomic_read=single_atomic_read)
 
 
 def default_state_dir() -> Path:
@@ -1046,14 +1148,17 @@ class CodexNativeTracker:
                 if not isinstance(first_obj, dict):
                     return "absent", None, [], False
 
-                skip_first_record = False
-                if first_obj.get("type") == "session_meta":
-                    skip_first_record = True
-                    pl = first_obj.get("payload")
-                    if isinstance(pl, dict):
-                        ord_val = pl.get("subagent_history_start_ordinal")
-                        if type(ord_val) is int and ord_val > 0:
-                            start_ordinal = ord_val
+                if first_obj.get("type") != "session_meta":
+                    return "absent", None, [], False
+                pl = first_obj.get("payload")
+                if not isinstance(pl, dict):
+                    return "absent", None, [], False
+                ord_val = pl.get("subagent_history_start_ordinal")
+                if ord_val is not None:
+                    if type(ord_val) is not int or ord_val < 0:
+                        return "absent", None, [], False
+                    start_ordinal = ord_val
+                skip_first_record = True
 
                 if start_ordinal > 1:
                     if eof:
@@ -1276,12 +1381,9 @@ class CodexNativeTracker:
             return None
         if self._matches_snapshot(st, locks):
             return True
-        if locks.verified_absence:
+        if locks.single_atomic_read:
             return False
-        verified = locks.ensure_absence_verified()
-        if self._matches_snapshot(st, locks):
-            return True
-        return False if verified else None
+        return locks.confirm_via_fdinfo(st)
 
     def _discover_descendants(self, owners: Iterable[str], threads: dict[str, dict]) -> list[str]:
         """Discover spawned children and nested descendants of `owners` up to `_MAX_SPAWN_DEPTH`."""

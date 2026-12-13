@@ -99,10 +99,15 @@ class CodexState:
     def rollout_file(self, thread_id: str) -> Path:
         return self.sessions / f"rollout-2026-12-13T00-00-00-{thread_id}.jsonl"
 
-    def write_rollout(self, thread_id: str, records: list[dict]) -> Path:
+    def write_rollout(
+        self, thread_id: str, records: list[dict], *, prepend_session_meta: bool = True
+    ) -> Path:
         path = self.rollout_file(thread_id)
         path.parent.mkdir(parents=True, exist_ok=True)
-        path.write_text("".join(json.dumps(r) + "\n" for r in records), encoding="utf-8")
+        full_records = list(records)
+        if prepend_session_meta and full_records and full_records[0].get("type") != "session_meta":
+            full_records.insert(0, {"type": "session_meta", "payload": {"id": thread_id}})
+        path.write_text("".join(json.dumps(r) + "\n" for r in full_records), encoding="utf-8")
         return path
 
     def add_thread(
@@ -1873,7 +1878,8 @@ def test_wal_snapshot_detects_concurrent_checkpoint_between_db_and_wal_copy(tmp_
             ],
         )
 
-        # Commit row A (LIVE) into the uncheckpointed -wal.
+        # Commit row A (LIVE) plus multi-page B-tree padding into the uncheckpointed -wal so A and B
+        # reside on distinct SQLite leaf pages (guaranteeing an unretried torn DB+WAL copy loses A).
         writer = sqlite3.connect(wal_state.state_db)
         writer.execute("PRAGMA wal_autocheckpoint=0")
         writer.execute(
@@ -1881,34 +1887,46 @@ def test_wal_snapshot_detects_concurrent_checkpoint_between_db_and_wal_copy(tmp_
             "VALUES (?, ?, 1797120000, 1797120060, ?, 'gpt-5.4', 'high', 0, '')",
             (LIVE, str(rp_a), _spawn_source(ROOT)),
         )
+        for idx in range(30):
+            pad_id = f"zzzz-wal-page-pad-{idx:02d}"
+            writer.execute(
+                "INSERT INTO threads (id, rollout_path, created_at, updated_at, source, model, reasoning_effort, archived, cwd) "
+                "VALUES (?, ?, 1797120000, 1797120060, 'cli', 'gpt-5.4', 'high', 0, ?)",
+                (pad_id, str(rp_a), "/" + ("p" * 300)),
+            )
         writer.commit()
 
         real_copyfile = shutil.copyfile
-        inject_count = {"n": 0, "limit": 1}
+        inject_count = {"n": 0, "limit": 1, "db_copies": 0}
 
         def racing_copyfile(src, dst, *args, **kwargs):
             res = real_copyfile(src, dst, *args, **kwargs)
-            if Path(src) == wal_state.state_db and inject_count["n"] < inject_count["limit"]:
-                inject_count["n"] += 1
-                # Between copying main DB and copying -wal: checkpoint+truncate A into main DB,
-                # then commit B into the truncated -wal so (old DB copy + new WAL copy) is torn (has B without A).
-                assert writer is not None
-                writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
-                writer.execute(
-                    "INSERT OR REPLACE INTO threads "
-                    "(id, rollout_path, created_at, updated_at, source, model, reasoning_effort, archived, cwd) "
-                    "VALUES (?, ?, 1797120000, ?, ?, 'gpt-5.4', 'high', 0, '')",
-                    (COMPLETED_LOCKED, str(rp_b), 1797120070 + inject_count["n"], _spawn_source(ROOT)),
-                )
-                writer.commit()
+            if Path(src) == wal_state.state_db:
+                inject_count["db_copies"] += 1
+                if inject_count["n"] < inject_count["limit"]:
+                    inject_count["n"] += 1
+                    # Between copying main DB and copying -wal: checkpoint+truncate A into main DB,
+                    # then commit B into the truncated -wal on a distinct leaf page so (old DB copy + new WAL copy)
+                    # is genuinely torn (has B without A).
+                    assert writer is not None
+                    writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                    writer.execute(
+                        "INSERT OR REPLACE INTO threads "
+                        "(id, rollout_path, created_at, updated_at, source, model, reasoning_effort, archived, cwd) "
+                        "VALUES (?, ?, 1797120000, ?, ?, 'gpt-5.4', 'high', 0, '')",
+                        ("zzzz-zz-" + COMPLETED_LOCKED, str(rp_b), 1797120070 + inject_count["n"], _spawn_source(ROOT)),
+                    )
+                    writer.commit()
             return res
 
         monkeypatch.setattr(shutil, "copyfile", racing_copyfile)
         tracker = get_adapter("codex").native_agent_tracker(state_dir=wal_dir)
 
-        # 1. Transient checkpoint on attempt 1: retry observes consistent state containing BOTH A and B.
+        # 1. Transient checkpoint on attempt 1: retry executes (>= 2 DB copies) and observes BOTH A and B.
         events = _by_agent(tracker.scan([ROOT]))
-        assert LIVE in events and COMPLETED_LOCKED in events
+        assert inject_count["n"] == 1
+        assert inject_count["db_copies"] >= 2
+        assert LIVE in events and ("zzzz-zz-" + COMPLETED_LOCKED) in events
 
         # 2. Continuous checkpoint across every retry attempt: fails closed to [] rather than returning torn state.
         extra_rp = wal_state.write_rollout(
@@ -1933,132 +1951,204 @@ def test_wal_snapshot_detects_concurrent_checkpoint_between_db_and_wal_copy(tmp_
         wal_state.close()
 
 
-def test_proc_locks_short_reads_verify_overlapping_seams_and_fail_closed_on_unverified_churn(
-    codex_state: CodexState, tmp_path, monkeypatch
-):
-    import agroute.native_codex as nc
-
-    codex_state.add_thread(LIVE, source=_spawn_source(ROOT))
-    codex_state.add_turn(LIVE, status="inProgress", started_at=1797120010)
-    live_lock = codex_state.hold_lock(LIVE)
-    live_st = live_lock.stat()
-    live_desc = f"FLOCK  ADVISORY  WRITE 500 {os.major(live_st.st_dev):02x}:{os.minor(live_st.st_dev):02x}:{live_st.st_ino} 0 EOF"
-
-    codex_state.add_thread(ORPHAN_UNHELD, source=_spawn_source(ROOT))
-    codex_state.add_turn(ORPHAN_UNHELD, status="inProgress", started_at=1797120015)
-    codex_state.touch_lock(ORPHAN_UNHELD)
-
-    # 1. Multi-chunk (> 4 KiB) regular locks file omitting ORPHAN_UNHELD: staggered passes stitch
-    # an unbroken BOF->EOF overlap chain and deterministically confirm LIVE=started, ORPHAN=owner_gone.
-    fake_proc = tmp_path / "multichunk-proc"
-    fake_proc.mkdir()
-    pad_lines = [
-        f"{idx}: FLOCK  ADVISORY  WRITE 99999 fd:01:{9000000 + idx} 0 EOF\n" for idx in range(1, 300)
-    ]
-    pad_lines.insert(80, f"81: {live_desc}\n")
-    full_text = "".join(pad_lines)
-    assert len(full_text.encode("ascii")) > 12 * 1024
-    (fake_proc / "locks").write_text(full_text, encoding="ascii")
-
-    mc_tracker = get_adapter("codex").native_agent_tracker(state_dir=codex_state.root, proc_root=fake_proc)
-    mc_events = _by_agent(mc_tracker.scan([ROOT]))
-    assert mc_events[LIVE]["event"] == "started"
-    assert (mc_events[ORPHAN_UNHELD]["event"], mc_events[ORPHAN_UNHELD]["reason"]) == ("ended", "owner_gone")
-
-    # 2. Pass 0 misses LIVE at a 4 KiB seam due to concurrent head shift, and staggered Pass 1
-    # recovers LIVE inside the overlapping half-page chunk while verifying ORPHAN_UNHELD absence.
-    orig_read_pass = nc._read_proc_locks_pass
-    pass_calls = [0]
-
-    def seam_miss_then_staggered_recover(locks_path, *, stagger_bytes=0):
-        pass_calls[0] += 1
-        res = orig_read_pass(locks_path, stagger_bytes=stagger_bytes)
-        assert res is not None
-        if pass_calls[0] == 1:
-            keys, inodes, chunks = res
-            live_key = (os.major(live_st.st_dev), os.minor(live_st.st_dev), live_st.st_ino)
-            stripped_chunks = [
-                ([r for r in recs if r != live_desc], is_bof, is_eof)
-                for recs, is_bof, is_eof in chunks
-            ]
-            return keys - {live_key}, inodes - {live_st.st_ino}, stripped_chunks
-        return res
-
-    monkeypatch.setattr(nc, "_read_proc_locks_pass", seam_miss_then_staggered_recover)
-    recovered_events = _by_agent(mc_tracker.scan([ROOT]))
-    assert pass_calls[0] >= 2
-    assert recovered_events[LIVE]["event"] == "started"
-    assert (recovered_events[ORPHAN_UNHELD]["event"], recovered_events[ORPHAN_UNHELD]["reason"]) == (
-        "ended",
-        "owner_gone",
-    )
-
-    # 3. Unverified multi-chunk churn (no BOF->EOF overlapping seam chain across attempts) fails closed
-    # to unknown (no event) rather than falsely emitting owner_gone.
-    churn_call = [0]
-
-    def unverified_churn_pass(locks_path, *, stagger_bytes=0):
-        churn_call[0] += 1
-        base = churn_call[0] * 10000
-        c0 = ([f"FLOCK  ADVISORY  WRITE 99999 fd:01:{base + i} 0 EOF" for i in range(40)], True, False)
-        c1 = ([f"FLOCK  ADVISORY  WRITE 99999 fd:01:{base + 500 + i} 0 EOF" for i in range(40)], False, True)
-        return set(), set(), [c0, c1]
-
-    monkeypatch.setattr(nc, "_read_proc_locks_pass", unverified_churn_pass)
-    assert mc_tracker.scan([ROOT]) == []
-    monkeypatch.setattr(nc, "_read_proc_locks_pass", orig_read_pass)
-
-    # 4. Real Linux /proc with 360 disposable held locks forcing real procfs short reads (~4 KiB per read):
-    pad_dir = tmp_path / "real-360-locks"
-    pad_dir.mkdir()
+def test_proc_locks_real_kernel_midread_churn_and_fdinfo_fallback(tmp_path, monkeypatch):
+    # 1. Real Linux kernel /proc/locks probe: pin to highest allowed CPU, hold 210 target flocks +
+    # 120 padding flocks, re-lock padding at the start of each /proc/locks open, and unlock padding
+    # mid-read right after real kernel reads observe >= 125 targets (forcing procfs seq_file to skip
+    # trailing held targets). Read-only /proc/<pid>/fd + fdinfo verification must recover 100% of
+    # the 210 held targets (`started`) while classifying an unheld lock file as `owner_gone`.
+    churn_dir = tmp_path / "codex-real-kernel-churn"
+    state = CodexState(churn_dir)
+    orig_aff = os.sched_getaffinity(0) if hasattr(os, "sched_getaffinity") else None
     pad_fds: list[int] = []
+    orig_open = os.open
+    orig_read = os.read
     try:
-        for idx in range(360):
-            fd = os.open(pad_dir / f"real-{idx}.lock", os.O_RDWR | os.O_CREAT, 0o600)
-            fcntl.flock(fd, fcntl.LOCK_EX)
-            pad_fds.append(fd)
-        pfd = os.open("/proc/locks", os.O_RDONLY)
-        try:
-            first_read = len(os.read(pfd, 1 << 20))
-            second_read = len(os.read(pfd, 1 << 20))
-        finally:
-            os.close(pfd)
-        assert 0 < first_read < 8192 and second_read > 0  # confirms real Linux procfs short read
+        if orig_aff:
+            os.sched_setaffinity(0, {sorted(orig_aff)[-1]})
 
-        real_events = _by_agent(get_adapter("codex").native_agent_tracker().scan([ROOT]))
-        assert real_events[LIVE]["event"] == "started"
-        assert (real_events[ORPHAN_UNHELD]["event"], real_events[ORPHAN_UNHELD]["reason"]) == ("ended", "owner_gone")
-    finally:
-        for fd in pad_fds:
+        target_ids: list[str] = []
+        target_inos: set[int] = set()
+        for idx in range(210):
+            tid = f"01a26cec-077c-7051-a082-{idx + 1000:012d}"
+            target_ids.append(tid)
+            state.add_thread(tid, source=_spawn_source(ROOT))
+            state.add_turn(tid, status="inProgress", started_at=1797120010)
+            lp = state.hold_lock(tid)
+            target_inos.add(lp.stat().st_ino)
+
+        state.add_thread(ORPHAN_UNHELD, source=_spawn_source(ROOT))
+        state.add_turn(ORPHAN_UNHELD, status="inProgress", started_at=1797120015)
+        state.touch_lock(ORPHAN_UNHELD)
+
+        pad_dir = tmp_path / "kernel-churn-pad"
+        pad_dir.mkdir()
+        for idx in range(120):
+            pfd = orig_open(pad_dir / f"pad-{idx}.lock", os.O_RDWR | os.O_CREAT, 0o600)
+            fcntl.flock(pfd, fcntl.LOCK_EX)
+            pad_fds.append(pfd)
+
+        active_locks_fds: dict[int, dict[str, object]] = {}
+        proc_locks_path = os.path.realpath("/proc/locks")
+
+        def hooked_open(path, flags, *args, **kwargs):
             try:
-                fcntl.flock(fd, fcntl.LOCK_UN)
+                is_proc_locks = os.path.realpath(path) == proc_locks_path
+            except OSError:
+                is_proc_locks = False
+            if is_proc_locks:
+                for pfd in pad_fds:
+                    fcntl.flock(pfd, fcntl.LOCK_EX)
+            fd = orig_open(path, flags, *args, **kwargs)
+            if is_proc_locks:
+                active_locks_fds[fd] = {"seen": set(), "unlocked": False}
+            return fd
+
+        def hooked_read(fd, n):
+            chunk = orig_read(fd, n)
+            info = active_locks_fds.get(fd)
+            if info is not None:
+                if not chunk:
+                    active_locks_fds.pop(fd, None)
+                else:
+                    seen = info["seen"]
+                    assert isinstance(seen, set)
+                    for line in chunk.decode("ascii", "replace").splitlines():
+                        for field in line.split():
+                            parts = field.split(":")
+                            if len(parts) == 3:
+                                try:
+                                    ino = int(parts[2])
+                                except ValueError:
+                                    continue
+                                if ino in target_inos:
+                                    seen.add(ino)
+                    if not info["unlocked"] and len(seen) >= 125:
+                        for pfd in pad_fds:
+                            fcntl.flock(pfd, fcntl.LOCK_UN)
+                        info["unlocked"] = True
+            return chunk
+
+        monkeypatch.setattr(os, "open", hooked_open)
+        monkeypatch.setattr(os, "read", hooked_read)
+
+        real_tracker = get_adapter("codex").native_agent_tracker(state_dir=churn_dir)
+        events = _by_agent(real_tracker.scan([ROOT]))
+        monkeypatch.setattr(os, "open", orig_open)
+        monkeypatch.setattr(os, "read", orig_read)
+
+        missing_live = [tid for tid in target_ids if events.get(tid, {}).get("event") != "started"]
+        assert missing_live == []
+        assert (events[ORPHAN_UNHELD]["event"], events[ORPHAN_UNHELD]["reason"]) == ("ended", "owner_gone")
+
+        # 2. Synthetic multi-chunk <proc_root>/locks (> 4 KiB) + <proc_root>/<pid>/fdinfo verification,
+        # including fail-closed `unknown` when a candidate process's fd/fdinfo cannot be inspected (EACCES / missing fdinfo).
+        single_dir = tmp_path / "codex-fake-fdinfo"
+        s_state = CodexState(single_dir)
+        try:
+            s_state.add_thread(LIVE, source=_spawn_source(ROOT))
+            s_state.add_turn(LIVE, status="inProgress", started_at=1797120010)
+            live_lock = s_state.hold_lock(LIVE)
+            live_st = live_lock.stat()
+
+            s_state.add_thread(ORPHAN_UNHELD, source=_spawn_source(ROOT))
+            s_state.add_turn(ORPHAN_UNHELD, status="inProgress", started_at=1797120015)
+            orphan_lock = s_state.touch_lock(ORPHAN_UNHELD)
+            orphan_st = orphan_lock.stat()
+
+            fake_proc = tmp_path / "multichunk-fdinfo-proc"
+            (fake_proc / "500" / "fd").mkdir(parents=True)
+            (fake_proc / "500" / "fdinfo").mkdir(parents=True)
+            (fake_proc / "500" / "comm").write_text("codex\n", encoding="ascii")
+            pad_lines = "".join(
+                f"{idx}: FLOCK  ADVISORY  WRITE 99999 fd:01:{9000000 + idx} 0 EOF\n" for idx in range(1, 200)
+            )
+            assert len(pad_lines.encode("ascii")) > 8192
+            (fake_proc / "locks").write_text(pad_lines, encoding="ascii")
+
+            os.symlink(live_lock, fake_proc / "500" / "fd" / "3")
+            (fake_proc / "500" / "fdinfo" / "3").write_text(
+                f"pos:\t0\nflags:\t02100002\nino:\t{live_st.st_ino}\n"
+                f"lock:\t1: FLOCK  ADVISORY  WRITE 500 {os.major(live_st.st_dev):02x}:{os.minor(live_st.st_dev):02x}:{live_st.st_ino} 0 EOF\n",
+                encoding="ascii",
+            )
+            os.symlink(orphan_lock, fake_proc / "500" / "fd" / "4")
+            (fake_proc / "500" / "fdinfo" / "4").write_text(
+                f"pos:\t0\nflags:\t02100002\nino:\t{orphan_st.st_ino}\n",
+                encoding="ascii",
+            )
+
+            mc_tracker = get_adapter("codex").native_agent_tracker(state_dir=single_dir, proc_root=fake_proc)
+            mc_events = _by_agent(mc_tracker.scan([ROOT]))
+            assert mc_events[LIVE]["event"] == "started"
+            assert (mc_events[ORPHAN_UNHELD]["event"], mc_events[ORPHAN_UNHELD]["reason"]) == ("ended", "owner_gone")
+
+            # Missing fdinfo on an open lock FD -> fail-closed unknown for that lock.
+            (fake_proc / "500" / "fdinfo" / "3").unlink()
+            missing_fdinfo_events = _by_agent(mc_tracker.scan([ROOT]))
+            assert LIVE not in missing_fdinfo_events
+
+            # EACCES on a candidate codex process's fd directory -> fail-closed unknown for all unconfirmed locks.
+            (fake_proc / "500" / "fd").chmod(0o000)
+            try:
+                if os.geteuid() != 0:
+                    assert mc_tracker.scan([ROOT]) == []
             finally:
-                os.close(fd)
+                (fake_proc / "500" / "fd").chmod(0o755)
+        finally:
+            s_state.close()
+    finally:
+        monkeypatch.setattr(os, "open", orig_open)
+        monkeypatch.setattr(os, "read", orig_read)
+        if orig_aff:
+            os.sched_setaffinity(0, orig_aff)
+        for pfd in pad_fds:
+            try:
+                fcntl.flock(pfd, fcntl.LOCK_UN)
+            finally:
+                orig_close = os.close
+                orig_close(pfd)
+        state.close()
 
 
-def test_oversized_session_meta_hiding_fork_boundary_yields_unknown(tmp_path):
+def test_oversized_or_malformed_session_meta_hiding_fork_boundary_yields_unknown(tmp_path):
     state_dir = tmp_path / "codex-oversized-meta"
     state = CodexState(state_dir, with_history=False)
     try:
-        meta_child = "01a26cec-077c-7051-a082-000000000501"
-        rp = state.write_rollout(
-            meta_child,
-            [
-                {
-                    "type": "session_meta",
-                    "payload": {
-                        "id": meta_child,
-                        "parent_thread_id": ROOT,
-                        "forked_from_id": ROOT,
-                        "subagent_history_start_ordinal": 3,
-                        "base_instructions": "B" * (300 * 1024),
-                    },
+        bad_headers = [
+            {
+                "type": "session_meta",
+                "payload": {
+                    "id": "01a26cec-077c-7051-a082-000000000501",
+                    "parent_thread_id": ROOT,
+                    "forked_from_id": ROOT,
+                    "subagent_history_start_ordinal": 3,
+                    "base_instructions": "B" * (300 * 1024),
                 },
-                {"timestamp": "2026-12-13T05:00:00Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "parent-t1"}},
-            ],
-        )
-        state.add_thread(meta_child, source=_spawn_source(ROOT), rollout_path=rp)
-        state.hold_lock(meta_child)
+            },
+            {},
+            {"type": "session_meta", "payload": []},
+            {"type": "session_meta", "payload": {"subagent_history_start_ordinal": "3"}},
+            {"type": "session_meta", "payload": {"subagent_history_start_ordinal": -1}},
+            {"type": "session_meta", "payload": {"subagent_history_start_ordinal": True}},
+        ]
+        for idx, header in enumerate(bad_headers, start=1):
+            cid = f"01a26cec-077c-7051-a082-{500 + idx:012d}"
+            rp = state.write_rollout(
+                cid,
+                [
+                    header,
+                    {
+                        "timestamp": "2026-12-13T05:00:00Z",
+                        "type": "event_msg",
+                        "payload": {"type": "task_started", "turn_id": "parent-t1"},
+                    },
+                ],
+                prepend_session_meta=False,
+            )
+            state.add_thread(cid, source=_spawn_source(ROOT), rollout_path=rp)
+            state.hold_lock(cid)
+
         assert get_adapter("codex").native_agent_tracker(state_dir=state_dir).scan([ROOT]) == []
     finally:
         state.close()
@@ -2200,5 +2290,64 @@ def test_scoped_scan_with_known_owner_excludes_foreign_cwd_children_while_preser
     assert sorted(a["agent_id"] for a in snap_a["unrouted_agents"]) == ["child-empty-cwd", "child-repo-a"]
 
 
+def test_scantime_kill_confirmation_after_resumed_turn_is_order_and_json_invariant():
+    import itertools
+    from agroute.routes import ScanTime, _agent_events_by_agent
 
+    old_kill = {
+        "format": "agroute-agent-event-v1",
+        "host": "codex",
+        "agent_id": LIVE,
+        "owner_session_id": ROOT,
+        "event": "ended",
+        "reason": "killed",
+        "source": "hook:PostToolUse:close_agent",
+        "at": "2026-12-13T00:00:01Z",
+        "route_id": None,
+        "model": "gpt-5.4",
+    }
+    resumed_start = {
+        "format": "agroute-agent-event-v1",
+        "host": "codex",
+        "agent_id": LIVE,
+        "owner_session_id": ROOT,
+        "event": "started",
+        "reason": None,
+        "source": "state:codex-threads",
+        "at": "2026-12-13T00:00:02Z",
+        "route_id": None,
+        "model": "gpt-5.4",
+        "turn_seq": 2,
+    }
+    scan_kill = {
+        "format": "agroute-agent-event-v1",
+        "host": "codex",
+        "agent_id": LIVE,
+        "owner_session_id": ROOT,
+        "event": "ended",
+        "reason": "killed",
+        "source": "state:codex-threads",
+        "at": ScanTime("2026-12-13T00:00:03Z"),
+        "route_id": None,
+        "model": "gpt-5.4",
+    }
 
+    # 1. When a worker resumed at t=2 after an old kill at t=1, a live untimed kill scan at t=3
+    # must end the worker across ALL 6 permutations and identically after JSON round-trip.
+    for perm in itertools.permutations([old_kill, resumed_start, scan_kill]):
+        direct = _agent_events_by_agent(list(perm))[( "codex", LIVE)]
+        roundtripped = _agent_events_by_agent(json.loads(json.dumps(list(perm))))[("codex", LIVE)]
+        assert direct["state"] == "ended"
+        assert direct["reason"] == "killed"
+        assert str(direct["at"]) == "2026-12-13T00:00:03Z"
+        assert roundtripped["state"] == "ended"
+        assert roundtripped["reason"] == "killed"
+        assert roundtripped["at"] == "2026-12-13T00:00:03Z"
+
+    # 2. Issue #209 preservation: when the authoritative timed state is already ended/killed (t=1),
+    # an untimed ScanTime kill confirmation (t=3) preserves the recorded kill time in both orders.
+    for pair in ([old_kill, scan_kill], [scan_kill, old_kill]):
+        confirmed = _agent_events_by_agent(pair)[("codex", LIVE)]
+        assert confirmed["state"] == "ended"
+        assert confirmed["reason"] == "killed"
+        assert confirmed["at"] == "2026-12-13T00:00:01Z"

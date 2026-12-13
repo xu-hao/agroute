@@ -1090,13 +1090,25 @@ class ScanTime(str):
     """Observation time for an untimed tracker event. Serializes as a normal v1 timestamp."""
 
 
+def _pick_timed_vs_unseq(seq_cand: dict | None, unseq_cand: dict | None) -> dict | None:
+    """Resolve one bucket winner from optional sequenced and unsequenced candidates."""
+    if seq_cand is None:
+        return unseq_cand
+    if unseq_cand is None:
+        return seq_cand
+    s_key = (seq_cand["time_rank"], True, str(seq_cand["reason"] or ""), seq_cand["source"])
+    u_key = (unseq_cand["time_rank"], False, str(unseq_cand["reason"] or ""), unseq_cand["source"])
+    return seq_cand if s_key >= u_key else unseq_cand
+
+
 def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
     """Collapse agent events to one state per (host, agent_id).
 
-    Sequenced turn records (`turn_seq >= 1`) resolve an authoritative turn state by
-    `(turn_seq, at, ended_wins_ties)`. Unsequenced records (hooks, kills, legacy events) resolve
-    independently by `(at, ended_wins_ties)`, preserving untimed `ScanTime` kill confirmations.
-    When both exist for an agent, they compare strictly by `(at, ended_wins_ties)`.
+    Timed records (`not isinstance(at, ScanTime)`) resolve an authoritative state `T*` from
+    sequenced (`(turn_seq, at, ended_wins_ties)`) and unsequenced (`(at, ended_wins_ties)`) buckets.
+    Untimed live-scan records (`isinstance(at, ScanTime)`) resolve independently to `U_scan`.
+    Finally, an untimed `ended/killed` `U_scan` confirms an already-`ended/killed` `T*` at `T*`'s
+    recorded kill timestamp; otherwise `T*` and `U_scan` compare strictly by `(at, ended_wins_ties)`.
     """
     buckets: dict[tuple[str, str], dict] = {}
     for rec in records:
@@ -1117,8 +1129,10 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
                 "route_id": route_id,
                 "owner_session_id": None,
                 "model": None,
-                "seq": None,
-                "unseq": None,
+                "seq_timed": None,
+                "unseq_timed": None,
+                "seq_scan": None,
+                "unseq_scan": None,
             }
             buckets[key] = bucket
         if bucket["route_id"] is None and route_id is not None:
@@ -1128,6 +1142,7 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
                 bucket[field] = rec[field]
 
         at = rec.get("at")
+        is_scan = isinstance(at, ScanTime)
         event_dt = _event_time(at)
         is_ended = event == "ended"
         source = str(rec.get("source") or "")
@@ -1135,12 +1150,14 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
         raw_turn = rec.get("turn_seq")
         rec_turn = raw_turn if type(raw_turn) is int and raw_turn > 0 else None
         time_rank = (event_dt, is_ended)
+        tie_suffix = (str(reason or ""), source)
 
         if rec_turn is not None:
-            seq_rank = (rec_turn, event_dt, is_ended)
-            prev_seq = bucket["seq"]
+            slot = "seq_scan" if is_scan else "seq_timed"
+            seq_rank = (rec_turn, event_dt, is_ended, *tie_suffix)
+            prev_seq = bucket[slot]
             if prev_seq is None or seq_rank > prev_seq["seq_rank"]:
-                bucket["seq"] = {
+                bucket[slot] = {
                     "seq_rank": seq_rank,
                     "time_rank": time_rank,
                     "state": "ended" if is_ended else "running",
@@ -1149,16 +1166,12 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
                     "reason": reason,
                 }
         else:
-            prev_unseq = bucket["unseq"]
-            if (
-                prev_unseq is not None
-                and isinstance(at, ScanTime)
-                and event == prev_unseq["state"] == "ended"
-                and reason == prev_unseq["reason"] == "killed"
-            ):
-                continue
-            if prev_unseq is None or time_rank > prev_unseq["time_rank"]:
-                bucket["unseq"] = {
+            slot = "unseq_scan" if is_scan else "unseq_timed"
+            unseq_rank = (event_dt, is_ended, *tie_suffix)
+            prev_unseq = bucket[slot]
+            if prev_unseq is None or unseq_rank > prev_unseq["unseq_rank"]:
+                bucket[slot] = {
+                    "unseq_rank": unseq_rank,
                     "time_rank": time_rank,
                     "state": "ended" if is_ended else "running",
                     "source": source,
@@ -1168,20 +1181,21 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
 
     states: dict[tuple[str, str], dict] = {}
     for key, bucket in buckets.items():
-        seq_cand = bucket["seq"]
-        unseq_cand = bucket["unseq"]
-        if seq_cand is None:
-            winner = unseq_cand
-        elif unseq_cand is None:
-            winner = seq_cand
+        timed_winner = _pick_timed_vs_unseq(bucket["seq_timed"], bucket["unseq_timed"])
+        scan_winner = _pick_timed_vs_unseq(bucket["seq_scan"], bucket["unseq_scan"])
+        if timed_winner is None:
+            winner = scan_winner
+        elif scan_winner is None:
+            winner = timed_winner
         elif (
-            isinstance(seq_cand["at"], ScanTime)
-            and seq_cand["state"] == unseq_cand["state"] == "ended"
-            and seq_cand["reason"] == unseq_cand["reason"] == "killed"
+            timed_winner["state"] == scan_winner["state"] == "ended"
+            and timed_winner["reason"] == scan_winner["reason"] == "killed"
         ):
-            winner = unseq_cand
+            winner = timed_winner
         else:
-            winner = seq_cand if seq_cand["time_rank"] > unseq_cand["time_rank"] else unseq_cand
+            t_key = (timed_winner["time_rank"], True, str(timed_winner["reason"] or ""), timed_winner["source"])
+            s_key = (scan_winner["time_rank"], False, str(scan_winner["reason"] or ""), scan_winner["source"])
+            winner = timed_winner if t_key >= s_key else scan_winner
         assert winner is not None
         state_entry: dict = {
             "host": bucket["host"],

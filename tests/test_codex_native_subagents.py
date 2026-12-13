@@ -91,12 +91,17 @@ def _seed_codex_fixture(codex_home: Path) -> None:
 
     parent_rp = rollouts / "rollout-parent-1.jsonl"
     parent_rp.write_text(
-        json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}}) + "\n",
+        json.dumps({"type": "session_meta", "payload": {"id": "parent-1"}})
+        + "\n"
+        + json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}})
+        + "\n",
         encoding="utf-8",
     )
     child_done_rp = rollouts / "rollout-child-done.jsonl"
     child_done_rp.write_text(
-        json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "c1"}})
+        json.dumps({"type": "session_meta", "payload": {"id": "child-done"}})
+        + "\n"
+        + json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "c1"}})
         + "\n"
         + json.dumps({"type": "event_msg", "payload": {"type": "task_complete", "turn_id": "c1"}})
         + "\n",
@@ -104,7 +109,9 @@ def _seed_codex_fixture(codex_home: Path) -> None:
     )
     child_killed_rp = rollouts / "rollout-child-killed.jsonl"
     child_killed_rp.write_text(
-        json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "c2"}})
+        json.dumps({"type": "session_meta", "payload": {"id": "child-killed"}})
+        + "\n"
+        + json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "c2"}})
         + "\n"
         + json.dumps(
             {
@@ -117,7 +124,10 @@ def _seed_codex_fixture(codex_home: Path) -> None:
     )
     child_orphan_rp = rollouts / "rollout-child-orphan.jsonl"
     child_orphan_rp.write_text(
-        json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "c3"}}) + "\n",
+        json.dumps({"type": "session_meta", "payload": {"id": "child-orphan"}})
+        + "\n"
+        + json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "c3"}})
+        + "\n",
         encoding="utf-8",
     )
 
