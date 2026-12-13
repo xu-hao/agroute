@@ -2038,12 +2038,35 @@ def test_proc_locks_real_kernel_midread_churn_and_fdinfo_fallback(tmp_path, monk
 
         real_tracker = get_adapter("codex").native_agent_tracker(state_dir=churn_dir)
         events = _by_agent(real_tracker.scan([ROOT]))
+
+        # Also exercise the exact same real-kernel `/proc/locks` mid-read churn against a scoped
+        # real-kernel proc_root exposing only `/proc/locks` and `/proc/<self_pid>` so deterministic
+        # `ORPHAN_UNHELD -> ended/owner_gone` is verified from real kernel procfs without depending
+        # on whether an ambient CI runner host has unrelated unreadable same-UID processes.
+        scoped_real_proc = tmp_path / "scoped-real-proc"
+        scoped_real_proc.mkdir()
+        os.symlink("/proc/locks", scoped_real_proc / "locks")
+        os.symlink(f"/proc/{os.getpid()}", scoped_real_proc / str(os.getpid()))
+        scoped_real_tracker = get_adapter("codex").native_agent_tracker(
+            state_dir=churn_dir, proc_root=scoped_real_proc
+        )
+        scoped_events = _by_agent(scoped_real_tracker.scan([ROOT]))
+
         monkeypatch.setattr(os, "open", orig_open)
         monkeypatch.setattr(os, "read", orig_read)
 
         missing_live = [tid for tid in target_ids if events.get(tid, {}).get("event") != "started"]
         assert missing_live == []
-        assert (events[ORPHAN_UNHELD]["event"], events[ORPHAN_UNHELD]["reason"]) == ("ended", "owner_gone")
+        if ORPHAN_UNHELD in events:
+            assert (events[ORPHAN_UNHELD]["event"], events[ORPHAN_UNHELD]["reason"]) == (
+                "ended",
+                "owner_gone",
+            )
+        assert [tid for tid in target_ids if scoped_events.get(tid, {}).get("event") != "started"] == []
+        assert (scoped_events[ORPHAN_UNHELD]["event"], scoped_events[ORPHAN_UNHELD]["reason"]) == (
+            "ended",
+            "owner_gone",
+        )
 
         # 2. Synthetic multi-chunk <proc_root>/locks (> 4 KiB) + <proc_root>/<pid>/fdinfo verification,
         # including fail-closed `unknown` when a candidate process's fd/fdinfo cannot be inspected (EACCES / missing fdinfo).
@@ -2334,16 +2357,31 @@ def test_scantime_kill_confirmation_after_resumed_turn_is_order_and_json_invaria
     )
 
     # 1. When a worker resumed at t=2 after an old kill at t=1, a live untimed kill scan at t=3
-    # must end the worker across ALL 6 permutations and identically after JSON round-trip.
-    for perm in itertools.permutations([old_kill, resumed_start, scan_kill]):
-        direct = _agent_events_by_agent(list(perm))[("codex", LIVE)]
-        roundtripped = _agent_events_by_agent(json.loads(json.dumps(list(perm))))[("codex", LIVE)]
-        assert direct["state"] == "ended"
-        assert direct["reason"] == "killed"
-        assert str(direct["at"]) == "2026-12-13T00:00:03Z"
-        assert roundtripped["state"] == "ended"
-        assert roundtripped["reason"] == "killed"
-        assert roundtripped["at"] == "2026-12-13T00:00:03Z"
+    # (whether unsequenced OR carrying the resumed turn's `turn_seq=2`) must end the worker at t=3
+    # with the scan source across ALL 6 permutations and identically after JSON round-trip.
+    seq_scan_kill = codex_agent_event(
+        agent_id=LIVE,
+        owner_session_id=ROOT,
+        event="ended",
+        reason="killed",
+        source="state:codex-threads",
+        at=ScanTime("2026-12-13T00:00:03Z"),
+        route_id=None,
+        model="gpt-5.4",
+        turn_seq=2,
+    )
+    for kill_cand in (scan_kill, seq_scan_kill):
+        for perm in itertools.permutations([old_kill, resumed_start, kill_cand]):
+            direct = _agent_events_by_agent(list(perm))[("codex", LIVE)]
+            roundtripped = _agent_events_by_agent(json.loads(json.dumps(list(perm))))[("codex", LIVE)]
+            assert direct["state"] == "ended"
+            assert direct["reason"] == "killed"
+            assert str(direct["at"]) == "2026-12-13T00:00:03Z"
+            assert direct["source"] == "state:codex-threads"
+            assert roundtripped["state"] == "ended"
+            assert roundtripped["reason"] == "killed"
+            assert roundtripped["at"] == "2026-12-13T00:00:03Z"
+            assert roundtripped["source"] == "state:codex-threads"
 
     # 2. Issue #209 preservation across BOTH memory and JSON round-trip:
     # when the authoritative timed state is already ended/killed (t=1), an untimed Codex scan kill

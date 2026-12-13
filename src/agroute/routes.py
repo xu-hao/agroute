@@ -1120,12 +1120,13 @@ def _combine_timed_and_scan(timed_cand: dict | None, scan_cand: dict | None) -> 
 def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
     """Collapse agent events to one state per (host, agent_id).
 
-    Sequenced records (`turn_seq >= 1`, timed or untimed) reduce first to the highest `turn_seq`
-    so an older turn can never override a newer turn. Within that highest turn and across
-    unsequenced records, timed records (`not isinstance(at, ScanTime)` and `at_kind != "scan"`)
-    and untimed scan records (`isinstance(at, ScanTime)` or `at_kind == "scan"`) resolve
-    independently, preserving a recorded kill timestamp when an untimed kill scan confirms an
-    already-killed timed state and comparing strictly by `(at, ended_wins_ties)` otherwise.
+    Sequenced records (`turn_seq >= 1`, timed or untimed) filter first to the highest `turn_seq`
+    so an older turn can never override a newer turn. Among surviving records (`turn_seq == max_turn`
+    or unsequenced), timed records (`not isinstance(at, ScanTime)` and `at_kind != "scan"`) and
+    untimed scan records (`isinstance(at, ScanTime)` or `at_kind == "scan"`) resolve independently
+    to one timed winner and one scan winner, preserving the timed winner's recorded kill timestamp
+    and source when an untimed kill scan confirms an already-killed timed state and comparing
+    strictly by `(at, ended_wins_ties)` otherwise.
     """
     buckets: dict[tuple[str, str], dict] = {}
     for rec in records:
@@ -1207,11 +1208,8 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
 
     states: dict[tuple[str, str], dict] = {}
     for key, bucket in buckets.items():
-        seq_winner = _combine_timed_and_scan(bucket["seq_timed"], bucket["seq_scan"])
-        seq_as_timed = seq_winner if (seq_winner is not None and not seq_winner["is_scan"]) else None
-        seq_as_scan = seq_winner if (seq_winner is not None and seq_winner["is_scan"]) else None
-        timed_winner = _pick_timed_vs_unseq(seq_as_timed, bucket["unseq_timed"])
-        scan_winner = _pick_timed_vs_unseq(seq_as_scan, bucket["unseq_scan"])
+        timed_winner = _pick_timed_vs_unseq(bucket["seq_timed"], bucket["unseq_timed"])
+        scan_winner = _pick_timed_vs_unseq(bucket["seq_scan"], bucket["unseq_scan"])
         winner = _combine_timed_and_scan(timed_winner, scan_winner)
         assert winner is not None
         state_entry: dict = {
