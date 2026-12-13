@@ -11,23 +11,25 @@ Antigravity writes, for every conversation tree it runs, state that no model aut
   `phase`, `killed` and `applied_model`;
 - `presence/<root conversation>.lock`: `flock`ed by the live `agy` process that owns the tree and
   released when it exits (read through `/proc/locks`, never by taking the lock);
-- `brain/<child>/.system_generated/logs/transcript.jsonl`: the launch prompt (route token) and the
-  model the host ran.
+- `brain/<child>/.system_generated/logs/transcript.jsonl`: the launch prompt, model, and runtime
+  background-task starts and notifications.
 
-A child is running when it is not killed, its row says `RUNNING` or `not_fully_idle` (a child waiting
-on a background task is `IDLE` with `not_fully_idle` set), and its root conversation's owning process
-still holds the presence lock; the row alone goes stale when that process exits. Unreadable or
-unrecognized state yields no event unless the roster or DB provides explicit kill evidence.
+A child is running when it is not killed, its row is active or its transcript shows an uncompleted
+background task, and its root conversation's owning process still holds the presence lock; the row
+alone goes stale when that process exits. Unreadable or unrecognized state yields no event unless
+the roster or DB provides explicit kill evidence.
 """
 
 from __future__ import annotations
 
 from datetime import datetime, timezone
+import errno
 import json
 import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 from typing import Iterable
 
 from .routes import AGENT_EVENT_FORMAT, ScanTime
@@ -49,6 +51,13 @@ _MAX_PARENT_DEPTH = 32
 _MIN_REAL_YEAR = 2000
 _TRANSCRIPT_HEAD_LINES = 16
 _TRANSCRIPT_HEAD_BYTES = 1 << 20
+_TRANSCRIPT_TASK_BYTES = 16 << 20
+_TASK_START = "Tool is running as a background task with task id:"
+_TASK_END_MARKERS = ("finished with result:", "was canceled with result:", "exited with", "failed with")
+_TASK_PROGRESS = "background command is still running"
+_TASK_DESCRIPTION_RE = re.compile(r"(?m)^[ \t]*Task Description:[ \t]*([^\r\n]*)")
+_MESSAGE_CONTENT_RE = re.compile(r"(?:^|[ \t])content=")
+_MESSAGE_SENDER_RE = re.compile(r"(?:^|[ \t])sender=([^ \t\r\n]+)")
 
 
 def default_state_dir() -> Path:
@@ -271,7 +280,9 @@ class AgyNativeTracker:
             and (
                 row["killed"]
                 or row["status"] == _STATUS_RUNNING
-                or (row["status"] == _STATUS_IDLE and row["not_fully_idle"])
+                or (row["status"] == _STATUS_IDLE and (
+                    row["not_fully_idle"] or self._uncompleted_background_tasks(cid) is True
+                ))
             )
         }
 
@@ -296,34 +307,110 @@ class AgyNativeTracker:
             }
         return out
 
+    def _transcript_bytes(self, conversation_id: str, limit: int) -> bytes | None:
+        """Read at most limit + 1 bytes without following symlinks below the state directory.
+
+        Missing paths, symlinks, and non-regular files supply no evidence; other read failures
+        are unknown. Opening each directory by descriptor also prevents symlink races.
+        """
+        directory_fd = None
+        file_fd = None
+        try:
+            directory_fd = os.open(self.state_dir, os.O_RDONLY | os.O_DIRECTORY)
+            for part in ("brain", conversation_id, ".system_generated", "logs"):
+                next_fd = os.open(part, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=directory_fd)
+                os.close(directory_fd)
+                directory_fd = next_fd
+            file_fd = os.open("transcript.jsonl", os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory_fd)
+            if not stat.S_ISREG(os.fstat(file_fd).st_mode):
+                return b""
+            with os.fdopen(file_fd, "rb") as handle:
+                file_fd = None
+                return handle.read(limit + 1)
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+                return b""
+            return None
+        finally:
+            if file_fd is not None:
+                os.close(file_fd)
+            if directory_fd is not None:
+                os.close(directory_fd)
+
     def _transcript_head(self, conversation_id: str) -> tuple[str | None, str | None]:
         """`(route_id, model)` from the first transcript steps: launch prompt token and first model reply."""
-        path = self._system_dir(conversation_id) / "logs" / "transcript.jsonl"
         route_id: str | None = None
         model: str | None = None
-        try:
-            if path.is_symlink() or not path.is_file():
-                return None, None
-            with path.open("r", encoding="utf-8", errors="replace") as handle:
-                consumed = 0
-                for index, line in enumerate(handle):
-                    consumed += len(line)
-                    if index >= _TRANSCRIPT_HEAD_LINES or consumed > _TRANSCRIPT_HEAD_BYTES:
-                        break
-                    try:
-                        step = json.loads(line)
-                    except ValueError:
-                        continue
-                    if not isinstance(step, dict):
-                        continue
-                    if index == 0:
-                        route_id = route_token(step.get("content"))
-                    if model is None and step.get("type") == "PLANNER_RESPONSE":
-                        candidate = step.get("model")
-                        model = candidate if isinstance(candidate, str) and candidate else None
-        except OSError:
+        data = self._transcript_bytes(conversation_id, _TRANSCRIPT_HEAD_BYTES)
+        if not data:
             return route_id, model
+        for index, line in enumerate(data[:_TRANSCRIPT_HEAD_BYTES].splitlines()[:_TRANSCRIPT_HEAD_LINES]):
+            try:
+                step = json.loads(line)
+            except (ValueError, UnicodeDecodeError, RecursionError):
+                continue
+            if not isinstance(step, dict):
+                continue
+            if index == 0:
+                route_id = route_token(step.get("content"))
+            if model is None and step.get("type") == "PLANNER_RESPONSE":
+                candidate = step.get("model")
+                model = candidate if isinstance(candidate, str) and candidate else None
         return route_id, model
+
+    def _uncompleted_background_tasks(self, conversation_id: str) -> bool | None:
+        """Whether a runtime task remains open, or None if the bounded read is incomplete."""
+        data = self._transcript_bytes(conversation_id, _TRANSCRIPT_TASK_BYTES)
+        if data is None or len(data) > _TRANSCRIPT_TASK_BYTES:
+            return None
+        start_re = re.compile(re.escape(_TASK_START) + r"\s*" + re.escape(conversation_id) + r"/task-(\d+)(?=\s|$)")
+        sender_re = re.compile(re.escape(conversation_id) + r"/task-(\d+)")
+        tasks: dict[str, bool] = {}
+        for line in data.splitlines():
+            try:
+                step = json.loads(line)
+            except (ValueError, UnicodeDecodeError, RecursionError):
+                continue
+            if not isinstance(step, dict) or not isinstance(step.get("content"), str):
+                continue
+            content = step["content"]
+            if (step.get("type") == "GENERIC" and step.get("status") == "RUNNING"
+                    and step.get("source") in (None, "MODEL", "SYSTEM", "TOOL")):
+                match = start_re.search(content)
+                if match:
+                    description = _TASK_DESCRIPTION_RE.search(content, match.end())
+                    tasks[match.group(1)] = bool(description and description.group(1).startswith("Timer:"))
+            elif step.get("source") == "SYSTEM" and step.get("type") == "SYSTEM_MESSAGE":
+                # Only the first runtime header is authoritative. Text following its
+                # content= field, including quoted headers on later lines, is message data.
+                message = content.lstrip()
+                if message.startswith("<SYSTEM_MESSAGE>"):
+                    message = message[len("<SYSTEM_MESSAGE>"):].lstrip()
+                if not message.startswith("[Message]"):
+                    continue
+                fields = message[len("[Message]"):]
+                if fields and fields[0] not in " \t":
+                    continue
+                header_line = fields.partition("\n")[0]
+                body_marker = _MESSAGE_CONTENT_RE.search(header_line)
+                if body_marker is None:
+                    continue
+                senders = _MESSAGE_SENDER_RE.findall(header_line[:body_marker.start()])
+                if len(senders) != 1:
+                    continue
+                match = sender_re.fullmatch(senders[0])
+                if not match or match.group(1) not in tasks:
+                    continue
+                text = fields[body_marker.end():].lower()
+                ends = [position for marker in _TASK_END_MARKERS if (position := text.find(marker)) >= 0]
+                progress = text.find(_TASK_PROGRESS)
+                # A progress update can include old output with a termination phrase, and a
+                # termination's output can include a prior progress line. Prefer the first.
+                if progress >= 0 and (not ends or progress < min(ends)):
+                    continue
+                if tasks[match.group(1)] or ends:
+                    del tasks[match.group(1)]
+        return bool(tasks)
 
     def _root_of(self, conversation_id: str, summaries: dict[str, dict]) -> str | None:
         current = conversation_id
@@ -416,28 +503,26 @@ class AgyNativeTracker:
                     emit("ended", "state:swarm-members", "killed")
                 elif row is not None and row["killed"]:
                     emit("ended", "state:conversation_summaries", "killed")
-                elif (
-                    row is not None
-                    and subagents.get(child) == _SUBAGENT_KILLED
-                    and (
-                        row["status"] == _STATUS_RUNNING
-                        or (row["status"] == _STATUS_IDLE and row["not_fully_idle"])
-                    )
-                ):
-                    emit("ended", "state:subagents", "killed")
-                elif row is not None and row["status"] == _STATUS_IDLE and not row["not_fully_idle"]:
-                    # A non-killed IDLE row normally stays completed when kill_all also marks its
-                    # subagent file. Without a usable DB timestamp, scan time could outrank a kill hook.
-                    if row["at"] is None and subagents.get(child) == _SUBAGENT_KILLED:
-                        continue
-                    emit("ended", "state:conversation_summaries", "completed")
                 elif row is None or row["status"] not in (_STATUS_RUNNING, _STATUS_IDLE):
                     continue
-                elif alive is None:
-                    continue
-                elif not alive:
-                    # The row still says active, but the process that ran it is gone.
-                    emit("ended", "state:presence-lock", "owner_gone")
                 else:
-                    emit("started", "state:conversation_summaries")
+                    active = row["status"] == _STATUS_RUNNING or row["not_fully_idle"]
+                    if not active:
+                        active = self._uncompleted_background_tasks(child)
+                    if active is None:
+                        continue
+                    if active and subagents.get(child) == _SUBAGENT_KILLED:
+                        emit("ended", "state:subagents", "killed")
+                    elif not active:
+                        # A non-killed IDLE row normally stays completed when kill_all also marks its
+                        # subagent file. Without a usable DB timestamp, scan time could outrank a kill hook.
+                        if row["at"] is None and subagents.get(child) == _SUBAGENT_KILLED:
+                            continue
+                        emit("ended", "state:conversation_summaries", "completed")
+                    elif alive is None:
+                        continue
+                    elif not alive:
+                        emit("ended", "state:presence-lock", "owner_gone")
+                    else:
+                        emit("started", "state:conversation_summaries")
         return events
