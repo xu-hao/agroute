@@ -1163,13 +1163,15 @@ def _route_run_fields(
     agent_states: list[dict],
 ) -> dict:
     """Derive run_state, run_evidence and run_source for one route."""
-    if worker_proc is not None and worker_alive is not None:
+    running = [a for a in agent_states if a["state"] == "running"]
+    if worker_proc is not None and worker_alive is not None and not (
+        owner_alive is False and worker_alive is False and running
+    ):
         return {
             "run_state": "running" if worker_alive and not closed and not ended else "ended",
             "run_evidence": "deterministic",
             "run_source": "process",
         }
-    running = [a for a in agent_states if a["state"] == "running"]
     done = [a for a in agent_states if a["state"] == "ended"]
     if running:
         return {"run_state": "running", "run_evidence": "deterministic", "run_source": running[0].get("source") or None}
@@ -1330,15 +1332,18 @@ def load_repository_routes(
                 worker_name = inv_p["name"].strip()
         owner_sess = session_by_route.get(route_id, rec.get("owner_session"))
         owner_sess = deepcopy(owner_sess) if isinstance(owner_sess, dict) else None
+        live_agent = any(a["state"] == "running" for a in agents_by_route.get(route_id, []))
+        live_worker = worker_alive is True and route_id not in ended_by_route
+        dead_owner = owner_alive is False and not (live_agent or live_worker)
 
         hh_outcome = obs.get("outcome") if isinstance(obs, dict) and obs.get("outcome") in OBSERVED_STATUSES else None
         if close_rec is not None:
             route_status = str(close_rec["close_status"])
         elif hh_outcome:
             route_status = "done"
-        elif route_id in stale_by_route or owner_alive is False:
+        elif route_id in stale_by_route or dead_owner:
             route_status = "stale"
-        elif route_id in ended_by_route or worker_alive is False:
+        elif route_id in ended_by_route or (worker_alive is False and not (owner_alive is False and live_agent)):
             route_status = "done"
         elif needs_review or cap_met is False:
             route_status = "review"
@@ -1411,7 +1416,7 @@ def load_repository_routes(
             route_status=route_status,
             closed=close_rec is not None,
             ended=route_id in ended_by_route or (worker_alive is False),
-            stale=route_id in stale_by_route or owner_alive is False,
+            stale=route_id in stale_by_route or dead_owner,
             owner_alive=owner_alive,
             worker_proc=worker_proc,
             worker_alive=worker_alive,

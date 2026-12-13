@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Fix owner discovery through combined shell command flags and managed daemons, avoid
+  recording transient or detectable namespace-local owners, and keep routes open when
+  a verified worker remains running after its owner exits (#233).
+
 ## 0.13.0 — 2026-12-12
 
 - Keep each Git project's canonical route store and identity path stable when Git metadata is

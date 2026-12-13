@@ -246,9 +246,29 @@ def _is_transient_wrapper(entry: dict) -> bool:
     if base in _SHELL_NAMES:
         argv = entry.get("argv") or []
         # Non-interactive command wrapper (`bash -c ...` or `sh script.sh`), vs interactive `-bash` / `zsh`.
-        if "-c" in argv[1:]:
-            return True
+        for option in argv[1:]:
+            if option == "--" or not option.startswith("-") or option == "-":
+                break
+            if not option.startswith("--") and "c" in option[1:]:
+                return True
         if len(argv) >= 2 and not argv[1].startswith("-"):
+            return True
+    return False
+
+
+def _namespace_local_processes(proc: Path, chain: list[dict], reached_pid_one: bool) -> bool:
+    """Identify visible namespace-local process trees without guessing host PIDs."""
+    for entry in chain:
+        try:
+            status = (proc / str(entry["pid"]) / "status").read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        for line in status.splitlines():
+            if line.startswith("NSpid:") and len(line.split()) > 2:
+                return True
+    if reached_pid_one:
+        init = _parse_proc_entry(proc, 1, _read_boot_id(proc))
+        if init is not None and not _is_supervisor_boundary(init):
             return True
     return False
 
@@ -268,6 +288,10 @@ def discover_owner_process(start_pid: int | None = None, *, proc_root: Path | No
         chain.append(entry)
         cur = int(entry.get("ppid") or 0)
 
+    proc = proc_root if proc_root is not None else Path("/proc")
+    if (proc_root is not None or proc.is_dir()) and _namespace_local_processes(proc, chain, cur == 1):
+        return None
+
     if not chain:
         return capture_process_identity(os.getpid() if start_pid is None else start_pid, proc_root=proc_root)
 
@@ -284,7 +308,7 @@ def discover_owner_process(start_pid: int | None = None, *, proc_root: Path | No
         if not _is_transient_wrapper(entry):
             return _to_identity(entry)
 
-    return _to_identity(chain[0])
+    return None
 
 
 def discover_owner_session(

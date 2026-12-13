@@ -1048,7 +1048,7 @@ uses only `decision_id`; keep howhard's `--id` as a human-readable execution ID.
 The `ROUTE` column belongs to agroute: `routed` and `review` are open (see "Running state"
 below for which open routes are actually running); `stale` marks an
 unobserved, unclosed route whose owning conversation (`owner_session`) ended or whose
-recorded owning OS process (`owner_process`) has exited;
+recorded owning OS process (`owner_process`) has exited without a verified live worker;
   `done`, `switched`, and `cancelled` are terminal (a route whose worker execution has
 finished via `swarm` `kill`, `manage_subagents` `kill` / `kill_all`,
 `close_agent`, `agr exec` CLI exit, or
@@ -1236,7 +1236,11 @@ verified and model-reported counts:
     for any open routes of `session_id` when a session exits or clears.
 - **Automatic `owner_process` fallback**: `agr plan` also walks parent PIDs past transient
   shell/launcher wrappers (`sh -c`, `bash -c`, `uv`, etc.) to record `{pid, start_token,
-  boot_id}` for hard OS crashes or reboots (`--pid <PID>` overrides).
+  boot_id}` for hard OS crashes or reboots (`--pid <PID>` overrides). Combined command
+  options such as `bash -lc` are transient; interactive shells remain eligible owners. If
+  no durable ancestor exists or the visible process tree indicates a PID namespace rather
+  than a host owner, automatic discovery leaves `owner_process` unset. Namespace detection
+  uses visible `NSpid` and PID 1 evidence; isolation is not always identifiable from procfs.
 - **Explicit rebinding (`agr attach`)** works on open routes. The command
   `agr attach <route_id> [--pid <PID> | --owner-pid <PID>] [--worker-pid <PID>]
   [--session-id <ID>] [--host <AGENT>] [--json]` (`Router.attach_route`) appends one
@@ -1257,7 +1261,9 @@ verified and model-reported counts:
   - `--session-id` binds `owner_session`. `--host` selects the session's host agent.
 - **Non-terminal `stale` status**: when an unclosed, unobserved route receives an
   `agroute-route-stale-v1` event or its `owner_process` is no longer running, `route_status`
-  becomes `"stale"`. If a late `howhard` observation or `agr close` arrives afterward, the
+  becomes `"stale"`, except that a deterministically running native agent or a live,
+  unended wrapped worker keeps the route open when only its owner process has exited.
+  Explicit stale events still apply. If a late `howhard` observation or `agr close` arrives afterward, the
   route still transitions to `done` / `switched` / `cancelled`.
 - **Atomic supersession (`agr plan --replaces <route_id>`)**: when re-planning inside a
   running session after a launch failure or HTTP 429, `--replaces <route_id>`
