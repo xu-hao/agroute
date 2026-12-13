@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Fix owner discovery through combined shell command flags and managed daemons, while
+  preserving interactive shells with rc-file options. Avoid recording transient or detectable
+  namespace-local owners, and keep routes open when verified native agents or live workers
+  outlive their owner or a native agent resumes after a worker ends (#233).
+
 - **Keep Antigravity children active while background tasks run (#234).** Fully idle database
   rows now use runtime task launches and completion notifications before reporting a child as
   completed. Only the runtime message header identifies the task sender, so quoted task IDs in
