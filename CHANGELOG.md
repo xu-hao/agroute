@@ -4,7 +4,8 @@
 
 - Fix owner discovery through combined shell command flags and managed daemons, avoid
   recording transient or detectable namespace-local owners, and keep routes open when
-  a verified worker remains running after its owner exits (#233).
+  verified native agents and live workers remain open across owner exits or worker resumes
+  (#233).
 
 ## 0.13.0 — 2026-12-12
 

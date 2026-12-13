@@ -1164,9 +1164,7 @@ def _route_run_fields(
 ) -> dict:
     """Derive run_state, run_evidence and run_source for one route."""
     running = [a for a in agent_states if a["state"] == "running"]
-    if worker_proc is not None and worker_alive is not None and not (
-        owner_alive is False and worker_alive is False and running
-    ):
+    if worker_proc is not None and worker_alive is not None and (worker_alive or not running):
         return {
             "run_state": "running" if worker_alive and not closed and not ended else "ended",
             "run_evidence": "deterministic",
@@ -1332,8 +1330,14 @@ def load_repository_routes(
                 worker_name = inv_p["name"].strip()
         owner_sess = session_by_route.get(route_id, rec.get("owner_session"))
         owner_sess = deepcopy(owner_sess) if isinstance(owner_sess, dict) else None
-        live_agent = any(a["state"] == "running" for a in agents_by_route.get(route_id, []))
-        live_worker = worker_alive is True and route_id not in ended_by_route
+        route_agents = agents_by_route.get(route_id, [])
+        ended_record = ended_by_route.get(route_id)
+        if ended_record is not None:
+            ended_at = _event_time(ended_record.get("ended_at"))
+            route_agents = [a for a in route_agents if a["state"] != "running" or _event_time(a.get("at")) > ended_at]
+        live_agent = any(a["state"] == "running" for a in route_agents)
+        ended = ended_record is not None and not live_agent
+        live_worker = worker_alive is True and ended_record is None
         dead_owner = owner_alive is False and not (live_agent or live_worker)
 
         hh_outcome = obs.get("outcome") if isinstance(obs, dict) and obs.get("outcome") in OBSERVED_STATUSES else None
@@ -1343,7 +1347,7 @@ def load_repository_routes(
             route_status = "done"
         elif route_id in stale_by_route or dead_owner:
             route_status = "stale"
-        elif route_id in ended_by_route or (worker_alive is False and not (owner_alive is False and live_agent)):
+        elif ended or (worker_alive is False and not live_agent):
             route_status = "done"
         elif needs_review or cap_met is False:
             route_status = "review"
@@ -1415,13 +1419,13 @@ def load_repository_routes(
         run_fields = _route_run_fields(
             route_status=route_status,
             closed=close_rec is not None,
-            ended=route_id in ended_by_route or (worker_alive is False),
+            ended=ended or (worker_alive is False),
             stale=route_id in stale_by_route or dead_owner,
             owner_alive=owner_alive,
             worker_proc=worker_proc,
             worker_alive=worker_alive,
             launch_linked=route_id in subagent_by_route or route_id in worker_name_by_route,
-            agent_states=agents_by_route.get(route_id, []),
+            agent_states=route_agents,
         )
 
         route_entry = {
@@ -1678,6 +1682,7 @@ def build_snapshot(router, *, all_repos: bool = True, now=None) -> dict:
         for r in all_routes
         if r.get("route_status") in ("routed", "review")
         and r.get("worker_process") is not None
+        and r.get("worker_alive") is True
         and r.get("run_state") == "running"
         and r.get("run_evidence") == "deterministic"
     }

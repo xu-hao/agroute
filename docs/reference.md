@@ -1052,7 +1052,8 @@ recorded owning OS process (`owner_process`) has exited without a verified live 
   `done`, `switched`, and `cancelled` are terminal (a route whose worker execution has
 finished via `swarm` `kill`, `manage_subagents` `kill` / `kill_all`,
 `close_agent`, `agr exec` CLI exit, or
-exited `worker_process` before `howhard observe` or `agr close` also displays `done` /
+exited `worker_process` before `howhard observe` or `agr close`, without a verified running
+native agent, also displays `done` /
 `done*` with `OUTCOME = —`, removing finished workers from `routed_count` while keeping the
 route open for observation, closure, and credit calibration). Compact displays mark completed plans
 with `needs_review` or `cap_met == false` as `done*`, preserving the review warning after
@@ -1240,7 +1241,9 @@ verified and model-reported counts:
   options such as `bash -lc` are transient; interactive shells remain eligible owners. If
   no durable ancestor exists or the visible process tree indicates a PID namespace rather
   than a host owner, automatic discovery leaves `owner_process` unset. Namespace detection
-  uses visible `NSpid` and PID 1 evidence; isolation is not always identifiable from procfs.
+  compares the caller’s PID with its `NSpid` values and checks visible PID 1 evidence, including
+  known host init systems. A nested child viewed through host procfs can still use a visible
+  host ancestor. Isolation is not always identifiable from procfs.
 - **Explicit rebinding (`agr attach`)** works on open routes. The command
   `agr attach <route_id> [--pid <PID> | --owner-pid <PID>] [--worker-pid <PID>]
   [--session-id <ID>] [--host <AGENT>] [--json]` (`Router.attach_route`) appends one
@@ -1262,7 +1265,9 @@ verified and model-reported counts:
 - **Non-terminal `stale` status**: when an unclosed, unobserved route receives an
   `agroute-route-stale-v1` event or its `owner_process` is no longer running, `route_status`
   becomes `"stale"`, except that a deterministically running native agent or a live,
-  unended wrapped worker keeps the route open when only its owner process has exited.
+  unended wrapped worker keeps the route open when only its owner process has exited. A
+  verified native agent also keeps a route open after an older wrapped worker has exited,
+  regardless of owner liveness; a native start newer than a route-ended event reopens it.
   Explicit stale events still apply. If a late `howhard` observation or `agr close` arrives afterward, the
   route still transitions to `done` / `switched` / `cancelled`.
 - **Atomic supersession (`agr plan --replaces <route_id>`)**: when re-planning inside a
