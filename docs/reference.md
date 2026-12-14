@@ -1569,18 +1569,23 @@ a `CodexNativeTracker` (`agroute.native_codex`) that emits `agroute-agent-event-
 
 **Runtime state read.** `CodexNativeTracker` resolves its state directory from explicit `state_dir`,
 else `$AGROUTE_CODEX_STATE_DIR`, else `$CODEX_HOME`, else `~/.codex`. It opens SQLite databases
-without creating new sidecars, mutating database or `-wal` files, or copying multi-gigabyte databases
-into `/tmp`:
+without mutating database or `-wal` files, without copying multi-gigabyte databases into `/tmp`, and
+without creating new sidecars in steady-state reads:
 
 - **Clean closed databases** (no active `-wal` or `-journal` sidecar): opened directly with
   `?mode=ro&immutable=1` and pre/post file, inode, size, and SQLite header fingerprint verification
   (retrying up to three attempts on concurrent writes and working in `0o555` directories without
   creating `-wal` or `-shm`).
 - **Live WAL databases** (active `-wal` > 0 bytes, no active `-journal`, and an existing regular
-  `-shm` file): opened directly in place with `?mode=ro` and `PRAGMA query_only = ON` (zero temporary
-  file copies, zero new directory entries, zero writes to the main DB or `-wal`, and read-only shared
-  lock fallback when all files are `0o444` inside a `0o555` directory; if the writer checkpoints and
-  unlinks sidecars mid-open, the bounded retry loop falls back cleanly to `?mode=ro&immutable=1`).
+  `-shm` file): opened directly in place with `?mode=ro` and `PRAGMA query_only = ON` without
+  copying files or mutating the main DB or `-wal` (using SQLite's read-only shared lock fallback
+  when all files are `0o444` inside a `0o555` directory). If a live WAL writer checkpoints, closes,
+  and unlinks `-wal`/`-shm` in the microsecond window between `_sqlite_state_fingerprint()` and the
+  first query statement, SQLite's Unix VFS raises `sqlite3.OperationalError` (triggering the
+  bounded retry to `?mode=ro&immutable=1`) when sidecar creation is denied (for instance, in a
+  `0o555` directory) or on transient lock/I/O contention; in a writable directory, SQLite's Unix
+  VFS may recreate an empty `0`-byte `-wal` and `-shm` before subsequent scans reclassify the
+  `0`-byte `-wal` as cleanly closed (`?mode=ro&immutable=1`).
 - **Rare unrecovered `-wal` without `-shm` or active rollback `-journal`**: copied into an ephemeral
   temporary directory with pre/post fingerprint verification only when both the database and active
   sidecars are within a 16 MiB cap (`_MAX_SQLITE_SNAPSHOT_COPY_BYTES`); oversized rollback journals
@@ -1591,7 +1596,9 @@ It discovers matching descendants from `state_<N>.sqlite` before opening `thread
 (returning immediately with zero history-DB opens when no descendants match), queries `thread_turns`
 filtered to `WHERE thread_id IN (...)` in batches of at most 500 IDs, validates required columns
 before querying, refuses symlinks, malformed thread IDs, and rollout paths outside the state
-directory, and never creates files in the Codex directory:
+directory, and never creates or unlinks files in the Codex directory directly (outside the narrow
+writable-directory WAL-close race where SQLite's Unix VFS may recreate an empty `0`-byte `-wal` and
+`-shm` as noted above):
 
 | Source | What it gives |
 | --- | --- |
