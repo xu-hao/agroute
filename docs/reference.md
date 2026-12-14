@@ -1569,18 +1569,34 @@ a `CodexNativeTracker` (`agroute.native_codex`) that emits `agroute-agent-event-
 
 **Runtime state read.** `CodexNativeTracker` resolves its state directory from explicit `state_dir`,
 else `$AGROUTE_CODEX_STATE_DIR`, else `$CODEX_HOME`, else `~/.codex`. It opens SQLite databases
-strictly without creating or mutating `-wal`, `-shm`, or `-journal` files (`?mode=ro&immutable=1`
-when no active WAL/journal sidecar exists, and a read-only snapshot in an ephemeral temporary
-directory when live uncheckpointed `-wal`/`-journal` frames exist), verifying pre/post file and
-SQLite/WAL header fingerprints across reads or copies (retrying up to three attempts on concurrent
-WAL checkpoints/writes and failing closed to unknown rather than reading a torn snapshot). It
-validates required columns before querying, refuses symlinks, malformed thread IDs, and rollout
-paths outside the state directory, and never takes a lock or writes to the Codex directory:
+without creating new sidecars, mutating database or `-wal` files, or copying multi-gigabyte databases
+into `/tmp`:
+
+- **Clean closed databases** (no active `-wal` or `-journal` sidecar): opened directly with
+  `?mode=ro&immutable=1` and pre/post file, inode, size, and SQLite header fingerprint verification
+  (retrying up to three attempts on concurrent writes and working in `0o555` directories without
+  creating `-wal` or `-shm`).
+- **Live WAL databases** (active `-wal` > 0 bytes, no active `-journal`, and an existing regular
+  `-shm` file): opened directly in place with `?mode=ro` and `PRAGMA query_only = ON` (zero temporary
+  file copies, zero new directory entries, zero writes to the main DB or `-wal`, and read-only shared
+  lock fallback when all files are `0o444` inside a `0o555` directory; if the writer checkpoints and
+  unlinks sidecars mid-open, the bounded retry loop falls back cleanly to `?mode=ro&immutable=1`).
+- **Rare unrecovered `-wal` without `-shm` or active rollback `-journal`**: copied into an ephemeral
+  temporary directory with pre/post fingerprint verification only when both the database and active
+  sidecars are within a 16 MiB cap (`_MAX_SQLITE_SNAPSHOT_COPY_BYTES`); oversized rollback journals
+  open directly with `?mode=ro` + `PRAGMA query_only = ON`, and oversized unrecovered `-wal` without
+  `-shm` fails closed to unknown (`None`) rather than creating `-shm` or copying gigabytes into `/tmp`.
+
+It discovers matching descendants from `state_<N>.sqlite` before opening `thread_history_<N>.sqlite`
+(returning immediately with zero history-DB opens when no descendants match), queries `thread_turns`
+filtered to `WHERE thread_id IN (...)` in batches of at most 500 IDs, validates required columns
+before querying, refuses symlinks, malformed thread IDs, and rollout paths outside the state
+directory, and never creates files in the Codex directory:
 
 | Source | What it gives |
 | --- | --- |
 | `state_<N>.sqlite` (`threads` table, highest numeric `<N>`) | every spawned child thread (`id`, `rollout_path`, `source` JSON with `subagent.thread_spawn.parent_thread_id` and `agent_path`, `agent_path`, `cwd`, `model`, `archived`, `created_at`, `updated_at`), excluding non-spawned side-agents (`{"subagent": {"other": "guardian"}}`), plus canonical per-child `cwd` repository scoping |
-| `thread_history_<N>.sqlite` (`thread_turns` table, highest numeric `<N>`, turns ordered by `rollout_ordinal` / `rowid`) | per-turn lifecycle `status` (`inProgress`, `completed`, `interrupted`, `failed`), `started_at`, and `completed_at` |
+| `thread_history_<N>.sqlite` (`thread_turns` table, highest numeric `<N>`, queried by matching descendant `thread_id`s in batches of up to 500 and ordered by `rollout_ordinal` / `rowid`) | per-turn lifecycle `status` (`inProgress`, `completed`, `interrupted`, `failed`), `started_at`, and `completed_at` |
 | Child `rollout_path` JSONL (`session_meta` + runtime `event_msg` records, read within strict head/tail and per-line byte bounds) | initial launch prompt (`agroute-route: route-<12 hex>` when plaintext, skipping up to 1 MiB of forked parent history before `subagent_history_start_ordinal` within a 512 KiB launch head and 256 KiB per-line cap; any unread/oversized record closes the launch window), plus turn lifecycle fallback (`task_started`, `task_complete`, `turn_aborted`) from a bounded 1 MiB tail window when `thread_history_*.sqlite` is absent or has no row for the child (requiring line 0 to be a readable, non-oversized `session_meta` object with a mapping `payload` and non-negative integer `subagent_history_start_ordinal` when set, refusing fallback if `subagent_history_start_ordinal` cannot be reached within budget, and invalidating prior lifecycle evidence across any unread/oversized record until a subsequent readable lifecycle record re-establishes state) |
 | `thread-writer-locks/<child_id>.lock` | `flock`ed by the live Codex process owning that thread and inspected read-only via `/proc/locks` (bounded to 4 MiB, with bare-inode fallback for btrfs subvolumes) plus the descriptor checks and bounded live re-reads described above |
 
