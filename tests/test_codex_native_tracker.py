@@ -14,6 +14,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tempfile
 
 import pytest
 
@@ -2880,3 +2881,453 @@ def test_scan_skips_thread_history_when_no_descendants_and_batches_filtered_thre
         assert tracker.scan([ROOT], project_root=repo_a) == []
     finally:
         state.close()
+
+
+class _SqliteIoSpy:
+    """Capture copy, tempdir, SQLite connection/SQL, and optional file-open calls during scans."""
+
+    def __init__(self, monkeypatch, *, track_opens: bool = False) -> None:
+        self.active = False
+        self.copy_calls: list[tuple[str, str]] = []
+        self.tempdir_calls: list[str] = []
+        self.connect_uris: list[str] = []
+        self.executed_sql: list[str] = []
+        self.opened_paths: list[Path] = []
+        self.real_copyfile = shutil.copyfile
+        self.real_connect = sqlite3.connect
+        real_tempdir = tempfile.TemporaryDirectory
+
+        def spy_copyfile(src, dst, *args, **kwargs):
+            if self.active:
+                self.copy_calls.append((str(src), str(dst)))
+            return self.real_copyfile(src, dst, *args, **kwargs)
+
+        def spy_tempdir(*args, **kwargs):
+            if self.active:
+                prefix = str(kwargs.get("prefix", "")) or (str(args[0]) if args else "")
+                self.tempdir_calls.append(prefix)
+            return real_tempdir(*args, **kwargs)
+
+        def spy_connect(database, *args, **kwargs):
+            con = self.real_connect(database, *args, **kwargs)
+            if self.active:
+                self.connect_uris.append(str(database))
+                con.set_trace_callback(self.executed_sql.append)
+            return con
+
+        monkeypatch.setattr(shutil, "copyfile", spy_copyfile)
+        monkeypatch.setattr(tempfile, "TemporaryDirectory", spy_tempdir)
+        monkeypatch.setattr(sqlite3, "connect", spy_connect)
+
+        if track_opens:
+            real_os_open = os.open
+            real_path_open = Path.open
+
+            def spy_os_open(path, flags, *args, **kwargs):
+                if self.active:
+                    try:
+                        self.opened_paths.append(Path(os.fspath(path)))
+                    except TypeError:
+                        pass
+                return real_os_open(path, flags, *args, **kwargs)
+
+            def spy_path_open(self_path: Path, *args, **kwargs):
+                if self.active:
+                    self.opened_paths.append(self_path)
+                return real_path_open(self_path, *args, **kwargs)
+
+            monkeypatch.setattr(os, "open", spy_os_open)
+            monkeypatch.setattr(Path, "open", spy_path_open)
+
+    def reset(self) -> None:
+        self.copy_calls.clear()
+        self.tempdir_calls.clear()
+        self.connect_uris.clear()
+        self.executed_sql.clear()
+        self.opened_paths.clear()
+
+    def run(self, fn):
+        self.reset()
+        self.active = True
+        try:
+            return fn()
+        finally:
+            self.active = False
+
+
+def test_symlinked_sqlite_sidecars_fail_closed_without_copy_or_target_mutation(
+    tmp_path, monkeypatch
+):
+    import agroute.native_codex as native_codex
+
+    targets_dir = tmp_path / "external-targets"
+    targets_dir.mkdir()
+    spy = _SqliteIoSpy(monkeypatch, track_opens=True)
+
+    def _file_stamp(path: Path) -> tuple[int, int, int, str]:
+        st = path.lstat()
+        return (st.st_mode, st.st_size, st.st_mtime_ns, hashlib.sha256(path.read_bytes()).hexdigest())
+
+    def _assert_rejected_cleanly(state_dir: Path, db_path: Path, sidecar: Path, target: Path) -> None:
+        target_before = _file_stamp(target)
+
+        def _probe() -> None:
+            assert native_codex._sqlite_state_fingerprint(db_path) is None
+            assert (
+                native_codex._query_sqlite_zero_write(
+                    db_path, lambda con: con.execute("SELECT 1").fetchall()
+                )
+                is None
+            )
+            assert get_adapter("codex").native_agent_tracker(state_dir=state_dir).scan([ROOT]) == []
+
+        spy.run(_probe)
+        assert spy.copy_calls == []
+        assert spy.tempdir_calls == []
+        assert not any(db_path.name in uri for uri in spy.connect_uris)
+        assert sidecar not in spy.opened_paths
+        assert target not in spy.opened_paths
+        assert _file_stamp(target) == target_before
+
+    # 1. state_5.sqlite live WAL with regular active -wal (> 0 bytes) and symlinked -shm
+    # pointing to a real -shm file -> rejected by _sqlite_state_fingerprint(), never enters ?mode=ro.
+    wal_dir = tmp_path / "codex-sym-state-wal"
+    wal_state = CodexState(wal_dir, with_history=False)
+    wal_writer = None
+    try:
+        with closing(spy.real_connect(wal_state.state_db)) as con:
+            assert con.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
+            con.commit()
+        rp = wal_state.write_rollout(
+            COMPLETED_LOCKED,
+            [
+                {"timestamp": "2026-12-13T05:00:00Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}},
+                {"timestamp": "2026-12-13T05:01:00Z", "type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1"}},
+            ],
+        )
+        wal_writer = spy.real_connect(wal_state.state_db)
+        wal_writer.execute("PRAGMA wal_autocheckpoint=0")
+        wal_writer.execute(
+            "INSERT INTO threads (id, rollout_path, created_at, updated_at, source, model, reasoning_effort, archived, cwd) "
+            "VALUES (?, ?, 1797120000, 1797120090, ?, 'gpt-5.4', 'high', 0, '')",
+            (COMPLETED_LOCKED, str(rp), _spawn_source(ROOT)),
+        )
+        wal_writer.commit()
+
+        state_wal = wal_dir / "state_5.sqlite-wal"
+        state_shm = wal_dir / "state_5.sqlite-shm"
+        assert state_wal.stat().st_size > 0
+        assert state_shm.is_file()
+
+        real_shm = targets_dir / "real-state.shm"
+        state_shm.replace(real_shm)
+        os.symlink(real_shm, state_shm)
+        assert not state_wal.is_symlink() and state_wal.stat().st_size > 0
+        assert state_shm.is_symlink()
+
+        before_shm_tree = _snapshot_tree_state(wal_dir, allow_sidecars=True)
+        _assert_rejected_cleanly(wal_dir, wal_state.state_db, state_shm, real_shm)
+        assert _snapshot_tree_state(wal_dir, allow_sidecars=True) == before_shm_tree
+
+        # Control: regular -shm allows in-place ?mode=ro read with zero copy calls.
+        state_shm.unlink()
+        spy.real_copyfile(real_shm, state_shm)
+        ctrl_events = _by_agent(
+            spy.run(lambda: get_adapter("codex").native_agent_tracker(state_dir=wal_dir).scan([ROOT]))
+        )
+        assert (ctrl_events[COMPLETED_LOCKED]["event"], ctrl_events[COMPLETED_LOCKED]["reason"]) == (
+            "ended",
+            "completed",
+        )
+        assert spy.copy_calls == []
+
+        # 2. state_5.sqlite with symlinked -wal (both with regular -shm present and without -shm).
+        real_wal = targets_dir / "real-state.wal"
+        state_wal.replace(real_wal)
+        os.symlink(real_wal, state_wal)
+        _assert_rejected_cleanly(wal_dir, wal_state.state_db, state_wal, real_wal)
+
+        state_shm.unlink()
+        _assert_rejected_cleanly(wal_dir, wal_state.state_db, state_wal, real_wal)
+
+        # Control: restoring regular -wal reads the uncheckpointed row cleanly.
+        state_wal.unlink()
+        spy.real_copyfile(real_wal, state_wal)
+        wal_ctrl = _by_agent(get_adapter("codex").native_agent_tracker(state_dir=wal_dir).scan([ROOT]))
+        assert (wal_ctrl[COMPLETED_LOCKED]["event"], wal_ctrl[COMPLETED_LOCKED]["reason"]) == (
+            "ended",
+            "completed",
+        )
+    finally:
+        if wal_writer is not None:
+            wal_writer.close()
+        wal_state.close()
+
+    # 3. state_5.sqlite with symlinked rollback -journal pointing to a real PERSIST -journal file.
+    j_dir = tmp_path / "codex-sym-state-journal"
+    j_state = CodexState(j_dir, with_history=False)
+    try:
+        j_rp = j_state.write_rollout(
+            COMPLETED_LOCKED,
+            [
+                {"timestamp": "2026-12-13T05:00:00Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "j1"}},
+                {"timestamp": "2026-12-13T05:02:00Z", "type": "event_msg", "payload": {"type": "task_complete", "turn_id": "j1"}},
+            ],
+        )
+        j_state.add_thread(COMPLETED_LOCKED, source=_spawn_source(ROOT), rollout_path=j_rp)
+        with closing(spy.real_connect(j_state.state_db)) as con:
+            assert con.execute("PRAGMA journal_mode=PERSIST").fetchone()[0].lower() == "persist"
+            con.execute("UPDATE threads SET updated_at = 1797120095 WHERE id = ?", (COMPLETED_LOCKED,))
+            con.commit()
+
+        state_journal = j_dir / "state_5.sqlite-journal"
+        assert state_journal.is_file() and state_journal.stat().st_size > 0
+        real_journal = targets_dir / "real-state.journal"
+        state_journal.replace(real_journal)
+        os.symlink(real_journal, state_journal)
+        _assert_rejected_cleanly(j_dir, j_state.state_db, state_journal, real_journal)
+
+        state_journal.unlink()
+        spy.real_copyfile(real_journal, state_journal)
+        j_ctrl = _by_agent(get_adapter("codex").native_agent_tracker(state_dir=j_dir).scan([ROOT]))
+        assert (j_ctrl[COMPLETED_LOCKED]["event"], j_ctrl[COMPLETED_LOCKED]["reason"]) == (
+            "ended",
+            "completed",
+        )
+    finally:
+        j_state.close()
+
+    # 4. thread_history_1.sqlite with symlinked -shm, -wal, and -journal while state_5.sqlite is clean.
+    h_dir = tmp_path / "codex-sym-history"
+    h_state = CodexState(h_dir)
+    h_writer = None
+    try:
+        assert h_state.history_db is not None
+        # Empty rollout ensures rollout fallback cannot mask a rejected history DB.
+        h_state.add_thread(COMPLETED_LOCKED, source=_spawn_source(ROOT), rollout_records=[])
+        with closing(spy.real_connect(h_state.history_db)) as con:
+            assert con.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
+            con.commit()
+        h_writer = spy.real_connect(h_state.history_db)
+        h_writer.execute("PRAGMA wal_autocheckpoint=0")
+        h_writer.execute(
+            "INSERT INTO thread_turns (thread_id, turn_id, rollout_ordinal, status, started_at, completed_at) "
+            "VALUES (?, 'h1', 1, 'completed', 1797120010, 1797120055)",
+            (COMPLETED_LOCKED,),
+        )
+        h_writer.commit()
+
+        hist_wal = h_dir / "thread_history_1.sqlite-wal"
+        hist_shm = h_dir / "thread_history_1.sqlite-shm"
+        assert hist_wal.stat().st_size > 0 and hist_shm.is_file()
+
+        real_h_shm = targets_dir / "real-hist.shm"
+        hist_shm.replace(real_h_shm)
+        os.symlink(real_h_shm, hist_shm)
+        _assert_rejected_cleanly(h_dir, h_state.history_db, hist_shm, real_h_shm)
+        hist_shm.unlink()
+        spy.real_copyfile(real_h_shm, hist_shm)
+
+        real_h_wal = targets_dir / "real-hist.wal"
+        hist_wal.replace(real_h_wal)
+        os.symlink(real_h_wal, hist_wal)
+        _assert_rejected_cleanly(h_dir, h_state.history_db, hist_wal, real_h_wal)
+        hist_wal.unlink()
+        spy.real_copyfile(real_h_wal, hist_wal)
+
+        h_wal_ctrl = _by_agent(get_adapter("codex").native_agent_tracker(state_dir=h_dir).scan([ROOT]))
+        assert (h_wal_ctrl[COMPLETED_LOCKED]["event"], h_wal_ctrl[COMPLETED_LOCKED]["reason"]) == (
+            "ended",
+            "completed",
+        )
+        h_writer.close()
+        h_writer = None
+
+        with closing(spy.real_connect(h_state.history_db)) as con:
+            assert con.execute("PRAGMA journal_mode=PERSIST").fetchone()[0].lower() == "persist"
+            con.execute("UPDATE thread_turns SET completed_at = 1797120058 WHERE thread_id = ?", (COMPLETED_LOCKED,))
+            con.commit()
+        hist_journal = h_dir / "thread_history_1.sqlite-journal"
+        assert hist_journal.is_file() and hist_journal.stat().st_size > 0
+        real_h_journal = targets_dir / "real-hist.journal"
+        hist_journal.replace(real_h_journal)
+        os.symlink(real_h_journal, hist_journal)
+        _assert_rejected_cleanly(h_dir, h_state.history_db, hist_journal, real_h_journal)
+    finally:
+        if h_writer is not None:
+            h_writer.close()
+        h_state.close()
+
+
+def test_oversized_sidecars_with_small_main_db_respect_snapshot_cap(tmp_path, monkeypatch):
+    import agroute.native_codex as native_codex
+
+    isolated_tmp = tmp_path / "isolated-tmp"
+    isolated_tmp.mkdir()
+    monkeypatch.setattr(tempfile, "tempdir", str(isolated_tmp))
+    spy = _SqliteIoSpy(monkeypatch)
+
+    # 1. Small main DB (<= cap) + oversized active -wal (> cap) without -shm:
+    # NEVER calls shutil.copyfile or creates agroute-codex-ro-* temp dirs, and fails closed cleanly.
+    wal_dir = tmp_path / "codex-oversized-wal-sidecar"
+    wal_state = CodexState(wal_dir, with_history=False)
+    writer = None
+    try:
+        with closing(spy.real_connect(wal_state.state_db)) as con:
+            assert con.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
+            con.commit()
+        rp = wal_state.write_rollout(
+            COMPLETED_LOCKED,
+            [
+                {"timestamp": "2026-12-13T05:00:00Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "w1"}},
+                {"timestamp": "2026-12-13T05:01:00Z", "type": "event_msg", "payload": {"type": "task_complete", "turn_id": "w1"}},
+            ],
+        )
+        writer = spy.real_connect(wal_state.state_db)
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute(
+            "INSERT INTO threads (id, rollout_path, created_at, updated_at, source, model, reasoning_effort, archived, cwd) "
+            "VALUES (?, ?, 1797120000, 1797120090, ?, 'gpt-5.4', 'high', 0, '')",
+            (COMPLETED_LOCKED, str(rp), _spawn_source(ROOT)),
+        )
+        writer.commit()
+        for step in range(25):
+            writer.execute(
+                "UPDATE threads SET updated_at = ? WHERE id = ?",
+                (1797120091 + step, COMPLETED_LOCKED),
+            )
+            writer.commit()
+
+        shm_path = wal_dir / "state_5.sqlite-shm"
+        wal_path = wal_dir / "state_5.sqlite-wal"
+        shm_path.unlink()
+        assert not shm_path.exists()
+        db_size = wal_state.state_db.stat().st_size
+        wal_size = wal_path.stat().st_size
+        assert db_size < wal_size
+
+        tracker = get_adapter("codex").native_agent_tracker(state_dir=wal_dir)
+
+        def _assert_oversized_wal_fails_closed() -> None:
+            assert (
+                wal_state.state_db.stat().st_size
+                <= native_codex._MAX_SQLITE_SNAPSHOT_COPY_BYTES
+                < wal_path.stat().st_size
+            )
+            before_tree = _snapshot_tree_state(wal_dir, allow_sidecars=True)
+
+            def _probe() -> None:
+                assert (
+                    native_codex._query_sqlite_zero_write(
+                        wal_state.state_db, lambda con: con.execute("SELECT id FROM threads").fetchall()
+                    )
+                    is None
+                )
+                assert tracker.scan([ROOT]) == []
+
+            spy.run(_probe)
+            assert spy.copy_calls == []
+            assert spy.tempdir_calls == []
+            assert list(isolated_tmp.iterdir()) == []
+            assert spy.connect_uris == []
+            assert not shm_path.exists()
+            assert _snapshot_tree_state(wal_dir, allow_sidecars=True) == before_tree
+
+        # 1a. Monkeypatched cap between db_size and wal_size (db_size <= cap < sidecars_size).
+        monkeypatch.setattr(native_codex, "_MAX_SQLITE_SNAPSHOT_COPY_BYTES", db_size, raising=False)
+        _assert_oversized_wal_fails_closed()
+
+        # 1b. Control: restoring cap to 16 MiB (both db_size and wal_size <= cap) reads via bounded copy.
+        monkeypatch.setattr(native_codex, "_MAX_SQLITE_SNAPSHOT_COPY_BYTES", 16 << 20, raising=False)
+        wal_ctrl = _by_agent(spy.run(lambda: tracker.scan([ROOT])))
+        assert (wal_ctrl[COMPLETED_LOCKED]["event"], wal_ctrl[COMPLETED_LOCKED]["reason"]) == (
+            "ended",
+            "completed",
+        )
+        assert len(spy.copy_calls) == 2
+        assert spy.tempdir_calls == ["agroute-codex-ro-"]
+        assert not shm_path.exists()
+
+        # 1c. Real default 16 MiB cap with sparse-extended -wal > 16 MiB while db_size <= 16 MiB.
+        os.truncate(wal_path, (16 << 20) + 65536)
+        _assert_oversized_wal_fails_closed()
+    finally:
+        if writer is not None:
+            writer.close()
+        wal_state.close()
+
+    # 2. Small main DB (<= cap) + oversized active rollback -journal (> cap):
+    # NEVER calls shutil.copyfile or creates agroute-codex-ro-* temp dirs, and opens directly via
+    # ?mode=ro + PRAGMA query_only = ON so rows remain readable cleanly.
+    journal_dir = tmp_path / "codex-oversized-journal-sidecar"
+    j_state = CodexState(journal_dir, with_history=False)
+    try:
+        j_rp = j_state.write_rollout(
+            COMPLETED_LOCKED,
+            [
+                {"timestamp": "2026-12-13T05:00:00Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "j1"}},
+                {"timestamp": "2026-12-13T05:02:00Z", "type": "event_msg", "payload": {"type": "task_complete", "turn_id": "j1"}},
+            ],
+        )
+        j_state.add_thread(COMPLETED_LOCKED, source=_spawn_source(ROOT), rollout_path=j_rp)
+        with closing(spy.real_connect(j_state.state_db)) as con:
+            assert con.execute("PRAGMA journal_mode=PERSIST").fetchone()[0].lower() == "persist"
+            con.execute("UPDATE threads SET updated_at = 1797120095 WHERE id = ?", (COMPLETED_LOCKED,))
+            con.commit()
+            con.execute("VACUUM")
+
+        journal_path = journal_dir / "state_5.sqlite-journal"
+        assert journal_path.is_file()
+        j_db_size = j_state.state_db.stat().st_size
+        j_size = journal_path.stat().st_size
+        assert j_db_size < j_size
+
+        j_tracker = get_adapter("codex").native_agent_tracker(state_dir=journal_dir)
+        expected_uri = f"{j_state.state_db.resolve().as_uri()}?mode=ro"
+
+        def _assert_oversized_journal_reads_directly() -> None:
+            assert (
+                j_state.state_db.stat().st_size
+                <= native_codex._MAX_SQLITE_SNAPSHOT_COPY_BYTES
+                < journal_path.stat().st_size
+            )
+            before_tree = _snapshot_tree_state(journal_dir, allow_sidecars=True)
+
+            def _probe() -> tuple[list[tuple], dict[str, dict]]:
+                rows = native_codex._query_sqlite_zero_write(
+                    j_state.state_db, lambda con: con.execute("SELECT id FROM threads").fetchall()
+                )
+                return rows, _by_agent(j_tracker.scan([ROOT]))
+
+            direct_rows, j_events = spy.run(_probe)
+            assert direct_rows == [(COMPLETED_LOCKED,)]
+            assert (j_events[COMPLETED_LOCKED]["event"], j_events[COMPLETED_LOCKED]["reason"]) == (
+                "ended",
+                "completed",
+            )
+            assert spy.copy_calls == []
+            assert spy.tempdir_calls == []
+            assert list(isolated_tmp.iterdir()) == []
+            assert spy.connect_uris == [expected_uri, expected_uri]
+            assert spy.executed_sql.count("PRAGMA query_only = ON") == 2
+            assert _snapshot_tree_state(journal_dir, allow_sidecars=True) == before_tree
+
+        # 2a. Monkeypatched cap between j_db_size and j_size (db_size <= cap < sidecars_size).
+        monkeypatch.setattr(native_codex, "_MAX_SQLITE_SNAPSHOT_COPY_BYTES", j_db_size, raising=False)
+        _assert_oversized_journal_reads_directly()
+
+        # 2b. Control: restoring cap to 16 MiB (both j_db_size and j_size <= cap) uses bounded snapshot copy.
+        monkeypatch.setattr(native_codex, "_MAX_SQLITE_SNAPSHOT_COPY_BYTES", 16 << 20, raising=False)
+        j_ctrl = _by_agent(spy.run(lambda: j_tracker.scan([ROOT])))
+        assert (j_ctrl[COMPLETED_LOCKED]["event"], j_ctrl[COMPLETED_LOCKED]["reason"]) == (
+            "ended",
+            "completed",
+        )
+        assert len(spy.copy_calls) == 2
+        assert spy.tempdir_calls == ["agroute-codex-ro-"]
+
+        # 2c. Real default 16 MiB cap with sparse-extended -journal > 16 MiB while j_db_size <= 16 MiB.
+        os.truncate(journal_path, (16 << 20) + 4096)
+        _assert_oversized_journal_reads_directly()
+    finally:
+        j_state.close()

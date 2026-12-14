@@ -338,8 +338,12 @@ def _query_sqlite_zero_write(
                 con.execute("PRAGMA query_only = ON")
                 return query_fn(con)
             except sqlite3.OperationalError:
-                # Writer may have checkpointed, closed, and unlinked -wal/-shm mid-open;
-                # retry so the next iteration re-fingerprints and uses ?mode=ro&immutable=1.
+                # If a live WAL writer checkpoints, closes, and unlinks -wal/-shm between
+                # _sqlite_state_fingerprint() and query_fn(con)'s first statement, SQLite's Unix
+                # VFS raises OperationalError when sidecar creation is denied (e.g., 0o555 dirs) or
+                # on transient lock/I/O contention; retrying re-fingerprints and switches to
+                # ?mode=ro&immutable=1. (In a writable dir, Unix VFS may instead recreate a 0-byte
+                # -wal and -shm for that query before subsequent scans see it as cleanly closed.)
                 continue
             except (sqlite3.Error, OSError):
                 return None
