@@ -66,6 +66,8 @@ _TURN_STATUSES = frozenset({"inProgress", "completed", "interrupted", "failed"})
 
 _MAX_SPAWN_DEPTH = 32
 _MAX_SQLITE_SNAPSHOT_ATTEMPTS = 3
+_MAX_SQLITE_SNAPSHOT_COPY_BYTES = 16 << 20
+_SQLITE_TURN_QUERY_BATCH_SIZE = 500
 _LAUNCH_HEAD_LINES = 64
 _LAUNCH_HEAD_BYTES = 512 * 1024
 _MAX_FORK_SKIP_BYTES = 1024 * 1024
@@ -249,23 +251,25 @@ def _file_version_stamp(path: Path, *, head_bytes: int, tail_bytes: int = 0) -> 
 
 def _sqlite_state_fingerprint(
     db_path: Path,
-) -> tuple[tuple[object, ...], list[tuple[str, Path]]] | None:
-    """Capture a consistency stamp for `db_path` + its `-wal`/`-journal` sidecars."""
+) -> tuple[tuple[object, ...], list[tuple[str, Path, int]], bool] | None:
+    """Capture a consistency stamp for `db_path` + its `-wal`/`-journal` sidecars and `-shm` presence."""
     db_stamp = _file_version_stamp(db_path, head_bytes=100)
     if db_stamp is None:
         return None
-    active_sidecars: list[tuple[str, Path]] = []
+    active_sidecars: list[tuple[str, Path, int]] = []
     sidecar_stamps: list[tuple[str, tuple[object, ...] | None]] = []
+    shm_present = False
     for suffix in ("-wal", "-shm", "-journal"):
         sidecar = db_path.with_name(db_path.name + suffix)
         if sidecar.is_symlink():
             return None
-        if suffix not in ("-wal", "-journal"):
-            continue
         try:
             exists = sidecar.is_file()
         except OSError:
             return None
+        if suffix == "-shm":
+            shm_present = exists
+            continue
         if not exists:
             sidecar_stamps.append((suffix, None))
             continue
@@ -274,27 +278,32 @@ def _sqlite_state_fingerprint(
             return None
         size = stamp[2]
         if isinstance(size, int) and size > 0:
-            active_sidecars.append((suffix, sidecar))
+            active_sidecars.append((suffix, sidecar, size))
             sidecar_stamps.append((suffix, stamp))
         else:
             sidecar_stamps.append((suffix, None))
-    return (db_stamp, tuple(sidecar_stamps)), active_sidecars
+    return (db_stamp, tuple(sidecar_stamps)), active_sidecars, shm_present
 
 
 def _query_sqlite_zero_write(
     db_path: Path, query_fn: Callable[[sqlite3.Connection], T | None]
 ) -> T | None:
-    """Query `db_path` with zero writes to `db_path.parent` and optimistic snapshot verification.
+    """Query `db_path` without mutating DB/WAL files or copying multi-gigabyte databases into `/tmp`.
 
-    Verifies that main-DB and WAL/journal headers, sizes, inodes, and frame tails remain unchanged
-    across the read or copy, retrying up to `_MAX_SQLITE_SNAPSHOT_ATTEMPTS` on concurrent
-    checkpoints/writes and returning `None` rather than a torn cross-checkpoint view.
+    - Clean closed databases (no active `-wal` or `-journal`): open directly with
+      `?mode=ro&immutable=1` and verify pre/post `_sqlite_state_fingerprint` stamps.
+    - Live WAL databases (active `-wal` > 0 bytes, no active `-journal`, and existing `-shm`):
+      open directly in place with `?mode=ro` and `PRAGMA query_only = ON` (zero file copies).
+    - Rare unrecovered `-wal` without `-shm` or active rollback `-journal`: copy into a temporary
+      directory only when both the DB and active sidecars are within `_MAX_SQLITE_SNAPSHOT_COPY_BYTES`
+      (16 MiB); oversized rollback journals open directly with `?mode=ro` + `PRAGMA query_only = ON`,
+      and oversized unrecovered `-wal` without `-shm` fails closed to `None`.
     """
     for _ in range(_MAX_SQLITE_SNAPSHOT_ATTEMPTS):
         pre = _sqlite_state_fingerprint(db_path)
         if pre is None:
             return None
-        pre_stamp, active_sidecars = pre
+        pre_stamp, active_sidecars, shm_present = pre
 
         if not active_sidecars:
             con: sqlite3.Connection | None = None
@@ -317,12 +326,57 @@ def _query_sqlite_zero_write(
                 return result
             continue
 
+        active_suffixes = {suffix for suffix, _, _ in active_sidecars}
+        if active_suffixes == {"-wal"} and shm_present:
+            con = None
+            try:
+                con = sqlite3.connect(
+                    f"{db_path.resolve().as_uri()}?mode=ro",
+                    uri=True,
+                    timeout=2.0,
+                )
+                con.execute("PRAGMA query_only = ON")
+                return query_fn(con)
+            except sqlite3.OperationalError:
+                # Writer may have checkpointed, closed, and unlinked -wal/-shm mid-open;
+                # retry so the next iteration re-fingerprints and uses ?mode=ro&immutable=1.
+                continue
+            except (sqlite3.Error, OSError):
+                return None
+            finally:
+                if con is not None:
+                    con.close()
+
+        db_size = pre_stamp[0][2]
+        sidecars_size = sum(size for _, _, size in active_sidecars)
+        if (
+            not isinstance(db_size, int)
+            or db_size > _MAX_SQLITE_SNAPSHOT_COPY_BYTES
+            or sidecars_size > _MAX_SQLITE_SNAPSHOT_COPY_BYTES
+        ):
+            if "-wal" in active_suffixes:
+                return None
+            con = None
+            try:
+                con = sqlite3.connect(
+                    f"{db_path.resolve().as_uri()}?mode=ro",
+                    uri=True,
+                    timeout=2.0,
+                )
+                con.execute("PRAGMA query_only = ON")
+                return query_fn(con)
+            except (sqlite3.Error, OSError):
+                return None
+            finally:
+                if con is not None:
+                    con.close()
+
         with tempfile.TemporaryDirectory(prefix="agroute-codex-ro-") as tmp_dir:
             snap_db = Path(tmp_dir) / db_path.name
             con = None
             try:
                 shutil.copyfile(db_path, snap_db)
-                for suffix, sidecar in active_sidecars:
+                for suffix, sidecar, _ in active_sidecars:
                     shutil.copyfile(sidecar, Path(tmp_dir) / (db_path.name + suffix))
             except FileNotFoundError:
                 # A sidecar disappeared during checkpoint truncation; retry for a fresh stamp.
@@ -338,6 +392,7 @@ def _query_sqlite_zero_write(
 
             try:
                 con = sqlite3.connect(f"{snap_db.as_uri()}?mode=ro", uri=True, timeout=2.0)
+                con.execute("PRAGMA query_only = ON")
                 return query_fn(con)
             except (sqlite3.Error, OSError):
                 return None
@@ -767,8 +822,15 @@ class CodexNativeTracker:
             return None
         return self._resolve_child_rollout_path(threads[thread_id]["rollout_path"])
 
-    def _read_turns_by_thread(self) -> tuple[bool, dict[str, list[dict]]] | None:
+    def _read_turns_by_thread(
+        self, thread_ids: Iterable[str] | None = None
+    ) -> tuple[bool, dict[str, list[dict]]] | None:
         """Return `(history_present, {thread_id: ordered_turns})` or `None` if a present DB is invalid."""
+        target_ids: list[str] | None = None
+        if thread_ids is not None:
+            target_ids = [tid for tid in dict.fromkeys(thread_ids) if valid_thread_id(tid)]
+            if not target_ids:
+                return False, {}
         db_path = _highest_numbered_sqlite(self.state_dir, _HISTORY_DB_RE)
         if db_path is None:
             return False, {}
@@ -779,11 +841,24 @@ class CodexNativeTracker:
                 return None
             turn_id_expr = "typeof(turn_id), turn_id" if "turn_id" in columns else "'null', NULL"
             db.text_factory = bytes
-            return db.execute(
+            select_prefix = (
                 "SELECT typeof(thread_id), thread_id, rollout_ordinal, rowid, "
                 f"typeof(status), status, started_at, completed_at, {turn_id_expr} "
                 "FROM thread_turns"
-            ).fetchall()
+            )
+            if target_ids is None:
+                return db.execute(select_prefix).fetchall()
+            out: list[tuple] = []
+            for start in range(0, len(target_ids), _SQLITE_TURN_QUERY_BATCH_SIZE):
+                batch = target_ids[start : start + _SQLITE_TURN_QUERY_BATCH_SIZE]
+                placeholders = ",".join("?" for _ in batch)
+                out.extend(
+                    db.execute(
+                        f"{select_prefix} WHERE thread_id IN ({placeholders})",
+                        batch,
+                    ).fetchall()
+                )
+            return out
 
         rows = _query_sqlite_zero_write(db_path, fetch_rows)
         if rows is None:
@@ -1136,10 +1211,6 @@ class CodexNativeTracker:
         if loaded is None:
             return []
         threads, cwd_by_tid = loaded
-        turns_result = self._read_turns_by_thread()
-        if turns_result is None:
-            return []
-        _, turns_by_thread = turns_result
 
         descendants_set: set[str] = set()
         if owners:
@@ -1158,6 +1229,11 @@ class CodexNativeTracker:
         descendants = sorted(descendants_set)
         if not descendants:
             return []
+
+        turns_result = self._read_turns_by_thread(descendants)
+        if turns_result is None:
+            return []
+        _, turns_by_thread = turns_result
 
         scan_at = ScanTime(format_timestamp(now if now is not None else datetime.now(timezone.utc)))
         locks: ProcLocksSnapshot | None = None

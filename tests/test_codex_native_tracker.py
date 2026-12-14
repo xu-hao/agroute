@@ -1484,7 +1484,17 @@ def test_fixture_teardown_removes_created_codex_runtime_trees(tmp_path):
     assert not transient_root.exists()
 
 
-def test_wal_mode_clean_and_live_uncheckpointed_databases_preserve_zero_write_contract(tmp_path):
+def _snapshot_non_shm_state(root: Path) -> dict[str, tuple[int, int, int, str]]:
+    return {
+        rel: entry
+        for rel, entry in _snapshot_tree_state(root, allow_sidecars=True).items()
+        if not rel.endswith("-shm")
+    }
+
+
+def test_wal_mode_clean_and_live_uncheckpointed_databases_preserve_zero_write_contract(
+    tmp_path, monkeypatch
+):
     wal_dir = tmp_path / "codex-wal-runtime"
     wal_state = CodexState(wal_dir)
     state_writer = None
@@ -1501,15 +1511,37 @@ def test_wal_mode_clean_and_live_uncheckpointed_databases_preserve_zero_write_co
         wal_state.add_turn(LIVE, status="inProgress", started_at=1797120010)
         wal_state.hold_lock(LIVE)
 
-        # 1. Cleanly closed WAL-mode databases have no -wal/-shm sidecars; scanning must NOT create them.
+        copy_calls: list[tuple[str, str]] = []
+        real_copyfile = shutil.copyfile
+
+        def spy_copyfile(src, dst, *args, **kwargs):
+            copy_calls.append((str(src), str(dst)))
+            return real_copyfile(src, dst, *args, **kwargs)
+
+        monkeypatch.setattr(shutil, "copyfile", spy_copyfile)
+
+        # 1. Cleanly closed WAL-mode databases have no -wal/-shm sidecars; scanning must NOT create them
+        # in either a writable or a 0o555 read-only directory.
         before_clean = _snapshot_tree_state(wal_dir, allow_sidecars=False)
         tracker = get_adapter("codex").native_agent_tracker(state_dir=wal_dir)
         clean_events = _by_agent(tracker.scan([ROOT]))
         assert clean_events[LIVE]["event"] == "started"
         assert _snapshot_tree_state(wal_dir, allow_sidecars=False) == before_clean
+        assert copy_calls == []
 
-        # 2. Live uncheckpointed WAL writers: committed rows sitting only in -wal must be visible
-        # while leaving state_dir (DB, -wal, -shm, and directory entries) 100% unmodified.
+        wal_dir.chmod(0o555)
+        try:
+            ro_clean_events = _by_agent(tracker.scan([ROOT]))
+            assert ro_clean_events[LIVE]["event"] == "started"
+            assert _snapshot_tree_state(wal_dir, allow_sidecars=False) == before_clean
+            assert copy_calls == []
+        finally:
+            wal_dir.chmod(0o755)
+
+        # 2. Live uncheckpointed WAL writers (existing -wal + -shm): committed rows sitting only in -wal
+        # must be read directly in place with ZERO temp-dir file copies, leaving directory entries and all
+        # non-SHM files (main DBs, -wal files, rollouts, locks) 100% byte-for-byte, size, and mtime identical
+        # and -shm file sizes unchanged.
         rp = wal_state.write_rollout(COMPLETED_LOCKED, [])
         state_writer = sqlite3.connect(wal_state.state_db)
         state_writer.execute("PRAGMA wal_autocheckpoint=0")
@@ -1530,16 +1562,46 @@ def test_wal_mode_clean_and_live_uncheckpointed_databases_preserve_zero_write_co
         )
         hist_writer.commit()
         assert (wal_dir / "state_5.sqlite-wal").stat().st_size > 0
+        assert (wal_dir / "state_5.sqlite-shm").is_file()
         assert (wal_dir / "thread_history_1.sqlite-wal").stat().st_size > 0
+        assert (wal_dir / "thread_history_1.sqlite-shm").is_file()
 
-        before_live = _snapshot_tree_state(wal_dir, allow_sidecars=True)
+        before_live_all = _snapshot_tree_state(wal_dir, allow_sidecars=True)
+        before_live_non_shm = _snapshot_non_shm_state(wal_dir)
         live_events = _by_agent(tracker.scan([ROOT]))
+        assert copy_calls == []
         assert live_events[LIVE]["event"] == "started"
         assert (live_events[COMPLETED_LOCKED]["event"], live_events[COMPLETED_LOCKED]["reason"]) == (
             "ended",
             "completed",
         )
-        assert _snapshot_tree_state(wal_dir, allow_sidecars=True) == before_live
+        after_live_all = _snapshot_tree_state(wal_dir, allow_sidecars=True)
+        assert set(after_live_all) == set(before_live_all)
+        assert _snapshot_non_shm_state(wal_dir) == before_live_non_shm
+        for shm_rel in ("state_5.sqlite-shm", "thread_history_1.sqlite-shm"):
+            assert after_live_all[shm_rel][:2] == before_live_all[shm_rel][:2]
+
+        # 3. Read-only live WAL (all files 0o444 inside a 0o555 directory while writers remain open):
+        # scanning still reads live uncheckpointed WAL rows with ZERO bytes modified even in -shm.
+        for path in sorted(wal_dir.rglob("*"), reverse=True):
+            if not path.is_symlink():
+                path.chmod(0o555 if path.is_dir() else 0o444)
+        wal_dir.chmod(0o555)
+        try:
+            before_ro_live = _snapshot_tree_state(wal_dir, allow_sidecars=True)
+            ro_live_events = _by_agent(tracker.scan([ROOT]))
+            assert copy_calls == []
+            assert ro_live_events[LIVE]["event"] == "started"
+            assert (
+                ro_live_events[COMPLETED_LOCKED]["event"],
+                ro_live_events[COMPLETED_LOCKED]["reason"],
+            ) == ("ended", "completed")
+            assert _snapshot_tree_state(wal_dir, allow_sidecars=True) == before_ro_live
+        finally:
+            wal_dir.chmod(0o755)
+            for path in sorted(wal_dir.rglob("*")):
+                if not path.is_symlink():
+                    path.chmod(0o755 if path.is_dir() else 0o644)
     finally:
         if state_writer is not None:
             state_writer.close()
@@ -1901,6 +1963,7 @@ def test_wal_snapshot_detects_concurrent_checkpoint_between_db_and_wal_copy(tmp_
                 (pad_id, str(rp_a), "/" + ("p" * 300)),
             )
         writer.commit()
+        (wal_dir / "state_5.sqlite-shm").unlink(missing_ok=True)
 
         real_copyfile = shutil.copyfile
         inject_count = {"n": 0, "limit": 1, "db_copies": 0}
@@ -1923,6 +1986,7 @@ def test_wal_snapshot_detects_concurrent_checkpoint_between_db_and_wal_copy(tmp_
                         ("zzzz-zz-" + COMPLETED_LOCKED, str(rp_b), 1797120070 + inject_count["n"], _spawn_source(ROOT)),
                     )
                     writer.commit()
+                    (wal_dir / "state_5.sqlite-shm").unlink(missing_ok=True)
             return res
 
         monkeypatch.setattr(shutil, "copyfile", racing_copyfile)
@@ -1948,6 +2012,7 @@ def test_wal_snapshot_detects_concurrent_checkpoint_between_db_and_wal_copy(tmp_
             (INTERRUPTED, str(extra_rp), _spawn_source(ROOT)),
         )
         writer.commit()
+        (wal_dir / "state_5.sqlite-shm").unlink(missing_ok=True)
         inject_count["n"] = 0
         inject_count["limit"] = 99
         assert tracker.scan([ROOT]) == []
@@ -2547,3 +2612,271 @@ def test_codex_nondumpable_peer_does_not_hide_released_lock(codex_state, nondump
     tracker = get_adapter("codex").native_agent_tracker(state_dir=codex_state.root, proc_root=nondumpable_proc())
     event = _by_agent(tracker.scan([ROOT]))[ORPHAN_UNHELD]
     assert (event["event"], event["reason"]) == ("ended", "owner_gone")
+
+
+def test_oversized_db_and_unrecovered_wal_or_rollback_journal_never_copy_to_tmp(
+    tmp_path, monkeypatch
+):
+    import agroute.native_codex as native_codex
+
+    # 1. Unrecovered WAL without -shm when DB exceeds _MAX_SQLITE_SNAPSHOT_COPY_BYTES (> 16 MiB):
+    # must NEVER call shutil.copyfile, must NEVER create -shm in state_dir, and must fail closed to [].
+    wal_dir = tmp_path / "codex-oversized-wal"
+    wal_state = CodexState(wal_dir, with_history=False)
+    writer = None
+    try:
+        with closing(sqlite3.connect(wal_state.state_db)) as con:
+            assert con.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
+            con.commit()
+
+        rp = wal_state.write_rollout(
+            COMPLETED_LOCKED,
+            [
+                {"timestamp": "2026-12-13T05:00:00Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1"}},
+                {"timestamp": "2026-12-13T05:01:00Z", "type": "event_msg", "payload": {"type": "task_complete", "turn_id": "t1"}},
+            ],
+        )
+        writer = sqlite3.connect(wal_state.state_db)
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute(
+            "INSERT INTO threads (id, rollout_path, created_at, updated_at, source, model, reasoning_effort, archived, cwd) "
+            "VALUES (?, ?, 1797120000, 1797120090, ?, 'gpt-5.4', 'high', 0, '')",
+            (COMPLETED_LOCKED, str(rp), _spawn_source(ROOT)),
+        )
+        writer.commit()
+
+        copy_calls: list[tuple[str, str]] = []
+        real_copyfile = shutil.copyfile
+
+        def spy_copyfile(src, dst, *args, **kwargs):
+            copy_calls.append((str(src), str(dst)))
+            return real_copyfile(src, dst, *args, **kwargs)
+
+        monkeypatch.setattr(shutil, "copyfile", spy_copyfile)
+        tracker = get_adapter("codex").native_agent_tracker(state_dir=wal_dir)
+
+        # 1a. Live WAL with existing -shm still works even when main DB is sparse-extended > 16 MiB,
+        # because live WAL with -shm opens directly via ?mode=ro + PRAGMA query_only = ON with zero copy.
+        orig_db_bytes = wal_state.state_db.read_bytes()
+        os.truncate(wal_state.state_db, (16 << 20) + 65536)
+        assert wal_state.state_db.stat().st_size > (16 << 20)
+        live_oversized_events = _by_agent(tracker.scan([ROOT]))
+        assert copy_calls == []
+        assert (
+            live_oversized_events[COMPLETED_LOCKED]["event"],
+            live_oversized_events[COMPLETED_LOCKED]["reason"],
+        ) == ("ended", "completed")
+
+        # 1b. Remove -shm so -wal is unrecovered without -shm while DB > 16 MiB:
+        # must refuse to copy > 16 MiB into /tmp, must not create -shm, and must fail closed to [].
+        shm_path = wal_dir / "state_5.sqlite-shm"
+        shm_path.unlink()
+        assert not shm_path.exists()
+        before_unrecovered = _snapshot_tree_state(wal_dir, allow_sidecars=True)
+        assert tracker.scan([ROOT]) == []
+        assert copy_calls == []
+        assert not shm_path.exists()
+        assert _snapshot_tree_state(wal_dir, allow_sidecars=True) == before_unrecovered
+
+        # 1c. Restore original small DB size (<= 16 MiB) with missing -shm:
+        # small unrecovered WAL uses bounded fallback copy, reads the WAL row, and creates no -shm in wal_dir.
+        wal_state.state_db.write_bytes(orig_db_bytes)
+        small_unrecovered = _by_agent(tracker.scan([ROOT]))
+        assert (
+            small_unrecovered[COMPLETED_LOCKED]["event"],
+            small_unrecovered[COMPLETED_LOCKED]["reason"],
+        ) == ("ended", "completed")
+        assert len(copy_calls) == 2
+        assert not shm_path.exists()
+
+        # 1d. Monkeypatch _MAX_SQLITE_SNAPSHOT_COPY_BYTES to a tiny cap (e.g. 128 bytes) so sidecar/DB exceeds cap:
+        # must not call copyfile and must fail closed to [].
+        copy_calls.clear()
+        monkeypatch.setattr(native_codex, "_MAX_SQLITE_SNAPSHOT_COPY_BYTES", 128, raising=False)
+        assert tracker.scan([ROOT]) == []
+        assert copy_calls == []
+        monkeypatch.setattr(native_codex, "_MAX_SQLITE_SNAPSHOT_COPY_BYTES", 16 << 20, raising=False)
+    finally:
+        if writer is not None:
+            writer.close()
+        wal_state.close()
+
+    # 2. Oversized database with an active rollback -journal (> 16 MiB):
+    # never copies into /tmp; reads directly via ?mode=ro + PRAGMA query_only = ON.
+    journal_dir = tmp_path / "codex-oversized-journal"
+    j_state = CodexState(journal_dir, with_history=False)
+    try:
+        j_rp = j_state.write_rollout(
+            COMPLETED_LOCKED,
+            [
+                {"timestamp": "2026-12-13T05:00:00Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "j1"}},
+                {"timestamp": "2026-12-13T05:02:00Z", "type": "event_msg", "payload": {"type": "task_complete", "turn_id": "j1"}},
+            ],
+        )
+        j_state.add_thread(COMPLETED_LOCKED, source=_spawn_source(ROOT), rollout_path=j_rp)
+        # Create a non-empty -journal sidecar and set a small copy cap so the DB exceeds the copy cap.
+        journal_sidecar = journal_dir / "state_5.sqlite-journal"
+        journal_sidecar.write_bytes(b"\x00" * 512)
+        copy_calls_j: list[tuple[str, str]] = []
+        monkeypatch.setattr(
+            shutil,
+            "copyfile",
+            lambda src, dst, *a, **kw: copy_calls_j.append((str(src), str(dst))),
+        )
+        monkeypatch.setattr(native_codex, "_MAX_SQLITE_SNAPSHOT_COPY_BYTES", 128, raising=False)
+        before_journal = _snapshot_tree_state(journal_dir, allow_sidecars=True)
+        j_events = _by_agent(get_adapter("codex").native_agent_tracker(state_dir=journal_dir).scan([ROOT]))
+        assert copy_calls_j == []
+        assert (j_events[COMPLETED_LOCKED]["event"], j_events[COMPLETED_LOCKED]["reason"]) == (
+            "ended",
+            "completed",
+        )
+        assert _snapshot_tree_state(journal_dir, allow_sidecars=True) == before_journal
+        monkeypatch.setattr(native_codex, "_MAX_SQLITE_SNAPSHOT_COPY_BYTES", 16 << 20, raising=False)
+    finally:
+        j_state.close()
+
+    # 3. Live WAL writer closes and unlinks -wal/-shm mid-open in a 0o555 directory:
+    # attempt 1 raises sqlite3.OperationalError on ?mode=ro without -shm in 0o555 dir, and
+    # attempt 2 cleanly falls back to ?mode=ro&immutable=1 with zero copies.
+    race_dir = tmp_path / "codex-wal-close-race"
+    r_state = CodexState(race_dir, with_history=False)
+    r_writer = None
+    try:
+        with closing(sqlite3.connect(r_state.state_db)) as con:
+            assert con.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower() == "wal"
+            con.commit()
+        r_rp = r_state.write_rollout(
+            COMPLETED_LOCKED,
+            [
+                {"timestamp": "2026-12-13T05:00:00Z", "type": "event_msg", "payload": {"type": "task_started", "turn_id": "r1"}},
+                {"timestamp": "2026-12-13T05:03:00Z", "type": "event_msg", "payload": {"type": "task_complete", "turn_id": "r1"}},
+            ],
+        )
+        r_writer = sqlite3.connect(r_state.state_db)
+        r_writer.execute("PRAGMA wal_autocheckpoint=0")
+        r_writer.execute(
+            "INSERT INTO threads (id, rollout_path, created_at, updated_at, source, model, reasoning_effort, archived, cwd) "
+            "VALUES (?, ?, 1797120000, 1797120090, ?, 'gpt-5.4', 'high', 0, '')",
+            (COMPLETED_LOCKED, str(r_rp), _spawn_source(ROOT)),
+        )
+        r_writer.commit()
+
+        real_connect = sqlite3.connect
+        connect_uris: list[str] = []
+
+        def mid_open_close_connect(database, *args, **kwargs):
+            nonlocal r_writer
+            uri_str = str(database)
+            connect_uris.append(uri_str)
+            if len(connect_uris) == 1 and uri_str.endswith("?mode=ro"):
+                # Simulate the live writer checkpointing and closing right before sqlite3.connect(?mode=ro)
+                # opens the files, while the directory becomes 0o555 so SQLite cannot recreate -shm.
+                assert r_writer is not None
+                r_writer.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+                r_writer.close()
+                r_writer = None
+                race_dir.chmod(0o555)
+            return real_connect(database, *args, **kwargs)
+
+        monkeypatch.setattr(sqlite3, "connect", mid_open_close_connect)
+        r_events = _by_agent(get_adapter("codex").native_agent_tracker(state_dir=race_dir).scan([ROOT]))
+        assert (r_events[COMPLETED_LOCKED]["event"], r_events[COMPLETED_LOCKED]["reason"]) == (
+            "ended",
+            "completed",
+        )
+        assert any(u.endswith("?mode=ro") for u in connect_uris)
+        assert any(u.endswith("?mode=ro&immutable=1") for u in connect_uris)
+    finally:
+        race_dir.chmod(0o755)
+        if r_writer is not None:
+            r_writer.close()
+        r_state.close()
+
+
+def test_scan_skips_thread_history_when_no_descendants_and_batches_filtered_thread_turns(
+    tmp_path, monkeypatch
+):
+    state_dir = tmp_path / "codex-batched-turns"
+    state = CodexState(state_dir)
+    try:
+        # Seed ROOT and an unrelated thread in state_5.sqlite + thread_turns, with zero descendants of ROOT.
+        state.add_thread(ROOT, source="cli")
+        state.add_thread("unrelated-worker", source=_spawn_source(OTHER_ROOT))
+        state.add_turn("unrelated-worker", status="inProgress", started_at=1797120010)
+
+        real_connect = sqlite3.connect
+        connected_targets: list[str] = []
+        history_queries: list[str] = []
+
+        def spy_connect(database, *args, **kwargs):
+            target = str(database)
+            connected_targets.append(target)
+            con = real_connect(database, *args, **kwargs)
+            if "thread_history_" in target:
+                con.set_trace_callback(history_queries.append)
+            return con
+
+        monkeypatch.setattr(sqlite3, "connect", spy_connect)
+        tracker = get_adapter("codex").native_agent_tracker(state_dir=state_dir)
+
+        # 1. Zero matching descendants -> scan() returns [] WITHOUT opening thread_history_1.sqlite!
+        assert tracker.scan([ROOT]) == []
+        assert any("state_5.sqlite" in t for t in connected_targets)
+        assert not any("thread_history_" in t for t in connected_targets)
+        assert history_queries == []
+
+        # Also when project_root filters out all descendants of ROOT, thread_history_1.sqlite is not opened.
+        repo_a = tmp_path / "repo-a"
+        repo_b = tmp_path / "repo-b"
+        repo_a.mkdir()
+        repo_b.mkdir()
+        state.add_thread("foreign-only-child", source=_spawn_source(ROOT), cwd=repo_b)
+        state.add_turn("foreign-only-child", status="inProgress", started_at=1797120010)
+        connected_targets.clear()
+        history_queries.clear()
+        assert tracker.scan([ROOT], project_root=repo_a) == []
+        assert not any("thread_history_" in t for t in connected_targets)
+        assert history_queries == []
+
+        # 2. Seed > 500 matching descendants (1,050 children of ROOT in repo_a) plus 200 unrelated turns.
+        descendant_ids = [f"01a26cec-077c-7051-a082-{idx:012d}" for idx in range(1, 1051)]
+        with closing(real_connect(state.state_db)) as s_con, closing(real_connect(state.history_db)) as h_con:
+            for idx, cid in enumerate(descendant_ids, start=1):
+                rp = state.rollout_file(cid)
+                s_con.execute(
+                    "INSERT INTO threads (id, rollout_path, created_at, updated_at, source, model, reasoning_effort, archived, cwd) "
+                    "VALUES (?, ?, 1797120000, 1797120090, ?, 'gpt-5.4', 'high', 0, ?)",
+                    (cid, str(rp), _spawn_source(ROOT), str(repo_a)),
+                )
+                h_con.execute(
+                    "INSERT INTO thread_turns (thread_id, turn_id, rollout_ordinal, status, started_at, completed_at) "
+                    "VALUES (?, ?, 1, 'completed', 1797120010, ?)",
+                    (cid, f"t-{idx}", 1797120020 + (idx % 30)),
+                )
+            for idx in range(200):
+                h_con.execute(
+                    "INSERT INTO thread_turns (thread_id, turn_id, rollout_ordinal, status, started_at, completed_at) "
+                    "VALUES (?, 'u-1', 1, 'completed', 1797120010, 1797120050)",
+                    (f"unrelated-bulk-{idx:04d}",),
+                )
+            s_con.commit()
+            h_con.commit()
+
+        connected_targets.clear()
+        history_queries.clear()
+        events = _by_agent(tracker.scan([ROOT], project_root=repo_a))
+        assert len(events) == 1050
+        assert set(events) == set(descendant_ids)
+        assert all(ev["event"] == "ended" and ev["reason"] == "completed" for ev in events.values())
+
+        select_queries = [q for q in history_queries if q.lstrip().upper().startswith("SELECT ")]
+        assert len(select_queries) == 3  # 1,050 descendants batched in chunks of <= 500 -> 500 + 500 + 50
+        assert all("WHERE thread_id IN (" in q for q in select_queries)
+
+        # 3. Corrupt or bad-schema thread_history_1.sqlite still fails closed to [] when descendants exist.
+        assert state.history_db is not None
+        state.history_db.write_bytes(b"not a valid sqlite database")
+        assert tracker.scan([ROOT], project_root=repo_a) == []
+    finally:
+        state.close()

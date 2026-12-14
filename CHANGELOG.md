@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Avoid copying multi-gigabyte Codex SQLite databases into `/tmp` during native subagent scans (#247).**
+  `CodexNativeTracker` now reads live WAL-mode `state_<N>.sqlite` and `thread_history_<N>.sqlite`
+  databases directly in place via `?mode=ro` and `PRAGMA query_only = ON` whenever `-shm` exists
+  (retrying cleanly to `?mode=ro&immutable=1` if a closing writer checkpoints and removes sidecars
+  mid-open, and reading with zero bytes modified even under `0o444` files inside a `0o555`
+  directory), caps the temporary snapshot-copy fallback to 16 MiB (`_MAX_SQLITE_SNAPSHOT_COPY_BYTES`)
+  for small unrecovered `-wal` without `-shm` or rollback `-journal` sidecars (opening oversized
+  rollback journals directly in read-only mode and failing closed to unknown for oversized
+  unrecovered `-wal` without `-shm`), skips opening `thread_history_<N>.sqlite` altogether when
+  `state_<N>.sqlite` has no matching descendants, and queries `thread_turns` filtered by
+  `WHERE thread_id IN (...)` in batches of at most 500 descendant thread IDs.
+
 ## 0.14.0 — 2026-12-13
 
 - Prevent false Antigravity `owner_gone` events when concurrent lock churn makes a multi-chunk

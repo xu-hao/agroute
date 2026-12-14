@@ -825,13 +825,42 @@ async def test_wal_mode_codex_list_and_tui_are_strictly_read_only(world):
             assert wal.exists() and wal.stat().st_size > 32
             with closing(sqlite3.connect(f"{path.as_uri()}?mode=ro&immutable=1", uri=True)) as main_only:
                 assert main_only.execute(f"SELECT count(*) FROM {table} WHERE {key}=?", (wal_child,)).fetchone()[0] == 0
-        before = (_tree_entries(world.codex), _tree_fingerprint(world.codex))
+        before_entries = _tree_entries(world.codex)
+        before_fp = _tree_fingerprint(world.codex)
         listing = world.cli("list", "--json")
         assert listing["running_verified_count"] == 2
         assert {a["agent_id"] for a in listing["unrouted_agents"]} == {wal_child}
         await _tui(world, routed=1, running=2, active_ids=(child, wal_child),
                    log_text=("WAL_ONLY_E2E_LOG",))
-        assert (_tree_entries(world.codex), _tree_fingerprint(world.codex)) == before
+        after_entries = _tree_entries(world.codex)
+        after_fp = _tree_fingerprint(world.codex)
+        assert after_entries == before_entries
+        assert {k: v for k, v in after_fp.items() if not k.endswith("-shm")} == {
+            k: v for k, v in before_fp.items() if not k.endswith("-shm")
+        }
+        for k, v in after_fp.items():
+            if k.endswith("-shm"):
+                assert v[0] == before_fp[k][0]
+
+        # Under 0o444 files + 0o555 directory, even -shm is 100% byte-for-byte identical while
+        # uncheckpointed WAL rows remain visible in `agr list` and `agr tui`.
+        for p in sorted(world.codex.rglob("*"), reverse=True):
+            if not p.is_symlink():
+                p.chmod(0o555 if p.is_dir() else 0o444)
+        world.codex.chmod(0o555)
+        try:
+            before_ro_live = (_tree_entries(world.codex), _tree_fingerprint(world.codex))
+            ro_listing = world.cli("list", "--json")
+            assert ro_listing["running_verified_count"] == 2
+            assert {a["agent_id"] for a in ro_listing["unrouted_agents"]} == {wal_child}
+            await _tui(world, routed=1, running=2, active_ids=(child, wal_child),
+                       log_text=("WAL_ONLY_E2E_LOG",))
+            assert (_tree_entries(world.codex), _tree_fingerprint(world.codex)) == before_ro_live
+        finally:
+            world.codex.chmod(0o755)
+            for p in sorted(world.codex.rglob("*")):
+                if not p.is_symlink():
+                    p.chmod(0o755 if p.is_dir() else 0o644)
 
 
 @pytest.mark.asyncio
