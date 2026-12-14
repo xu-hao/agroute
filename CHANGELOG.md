@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.14.1 — 2026-12-14
+
 - **Avoid copying multi-gigabyte Codex SQLite databases into `/tmp` during native subagent scans (#247).**
   `CodexNativeTracker` now reads live WAL-mode `state_<N>.sqlite` and `thread_history_<N>.sqlite`
   databases directly in place via `?mode=ro` and `PRAGMA query_only = ON` whenever `-shm` exists
