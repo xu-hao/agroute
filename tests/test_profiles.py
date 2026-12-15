@@ -51,21 +51,33 @@ def test_default_profiles_and_nullable_envelopes(tmp_path, capsys):
     assert "Profile: —" in _modal_detail(row)
 
 
-@pytest.mark.parametrize("name", ["", "bad.name", "bad name", "bad/name", "é", "a" * 65])
-def test_invalid_profile_names(tmp_path, name):
+@pytest.mark.parametrize("name,diagnostic", [
+    ("", "non-empty trimmed string"),
+    ("bad.name", "names must contain only"),
+    ("bad name", "names must contain only"),
+    ("bad/name", "names must contain only"),
+    ("é", "names must contain only"),
+    ("a" * 65, "maximum length 64"),
+])
+def test_invalid_profile_names(tmp_path, name, diagnostic):
     config = tmp_path / "agroute.toml"
     config.write_text(f"[profiles.{json.dumps(name)}]\nexclude_agents = []\n")
-    with pytest.raises(AgRouteError, match="profiles"):
+    with pytest.raises(AgRouteError, match=diagnostic):
         load_config(config, include_user_config=False)
 
 
-@pytest.mark.parametrize("body", ["profiles = []", "profiles = false", "[profiles]\nfocus = []",
-                                  "[profiles]\nfocus = 1", "[profiles.focus]",
-                                  "[profiles.focus]\nunknown_filter = []"])
-def test_invalid_profile_tables(tmp_path, body):
+@pytest.mark.parametrize("body,diagnostic", [
+    ("profiles = []", "expected a table/object"),
+    ("profiles = false", "expected a table/object"),
+    ("[profiles]\nfocus = []", "expected a table/object"),
+    ("[profiles]\nfocus = 1", "expected a table/object"),
+    ("[profiles.focus]", "expected at least one filter key"),
+    ("[profiles.focus]\nunknown_filter = []", "unknown keys \\['unknown_filter'\\]"),
+])
+def test_invalid_profile_tables(tmp_path, body, diagnostic):
     config = tmp_path / "agroute.toml"
     config.write_text(body)
-    with pytest.raises(AgRouteError, match="profiles"):
+    with pytest.raises(AgRouteError, match=diagnostic):
         load_config(config, include_user_config=False)
 
 
