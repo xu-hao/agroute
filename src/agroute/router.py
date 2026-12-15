@@ -1181,7 +1181,14 @@ class Router:
         execution_mode = "native" if is_native else "cli"
         evaluated_iso = format_timestamp(now_dt)
         planned_route_id = mint_route_id(
-            evaluated_iso, decision_id, host, target_agent, target_model, target_effort,
+            evaluated_iso,
+            decision_id,
+            host,
+            target_agent,
+            target_model,
+            target_effort,
+            profile=profile,
+            replaces=replaced_route_id,
         )
 
         invocation_effort = None if meta["candidate"].get("supports_effort") is False else target_effort

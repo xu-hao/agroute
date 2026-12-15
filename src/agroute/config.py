@@ -651,12 +651,6 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
     )
 
 
-_TOML_SECTION_RE = re.compile(
-    r'^\s*(\[\[?\s*[A-Za-z0-9_."-]+(?:\s*\.\s*[A-Za-z0-9_."-]+)*\s*\]\]?)\s*(?:#.*)?$'
-)
-_TOML_PLAN_KEY_RE = re.compile(r"^(\s*)plan\s*=\s*(.*?)(?:\s*(#.*))?$")
-
-
 def _resolve_default_user_config_path() -> Path:
     env_user = os.environ.get("AGROUTE_USER_CONFIG")
     if env_user:
@@ -665,47 +659,223 @@ def _resolve_default_user_config_path() -> Path:
     return (xdg / "agroute" / "config.toml").resolve()
 
 
+def _scan_toml_string(source: str, pos: int) -> int:
+    """Advance past a TOML basic or literal (single-line or multiline) string starting at `pos`."""
+    n = len(source)
+    if source.startswith('"""', pos):
+        pos += 3
+        while pos < n:
+            ch = source[pos]
+            if ch == "\\":
+                pos += 2
+                continue
+            if ch == '"':
+                end = pos
+                while end < n and source[end] == '"':
+                    end += 1
+                if end - pos >= 3:
+                    return pos + min(end - pos, 5)
+                pos = end
+                continue
+            pos += 1
+        return n
+    if source.startswith("'''", pos):
+        pos += 3
+        while pos < n:
+            if source[pos] == "'":
+                end = pos
+                while end < n and source[end] == "'":
+                    end += 1
+                if end - pos >= 3:
+                    return pos + min(end - pos, 5)
+                pos = end
+                continue
+            pos += 1
+        return n
+    quote = source[pos]
+    pos += 1
+    while pos < n:
+        ch = source[pos]
+        if quote == '"' and ch == "\\":
+            pos += 2
+            continue
+        if ch == quote:
+            return pos + 1
+        if ch in ("\n", "\r"):
+            return pos
+        pos += 1
+    return n
+
+
+def _scan_toml_key_path(source: str, pos: int) -> tuple[tuple[str, ...] | None, int]:
+    """Scan a TOML dotted key starting at `pos` and return `(decoded_path, end_pos)`."""
+    n = len(source)
+    start = pos
+    while pos < n:
+        while pos < n and source[pos] in (" ", "\t"):
+            pos += 1
+        if pos >= n:
+            break
+        ch = source[pos]
+        if ch in ('"', "'"):
+            if source.startswith('"""', pos) or source.startswith("'''", pos):
+                return None, pos
+            pos = _scan_toml_string(source, pos)
+        elif ch.isascii() and (ch.isalnum() or ch in ("_", "-")):
+            while pos < n and source[pos].isascii() and (source[pos].isalnum() or source[pos] in ("_", "-")):
+                pos += 1
+        else:
+            return None, pos
+        while pos < n and source[pos] in (" ", "\t"):
+            pos += 1
+        if pos < n and source[pos] == ".":
+            pos += 1
+            continue
+        break
+    raw_key = source[start:pos].strip()
+    if not raw_key:
+        return None, pos
+    try:
+        parsed = tomllib.loads(f"{raw_key} = 0")
+    except tomllib.TOMLDecodeError:
+        return None, pos
+    parts: list[str] = []
+    cur: object = parsed
+    while isinstance(cur, dict) and len(cur) == 1:
+        key_part, cur = next(iter(cur.items()))
+        parts.append(key_part)
+    return (tuple(parts), pos) if parts else (None, pos)
+
+
+def _scan_toml_value(source: str, pos: int) -> tuple[int, int]:
+    """Scan one TOML value starting at `pos` and return `(val_start, val_end)`."""
+    n = len(source)
+    while pos < n and source[pos] in (" ", "\t"):
+        pos += 1
+    start = pos
+    if pos >= n:
+        return start, start
+    ch = source[pos]
+    if ch in ('"', "'"):
+        return start, _scan_toml_string(source, pos)
+    if ch in ("[", "{"):
+        depth = 0
+        while pos < n:
+            c = source[pos]
+            if c in ('"', "'"):
+                pos = _scan_toml_string(source, pos)
+                continue
+            if c == "#":
+                while pos < n and source[pos] != "\n":
+                    pos += 1
+                continue
+            if c in ("[", "{"):
+                depth += 1
+            elif c in ("]", "}"):
+                depth -= 1
+                if depth == 0:
+                    return start, pos + 1
+            pos += 1
+        return start, n
+    while pos < n and source[pos] not in ("\n", "\r", "#"):
+        pos += 1
+    end = pos
+    while end > start and source[end - 1] in (" ", "\t"):
+        end -= 1
+    return start, end
+
+
+def _scan_toml_structure(
+    source: str,
+) -> tuple[list[tuple[int, int, tuple[str, ...], bool]], list[tuple[tuple[str, ...], int, int]]]:
+    """Scan top-level TOML table headers and assignments across real string/comment/container boundaries."""
+    n = len(source)
+    pos = 0
+    sections: list[tuple[int, int, tuple[str, ...], bool]] = []
+    assignments: list[tuple[tuple[str, ...], int, int]] = []
+    current_path: tuple[str, ...] = ()
+    current_is_array = False
+
+    def skip_rest_of_line(idx: int) -> int:
+        while idx < n and source[idx] != "\n":
+            idx += 1
+        return idx + 1 if idx < n else n
+
+    while pos < n:
+        line_start = pos
+        while pos < n and source[pos] in (" ", "\t"):
+            pos += 1
+        if pos >= n:
+            break
+        ch = source[pos]
+        if ch in ("\n", "\r", "#"):
+            pos = skip_rest_of_line(pos)
+            continue
+        if ch == "[":
+            is_array = source.startswith("[[", pos)
+            pos += 2 if is_array else 1
+            path, pos = _scan_toml_key_path(source, pos)
+            while pos < n and source[pos] in (" ", "\t"):
+                pos += 1
+            closing = "]]" if is_array else "]"
+            if path is not None and source.startswith(closing, pos):
+                pos += len(closing)
+                while pos < n and source[pos] in (" ", "\t"):
+                    pos += 1
+                if pos >= n or source[pos] in ("\n", "\r", "#"):
+                    line_end = skip_rest_of_line(pos)
+                    sections.append((line_start, line_end, path, is_array))
+                    current_path = path
+                    current_is_array = is_array
+                    pos = line_end
+                    continue
+            pos = skip_rest_of_line(pos)
+            continue
+
+        key_path, pos = _scan_toml_key_path(source, pos)
+        while pos < n and source[pos] in (" ", "\t"):
+            pos += 1
+        if key_path is not None and pos < n and source[pos] == "=":
+            val_start, val_end = _scan_toml_value(source, pos + 1)
+            if not current_is_array:
+                assignments.append((current_path + key_path, val_start, val_end))
+            pos = skip_rest_of_line(val_end)
+            continue
+        pos = skip_rest_of_line(pos)
+    return sections, assignments
+
+
 def _update_agent_plan_toml_text(existing_text: str, agent: str, canonical_plan: str) -> str:
-    target_header = f"agents.{agent}"
-    lines = existing_text.splitlines()
-    if not any(line.strip() for line in lines):
+    if not existing_text.strip():
         return f'[agents.{agent}]\nplan = "{canonical_plan}"\n'
 
-    sections: list[tuple[int, str, bool]] = []
-    for idx, line in enumerate(lines):
-        m = _TOML_SECTION_RE.match(line)
-        if not m:
-            continue
-        raw_hdr = m.group(1).strip()
-        is_array = raw_hdr.startswith("[[") and raw_hdr.endswith("]]")
-        inner = raw_hdr[2:-2].strip() if is_array else raw_hdr[1:-1].strip()
-        norm_path = ".".join(part.strip().strip('"').strip("'") for part in inner.split("."))
-        sections.append((idx, norm_path, is_array))
+    target_path = ("agents", agent)
+    target_plan_path = ("agents", agent, "plan")
+    sections, assignments = _scan_toml_structure(existing_text)
 
-    for sec_i, (hdr_line_idx, norm_path, is_array) in enumerate(sections):
-        if not is_array and norm_path == target_header:
-            next_hdr_idx = sections[sec_i + 1][0] if sec_i + 1 < len(sections) else len(lines)
-            for line_idx in range(hdr_line_idx + 1, next_hdr_idx):
-                pm = _TOML_PLAN_KEY_RE.match(lines[line_idx])
-                if pm:
-                    indent = pm.group(1)
-                    comment = f" {pm.group(3)}" if pm.group(3) else ""
-                    lines[line_idx] = f'{indent}plan = "{canonical_plan}"{comment}'
-                    return "\n".join(lines) + "\n"
-            lines.insert(hdr_line_idx + 1, f'plan = "{canonical_plan}"')
-            return "\n".join(lines) + "\n"
+    for full_path, val_start, val_end in assignments:
+        if full_path == target_plan_path:
+            updated = f'{existing_text[:val_start]}"{canonical_plan}"{existing_text[val_end:]}'
+            return updated if updated.endswith("\n") else updated + "\n"
 
-    for hdr_line_idx, norm_path, _ in sections:
-        if norm_path.startswith(f"{target_header}."):
-            insert_block = [f"[agents.{agent}]", f'plan = "{canonical_plan}"', ""]
-            lines[hdr_line_idx:hdr_line_idx] = insert_block
-            return "\n".join(lines) + "\n"
+    for _, line_end, path, is_array in sections:
+        if not is_array and path == target_path:
+            prefix = existing_text[:line_end]
+            sep = "" if prefix.endswith("\n") else "\n"
+            updated = f'{prefix}{sep}plan = "{canonical_plan}"\n{existing_text[line_end:]}'
+            return updated if updated.endswith("\n") else updated + "\n"
 
-    if lines and lines[-1].strip() != "":
-        lines.append("")
-    lines.append(f"[agents.{agent}]")
-    lines.append(f'plan = "{canonical_plan}"')
-    return "\n".join(lines) + "\n"
+    for line_start, _, path, _ in sections:
+        if len(path) > len(target_path) and path[: len(target_path)] == target_path:
+            insert_block = f'[agents.{agent}]\nplan = "{canonical_plan}"\n\n'
+            updated = f"{existing_text[:line_start]}{insert_block}{existing_text[line_start:]}"
+            return updated if updated.endswith("\n") else updated + "\n"
+
+    body = existing_text if existing_text.endswith("\n") else existing_text + "\n"
+    body_lines = body.splitlines()
+    if body_lines and body_lines[-1].strip() != "":
+        body += "\n"
+    return f'{body}[agents.{agent}]\nplan = "{canonical_plan}"\n'
 
 
 def set_agent_plan_in_config(

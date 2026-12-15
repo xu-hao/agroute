@@ -492,3 +492,177 @@ def test_fixed_effort_profile_plan_and_inventory(tmp_path, monkeypatch, configur
     assert router.show_route(plan["route_id"], now=NOW)["profile"] == "focus"
     with pytest.raises(AgRouteError, match="effort excluded by profile 'focus'"):
         router.plan("agy", decision("agy/gemini-flex", "high"), profile="focus", now=NOW)
+
+
+@pytest.mark.parametrize("second_profile", ["second", "first"])
+def test_plan_replaces_at_same_timestamp_mints_distinct_route_ids(tmp_path, capsys, second_profile):
+    router = profile_router(
+        tmp_path,
+        'include_agents = ["codex"]',
+        '[profiles.first]\ninclude_agents = ["codex"]\ninclude_efforts = ["high"]\n'
+        '[profiles.second]\ninclude_agents = ["codex"]\ninclude_models = ["gpt-*"]\n',
+    )
+    receipt = tmp_path / "decision.json"
+    receipt.write_text(json.dumps(decision()), encoding="utf-8")
+    flags = [*cli_flags(tmp_path), "--host", "agy", "--decision", str(receipt), "--json"]
+
+    assert main(["plan", *flags, "--profile", "first"]) == 0
+    first = json.loads(capsys.readouterr().out)
+    assert main(["plan", *flags, "--profile", second_profile, "--replaces", first["route_id"]]) == 0
+    second = json.loads(capsys.readouterr().out)
+    assert main(["plan", *flags, "--profile", "first", "--replaces", second["route_id"]]) == 0
+    third = json.loads(capsys.readouterr().out)
+
+    assert len({first["route_id"], second["route_id"], third["route_id"]}) == 3
+    assert second["switched_from"] == first["route_id"]
+    assert third["switched_from"] == second["route_id"]
+
+    for expected_id, expected_profile, expected_status, expected_superseded_by in (
+        (first["route_id"], "first", "switched", second["route_id"]),
+        (second["route_id"], second_profile, "switched", third["route_id"]),
+        (third["route_id"], "first", "routed", None),
+    ):
+        assert main(["show", expected_id, *cli_flags(tmp_path), "--json"]) == 0
+        shown = json.loads(capsys.readouterr().out)
+        assert shown["route_id"] == expected_id
+        assert shown["profile"] == expected_profile
+        assert shown["route_status"] == expected_status
+        assert shown["superseded_by"] == expected_superseded_by
+
+    assert router.show_route(first["route_id"], now=NOW)["route_id"] == first["route_id"]
+    assert router.show_route(second["route_id"], now=NOW)["route_id"] == second["route_id"]
+    assert router.show_route(third["route_id"], now=NOW)["route_id"] == third["route_id"]
+
+
+def test_distinct_profiles_at_same_timestamp_mint_distinct_route_ids(tmp_path):
+    router = profile_router(
+        tmp_path,
+        'include_agents = ["codex"]',
+        '[profiles.p1]\ninclude_agents = ["codex"]\n'
+        '[profiles.p2]\ninclude_models = ["gpt-*"]\n',
+    )
+    unconstrained = router.plan("agy", decision(), now=NOW)
+    p1 = router.plan("agy", decision(), profile="p1", now=NOW)
+    p2 = router.plan("agy", decision(), profile="p2", now=NOW)
+
+    assert len({unconstrained["route_id"], p1["route_id"], p2["route_id"]}) == 3
+    assert router.show_route(unconstrained["route_id"], now=NOW)["profile"] is None
+    assert router.show_route(p1["route_id"], now=NOW)["profile"] == "p1"
+    assert router.show_route(p2["route_id"], now=NOW)["profile"] == "p2"
+
+
+def test_switched_to_continuation_keeps_parent_profile_and_leaves_child_unprofiled(tmp_path):
+    router = profile_router(tmp_path, 'include_agents = ["codex"]')
+    parent = router.plan("agy", decision(), profile="focus", now=NOW)
+    closed = router.close_route(
+        parent["route_id"],
+        switched_to="codex/gpt-5.4",
+        effort="high",
+        now="2026-12-15T12:05:00Z",
+    )
+    assert router.show_route(parent["route_id"], now=NOW)["profile"] == "focus"
+    assert router.show_route(closed["continuation_route_id"], now=NOW)["profile"] is None
+
+
+@pytest.mark.parametrize("quotes", ['"""', "'''"])
+@pytest.mark.parametrize(
+    "existing_codex",
+    [
+        "",
+        '[agents.codex]\nenabled = true\n',
+        '[agents.codex]\nplan = "plus-20" # keep comment\n',
+        '[agents.codex.credit]\nsession_5h_credit_usd = 50.0\n',
+    ],
+)
+def test_set_plan_ignores_table_headers_inside_multiline_toml_strings(
+    tmp_path, capsys, quotes, existing_codex
+):
+    config = tmp_path / "agroute.toml"
+    fake_block = (
+        f"[profiles.focus]\n"
+        f"include_models = [{quotes}\n"
+        f"abc\n"
+        f"[agents.codex]\n"
+        f'plan = "plus-20"\n'
+        f"xyz{quotes}]\n\n"
+    )
+    original_text = fake_block + existing_codex
+    config.write_text(original_text, encoding="utf-8")
+    expected = tomllib.loads(original_text)
+    expected_profiles = expected["profiles"]
+
+    assert (
+        main(
+            [
+                "config",
+                "set-plan",
+                "codex",
+                "pro-200",
+                "--config",
+                str(config),
+                "--state-dir",
+                str(tmp_path / "state"),
+                "--project",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    payload = json.loads(capsys.readouterr().out)
+    assert payload["plan"] == "pro-200"
+
+    updated_text = config.read_text(encoding="utf-8")
+    parsed = tomllib.loads(updated_text)
+    assert parsed["profiles"] == expected_profiles
+    assert parsed["agents"]["codex"]["plan"] == "pro-200"
+    if "# keep comment" in existing_codex:
+        assert 'plan = "pro-200" # keep comment' in updated_text
+    if "[agents.codex.credit]" in existing_codex:
+        assert parsed["agents"]["codex"]["credit"] == expected["agents"]["codex"]["credit"]
+
+    cfg = load_config(config, state_directory=tmp_path / "state", include_user_config=False)
+    assert cfg.profiles == expected_profiles
+    assert cfg.agents["codex"]["plan"] == "pro-200"
+
+
+def test_set_plan_handles_escaped_quotes_extra_closing_quotes_and_multiline_keys(tmp_path, capsys):
+    config = tmp_path / "agroute.toml"
+    original_text = (
+        '[profiles.escaped]\n'
+        'include_models = ["""\n'
+        'escaped \\"\\"\\"\n'
+        '[agents.codex]\n'
+        'plan = "plus-20"\n'
+        'trailing""""]\n\n'
+        '[agents."codex"]\n'
+        'usage_probe_cmd = ["""\n'
+        'plan = "not-a-plan-key"\n'
+        '"""]\n'
+    )
+    config.write_text(original_text, encoding="utf-8")
+    expected = tomllib.loads(original_text)
+
+    assert (
+        main(
+            [
+                "config",
+                "set-plan",
+                "codex",
+                "pro-200",
+                "--config",
+                str(config),
+                "--state-dir",
+                str(tmp_path / "state"),
+                "--project",
+                "--json",
+            ]
+        )
+        == 0
+    )
+    capsys.readouterr()
+
+    parsed = tomllib.loads(config.read_text(encoding="utf-8"))
+    assert parsed["profiles"] == expected["profiles"]
+    assert parsed["agents"]["codex"]["usage_probe_cmd"] == expected["agents"]["codex"]["usage_probe_cmd"]
+    assert parsed["agents"]["codex"]["plan"] == "pro-200"
+

@@ -112,6 +112,12 @@ Planning admits only profile-eligible cells: an out-of-profile chosen cell is re
 with its exclusion reason, and an out-of-profile native alternative cannot be selected by
 `host_affinity_epsilon`.
 
+`agr close --switched-to` is an offline closure and continuation operation: it does not
+re-run `--profile` candidate admission and leaves `profile` unset (`null`) on the unscored
+continuation route, while the superseded parent route keeps its original `profile`. Use
+`agr plan --profile NAME --replaces ROUTE_ID` when a replacement route needs full profile
+admission and `profile` metadata.
+
 (built-in-rate-cards)=
 ## Rate cards on emitted candidates
 
@@ -846,10 +852,24 @@ eligible candidate pool and emits an `agroute-execution-plan-v1` object:
 
 On Antigravity (`agy`), reading and following the `agroute` skill explicitly instructs and
 authorizes calling the native `swarm` tool whenever `agr plan --host agy` returns
-`execution_mode == "native"` and `invocation.tool_name == "swarm"`. Call `action = "add"`
-with the plan's exact `invocation.parameters` to spawn the model-pinned worker, use
-`action = "model"` for an in-place model switch on a planned `--switched-to` continuation,
-and call `action = "kill"` once that worker's work is integrated or finished.
+`execution_mode == "native"` and `invocation.tool_name == "swarm"`:
+
+- Spawn the model-pinned worker with `action = "add"` using the plan's exact
+  `invocation.parameters` (where `name` is the route's `route_id`).
+- For a mid-task switch recorded with `agr close ROUTE_ID --switched-to agy/MODEL` (which
+  returns `continuation_route_id` and a `continuation_invocation` carrying `action = "add"`
+  and `name = continuation_route_id`), choose **one** continuation path (never both):
+  - **Fresh continuation worker:** kill the first worker (`action = "kill"` on the original
+    `ROUTE_ID`), launch the returned `continuation_invocation` (`action = "add"`,
+    `name = continuation_route_id`, supplying the continuation `brief`), and later call
+    `action = "kill"` on `continuation_route_id`.
+  - **In-place model switch on an existing waiting or stopped `swarm` worker:** keep its
+    original conversation by calling `swarm` `action = "model"` on the existing worker's
+    original `name` (`ROUTE_ID`, with the new `model`) instead of invoking
+    `continuation_invocation`'s `action = "add"`, and later call `action = "kill"` on that
+    original `ROUTE_ID` (closing `continuation_route_id` with its measured usage).
+- Call `action = "kill"` on the active worker's roster `name` once its work is integrated or
+  finished.
 
 When `execution_mode = "native"`, `agr plan` also attaches a `fallback` CLI command object
 (`argv`, `worker_argv`, `output_capture_adapter`, `prompt_delivery`) for the target model and effort. If native
@@ -1475,9 +1495,16 @@ verified.
 Coordinators must: copy the plan's `invocation.parameters` unchanged (and the `route_token`
 line when `route_token_embedded` is `false`); launch exactly one agent per route; and record
 `howhard observe` or `agr close` for every route, including abandoned (`--status cancelled`) and
-switched (`--switched-to`) ones. A `--switched-to` continuation route is launched with its own
-`continuation_invocation` (also stored as the route's `invocation`), whose prompt the
-coordinator writes and ends with that route's token.
+switched (`--switched-to`) ones. When a `--switched-to` continuation launches a fresh worker,
+invoke its returned `continuation_invocation` (also stored as the route's `invocation`),
+writing its prompt and ending it with `continuation_invocation.route_token` when
+`route_token_embedded` is `false` (for Antigravity `swarm`, `continuation_invocation` carries
+`action = "add"` and `name = continuation_route_id`: kill the first worker under the original
+`ROUTE_ID`, supply `brief`, and later call `action = "kill"` on `continuation_route_id`). When
+instead switching an existing waiting or stopped Antigravity `swarm` worker in place to keep its
+conversation, do not invoke `continuation_invocation`'s `action = "add"`; call `swarm`
+`action = "model"` on the original worker `name` (`ROUTE_ID`), later call `action = "kill"` on
+that original `ROUTE_ID`, and still close `continuation_route_id` with its measured usage.
 
 (antigravity-native-agent-tracking)=
 ### Antigravity native agent tracking
@@ -1778,20 +1805,30 @@ After raw native feedback (host-affinity override or native launch fallback), us
 measurements to the planned route and suppress its duplicate raw row. This leaves the
 original howhard decision receipt unscored; `feedback` metadata includes the close step.
 
-For an in-place model switch, record the first model's interruption in howhard with
+For a mid-task model switch, record the first model's interruption in howhard with
 `--cause usage_limit`, then run `agr close ROUTE_ID --switched-to AGENT/MODEL --effort high`.
-This creates a linked continuation route and returns `continuation_route_id`; it does
-not launch a worker. Close that continuation with `agr close CONTINUATION_ID --tokens N
---seconds SEC --credit-usd USD` after completion, leaving howhard unscored for the
-post-switch task. Alternatively, link separately planned routes with `--from` and
-`--superseded-by`. Abandoned plans use `--status cancelled`.
+This creates a linked continuation route and returns `continuation_route_id` and
+`continuation_invocation`; it does not launch a worker. Launch `continuation_invocation` for a
+fresh continuation worker (for Antigravity `swarm`, kill the original `ROUTE_ID` worker first,
+launch `action = "add"` with `name = continuation_route_id`, and later kill
+`continuation_route_id`), or—when keeping an existing waiting or stopped Antigravity `swarm`
+worker's conversation in place—skip `continuation_invocation`'s `action = "add"`, call `swarm`
+`action = "model"` on the original `ROUTE_ID`, and later kill that original `ROUTE_ID`. In
+either case, close the continuation with `agr close CONTINUATION_ID --tokens N --seconds SEC
+--credit-usd USD` after completion, leaving howhard unscored for the post-switch task.
+Alternatively, link separately planned routes with `--from` and `--superseded-by`, or re-plan
+with `agr plan --replaces ROUTE_ID`. Abandoned plans use `--status cancelled`.
 Closed routes no longer hold calibration as in-flight work; measured close credit may
 contribute within cleanly bounded quota intervals. Cancellation releases its reservation.
 
 A continuation route stores its own {ref}`frozen cell price <plan-rate-card>`, resolved
 offline at close time: a price on the configured candidate for that model, effort, and surface
 (`native` when the target is the route's host, otherwise `cli`), then the per-model user price,
-then `prices.json` or the built-in catalog. Closing never probes usage or discovers models. The
+then `prices.json` or the built-in catalog. Closing never probes usage, discovers models, or
+re-runs `--profile` candidate admission: a `--switched-to` continuation route intentionally
+leaves `profile` unset (`null`) even when the superseded parent route carried a profile (use
+`agr plan --profile NAME --replaces ROUTE_ID` when full profile admission and `profile`
+metadata are required on a replacement route). The
 continuation's `howhard_cell.model` and `rate_card.model` both follow `namespace_separator`.
 An unknown price leaves both `rate_card` and `usd_per_mtok` off the record. If `prices.json`
 is unreadable and no configured price applies, the route still closes, and the result lists a
