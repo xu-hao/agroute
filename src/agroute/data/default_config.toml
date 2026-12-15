@@ -1,5 +1,9 @@
 profiles = {}
 
+[hooks]
+pre_plan = []
+pre_plan_timeout_seconds = 10.0
+
 [routing]
 default_host = "agy"
 host_affinity_epsilon = 0.0

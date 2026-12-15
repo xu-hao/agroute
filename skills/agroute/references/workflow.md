@@ -96,6 +96,14 @@ If that store cannot be written, `agr plan` fails without a plan or route; make 
 or deliberately select a writable store with `--state-dir PATH` (or `AGROUTE_STATE_DIR`).
 Do not launch a worker until planning succeeds. The successful plan includes the resolved
 `state_root` alongside its route ID.
+Use repeatable `--meta KEY=VALUE` for opaque tags such as `--meta ticket=123`. A scored
+replacement takes its own tags and an offline switched continuation starts with empty metadata.
+A configured `[hooks] pre_plan` command reads an `agroute-pre-plan-v1` JSON object on stdin,
+including the resolved target, prompt, metadata, owners and active repository routes. Exit
+zero admits the route and an optional JSON `warnings` array on stdout adds plan warnings.
+Nonzero exit, timeout or launch failure refuses the route before reserving credit or closing
+its predecessor. Surface the diagnostic and resolve the refusal before launching.
+
 Current `agr` keeps committed plan reservations in `routes.sqlite3` alongside route events,
 using existing `reservations.json` records until the first committed snapshot. Use one `agr`
 version per store; older versions may read stale reservations from the legacy JSON file.

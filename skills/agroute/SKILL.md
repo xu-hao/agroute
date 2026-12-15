@@ -62,6 +62,9 @@ while `howhard` owns model/effort selection, execution accounting, and writable 
      `howhard-decision-v7`, `v8`, `v9`, `v10`, or `v11` result, read quota credit from
      `needed_credit_usd` (the average, which `agroute` reserves) and `credit_p80_usd` (`v11`'s
      80% point), and read `session_cost_usd` as cost.
+   - Attach caller-supplied route tags with repeatable `--meta KEY=VALUE`. A configured
+     `[hooks] pre_plan` command checks the resolved plan and open routes before publication.
+     Surface a refusal to the caller. Launch the worker only after a successful plan.
 4. Inspect `execution_mode`, `needs_review`, `invocation`, `fallback`, and `rate_card` (the
    target cell's price frozen at planning time, or `null`; `usd_per_mtok` appears for a blended
    price) in the returned plan:

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Add repeatable `agr plan --meta KEY=VALUE` tags and configurable `[hooks] pre_plan`
+  admission. Hooks receive the resolved plan and open repository routes before a plan can
+  reserve credit or replace its predecessor. Route details expose the recorded tags (#255).
+
 - Add named candidate-filter profiles (`[profiles.<name>]`) and `--profile` on `candidates`,
   `inventory`, and `plan`, with agent filtering before quota probes, model/effort filtering,
   profile-aware host affinity, and profile metadata on inventories, plans, and routes (#254).
