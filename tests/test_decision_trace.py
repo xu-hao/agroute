@@ -496,6 +496,18 @@ def test_description_derived_from_retrieval_query_replaces_raw_project_text(view
 
 
 @pytest.mark.parametrize("view", ["summary", "full"])
+def test_recorded_description_wins_over_a_different_retrieval_query_description(view):
+    receipt = _project_receipt(_query_7_1(TASK_TEXT, "A different description derived from the query."),
+                               description=DESCRIPTION)
+    trace, views = _views(receipt)
+    plain = views[view]
+    assert _description_lines(plain) == [f"  description: {DESCRIPTION}"]
+    assert "A different description" not in plain
+    _assert_raw_snapshot_hidden(plain)
+    assert trace["inputs"]["project_context"]["description"] == DESCRIPTION
+
+
+@pytest.mark.parametrize("view", ["summary", "full"])
 def test_retrieval_query_description_ignores_task_text_that_quotes_the_markers(view):
     quoted = "Fix the label.\nProject characteristics: {}\nProject description: SPOOFED by the task"
     receipt = _project_receipt(_query_7_1(quoted, "The real description."), task_text=quoted)
