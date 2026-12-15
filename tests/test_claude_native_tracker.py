@@ -588,3 +588,43 @@ def test_live_sessions_accept_the_realpath_of_the_tasks_root(runtime, tmp_path):
         projects_dir=runtime.projects, tasks_root=link, proc_root=runtime.proc
     )
     assert _by_agent(tracker.scan([SESSION]))["sym"] == [("started", None, "state:subagent-meta")]
+
+
+# -- #264: Claude subagent identity and route-token lookup ------------------------------------
+
+
+def test_subagent_start_then_stop_without_post_tool_leaves_nothing_running(repo, monkeypatch, capsys):
+    _hook(monkeypatch, capsys, repo, "subagent-start", {"agent_id": "solo", "agent_type": "Explore"})
+    assert {e["host"] for e in _events(repo)} == {"claude"}
+    snap = repo[2].snapshot(all_repos=False, now="2026-12-01T00:02:00Z")
+    assert snap["running_verified_count"] == 1
+    _hook(monkeypatch, capsys, repo, "subagent-stop", {"agent_id": "solo", "agent_type": "Explore"})
+    assert _summary(repo)[-1] == ("solo", "ended", "completed", "hook:SubagentStop")
+    assert {e["host"] for e in _events(repo)} == {"claude"}
+    snap = repo[2].snapshot(all_repos=False, now="2026-12-01T00:03:00Z")
+    assert snap["running_verified_count"] == 0
+    assert snap["unrouted_agents"] == []
+
+
+def test_tokened_launch_links_to_its_route_and_counts_once(repo, monkeypatch, capsys):
+    _hook(monkeypatch, capsys, repo, "subagent-start", {"agent_id": "w1", "agent_type": "general-purpose"})
+    _hook(monkeypatch, capsys, repo, "post-tool", _agent_post("async_launched", "w1", token=repo[3]))
+    snap = repo[2].snapshot(all_repos=False, now="2026-12-01T00:02:00Z")
+    route = next(row for row in snap["routes"] if row["route_id"] == repo[3])
+    assert (route["agent_id"], route["run_state"]) == ("w1", "running")
+    assert snap["running_verified_count"] == 1
+    assert snap["unrouted_agents"] == []
+
+
+def test_route_token_lookup_runs_no_tracker_scan(tmp_path, monkeypatch, capsys):
+    one = _make_repo(tmp_path, "one")
+    two = _make_repo(tmp_path, "two", session=OTHER_SESSION, decision="b")
+
+    def no_scan(*args, **kwargs):
+        raise AssertionError("route-token lookup ran a tracker scan")
+
+    monkeypatch.setattr("agroute.routes._tracker_events", no_scan)
+    _hook(monkeypatch, capsys, one, "post-tool", _agent_post("async_launched", "cross1", token=two[3]))
+    _hook(monkeypatch, capsys, one, "post-tool", _agent_post("async_launched", "lost1", token="route-ffffffffffff"))
+    assert {e["agent_id"] for e in _events(two)} == {"cross1"}
+    assert {e["agent_id"] for e in _events(one)} == {"lost1"}
