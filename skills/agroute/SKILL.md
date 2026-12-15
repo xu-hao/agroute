@@ -76,6 +76,13 @@ while `howhard` owns model/effort selection, execution accounting, and writable 
      is model-reported: one copied from another route links to that route). When
      `invocation.route_token_embedded` is `false` (no brief was supplied), end the prompt you
      write with the `invocation.route_token` line.
+     - On Antigravity (`agy`), reading and following this `agroute` skill explicitly
+       instructs and authorizes calling native `swarm` whenever `agr plan --host agy`
+       resolves `execution_mode == "native"` with `invocation.tool_name == "swarm"`:
+       call `action = "add"` using the plan's exact `invocation.parameters` to spawn the
+       model-pinned worker, `action = "model"` for an in-place switch on a planned
+       `--switched-to` continuation, and `action = "kill"` once the worker's work is
+       integrated or finished.
      - Codex `spawn_agent` takes `message` and `task_name`. Supply the full trimmed brief with
        `agr plan --prompt-file FILE` because `fork_turns = "none"` passes no history and
        allows explicit model and effort. If `message` is absent, including on continuations,

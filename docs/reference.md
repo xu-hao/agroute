@@ -74,6 +74,44 @@ With `candidates --json`, the failing command also emits an empty `candidates` l
 structured `excluded` reasons, and `warnings` before exiting with status 1.
 Consumer limits are validated by the consumer; agroute never drops cells to fit them.
 
+(profile-filter-contract)=
+## Named profiles and routing exclusions
+
+`agr candidates --profile NAME`, `agr inventory --profile NAME`, and
+`agr plan --profile NAME` use the effective `[profiles.NAME]` table documented under
+{ref}`candidate-filter-profiles`. The corresponding `Router.candidates()`,
+`Router.inventory()`, `Router.format_inventory_toml()`, and `Router.plan()` methods accept
+`profile: str | None = None`. Omitting it applies no profile constraint. Discovery remains
+active, and both configured and discovered cells are filtered on their active surface.
+
+Unknown profiles fail closed before quota refresh, naming the unknown profile and all
+configured names (or `none configured`). The starting agent list is `--include-agents` when
+provided, otherwise the host followed by other registered agents. The profile's
+`include_agents` intersects that list, and `exclude_agents` removes agents from it. Only
+remaining agents reach quota refresh. Each profile-excluded agent produces an `excluded`
+entry with `agent`, `surface` (`native` for the host, otherwise `cli`), `model = null`,
+`effort = null`, and `reason = "agent excluded by profile 'NAME'"`.
+
+For each remaining cell, model includes and exclusions use case-sensitive `fnmatchcase`:
+a pattern containing `/` or `:` matches either `<agent>/<model>` or `<agent>:<model>`;
+other patterns match the bare model ID. Effort includes and exclusions match exact effort
+IDs; `"fixed"` matches only `effort = null`. All specified filters must pass, with exclusions
+winning over includes. Filtered cells produce `excluded` entries naming their bare model,
+effort, surface, and a reason such as `model excluded by profile 'NAME' (exclude_models)`
+or `effort excluded by profile 'NAME' (include_efforts)`. When every agent or cell is
+excluded, `AgRouteError.details` carries the usual empty `agroute-candidates-v1` envelope,
+including `profile`, `excluded`, and `warnings`; `candidates --json` emits these details
+alongside `error` and exits 1.
+
+`agroute-candidates-v1`, inventory JSON, and `agroute-execution-plan-v1` always expose
+`profile` as the selected name or `null`. Inventory TOML adds `# profile: NAME` at the start
+when selected. Persisted `agroute-route-v1` records include `profile` when selected;
+`load_repository_routes`, `agr show --json`, and `agr list --json` expose it as a name or
+`null` for older or unconstrained routes. The TUI route detail displays the profile.
+Planning admits only profile-eligible cells: an out-of-profile chosen cell is rejected
+with its exclusion reason, and an out-of-profile native alternative cannot be selected by
+`host_affinity_epsilon`.
+
 (built-in-rate-cards)=
 ## Rate cards on emitted candidates
 
@@ -805,6 +843,13 @@ eligible candidate pool and emits an `agroute-execution-plan-v1` object:
     `agr list`, `agr tui`, and decision traces). Configured candidates with an explicit string
     `effort` and `supports_effort = false` continue to omit the effort flag while preserving their
     configured effort label.
+
+On Antigravity (`agy`), reading and following the `agroute` skill explicitly instructs and
+authorizes calling the native `swarm` tool whenever `agr plan --host agy` returns
+`execution_mode == "native"` and `invocation.tool_name == "swarm"`. Call `action = "add"`
+with the plan's exact `invocation.parameters` to spawn the model-pinned worker, use
+`action = "model"` for an in-place model switch on a planned `--switched-to` continuation,
+and call `action = "kill"` once that worker's work is integrated or finished.
 
 When `execution_mode = "native"`, `agr plan` also attaches a `fallback` CLI command object
 (`argv`, `worker_argv`, `output_capture_adapter`, `prompt_delivery`) for the target model and effort. If native

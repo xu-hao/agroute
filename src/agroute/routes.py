@@ -351,6 +351,8 @@ def record_plan_route(
         "fallback": deepcopy(plan.get("fallback")),
         "feedback": deepcopy(plan["feedback"]),
     }
+    if plan.get("profile") is not None:
+        record["profile"] = plan["profile"]
     effective_owner = owner_process if owner_process is not None else plan.get("owner_process")
     if isinstance(effective_owner, dict):
         record["owner_process"] = deepcopy(effective_owner)
@@ -1539,6 +1541,7 @@ def load_repository_routes(
         route_entry = {
             "route_id": route_id,
             "decision_id": dec_id,
+            "profile": rec.get("profile"),
             "status": status,
             "route_status": route_status,
             "execution_mode": str(rec.get("execution_mode") or ("native" if host_agent == target_agent else "cli")),

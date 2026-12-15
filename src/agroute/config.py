@@ -1,7 +1,7 @@
 """Layered configuration loading and strict validation."""
 
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib.resources import files
 import os
 from pathlib import Path
@@ -106,6 +106,7 @@ class Config:
     agents: dict
     explicit_state: bool = False
     include_user_config: bool = True
+    profiles: dict = field(default_factory=dict)
 
 
 def _validate_rate_card(card, where, *, expected_model=None):
@@ -386,12 +387,51 @@ def _validate_exclude_quota_groups(raw, where):
     )
 
 
+_PROFILE_KEYS = (
+    "include_agents", "exclude_agents", "include_models", "exclude_models",
+    "include_efforts", "exclude_efforts",
+)
+
+
+def _validate_profiles(raw, where="profiles"):
+    profiles = {}
+    for name, spec in table(raw, where).items():
+        profile_where = f"{where}.{name}"
+        text(name, profile_where, label=True, max_length=64)
+        keys(spec, [], _PROFILE_KEYS, where=profile_where)
+        if not spec:
+            raise AgRouteError(f"{profile_where}: expected at least one filter key")
+        filters = {}
+        for key, items in spec.items():
+            key_where = f"{profile_where}.{key}"
+            if not isinstance(items, list):
+                raise AgRouteError(f"{key_where}: expected a list of strings")
+            if key.startswith("include_") and not items:
+                raise AgRouteError(f"{key_where}: expected a non-empty list; omit the key for no constraint")
+            validated = []
+            for index, item in enumerate(items):
+                item_where = f"{key_where}[{index}]"
+                if key.endswith("_agents"):
+                    value = agent_id(item, item_where)
+                elif key.endswith("_efforts"):
+                    value = effort_id(text(item, item_where), item_where)
+                else:
+                    value = text(item, item_where, max_length=None)
+                validated.append(value)
+            filters[key] = list(dict.fromkeys(validated))
+        profiles[name] = filters
+    return profiles
+
+
 def _merge_config(base, override, where):
     table(override, where)
-    unknown_top = set(override) - {"routing", "agents", "state_dir"}
+    unknown_top = set(override) - {"routing", "agents", "state_dir", "profiles"}
     if unknown_top:
         raise AgRouteError(f"{where}: unknown top-level keys {sorted(unknown_top)}")
     merged = deepcopy(base)
+    if "profiles" in override:
+        # A profile replaces its earlier definition as a unit, preserving siblings.
+        merged.setdefault("profiles", {}).update(_validate_profiles(override["profiles"], f"{where}.profiles"))
     if "state_dir" in override:
         merged["state_dir"] = text(override["state_dir"], f"{where}.state_dir", max_length=1024)
     if "routing" in override:
@@ -605,6 +645,7 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
         host_affinity_epsilon=epsilon,
         namespace_separator=separator,
         agents=agents,
+        profiles=_validate_profiles(merged.get("profiles", {})),
         explicit_state=bool(cfg_state_dir is not None or os.environ.get("AGROUTE_STATE_DIR")),
         include_user_config=include_user_config,
     )

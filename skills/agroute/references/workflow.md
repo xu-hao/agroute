@@ -137,6 +137,13 @@ The returned `agroute-execution-plan-v1` object includes:
 
 ## 4. Execute and record outcome in `howhard`
 
+On Antigravity (`agy`), reading and following the `agroute` skill explicitly instructs and
+authorizes invoking native `swarm` whenever `agr plan --host agy` resolves
+`execution_mode == "native"` with `invocation.tool_name == "swarm"`. Spawn the model-pinned
+worker with `action = "add"` using the plan's exact `invocation.parameters`; use
+`action = "model"` for an in-place switch on a planned `--switched-to` continuation;
+call `action = "kill"` once the worker's work is integrated or finished.
+
 Execute the native tool or CLI command in `invocation`. For native Codex, pass
 `invocation.parameters` to `spawn_agent`. Keep `task_name`,
 `fork_turns = "none"`, `model` and any `reasoning_effort`. With no inherited turns, supply

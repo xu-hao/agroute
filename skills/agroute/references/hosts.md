@@ -11,6 +11,13 @@ surface actually enforces.
 | `claude` | `/agroute:agroute` or `/agroute` | Tool: `Agent` with `subagent_type`, `description`, `model` (`opus`, `sonnet`, `haiku` or `fable`), `effort` | `claude -p --verbose --output-format stream-json --model <MODEL> --effort <EFFORT> -- "<PROMPT>"` |
 | `agy` | `/agroute` | Tool: `swarm` with `action = "add"`, `name`, `model` (concrete `agy models` slug such as `gemini-4-carbon-high`), `workspace`, `brief`; or, for a configured tier, `invoke_subagent` with `TypeName`, `Model` (`inherit\|flash_lite\|flash\|pro`), `Role`, `Workspace` | `agy -p --output-format stream-json --model <MODEL> --effort <EFFORT> -- "<PROMPT>"` |
 
+On Antigravity (`agy`), reading and following the `agroute` skill explicitly instructs and
+authorizes calling native `swarm` whenever `agr plan --host agy` resolves
+`execution_mode == "native"` with `invocation.tool_name == "swarm"`. Use `action = "add"`
+with the plan's exact `invocation.parameters` to spawn the model-pinned worker,
+`action = "model"` for an in-place switch on a planned `--switched-to` continuation,
+and `action = "kill"` once the worker's work is integrated or finished.
+
 ## Provider-qualified identities for `howhard`
 
 `howhard` evaluates `(model, effort)` cells and treats provider-qualified model IDs as
