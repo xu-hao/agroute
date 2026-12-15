@@ -272,11 +272,11 @@ def load_howhard_decision_document(hh_root: Path | None, decision_id: str) -> di
     return doc
 
 
-def decision_summary(root: Path, decision_id: str, hh_root: Path | None, extract) -> dict | None:
+def decision_summary(root: Path, decision_id: str, hh_root: Path | None, extract, *, cache=True) -> dict | None:
     """Decompress a `howhard` 4.0 receipt at most once across writable-store processes."""
     if not decision_id:
         return None
-    writable = writable_store(root)
+    writable = cache and writable_store(root)
     with _connect(root, writable=writable) as db:
         if db is not None and writable:
             db.execute("BEGIN IMMEDIATE")

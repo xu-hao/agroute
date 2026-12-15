@@ -24,6 +24,7 @@ KNOWN_STORE_ENTRIES = {
     "project.lock",
     "prices.json",
     "prices.lock",
+    "pre_plan.lock",
     "credit_calibration.json",
     "reservations.json",
 }
@@ -145,6 +146,20 @@ def check(config):
             raise AgRouteError(
                 f"state: store belongs to another project or lacks this project's identity: {config.state_root}"
             )
+
+
+@contextmanager
+def pre_plan_locked(config):
+    """Serialize admission with publication without holding any reader or SQLite lock."""
+    path = config.state_root / "pre_plan.lock"
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        handle = path.open("a+b")
+    except OSError as exc:
+        raise store_write_error(config, path, exc) from exc
+    with handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
 
 
 @contextmanager

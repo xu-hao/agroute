@@ -106,6 +106,28 @@ an empty eligible pool fails with structured exclusion details. Planning recheck
 profile against the chosen cell and every host-affinity alternative. See the
 {ref}`profile output contract <profile-filter-contract>` for metadata and diagnostics.
 
+## Plan admission hooks
+
+A trusted user or project configuration can run a local program before publishing a plan.
+For example, a project can check the proposed route against other assignments in its store.
+
+```toml
+[hooks]
+pre_plan = ["python3", "scripts/check_assignment.py"]
+pre_plan_timeout_seconds = 10.0
+```
+
+Each layer overrides individual keys. The packaged command is `[]`, which disables the hook.
+Setting `pre_plan = []` in the project disables an inherited user command. The timeout defaults
+to 10 seconds and accepts finite numbers greater than zero through 300. The command is an
+argument vector of non-empty strings. It runs directly with the caller's environment and
+permissions, with the capture root as its working directory. Review project configuration
+and hook code before planning in a new checkout.
+
+`agr config show --json` includes the effective `hooks` table. The hook reads the
+{ref}`plan admission payload <pre-plan-contract>` from standard input. Exit zero to admit the
+plan, or exit nonzero with a reason on standard error to refuse it.
+
 ## Example `agroute.toml`
 
 ```toml

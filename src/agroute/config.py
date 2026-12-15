@@ -107,6 +107,7 @@ class Config:
     explicit_state: bool = False
     include_user_config: bool = True
     profiles: dict = field(default_factory=dict)
+    hooks: dict = field(default_factory=lambda: {"pre_plan": [], "pre_plan_timeout_seconds": 10.0})
 
 
 def _validate_rate_card(card, where, *, expected_model=None):
@@ -423,12 +424,29 @@ def _validate_profiles(raw, where="profiles"):
     return profiles
 
 
+def _validate_hooks(raw, where):
+    keys(raw, [], ["pre_plan", "pre_plan_timeout_seconds"], where=where)
+    hooks = {}
+    if "pre_plan" in raw:
+        argv = raw["pre_plan"]
+        if not isinstance(argv, list) or not all(isinstance(arg, str) and arg for arg in argv):
+            raise AgRouteError(f"{where}.pre_plan: expected a list of non-empty strings")
+        hooks["pre_plan"] = list(argv)
+    if "pre_plan_timeout_seconds" in raw:
+        hooks["pre_plan_timeout_seconds"] = number(
+            raw["pre_plan_timeout_seconds"], f"{where}.pre_plan_timeout_seconds", positive=True, maximum=300.0
+        )
+    return hooks
+
+
 def _merge_config(base, override, where):
     table(override, where)
-    unknown_top = set(override) - {"routing", "agents", "state_dir", "profiles"}
+    unknown_top = set(override) - {"routing", "agents", "state_dir", "profiles", "hooks"}
     if unknown_top:
         raise AgRouteError(f"{where}: unknown top-level keys {sorted(unknown_top)}")
     merged = deepcopy(base)
+    if "hooks" in override:
+        merged["hooks"].update(_validate_hooks(override["hooks"], f"{where}.hooks"))
     if "profiles" in override:
         # A profile replaces its earlier definition as a unit, preserving siblings.
         merged.setdefault("profiles", {}).update(_validate_profiles(override["profiles"], f"{where}.profiles"))
@@ -645,6 +663,7 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
         host_affinity_epsilon=epsilon,
         namespace_separator=separator,
         agents=agents,
+        hooks=_validate_hooks(merged["hooks"], "hooks"),
         profiles=_validate_profiles(merged.get("profiles", {})),
         explicit_state=bool(cfg_state_dir is not None or os.environ.get("AGROUTE_STATE_DIR")),
         include_user_config=include_user_config,

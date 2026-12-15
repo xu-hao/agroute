@@ -299,6 +299,7 @@ def mint_route_id(
     effort: str | None,
     *,
     profile: str | None = None,
+    meta: dict[str, str] | None = None,
     replaces: str | None = None,
 ) -> str:
     """Compute the deterministic `route-<12hex>` ID for a planned or switched route."""
@@ -307,6 +308,8 @@ def mint_route_id(
         seed = f"{seed}:{profile}"
     if replaces:
         seed = f"{seed}:replaces:{replaces}"
+    if meta:
+        seed += ":meta:" + json.dumps(meta, sort_keys=True, separators=(",", ":"))
     return "route-" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:12]
 
 
@@ -315,6 +318,7 @@ def record_plan_route(
     plan: dict,
     *,
     locked: bool = False,
+    role: str | None = None,
     route_id: str | None = None,
     task_text: str | None = None,
     owner_process: dict | None = None,
@@ -334,6 +338,7 @@ def record_plan_route(
             plan["resolved_target"]["model"],
             plan["resolved_target"]["effort"],
             profile=plan.get("profile"),
+            meta=plan.get("meta"),
             replaces=effective_from if isinstance(effective_from, str) and effective_from else None,
         )
     record = {
@@ -353,7 +358,7 @@ def record_plan_route(
         "howhard_cell": deepcopy(plan["howhard_cell"]),
         "resolved_target": deepcopy(plan["resolved_target"]),
         "role": (
-            plan["invocation"].get("parameters", {}).get("Role")
+            role or plan["invocation"].get("parameters", {}).get("Role")
             or plan["invocation"].get("parameters", {}).get("description")
             or "Task Worker"
         ),
@@ -361,6 +366,8 @@ def record_plan_route(
         "fallback": deepcopy(plan.get("fallback")),
         "feedback": deepcopy(plan["feedback"]),
     }
+    if plan.get("meta"):
+        record["meta"] = deepcopy(plan["meta"])
     if plan.get("profile") is not None:
         record["profile"] = plan["profile"]
     effective_owner = owner_process if owner_process is not None else plan.get("owner_process")
@@ -1310,6 +1317,7 @@ def _route_run_fields(
 def load_repository_routes(
     capture_root: Path, state_root: Path, repository_id: str, *,
     agents_out: list[dict] | None = None, agents_detail_out: list[dict] | None = None,
+    cache_decisions: bool = True,
 ) -> list[dict]:
     """Load and correlate agr plan records with agr close events, howhard decisions, and outcomes.
 
@@ -1414,7 +1422,7 @@ def load_repository_routes(
         if dec_id:
             covered_decisions.add(dec_id)
 
-        dec_doc = decision_summary(state_root, dec_id, hh_root, _summarize_decision) if (dec_id and hh_root is not None) else None
+        dec_doc = decision_summary(state_root, dec_id, hh_root, _summarize_decision, cache=cache_decisions) if (dec_id and hh_root is not None) else None
         close_rec = close_by_route.get(route_id)
 
         obs = obs_by_decision.get(dec_id) if dec_id else None
@@ -1553,6 +1561,7 @@ def load_repository_routes(
             "route_id": route_id,
             "decision_id": dec_id,
             "profile": rec.get("profile"),
+            "meta": deepcopy(rec.get("meta", {})),
             "status": status,
             "route_status": route_status,
             "execution_mode": str(rec.get("execution_mode") or ("native" if host_agent == target_agent else "cli")),
@@ -1620,7 +1629,7 @@ def load_repository_routes(
         if not isinstance(dec_id, str) or not dec_id or dec_id in covered_decisions:
             continue
         covered_decisions.add(dec_id)
-        dec_doc = decision_summary(state_root, dec_id, hh_root, _summarize_decision) if hh_root is not None else None
+        dec_doc = decision_summary(state_root, dec_id, hh_root, _summarize_decision, cache=cache_decisions) if hh_root is not None else None
         obs = obs_by_decision.get(dec_id)
         chosen = (dec_doc or {}).get("chosen") if isinstance(dec_doc, dict) else None
         raw_model = str(
@@ -1661,6 +1670,7 @@ def load_repository_routes(
 
         entry = {
             "route_id": f"hh-{dec_id[:12]}",
+            "meta": {},
             "decision_id": dec_id,
             "status": status,
             "route_status": route_status,
@@ -1725,6 +1735,7 @@ def load_repository_routes(
                 "decision_id": None,
                 "status": outcome,
                 "route_status": None,
+                "meta": {},
                 "execution_mode": "raw",
                 "repository": str(capture_root),
                 "repository_id": repository_id,
@@ -1775,7 +1786,8 @@ def load_repository_routes(
 def build_snapshot(router, *, all_repos: bool = True, now=None) -> dict:
     """Build a complete usage + routes snapshot for the TUI and CLI."""
     now_dt = _now_utc(now)
-    if writable_store(router.config.state_root) and _resolve_howhard_root(
+    cache_decisions = os.environ.get("AGROUTE_IN_PRE_PLAN") != "1"
+    if cache_decisions and writable_store(router.config.state_root) and _resolve_howhard_root(
         router.config.capture_root, router.config.state_root
     ) is not None:
         with _usage_locked(router.config):
@@ -1797,6 +1809,7 @@ def build_snapshot(router, *, all_repos: bool = True, now=None) -> dict:
                 Path(repo["state_root"]),
                 str(repo["repository_id"]),
                 agents_detail_out=agent_states,
+                cache_decisions=cache_decisions,
             )
         )
     all_routes.sort(key=lambda r: (r["created_at"], r["route_id"]), reverse=True)

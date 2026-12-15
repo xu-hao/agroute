@@ -780,6 +780,57 @@ quota limits still apply after recovery, and touching a superseded transcript ca
 
 
 (execution-plan-resolution)=
+(pre-plan-contract)=
+## Plan metadata and admission
+
+`agr plan --meta ticket=123 --meta filter=a=b` attaches the strings `123` and `a=b` to the
+route under the keys `ticket` and `filter`. Each flag splits at the first equals sign. Keys
+must be unique. The Python equivalent is `Router.plan(..., meta={"ticket": "123", "filter": "a=b"})`.
+Both interfaces accept up to 32 entries. Keys contain 1–64 ASCII letters, digits, periods,
+underscores or hyphens. Values contain 1–1024 characters of UTF-8 text, with no leading or
+trailing whitespace, ASCII control characters or DEL.
+
+Agroute treats the values as opaque. The execution plan, `agr list --json` and `agr show --json`
+expose a `meta` object. The route record stores it when non-empty. Older records and untagged
+routes display `{}`. Text and TUI route details show non-empty metadata in key order.
+Non-empty metadata contributes to the route ID in canonical key order. Omitting metadata
+preserves existing IDs. A replacement plan takes its own metadata. An offline
+`agr close --switched-to` continuation starts with empty metadata and skips plan admission.
+
+When configured, `hooks.pre_plan` receives one JSON object on stdin after eligibility,
+profile filtering, host-affinity resolution and the initial credit check. Its fields are:
+
+| Field | Value |
+| --- | --- |
+| `format` | `agroute-pre-plan-v1` |
+| `evaluated_at`, `capture_root`, `state_root` | UTC evaluation timestamp and absolute project and state paths |
+| `host_agent`, `target_agent`, `execution_mode` | Host, resolved agent and `native` or `cli` |
+| `profile`, `decision_id` | Selected profile or null, and receipt ID |
+| `howhard_cell` | Resolved qualified `model` and nullable `effort` |
+| `resolved_target` | `agent`, bare `model`, nullable `effort` and `surface` |
+| `needs_review`, `cap_met` | Execution plan selection flags (`cap_met` can be null for older receipts) |
+| `role`, `subagent_type`, `workspace` | Requested role, optional subtype and workspace |
+| `replaces`, `prompt`, `meta` | Predecessor route ID or null, prompt text or null, and metadata object |
+| `owner_session`, `owner_process` | Session and process identities from the plan, each nullable |
+| `active_routes` | Open planned routes in this repository with status `routed` or `review`, including an open predecessor |
+
+Each active entry contains `route_id`, `decision_id`, `host_agent`, `target_agent`, `model`,
+`qualified_model`, `effort`, `execution_mode`, `route_status`, `run_state`, `role`, `profile`,
+`meta`, `owner_session` and `created_at`. The array is empty for a fresh store.
+
+Exit zero to admit the plan. An optional JSON object on stdout can supply a `warnings` array
+of non-empty strings. Each becomes a trimmed `pre_plan: …` plan warning. Other successful
+output is ignored. A nonzero exit reports trimmed stderr, then stdout if stderr is empty,
+then the exit status. A timeout or launch error also refuses admission. Refusal leaves route
+events, the predecessor and reservations untouched. A fresh store can retain the reusable
+`pre_plan.lock` file.
+
+Planners sharing a state root serialize hook admission and route publication. Hooks can use
+the supplied snapshot, query SQLite read-only, or call `agr list`, `agr show` or `agr usage show`.
+Agroute sets `AGROUTE_IN_PRE_PLAN=1` for the hook and its children to reject recursive planning.
+Quota updates made by another caller while admission is in progress may require retrying the
+plan. Successful admission proceeds to the live credit check and route commit.
+
 ## Execution plan resolution and host affinity
 
 Name the requesting agent when selecting the route, with

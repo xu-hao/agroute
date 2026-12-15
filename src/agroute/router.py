@@ -1,11 +1,13 @@
 """Core candidate filtering, howhard inventory generation, and execution plan resolution."""
 
+from contextlib import nullcontext
 from copy import deepcopy
 from fnmatch import fnmatchcase
 import json
 import math
 import os
 import re
+import subprocess
 
 from .adapters import get_adapter
 from .calibration import build_agent_calibration_summary, read_calibration_store
@@ -22,13 +24,14 @@ from .price_store import (
     snapshot_path,
 )
 from .pricing import cell_price, needs_price_resolution
-from .state import require_writable_store
+from .state import pre_plan_locked, require_writable_store
 from .routes import (
     ROUTE_CLOSE_FORMAT,
     attach_plan_route,
     build_snapshot,
     close_plan_route,
     find_route,
+    load_repository_routes,
     mint_route_id,
     record_plan_route,
     register_repository,
@@ -36,6 +39,7 @@ from .routes import (
     wrap_cli_exec_argv as _wrap_cli_exec_argv,
 )
 from .usage import (
+    PendingUsageRefresh,
     _now_utc,
     _read_store_locked,
     _usage_locked,
@@ -64,6 +68,7 @@ from .validation import (
     format_timestamp,
     number,
     registered_agents,
+    validate_meta,
     table,
     text,
 )
@@ -236,6 +241,58 @@ def _find_panel_cell(decision, cell_key):
             if (ag, nat_m, eff_raw) == cell_key:
                 return item
     return None
+
+
+def _pre_plan_warnings(config, plan, *, role, subagent_type, workspace, prompt, replaces):
+    plan_fields = (
+        "evaluated_at", "state_root", "host_agent", "target_agent", "execution_mode", "profile",
+        "decision_id", "howhard_cell", "resolved_target", "needs_review", "cap_met", "meta",
+        "owner_session", "owner_process",
+    )
+    active_fields = (
+        "route_id", "decision_id", "host_agent", "target_agent", "model", "qualified_model", "effort",
+        "execution_mode", "route_status", "run_state", "role", "profile", "meta", "owner_session", "created_at",
+    )
+    routes = []
+    if (config.state_root / "routes.sqlite3").is_file():
+        routes = load_repository_routes(
+            config.capture_root, config.state_root, config.project_identity or config.capture_root.name,
+            cache_decisions=False,
+        )
+    payload = {
+        "format": "agroute-pre-plan-v1",
+        **{key: plan.get(key) for key in plan_fields},
+        "capture_root": str(config.capture_root),
+        "role": role, "subagent_type": subagent_type, "workspace": workspace,
+        "prompt": prompt, "replaces": replaces,
+        "active_routes": [
+            {key: route[key] for key in active_fields} for route in routes
+            if route.get("route_status") in ("routed", "review")
+        ],
+    }
+    argv = config.hooks["pre_plan"]
+    timeout = config.hooks["pre_plan_timeout_seconds"]
+    try:
+        proc = subprocess.run(
+            argv, input=json.dumps(payload), text=True, encoding="utf-8", errors="replace", capture_output=True,
+            cwd=str(config.capture_root), timeout=timeout, env={**os.environ, "AGROUTE_IN_PRE_PLAN": "1"},
+            check=False,
+        )
+    except subprocess.TimeoutExpired as exc:
+        raise AgRouteError(f"plan: pre_plan hook timed out after {timeout:g}s ({argv[0]})") from exc
+    except (OSError, ValueError) as exc:
+        raise AgRouteError(f"plan: failed to execute pre_plan hook {argv[0]!r}: {exc}") from exc
+    if proc.returncode:
+        detail = proc.stderr.strip() or proc.stdout.strip() or f"exited with status {proc.returncode}"
+        raise AgRouteError(f"plan: pre_plan hook refused admission: {detail}")
+    try:
+        output = json.loads(proc.stdout)
+    except (ValueError, RecursionError):
+        return []
+    warnings = output.get("warnings") if isinstance(output, dict) else None
+    if isinstance(warnings, list) and all(isinstance(w, str) and w.strip() for w in warnings):
+        return [f"pre_plan: {w.strip()}" for w in warnings]
+    return []
 
 
 class Router:
@@ -559,7 +616,8 @@ class Router:
                 return f"{kind} excluded by profile '{profile}' ({key})"
         return None
 
-    def _collect_eligible(self, host, *, include_agents=None, profile=None, now=None, priced=True, exclude_route_ids=()):
+    def _collect_eligible(self, host, *, include_agents=None, profile=None, now=None, priced=True, exclude_route_ids=(),
+                          pending_refresh=None):
         filters = self._profile_filters(profile)
         host = agent_id(host or self.config.default_host, "host")
         now_dt = _now_utc(now)
@@ -591,7 +649,8 @@ class Router:
                 remaining_agents.append(name)
         agent_order = remaining_agents
         store, refresh_failures = (
-            ensure_fresh_usage(self.config, agent_order, host=host, now=now) if agent_order else (None, {})
+            ensure_fresh_usage(self.config, agent_order, host=host, now=now, pending_refresh=pending_refresh)
+            if agent_order else (None, {})
         )
         now_dt = _now_utc(now)
         cal_store = read_calibration_store(self.config) if agent_order else {}
@@ -984,14 +1043,29 @@ class Router:
         workspace="inherit",
         include_agents=None,
         profile: str | None = None,
+        meta: dict[str, str] | None = None,
         pid=None,
         caller_pid=None,
         session_id=None,
         replaces=None,
         now=None,
     ):
+        if os.environ.get("AGROUTE_IN_PRE_PLAN") == "1":
+            raise AgRouteError("plan: refusing recursive agr plan invocation inside pre_plan hook")
+        route_meta = validate_meta(meta)
         self._profile_filters(profile)
         require_writable_store(self.config)
+        configured = bool(self.config.hooks["pre_plan"])
+        with (pre_plan_locked(self.config) if configured else nullcontext()):
+            return self._plan(
+                host, decision, prompt=prompt, role=role, subagent_type=subagent_type, workspace=workspace,
+                include_agents=include_agents, profile=profile, route_meta=route_meta, pid=pid,
+                caller_pid=caller_pid, session_id=session_id, replaces=replaces, now=now,
+                pending_refresh=PendingUsageRefresh(self.config) if configured else None,
+            )
+
+    def _plan(self, host, decision, *, prompt, role, subagent_type, workspace, include_agents, profile,
+              route_meta, pid, caller_pid, session_id, replaces, now, pending_refresh):
         replaced_route_id: str | None = None
         if replaces is not None:
             old_rec = resolve_open_plan_route(self.config.state_root, replaces, action="plan --replaces")
@@ -1021,6 +1095,7 @@ class Router:
             now=now,
             priced=False,
             exclude_route_ids=excluded_route_ids,
+            pending_refresh=pending_refresh,
         )
         owner_session = discover_owner_session(host, sid_txt)
         table(decision, "decision")
@@ -1188,6 +1263,7 @@ class Router:
             target_model,
             target_effort,
             profile=profile,
+            meta=route_meta,
             replaces=replaced_route_id,
         )
 
@@ -1318,6 +1394,7 @@ class Router:
             "evaluated_at": evaluated_iso,
             "host_agent": host,
             "profile": profile,
+            "meta": deepcopy(route_meta),
             "target_agent": target_agent,
             "execution_mode": execution_mode,
             "decision_id": decision_id,
@@ -1366,58 +1443,68 @@ class Router:
         # Reserve the average forecast; the 80% point stands in only when there is no average.
         reserved_credit = needed_credit if needed_credit is not None else credit_p80
         needs_reservation = bool(reserved_credit is not None and reserved_credit > 0.0 and reservation_pools)
-        if needs_reservation or replaced_route_id is not None:
-            # Re-verify against live reservations (and replaced route status) atomically under the usage lock.
-            with _usage_locked(self.config):
-                close_record: dict | None = None
-                if replaced_route_id is not None:
-                    resolve_open_plan_route(self.config.state_root, replaced_route_id, action="plan --replaces")
-                    close_record = {
-                        "format": ROUTE_CLOSE_FORMAT,
-                        "route_id": replaced_route_id,
-                        "closed_at": evaluated_iso,
-                        "close_status": "switched",
-                        "superseded_by": planned_route_id,
-                    }
-                live_mq = None
-                if needs_reservation:
-                    live_store = _read_store_locked(self.config)
-                    live_eff = visible_agent_state(
-                        target_agent, live_store["agents"][target_agent], self.config.agents[target_agent], now_dt
+        if pending_refresh is not None:
+            warnings.extend(_pre_plan_warnings(
+                self.config, result, role=role, subagent_type=subagent_type, workspace=workspace,
+                prompt=prompt, replaces=replaced_route_id,
+            ))
+        # Hook-enabled plans already own the admission lock. Every plan publishes under
+        # it, including callers using a different configuration for the same state root.
+        publication = pre_plan_locked(self.config) if pending_refresh is None else nullcontext()
+        with publication, _usage_locked(self.config):
+            close_record: dict | None = None
+            if replaced_route_id is not None:
+                resolve_open_plan_route(self.config.state_root, replaced_route_id, action="plan --replaces")
+                close_record = {
+                    "format": ROUTE_CLOSE_FORMAT,
+                    "route_id": replaced_route_id,
+                    "closed_at": evaluated_iso,
+                    "close_status": "switched",
+                    "superseded_by": planned_route_id,
+                }
+            if pending_refresh is not None:
+                pending_refresh.commit_locked(self.config, now_dt)
+            live_mq = None
+            if needs_reservation or pending_refresh is not None:
+                live_store = _read_store_locked(self.config)
+                live_eff = visible_agent_state(
+                    target_agent, live_store["agents"][target_agent], self.config.agents[target_agent], now_dt
+                )
+                live_reserved = active_reserved_credit_by_pool(
+                    self.config, target_agent, live_eff, now_dt, exclude_route_ids=excluded_route_ids
+                )
+                live_cal_store = read_calibration_store(self.config)
+                live_mq = resolve_model_quota(
+                    target_agent,
+                    self.config.agents[target_agent],
+                    live_eff,
+                    meta["candidate"],
+                    is_host=(target_agent == host),
+                    surface=meta["surface"],
+                    calibration_store=live_cal_store,
+                    reserved_credit_by_pool=live_reserved,
+                )
+                if not live_mq["eligible"]:
+                    raise AgRouteError(
+                        f"plan: chosen cell ({qualified_target_model!r}, {target_effort!r}) is not an eligible route "
+                        f"for host '{host}' ({live_mq['exclusion_reason']})"
                     )
-                    live_reserved = active_reserved_credit_by_pool(
-                        self.config, target_agent, live_eff, now_dt, exclude_route_ids=excluded_route_ids
-                    )
-                    live_cal_store = read_calibration_store(self.config)
-                    live_mq = resolve_model_quota(
-                        target_agent,
-                        self.config.agents[target_agent],
-                        live_eff,
-                        meta["candidate"],
-                        is_host=(target_agent == host),
-                        surface=meta["surface"],
-                        calibration_store=live_cal_store,
-                        reserved_credit_by_pool=live_reserved,
-                    )
-                    if not live_mq["eligible"]:
-                        raise AgRouteError(
-                            f"plan: chosen cell ({qualified_target_model!r}, {target_effort!r}) is not an eligible route "
-                            f"for host '{host}' ({live_mq['exclusion_reason']})"
-                        )
-                    locked_budget = live_mq.get("credit_budget")
-                    locked_reserves = {
-                        window: live_mq["credit_calibration"][window]["reserve_credit_usd"]
-                        for window in ("session_5h", "weekly_7d")
-                        if f"{window}_remaining_credit_usd" in (locked_budget or {})
-                    }
-                    locked_reserved = {
-                        window: live_mq["credit_calibration"][window].get("reserved_credit_usd", 0.0)
-                        for window in ("session_5h", "weekly_7d")
-                        if f"{window}_remaining_credit_usd" in (locked_budget or {})
-                    }
-                    _check_credit_fit(locked_budget, locked_reserves, locked_reserved)
-                    if locked_budget is not None:
-                        result["credit_budget"] = deepcopy(locked_budget)
+                locked_budget = live_mq.get("credit_budget")
+                locked_reserves = {
+                    window: live_mq["credit_calibration"][window]["reserve_credit_usd"]
+                    for window in ("session_5h", "weekly_7d")
+                    if f"{window}_remaining_credit_usd" in (locked_budget or {})
+                }
+                locked_reserved = {
+                    window: live_mq["credit_calibration"][window].get("reserved_credit_usd", 0.0)
+                    for window in ("session_5h", "weekly_7d")
+                    if f"{window}_remaining_credit_usd" in (locked_budget or {})
+                }
+                _check_credit_fit(locked_budget, locked_reserves, locked_reserved)
+                if locked_budget is not None:
+                    result["credit_budget"] = deepcopy(locked_budget)
+            reservation_snapshot = None
+            if needs_reservation or close_record is not None:
                 reservation_snapshot = prepare_plan_reservation_snapshot_locked(
                     self.config,
                     replaced_route_id=replaced_route_id,
@@ -1430,27 +1517,18 @@ class Router:
                     created_at=result["evaluated_at"],
                     now_dt=now_dt,
                 )
-                route_id = record_plan_route(
-                    self.config,
-                    result,
-                    locked=True,
-                    route_id=planned_route_id,
-                    task_text=prompt,
-                    owner_process=owner_process,
-                    owner_session=owner_session,
-                    switched_from=replaced_route_id,
-                    close_record=close_record,
-                    reservation_snapshot=reservation_snapshot,
-                )
-                result["route_id"] = route_id
-        else:
             result["route_id"] = record_plan_route(
                 self.config,
                 result,
+                locked=True,
+                role=role,
                 route_id=planned_route_id,
                 task_text=prompt,
                 owner_process=owner_process,
                 owner_session=owner_session,
+                switched_from=replaced_route_id,
+                close_record=close_record,
+                reservation_snapshot=reservation_snapshot,
             )
         return result
 
@@ -1629,6 +1707,7 @@ class Router:
             },
             "agents": agents_out,
             "profiles": deepcopy(self.config.profiles),
+            "hooks": deepcopy(self.config.hooks),
         }
 
     def config_set_plan(self, agent, plan, *, scope="user", config_path=None):

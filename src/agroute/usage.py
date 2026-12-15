@@ -627,7 +627,7 @@ def _read_raw_store(config):
 
 def read_store(config):
     store, recovered = _read_reconciled_store(config)
-    if recovered and _is_writable_dir(config.identity_path.parent):
+    if recovered and os.environ.get("AGROUTE_IN_PRE_PLAN") != "1" and _is_writable_dir(config.identity_path.parent):
         try:
             with _usage_locked(config):
                 # Re-read after locking so concurrent updates cannot be overwritten.
@@ -646,9 +646,9 @@ def _read_store_locked(config):
     return store
 
 
-def _read_reconciled_store(config):
+def _read_reconciled_store(config, raw_store=None):
     """Read passive evidence without writes and report newly retired refusal identities."""
-    store = _read_raw_store(config)
+    store = _read_raw_store(config) if raw_store is None else deepcopy(raw_store)
     stored_claude = deepcopy(store["agents"]["claude"])
     for name in registered_agents():
         ag = store["agents"][name]
@@ -1221,9 +1221,49 @@ def routing_freshness_reason(state, cfg, now_dt, *, agent_name="agent", is_host=
     return _freshness_reason(state, cfg, now_dt, is_host=is_host, include_invalid=True)
 
 
-def ensure_fresh_usage(config, targets, *, host=None, now=None):
+class PendingUsageRefresh:
+    """Keep automatic probe effects local until a configured plan hook admits the route."""
+
+    def __init__(self, config):
+        self.baseline = _read_raw_store(config)
+        self.store, self.dirty = _read_reconciled_store(config, self.baseline)
+        self.reservations = read_reservations(config)
+        self.probes = []
+        self.cache_agents = set()
+        self.targets = []
+
+    def commit_locked(self, config, now_dt):
+        from .calibration import record_usage_calibration_snapshot
+
+        # A probe cannot release reservations created after it sampled the provider,
+        # or overwrite usage concurrently ingested while the hook was running.
+        if _read_raw_store(config) != self.baseline or (self.probes and read_reservations(config) != self.reservations):
+            raise AgRouteError("plan: quota state changed during pre_plan admission; retry planning")
+        if self.dirty:
+            write_store(config, self.store)
+            for name, patch in self.probes:
+                _release_reservations_for_patch(config, name, patch)
+            for name in self.cache_agents:
+                _write_shared_probe_cache(name, self.store["agents"][name])
+        for name in self.targets:
+            record_usage_calibration_snapshot(config, name, self.store["agents"][name], now_dt)
+
+
+@contextmanager
+def _usage_update(config, pending_refresh):
+    if pending_refresh is not None:
+        yield pending_refresh.store
+    else:
+        with _usage_locked(config):
+            yield _read_store_locked(config)
+
+
+def ensure_fresh_usage(config, targets, *, host=None, now=None, pending_refresh=None):
     """Refresh routing inputs with one retry, isolating per-bucket and infrastructure failures."""
-    store = read_store(config)
+    def current_store():
+        return read_store(config) if pending_refresh is None else pending_refresh.store
+
+    store = current_store()
     names = list(dict.fromkeys(targets))
     attempts = dict.fromkeys(names, 0)
     failures = {}
@@ -1253,7 +1293,7 @@ def ensure_fresh_usage(config, targets, *, host=None, now=None):
                     if reason is None:
                         continue
                     exc = AgRouteError(f"usage probe: refresh budget exhausted with {reason}")
-                    _record_probe_failure(config, name, exc, now)
+                    _record_probe_failure(config, name, exc, now, pending_refresh=pending_refresh)
                     failures[name] = (f"{name} quota refresh infrastructure incident after {REFRESH_ATTEMPTS} attempts: "
                                       f"{exc}; retry with agr usage probe --agent {name}")
             break
@@ -1263,28 +1303,30 @@ def ensure_fresh_usage(config, targets, *, host=None, now=None):
             attempts[name] += 1
             cfg = config.agents[name]
             try:
-                probe_usage(config, name, now=now)
-                store = read_store(config)
+                probe_usage(config, name, now=now, pending_refresh=pending_refresh)
+                store = current_store()
                 now_dt = _now_utc(now)
                 state = store["agents"][name]
                 reason = routing_freshness_reason(state, cfg, now_dt, agent_name=name, is_host=(name == host))
                 if reason is not None:
                     raise AgRouteError(f"usage probe: {reason} after partial report")
             except AgRouteAuthError as exc:
-                _record_probe_failure(config, name, exc, now)
+                _record_probe_failure(config, name, exc, now, pending_refresh=pending_refresh)
                 attempts[name] = REFRESH_ATTEMPTS
                 failures[name] = f"{name} authentication unavailable: {exc.auth_reason}"
             except AgRouteError as exc:
-                _record_probe_failure(config, name, exc, now)
+                _record_probe_failure(config, name, exc, now, pending_refresh=pending_refresh)
                 failures[name] = (f"{name} quota refresh infrastructure incident after {REFRESH_ATTEMPTS} attempts: "
                                   f"{exc}; retry with agr usage probe --agent {name}")
             else:
                 failures.pop(name, None)
         # Another provider's probe may cross this provider's reset or age
         # boundary. Recheck everyone without renewing any attempt budget.
-        store = read_store(config)
-    final_store = read_store(config)
-    if (config.state_root / "store.json").exists():
+        store = current_store()
+    final_store = current_store()
+    if pending_refresh is not None:
+        pending_refresh.targets = names
+    elif (config.state_root / "store.json").exists():
         from .calibration import record_usage_calibration_snapshot
 
         now_cal = _now_utc(now)
@@ -3054,11 +3096,10 @@ def parse_native_usage(agent, raw_text, *, tier=None, now=None, claude_logged_in
     return patch
 
 
-def apply_usage_patch(config, agent, patch, *, source="ingest", now=None):
+def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pending_refresh=None):
     agent_id(agent, "agent")
     now_dt = _now_utc(now)
-    with _usage_locked(config):
-        store = _read_store_locked(config)
+    with _usage_update(config, pending_refresh) as store:
         # Retain expired raw scopes as refresh obligations. Evaluation alone
         # clears them; a partial report must not forget an unrefreshed scope.
         current = deepcopy(store["agents"][agent])
@@ -3177,6 +3218,11 @@ def apply_usage_patch(config, agent, patch, *, source="ingest", now=None):
             current["probe"].pop("error", None)
             current["probe"].pop("failed_at", None)
         store["agents"][agent] = current
+        if pending_refresh is not None:
+            pending_refresh.dirty = True
+            pending_refresh.probes.append((agent, patch))
+            pending_refresh.cache_agents.add(agent)
+            return effective_agent_state(current, now_dt)
         write_store(config, store)
         if source in ("probe", "ingest", "set"):
             _release_reservations_for_patch(config, agent, patch)
@@ -3285,10 +3331,9 @@ def _builtin_probe_patch(name: str, cwd: Path, *, now=None) -> dict | None:
     return fn(cwd)
 
 
-def _record_probe_failure(config, name, exc, now):
+def _record_probe_failure(config, name, exc, now, *, pending_refresh=None):
     now_iso = format_timestamp(_now_utc(now))
-    with _usage_locked(config):
-        store = _read_store_locked(config)
+    with _usage_update(config, pending_refresh) as store:
         ag = store["agents"][name]
         probe = ag.setdefault("probe", {})
         probe.update(attempted_at=now_iso, failed_at=now_iso, error=str(exc)[:4096])
@@ -3305,12 +3350,17 @@ def _record_probe_failure(config, name, exc, now):
             if superseded:
                 auth_entry["superseded_events"] = superseded[-256:]
             ag["auth"] = auth_entry
+        if pending_refresh is not None:
+            pending_refresh.dirty = True
+            if isinstance(exc, AgRouteAuthError):
+                pending_refresh.cache_agents.add(name)
+            return
         write_store(config, store)
         if isinstance(exc, AgRouteAuthError):
             _write_shared_probe_cache(name, ag)
 
 
-def probe_usage(config, agent=None, *, now=None):
+def probe_usage(config, agent=None, *, now=None, pending_refresh=None):
     targets = [agent_id(agent, "agent")] if agent is not None else [
         name for name in registered_agents() if config.agents[name]["enabled"]
     ]
@@ -3356,11 +3406,11 @@ def probe_usage(config, agent=None, *, now=None):
                         superseded_auth.append(obs_auth["event_id"])
                     if superseded_auth:
                         patch["_superseded_auth_events"] = list(dict.fromkeys(superseded_auth))
-            results[name] = apply_usage_patch(config, name, patch, source="probe", now=now)
+            results[name] = apply_usage_patch(config, name, patch, source="probe", now=now, pending_refresh=pending_refresh)
         except (AgRouteError, OSError, subprocess.TimeoutExpired) as exc:
             if not isinstance(exc, AgRouteError):
                 exc = AgRouteError(f"usage probe: provider '{name}' failed: {exc}")
-            _record_probe_failure(config, name, exc, now)
+            _record_probe_failure(config, name, exc, now, pending_refresh=pending_refresh)
             if agent is not None or config.agents[name]["usage_probe_cmd"]:
                 raise exc
     return results

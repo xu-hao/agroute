@@ -74,6 +74,23 @@ def text(value, where, *, label=False, max_length=256):
     return value
 
 
+def validate_meta(meta):
+    if meta is None:
+        return {}
+    if not isinstance(meta, dict):
+        raise AgRouteError("meta: expected a mapping of string keys to string values")
+    if len(meta) > 32:
+        raise AgRouteError("meta: expected at most 32 entries")
+    for key, value in meta.items():
+        text(key, "meta key", max_length=64)
+        if not re.fullmatch(r"[A-Za-z0-9_.-]+", key):
+            raise AgRouteError(f"meta: invalid key {key!r}")
+        text(value, f"meta.{key}", max_length=1024)
+        if any(ord(ch) < 32 or ord(ch) == 127 or 0xD800 <= ord(ch) <= 0xDFFF for ch in value):
+            raise AgRouteError(f"meta.{key}: expected printable UTF-8 text")
+    return dict(meta)
+
+
 def registered_agents() -> tuple[str, ...]:
     """Return canonical registered agent names, built-ins first in standard order."""
     from .adapters import default_registry

@@ -192,6 +192,8 @@ def _build_parser():
     p_plan.add_argument("--subagent-type", default=None, help="Host-specific subagent type override")
     p_plan.add_argument("--workspace", default="inherit", help="Antigravity subagent workspace mode")
     p_plan.add_argument("--include-agents", default=None, help="Comma-separated subset of agents to consider")
+    p_plan.add_argument("--meta", action="append", default=None, metavar="KEY=VALUE",
+                        help="Attach opaque route metadata (repeatable, unique keys)")
     p_plan.add_argument("--profile", default=None, help="Named candidate-filter profile from configuration")
     p_plan.add_argument("--pid", type=int, default=None, help="Owning coordinator or worker OS PID override")
     p_plan.add_argument("--session-id", default=None, help="Owning coordinator conversation/session ID override")
@@ -321,6 +323,18 @@ def _build_parser():
     _add_common_flags(p_tui)
 
     return parser
+
+
+def _parse_plan_meta(items):
+    meta = {}
+    for item in items or ():
+        key, sep, value = item.partition("=")
+        if not sep:
+            raise AgRouteError(f"plan: --meta expected 'KEY=VALUE', got {item!r}")
+        if key in meta:
+            raise AgRouteError(f"plan: duplicate --meta key {key!r}")
+        meta[key] = value
+    return meta
 
 
 def _parse_include_agents(raw):
@@ -544,6 +558,7 @@ def main(argv=None):
                 workspace=args.workspace,
                 include_agents=include,
                 profile=args.profile,
+                meta=_parse_plan_meta(args.meta),
                 pid=args.pid,
                 caller_pid=os.getppid(),
                 session_id=args.session_id,
