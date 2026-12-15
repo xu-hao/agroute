@@ -475,7 +475,7 @@ def test_fixed_effort_profile_plan_and_inventory(tmp_path, monkeypatch, configur
     extra = ('[agents.agy]\nnative_candidates = [{ model = "gemini-fixed" },\n'
              ' { model = "gemini-flex", effort = "high" }]\n') if configured else ""
     if not configured:
-        monkeypatch.setattr(get_adapter("agy"), "discover_candidates", lambda surface: [
+        monkeypatch.setattr(get_adapter("agy"), "discover_candidates", lambda surface, **kwargs: [
             {"model": "gemini-fixed", "effort": None, "supports_effort": False},
             {"model": "gemini-flex", "effort": "high"},
         ])
