@@ -12,11 +12,23 @@ import subprocess
 from typing import Any
 
 from .route_token import append_route_token, quote_route_tokens, route_token_line
-from .validation import AgRouteAuthError, AgRouteError
+from .validation import AgRouteAuthError, AgRouteError, AgRouteNoQuotaWindowsError
 
 _CODEX_EXEC_RE = re.compile(r"(?:^|[\s/\"'])codex\s+exec\b")
 _CLAUDE_PRINT_RE = re.compile(r"(?:^|[\s/\"'])claude\b[^\n;|&]*(?:\s(?:-p|--print)\b)")
 _AGY_PRINT_RE = re.compile(r"(?:^|[\s/\"'])agy\b[^\n;|&]*(?:\s(?:-p|--prompt)\b)")
+
+# The zero-token headless report. Claude Code 2.1.341+ answers it with `rate_limits: null` until the process
+# has seen an API response, so it cannot supply subscription windows on its own.
+CLAUDE_USAGE_ARGV = ["claude", "-p", "/usage", "--output-format", "stream-json", "--verbose", "--no-session-persistence"]
+# The smallest real exchange: no tools, no skills, no persisted session, the cheapest model. Its response
+# carries `rate_limit_event` windows (or the billing refusal) for the account.
+CLAUDE_ONE_TURN_ARGV = [
+    "claude", "-p", "ok", "--model", "haiku", "--tools", "", "--system-prompt", "Reply with the single word ok.",
+    "--disable-slash-commands", "--output-format", "stream-json", "--verbose", "--no-session-persistence",
+]
+# A model response also starts the user's session hooks and plugins, which can take longer than a local report.
+CLAUDE_ONE_TURN_TIMEOUT_SECONDS = 60
 
 
 class AgentAdapter(abc.ABC):
@@ -1086,7 +1098,7 @@ class ClaudeAdapter(AgentAdapter):
     def probe_usage(self, cwd: Path, *, now=None) -> dict | None:
         if not shutil.which("claude"):
             raise AgRouteError("usage probe: Claude CLI is not installed")
-        from .usage import _now_utc, _patch_windows, _window_has_evidence, parse_native_usage
+        from .usage import _CLAUDE_NO_RATE_LIMITS, PROBE_TIMEOUT_SECONDS, _now_utc
 
         now_dt = _now_utc(now) if now is not None else None
         auth_info = self._probe_auth_status(cwd, now_dt=now_dt)
@@ -1097,9 +1109,37 @@ class ClaudeAdapter(AgentAdapter):
                 auth_reason=auth_info["error"],
             )
         try:
+            patch = self._run_quota_command(CLAUDE_USAGE_ARGV, cwd, PROBE_TIMEOUT_SECONDS, now, auth_info)
+        except AgRouteNoQuotaWindowsError as no_windows:
+            # A zero-turn headless /usage reports null windows for every account, so null cannot tell an
+            # active subscription from a stopped one. Only a real response can: it carries the live windows
+            # or the billing refusal. A key-billed account has no subscription windows and must never be
+            # charged for the call.
+            if auth_info is None or auth_info.get("auth_method") != "claude.ai":
+                raise
+            try:
+                patch = self._run_quota_command(
+                    CLAUDE_ONE_TURN_ARGV, cwd, CLAUDE_ONE_TURN_TIMEOUT_SECONDS, now, auth_info
+                )
+            except AgRouteAuthError:
+                raise
+            except AgRouteError as one_turn:
+                raise AgRouteError(f"usage probe: {_CLAUDE_NO_RATE_LIMITS}; one-turn quota probe failed: {one_turn}") from no_windows
+        if patch.get("detected_plan") is None:
+            detected = self.probe_plan_tier(cwd)
+            if detected is None and auth_info is not None:
+                detected = auth_info.get("detected_plan")
+            if detected is not None:
+                patch["detected_plan"] = detected
+        return patch
+
+    def _run_quota_command(self, argv, cwd: Path, timeout: float, now, auth_info) -> dict:
+        """Run one Claude command and return its recognized quota or availability evidence."""
+        from .usage import _patch_windows, _window_has_evidence, parse_native_usage
+
+        try:
             proc = subprocess.run(
-                ["claude", "-p", "/usage", "--output-format", "stream-json", "--verbose", "--no-session-persistence"],
-                cwd=cwd, capture_output=True, text=True, timeout=15, check=False,
+                argv, cwd=cwd, capture_output=True, text=True, timeout=timeout, check=False, stdin=subprocess.DEVNULL,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise AgRouteError(f"usage probe: Claude command failed: {exc}") from exc
@@ -1135,12 +1175,6 @@ class ClaudeAdapter(AgentAdapter):
                 auth_status=auth["status"],
                 auth_reason=auth["error"],
             )
-        if patch.get("detected_plan") is None:
-            detected = self.probe_plan_tier(cwd)
-            if detected is None and auth_info is not None:
-                detected = auth_info.get("detected_plan")
-            if detected is not None:
-                patch["detected_plan"] = detected
         return patch
 
 

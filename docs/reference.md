@@ -618,7 +618,8 @@ partial or failed report keeps existing valid tiers. `agr usage clear` (with `--
 or across all agents) also removes the cleared agent entries from the shared live usage cache
 (`$XDG_DATA_HOME/agroute/live_usage_cache.json`).
 
-A refresh has at most two attempts, each bounded to 15 seconds for a command or RPC.
+A refresh has at most two attempts, each bounded to 15 seconds for a command or RPC; the
+Claude one-turn quota probe described below is bounded to 60 seconds.
 Bucket-scoped failures do not disable an entire multi-pool provider: when at least one quota
 group on the agent has valid, fresh evidence (and no agent-wide failure is active), a sibling
 tier or bucket that failed to parse (`status = "invalid"`), remained stale, or reported an
@@ -637,6 +638,17 @@ history remain inspectable without starting a probe. Reads reconcile timestamped
 windows and Codex or Antigravity shared-cache windows individually with local evidence,
 retaining newer local measurements and the local probe record. Expiry and supersession of individual
 rejections continue to follow the rules below.
+
+Scoped windows (`tiers` and `scope_availability`) are optional evidence, while the shared `session_5h`
+and `weekly_7d` windows, availability, and agent-wide state are mandatory. A stale or expired scoped
+window still triggers a refresh, but once a refresh has been attempted after that window went stale,
+whether it failed or succeeded without reporting the window, the omission counts for one freshness
+interval: repeated routing calls and `agr tui` do not repeat it. While another bucket is fresh, a refresh
+owed only to scoped windows is contained. If it fails, it records `probe.attempted_at` and a
+`probe.warnings` entry, leaves `probe.failed_at` unset, and the stale scope excludes only the candidates
+that consume it. A failed refresh of a mandatory window remains an infrastructure incident. Claude evidence newer
+than a failed probe (an ingested or transcript `rate_limit_event`, or a successful probe) clears that
+failure record, so a stale scoped window cannot keep it alive.
 
 Codex account quota probes report `ordinaryUsageAllowed`. A boolean updates account
 availability independently of the five-hour and weekly counters. An explicit allowance
@@ -715,7 +727,8 @@ delegates authentication detection to `claude` CLI output and session transcript
   `agroute`, with `auth_status` in `{"expired", "logged_out"}` and `auth_reason`) naming
   `claude auth login` without spawning `claude -p /usage`. When `authMethod == "api_key"` or
   `apiKeySource != "none"` returns only local cost text without `usage_report`, `probe_usage`
-  raises an ordinary `AgRouteError` instead of falsely reporting an expired login.
+  raises an ordinary `AgRouteError` instead of falsely reporting an expired login, without the
+  {ref}`one-turn quota probe <claude-one-turn-quota-probe>`.
 - **Stream/text ingestion and fallback (`parse_native_usage`, `agr usage ingest`)**:
   `authentication_failed` / `authentication_error` / `unauthorized` assistant messages, HTTP
   `401` / auth-error `result` payloads, `loggedIn: false` JSON, expired/logged-out CLI text
@@ -754,9 +767,9 @@ lines require a quota label followed by a percentage, such as `Weekly limit (las
 The local contributor tips under “What's contributing to your usage?”, including “Last 24h”
 and “Last 7d”, and advice such as “Weekly usage by 87% in long sessions” are ignored as quota input.
 
-A `/usage` report with `usage_report.rate_limits: null` fails the probe for both OAuth and
-API-key authentication unless every null report has a timestamp and strictly newer timestamped
-quota or allowed rate-limit evidence in the stream supersedes the latest null report. An
+A `/usage` report with `usage_report.rate_limits: null` fails `agr usage ingest` and a configured
+`usage_probe_cmd` for both OAuth and API-key authentication unless every null report has a timestamp and
+strictly newer timestamped quota or allowed rate-limit evidence in the stream supersedes the latest null report. An
 untimed null report cannot be proven older and always prevents a successful quota refresh,
 including when mixed with timed null reports. These rules are independent of line order;
 standalone null reports and null reports at or after the valid evidence still fail.
@@ -777,6 +790,27 @@ despite quota evidence, unless the output supplies a recognized refusal, rate li
 status; those statuses retain their specific exclusion behavior.
 Newer valid quota or allowed rate-limit evidence can restore access. The normal per-window
 quota limits still apply after recovery, and touching a superseded transcript cannot undo it.
+
+
+(claude-one-turn-quota-probe)=
+### One-turn quota probe for Claude subscriptions
+
+Claude Code 2.1.341 and later answer a headless `claude -p /usage` with `rate_limits: null` for every
+account, active or stopped, until the process has seen an API response, so a null report cannot
+distinguish an active subscription from a stopped one. Only a real exchange carries either answer: a
+`rate_limit_event` with the live windows, or the billing refusal. The built-in probe therefore runs the
+zero-token `/usage` first and, when it reports only the null windows for an account that
+`claude auth status` reports as signed in with `authMethod` `claude.ai`, makes one minimal call
+(`claude -p` on the cheapest model alias, with no tools, no skills, a one-line system prompt, and
+`--no-session-persistence`) and applies the rules above to its stream. `unifiedWindows.five_hour` and
+`seven_day` supply `session_5h` and `weekly_7d`, a stopped or past-due subscription yields its
+billing refusal, and a call that answers without windows, exits unsuccessfully, or exceeds 60 seconds
+fails the probe, naming both the null report and the call's reason; the usual two-attempt budget and
+infrastructure incident apply. An API-key login, which would be billed for the call and has no
+subscription windows, and any other authentication method keep failing on the null report without
+the call. `usageScopes` entries carry opaque identifiers and are not mapped to models, so per-model
+windows come only from a `/usage` report that lists them and otherwise follow the scoped-window rules
+above.
 
 
 (pre-plan-contract)=
@@ -1144,7 +1178,7 @@ interface and dynamic dispatch registry (`agroute.adapters`). Each supported age
 - `build_native_invocation`: formats the native tool call directive (`swarm` or `invoke_subagent`, `Agent`, `spawn_agent`). `native_launch_model` and `native_launch_warning` give the model value the launch tool accepts (the Claude `Agent` alias) and flag one it may refuse; `native_prompt_params` and `tag_native_invocation` name the prompt parameter and add the {ref}`route token <native-route-protocol>`; `normalize_model` makes an alias and its full id compare equal.
 - `build_cli_invocation`: constructs the non-interactive CLI argv and prompt delivery mechanism.
 - `discover_live_usage_patch`: discovers rate-limit telemetry from local session files and probe caches.
-- `probe_usage`: performs zero-token or RPC rate-limit probing.
+- `probe_usage`: performs zero-token or RPC rate-limit probing; Claude adds one minimal call when headless `/usage` reports no windows for a subscription login.
 - `resolve_quota_group` & `resolve_quota_pools`: resolves model-specific or multi-provider quota buckets (such as `3p` and `gemini` pools).
 - `rate_card_key`: resolves a candidate cell to its exact built-in {ref}`rate-card <built-in-rate-cards>` catalog key, or `None`.
 - `native_agent_tracker`: `None` when the host has no deterministic instrumentation for its native agents, or a tracker whose `scan(owner_sessions)` returns `agroute-agent-event-v1` records derived from runtime state. Antigravity, Claude Code, and Codex each return one; see {ref}`claude-native-subagents`, {ref}`antigravity-native-agent-tracking`, and {ref}`codex-native-subagents`.

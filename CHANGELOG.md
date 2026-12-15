@@ -2,6 +2,18 @@
 
 ## Unreleased
 
+- **Fix Claude quota refresh when headless `/usage` reports no windows (#258).** Claude Code 2.1.341 and
+  later answer a zero-turn `claude -p /usage` with `usage_report.rate_limits: null` for every account, so
+  `agr usage probe --agent claude` failed and `agr candidates` reported a quota refresh infrastructure
+  incident for an active subscription. For a `claude.ai` login the built-in probe now follows the null
+  report with one minimal, tool-free, non-persisted `haiku` call and reads `session_5h` and `weekly_7d`
+  from its `rate_limit_event`; a stopped or past-due subscription still surfaces its billing refusal, and
+  API-key logins never make the call. A stale per-model window such as `fable-weekly` no longer forces a
+  refresh on every routing call or terminal-dashboard tick: once a refresh attempted after the window went
+  stale has not reported it, the omission counts for one freshness interval, and a failed refresh owed only to
+  such windows warns instead of recording the agent-wide probe failure that made fresh shared windows
+  untrusted. A failed refresh of a shared window remains an infrastructure incident.
+
 - Add repeatable `agr plan --meta KEY=VALUE` tags and configurable `[hooks] pre_plan`
   admission. Hooks receive the resolved plan and open repository routes before a plan can
   reserve credit or replace its predecessor. Route details expose the recorded tags (#255).
