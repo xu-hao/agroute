@@ -18,7 +18,13 @@ from agroute.discovery import (
 textual = pytest.importorskip("textual", reason="the TUI dependency is not installed")
 
 from agroute.tui import build_app  # noqa: E402
-from test_decision_trace import _receipt  # noqa: E402
+from test_decision_trace import (  # noqa: E402
+    DESCRIPTION,
+    README_SENTINEL,
+    _project_receipt,
+    _query_7_1,
+    _receipt,
+)
 from textual.containers import VerticalScroll  # noqa: E402
 from textual.widgets import DataTable, Input, OptionList, Static  # noqa: E402
 
@@ -148,6 +154,36 @@ async def test_decision_trace_context_toggle_shows_task_and_project_context():
         await pilot.pause()
         unlinked_txt = str(app.screen.query_one("#show-body", Static).render())
         assert "press d (then c)" not in unlinked_txt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("source", ["recorded", "retrieval-query"])
+async def test_decision_trace_shows_short_project_description_not_captured_readme(source):
+    if source == "recorded":
+        receipt = _project_receipt(None, description=DESCRIPTION)
+    else:
+        receipt = _project_receipt(_query_7_1("Repair rollback ordering across journal flush.", DESCRIPTION))
+    snap = _make_snapshot()
+    snap["routes"][1]["decision_id"] = None
+    app = build_app(lambda: deepcopy(snap), decision_loader=lambda _row: receipt, refresh_interval=60.0)
+    async with app.run_test(size=(120, 32)) as pilot:
+        await pilot.pause()
+        await pilot.press("d")
+        await pilot.pause()
+        trace_txt = str(app.screen.query_one("#trace-body", Static).render())
+        assert f"  description: {DESCRIPTION}" in trace_txt
+        assert "sections: README.md, pyproject.toml" in trace_txt
+        assert README_SENTINEL not in trace_txt and "── README.md ──" not in trace_txt
+
+        await pilot.press("c")
+        await pilot.pause()
+        inputs_txt = str(app.screen.query_one("#trace-body", Static).render())
+        assert "Decision inputs & context" in inputs_txt
+        assert f"  description: {DESCRIPTION}" in inputs_txt
+        assert "sections: README.md, pyproject.toml" in inputs_txt
+        assert "a" * 40 in inputs_txt and "f" * 64 in inputs_txt
+        assert README_SENTINEL not in inputs_txt and "Install step" not in inputs_txt
+        assert "── README.md ──" not in inputs_txt and "── pyproject.toml ──" not in inputs_txt
 
 
 @pytest.mark.asyncio
