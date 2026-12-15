@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.15.0 — 2026-12-15
+
 - Show the short project description instead of the captured README in the `agr tui` decision
   trace (#259). The `d` summary and the `c` Decision inputs view now print a
   `description: …` line under the project context metadata, read from
