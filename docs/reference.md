@@ -779,7 +779,6 @@ Newer valid quota or allowed rate-limit evidence can restore access. The normal 
 quota limits still apply after recovery, and touching a superseded transcript cannot undo it.
 
 
-(execution-plan-resolution)=
 (pre-plan-contract)=
 ## Plan metadata and admission
 
@@ -814,9 +813,10 @@ profile filtering, host-affinity resolution and the initial credit check. Its fi
 | `owner_session`, `owner_process` | Session and process identities from the plan, each nullable |
 | `active_routes` | Open planned routes in this repository with status `routed` or `review`, including an open predecessor |
 
-Each active entry contains `route_id`, `decision_id`, `host_agent`, `target_agent`, `model`,
-`qualified_model`, `effort`, `execution_mode`, `route_status`, `run_state`, `role`, `profile`,
-`meta`, `owner_session` and `created_at`. The array is empty for a fresh store.
+Each active entry contains `route_id`, `decision_id` (`null` for offline `--switched-to`
+continuations), `host_agent`, `target_agent`, `model`, `qualified_model`, `effort`,
+`execution_mode`, `route_status`, `run_state`, `role`, `profile`, `meta`, `owner_session`
+and `created_at`. The array is empty for a fresh store.
 
 Exit zero to admit the plan. An optional JSON object on stdout can supply a `warnings` array
 of non-empty strings. Each becomes a trimmed `pre_plan: …` plan warning. Other successful
@@ -831,6 +831,7 @@ Agroute sets `AGROUTE_IN_PRE_PLAN=1` for the hook and its children to reject rec
 Quota updates made by another caller while admission is in progress may require retrying the
 plan. Successful admission proceeds to the live credit check and route commit.
 
+(execution-plan-resolution)=
 ## Execution plan resolution and host affinity
 
 Name the requesting agent when selecting the route, with

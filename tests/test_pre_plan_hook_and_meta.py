@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+from pathlib import Path
 import subprocess
 import sys
 import time
@@ -87,11 +88,33 @@ def test_cli_meta_round_trip_and_offline_continuation(tmp_path, capsys):
     assert main(["show", rid, *flags(tmp_path), "--json"]) == 0
     assert json.loads(capsys.readouterr().out)["meta"] == expected
     assert main(["show", rid, *flags(tmp_path)]) == 0
-    assert "meta: filter=a=b, ticket=abc" in capsys.readouterr().out
-    assert "meta: filter=a=b, ticket=abc" in _modal_detail(row)
+    assert "Meta: filter=a=b, ticket=abc" in capsys.readouterr().out
+    assert "Meta: filter=a=b, ticket=abc" in _modal_detail(row)
     closed = router.close_route(rid, switched_to="codex/gpt-5.4", effort="high", now=NOW)
     assert router.show_route(closed["continuation_route_id"], now=NOW)["meta"] == {}
     assert router.show_route(rid, now=NOW)["meta"] == expected
+
+
+def test_switched_continuation_skips_pre_plan_and_projects_active_route(tmp_path, capsys):
+    router = setup_router(tmp_path)
+    parent = plan(router, meta={"ticket": "abc"}, role="Builder", session_id="owner-1")
+    setup_router(tmp_path, "raise SystemExit('offline continuation must skip pre_plan')")
+    assert main(["close", parent["route_id"], *flags(tmp_path), "--switched-to", "codex/gpt-5.4",
+                 "--effort", "high", "--json"]) == 0
+    closed = json.loads(capsys.readouterr().out)
+    cont_id = closed["continuation_route_id"]
+    assert router.show_route(cont_id, now=NOW)["decision_id"] is None
+    assert router.show_route(cont_id, now=NOW)["meta"] == {}
+    setup_router(tmp_path, CAPTURE)
+    assert main([*cli_plan(tmp_path), "--meta", "ticket=next"]) == 0
+    capsys.readouterr()
+    active, = json.loads((tmp_path / "payload.json").read_text())["active_routes"]
+    assert active["route_id"] == cont_id
+    assert active["decision_id"] is None
+    assert active["meta"] == {}
+    assert active["route_status"] == "routed"
+    assert active["role"] == "Builder"
+    assert active["owner_session"] == {"host": "agy", "session_id": "owner-1"}
 
 
 def test_identity_and_metadata_boundaries(tmp_path):
@@ -210,7 +233,9 @@ def test_hook_failures_leave_fresh_store_unclaimed(tmp_path, capsys, script, tim
     assert not router.config.identity_path.exists()
 
 
-def test_refusal_keeps_existing_route_reservation_and_database(tmp_path, capsys):
+def test_refusal_keeps_existing_route_reservation_and_database(tmp_path, capsys, monkeypatch):
+    from agroute.adapters import get_adapter
+
     extra = '[agents.codex]\nplan = "plus-20"\nusage_stale_after_seconds = 1\n'
     initial = setup_router(tmp_path, extra=extra)
     receipt = {**RECEIPT, "chosen": {**RECEIPT["chosen"], "needed_credit_usd": 1}}
@@ -219,16 +244,110 @@ def test_refusal_keeps_existing_route_reservation_and_database(tmp_path, capsys)
     # This receipt is an uncached decision summary when the hook inspects active routes.
     write_howhard_payload_decision(tmp_path / "howhard", RECEIPT["decision_id"], RECEIPT)
     before = (root / "routes.sqlite3").read_bytes()
+    before_usage = (root / "usage.json").read_bytes()
     held = read_reservation_snapshot(root)
     assert json.loads(held)["reservations"][0]["route_id"] == parent["route_id"]
+    monkeypatch.setattr(
+        get_adapter("codex"),
+        "probe_usage",
+        lambda cwd: {"session_5h": {"used_pct": 25, "reset_at": "2026-12-15T17:05:00Z"}},
+    )
     setup_router(tmp_path, "raise SystemExit('cannot replace')", extra=extra)
+    (tmp_path / "decision.json").write_text(json.dumps(receipt))
     args = cli_plan(tmp_path)
-    args[args.index(NOW)] = "2026-12-15T12:05:00Z"  # forces a probe that could release credit
+    later = "2026-12-15T12:05:00Z"
+    args[args.index(NOW)] = later  # forces a probe that could release credit
     assert main([*args, "--replaces", parent["route_id"], "--meta", "new=yes"]) == 1
     assert "pre_plan hook refused admission: cannot replace" in capsys.readouterr().err
     assert (root / "routes.sqlite3").read_bytes() == before
+    assert (root / "usage.json").read_bytes() == before_usage
     assert read_reservation_snapshot(root) == held
     assert initial.show_route(parent["route_id"], now=NOW)["route_status"] == "routed"
+
+    admit_hook = """import json, sys
+from pathlib import Path
+p = json.load(sys.stdin)
+raw = json.loads(Path(p["state_root"], "usage.json").read_text())
+assert raw["agents"]["codex"]["session_5h"]["used_pct"] == 0
+"""
+    setup_router(tmp_path, admit_hook, extra=extra)
+    (tmp_path / "decision.json").write_text(json.dumps(receipt))
+    assert main([*args, "--replaces", parent["route_id"], "--meta", "new=yes"]) == 0
+    admitted = json.loads(capsys.readouterr().out)
+    assert (root / "usage.json").read_bytes() != before_usage
+    committed_codex = json.loads((root / "usage.json").read_text())["agents"]["codex"]
+    assert committed_codex["session_5h"]["used_pct"] == 25
+    assert committed_codex["updated_at"] == later
+    assert committed_codex["probe"]["succeeded_at"] == later
+    assert [r["route_id"] for r in json.loads(read_reservation_snapshot(root))["reservations"]] == [
+        admitted["route_id"]
+    ]
+
+
+@pytest.mark.parametrize("mutation", ["usage_set", "reservation_close"])
+def test_concurrent_quota_change_during_pre_plan_fails_closed(tmp_path, capsys, monkeypatch, mutation):
+    from agroute.adapters import get_adapter
+
+    extra = '[agents.codex]\nplan = "plus-20"\nusage_stale_after_seconds = 1\n'
+    initial = setup_router(tmp_path, extra=extra)
+    receipt = {**RECEIPT, "chosen": {**RECEIPT["chosen"], "needed_credit_usd": 1}}
+    parent = initial.plan("agy", receipt, now=NOW, include_agents=["codex"], pid=os.getpid())
+    root = initial.config.state_root
+    write_howhard_payload_decision(tmp_path / "howhard", RECEIPT["decision_id"], RECEIPT)
+    monkeypatch.setattr(
+        get_adapter("codex"),
+        "probe_usage",
+        lambda cwd: {"session_5h": {"used_pct": 15, "reset_at": "2026-12-15T17:05:00Z"}},
+    )
+    if mutation == "usage_set":
+        cmd = [sys.executable, "-m", "agroute", "usage", "set", "--agent", "codex",
+               "--session-used-pct", "42", *flags(tmp_path)]
+    else:
+        cmd = [sys.executable, "-m", "agroute", "close", parent["route_id"],
+               "--status", "cancelled", *flags(tmp_path)]
+    hook = f"""import os, subprocess
+from pathlib import Path
+env = {{k: v for k, v in os.environ.items() if k != "AGROUTE_IN_PRE_PLAN"}}
+subprocess.run({cmd!r}, check=True, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+Path("concurrent_usage.bytes").write_bytes(Path({str(root)!r}, "usage.json").read_bytes())
+"""
+    setup_router(tmp_path, hook, extra=extra)
+    (tmp_path / "decision.json").write_text(json.dumps(receipt))
+    before_routes = read_route_records(root)
+    args = cli_plan(tmp_path)
+    args[args.index(NOW)] = "2026-12-15T12:05:00Z"
+    assert main([*args, "--meta", "ticket=conflict"]) == 1
+    assert "plan: quota state changed during pre_plan admission; retry planning" in capsys.readouterr().err
+    assert (root / "usage.json").read_bytes() == (tmp_path / "concurrent_usage.bytes").read_bytes()
+    if mutation == "usage_set":
+        assert json.loads((root / "usage.json").read_text())["agents"]["codex"]["session_5h"]["used_pct"] == 42
+        assert read_route_records(root) == before_routes
+    else:
+        assert json.loads((root / "usage.json").read_text())["agents"]["codex"]["session_5h"]["used_pct"] == 0
+        records = read_route_records(root)
+        assert [r.get("close_status", "plan") for r in records] == ["plan", "cancelled"]
+
+
+def test_readonly_pre_plan_lock_fails_preflight_before_probe(tmp_path, monkeypatch):
+    from agroute.adapters import get_adapter
+
+    router = setup_router(tmp_path, extra='[agents.codex]\nusage_stale_after_seconds = 1\n')
+    plan(router)
+    lock_path = router.config.state_root / "pre_plan.lock"
+    assert lock_path.is_file()
+    monkeypatch.setattr(
+        get_adapter("codex"),
+        "probe_usage",
+        lambda cwd: (_ for _ in ()).throw(AssertionError("probe ran before writable preflight")),
+    )
+    real_access = os.access
+    monkeypatch.setattr(
+        os,
+        "access",
+        lambda p, mode, *a, **kw: False if (Path(p) == lock_path and mode & os.W_OK) else real_access(p, mode, *a, **kw),
+    )
+    with pytest.raises(AgRouteError, match=r"pre_plan\.lock"):
+        router.plan("agy", RECEIPT, include_agents=["codex"], pid=os.getpid(), now="2026-12-15T12:05:00Z")
 
 
 def test_profile_and_credit_refusals_precede_hook(tmp_path):

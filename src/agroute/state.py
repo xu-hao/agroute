@@ -98,7 +98,7 @@ def require_writable_store(config):
     check(config)
     if not _is_writable_dir(config.state_root):
         raise store_write_error(config, config.state_root)
-    for name in ("usage.lock", "routes.sqlite3"):
+    for name in ("pre_plan.lock", "usage.lock", "routes.sqlite3"):
         path = config.state_root / name
         if path.exists() and not os.access(path, os.W_OK):
             raise store_write_error(config, path)

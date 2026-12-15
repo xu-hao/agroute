@@ -439,7 +439,7 @@ def _modal_detail(row: dict) -> str:
         f"Invocation: {json.dumps(row['invocation'], sort_keys=True) if row.get('invocation') else '—'}",
     ]
     if row.get("meta"):
-        lines.append("meta: " + ", ".join(f"{k}={v}" for k, v in sorted(row["meta"].items())))
+        lines.append("Meta: " + ", ".join(f"{k}={v}" for k, v in sorted(row["meta"].items())))
     forecasts = row.get("forecasts") or []
     if forecasts:
         lines.append("\nForecast panel (top 8):")
