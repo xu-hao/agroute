@@ -1209,11 +1209,24 @@ not create a howhard capability observation. JSON exposes `route_status`, `outco
     stays in the race even when its admission tier is `excluded`. Long lines scroll
     horizontally without wrapping. Below the race graph, `d` summarizes the recorded decision
     inputs from the receipt (task type, risk class, host, constants, cost policy, task prompt,
-    project context revision/parameters/sections/excerpt, filter and forecast reasoning,
-    memories, evidence candidates, and reused prototype forecast count). `o` toggles capability
-    and expected-cost row order; `c` toggles the dedicated wrapped `Decision inputs & context`
-    view showing the full task prompt, full project context, memories, and evidence runs;
-    `Esc` or `Enter` closes the trace. A route without a linked receipt shows a short message.
+    project context revision/parameters/sections/short description, filter and forecast
+    reasoning, memories, evidence candidates, and reused prototype forecast count). `o` toggles
+    capability and expected-cost row order; `c` toggles the dedicated wrapped
+    `Decision inputs & context` view showing the full task prompt, full project description,
+    memories, and evidence runs; `Esc` or `Enter` closes the trace. A route without a linked
+    receipt shows a short message.
+    The project context shows the short project description that howhard 7.1.0 and later
+    record, not the README, manifests, and source heads it captured: a `description: …` line
+    under the revision, fingerprint, parameters, and sections lines, wrapped in both views and
+    limited to its first six lines in the `d` summary. agroute reads it only from the saved
+    receipt. It is `context.project_context.description` when the project has a description
+    file; otherwise it is the `Project description:` line that ends the first `experience.search`
+    query in `semantic.retrieval`, after the `Project characteristics:` line. A task prompt that
+    quotes those markers, or a later model-authored search, never supplies the description.
+    A receipt whose derived description is empty shows `description: (empty)` and no captured
+    text. Only a receipt from before 7.1.0, which records no description, shows the captured
+    project text with its section dividers (six lines in the summary, all of it with `c`).
+    There is no toggle for the raw snapshot.
     The `s` picker also offers **Active agents**. It shows routes with a running worker and
     detected running native workers without a route; planned and ended workers are excluded.
     Repository, agent, and model filters apply to both kinds of row, including repositories and

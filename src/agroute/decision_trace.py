@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from math import isfinite
+import re
 import textwrap
 
 
@@ -60,9 +61,38 @@ def _extract_project_sections(text: str) -> list[str]:
     return sections
 
 
+# howhard 7.1.0 and later end the first `experience.search` query of `semantic.retrieval` with the
+# project's observable characteristics and its short description, each on one line and after the
+# task prompt and category. Anchoring at the end keeps a task prompt that quotes the markers from
+# standing in for the description.
+_QUERY_DESCRIPTION = re.compile(r"\nProject characteristics: \{[^\n]*\}\nProject description: ?([^\n]*)\Z")
+
+
+def _project_description(raw_pc: dict, semantic: dict) -> str | None:
+    """The short project description a receipt recorded, or ``None`` for a receipt that has none.
+
+    A project with a description file records it as ``project_context.description``; otherwise howhard
+    derives it from the captured README or manifest and records it only in the retrieval query, where an
+    empty derivation is an empty string. Receipts from before 7.1.0 record neither.
+    """
+    written = raw_pc.get("description")
+    if isinstance(written, str) and written.strip():
+        return " ".join(written.split())
+    retrieval = semantic.get("retrieval") if isinstance(semantic.get("retrieval"), list) else []
+    for item in retrieval:
+        request = item.get("request") if isinstance(item, dict) else None
+        if isinstance(request, dict) and request.get("tool") == "experience.search":
+            # Only howhard's own first search is the record; later searches are model-authored.
+            query = request.get("query")
+            found = _QUERY_DESCRIPTION.search(query) if isinstance(query, str) else None
+            return " ".join(found.group(1).split()) if found else None
+    return None
+
+
 def _extract_inputs(document: dict) -> dict:
     """Extract recorded task, project context, policy, reasoning, memory, and evidence inputs."""
     context = document.get("context") if isinstance(document.get("context"), dict) else {}
+    semantic = document.get("semantic") if isinstance(document.get("semantic"), dict) else {}
     raw_pc = context.get("project_context") if isinstance(context.get("project_context"), dict) else None
     project_context = None
     if raw_pc is not None:
@@ -78,6 +108,7 @@ def _extract_inputs(document: dict) -> dict:
             "fingerprint": raw_pc.get("fingerprint") if isinstance(raw_pc.get("fingerprint"), str) else None,
             "truncated": raw_pc.get("truncated") if type(raw_pc.get("truncated")) is bool else None,
             "parameters": params,
+            "description": _project_description(raw_pc, semantic),
             "text": raw_text,
             "sections": _extract_project_sections(raw_text) if raw_text else [],
         }
@@ -99,7 +130,6 @@ def _extract_inputs(document: dict) -> dict:
             cost_policy["unknown_price_models"] = unknown_models
 
     capability = document.get("capability") if isinstance(document.get("capability"), dict) else {}
-    semantic = document.get("semantic") if isinstance(document.get("semantic"), dict) else {}
 
     memories = []
     for item in semantic.get("memories") or []:
@@ -343,10 +373,13 @@ def _render_inputs_lines(inputs: dict, *, full: bool, width: int) -> list[Text]:
         style = "bold black on white" if bold else "black on white"
         lines.append(Text(content, style=style))
 
-    def add_wrapped(content: str, *, indent: str = "", continuation: str = "  ", bold: bool = False) -> None:
+    def add_wrapped(
+        content: str, *, indent: str = "", continuation: str = "  ", bold: bool = False, max_lines: int | None = None
+    ) -> bool:
+        """Add the wrapped content, at most ``max_lines`` lines; say whether lines were left out."""
         if not content:
             add("", bold=bold)
-            return
+            return False
         wrapped = textwrap.wrap(
             content,
             width=wrap_width,
@@ -357,8 +390,10 @@ def _render_inputs_lines(inputs: dict, *, full: bool, width: int) -> list[Text]:
             replace_whitespace=False,
             drop_whitespace=True,
         )
-        for part in wrapped or [indent]:
+        parts = wrapped or [indent]
+        for part in parts[:max_lines]:
             add(part, bold=bold)
+        return max_lines is not None and len(parts) > max_lines
 
     meta_parts = []
     if inputs.get("task_type"):
@@ -441,8 +476,15 @@ def _render_inputs_lines(inputs: dict, *, full: bool, width: int) -> list[Text]:
         sections = pc.get("sections") or []
         if sections:
             add_wrapped("sections: " + ", ".join(sections), indent="  ", continuation="  ")
+        description = pc.get("description")
         pc_text = pc.get("text")
-        if isinstance(pc_text, str) and pc_text.strip():
+        if description:
+            # The short description stands in for the captured README, manifests, and source heads.
+            if add_wrapped(f"description: {description}", indent="  ", continuation="    ", max_lines=None if full else 6):
+                add_wrapped("… (press c for full project context)", indent="  ", continuation="  ")
+        elif description == "":
+            add("  description: (empty)")
+        elif isinstance(pc_text, str) and pc_text.strip():
             wrapped, truncated = _wrap_block(pc_text, wrap_width, max_lines=None if full else 6)
             for part in wrapped:
                 add(part)

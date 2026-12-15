@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- Show the short project description instead of the captured README in the `agr tui` decision
+  trace (#259). The `d` summary and the `c` Decision inputs view now print a
+  `description: …` line under the project context metadata, read from
+  `context.project_context.description` or from the `Project description:` line that ends the
+  first `experience.search` query in `semantic.retrieval` (howhard 7.1.0 and later; a task
+  prompt quoting the markers cannot supply it). An empty derived description prints
+  `description: (empty)`. Only receipts from before 7.1.0, which record no description, still
+  show the captured project text.
+
 - Add repeatable `agr plan --meta KEY=VALUE` tags and configurable `[hooks] pre_plan`
   admission. Hooks receive the resolved plan and open repository routes before a plan can
   reserve credit or replace its predecessor. Route details expose the recorded tags (#255).

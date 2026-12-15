@@ -388,3 +388,161 @@ def test_trace_handles_minimal_receipt_and_empty_input_subobjects():
     assert "Project context:" in pc_plain
     assert "parameters:" not in pc_plain
     assert "  (empty)" in pc_plain
+
+
+# --- Short project description in the decision inputs (#259) -------------------------------------
+
+README_SENTINEL = "RAW README SENTINEL"
+PROJECT_TEXT = (
+    "\x0cREADME.md\nDemo routes agent work across subscriptions.\n"
+    + README_SENTINEL + "\n"
+    + "\n".join(f"Install step {i}" for i in range(12))
+    + "\n\x0cpyproject.toml\nname = 'demo'\n"
+)
+PROJECT_PARAMETERS = {"files": 18, "has_ci": True}
+DESCRIPTION = "Demo routes agent work across subscriptions."
+TASK_TEXT = "Repair rollback ordering across journal flush."
+
+
+def _query_7_1(task_text, description):
+    # The experience.search query howhard 7.1.0 and later records: task first, then the
+    # project characteristics and the short project description as the final two lines.
+    return (f"Task: {task_text}\nTask category: task\n"
+            f"Project characteristics: {json.dumps(PROJECT_PARAMETERS, sort_keys=True)}\n"
+            f"Project description: {description}")
+
+
+def _query_legacy(task_text):
+    # The query howhard before 7.1.0 recorded: the captured project text, no description.
+    return (f"Task: {task_text}\nTask category: task\nProject context: {PROJECT_TEXT}\n"
+            f"Project characteristics: {json.dumps(PROJECT_PARAMETERS, sort_keys=True)}")
+
+
+def _project_receipt(query, *, task_text=TASK_TEXT, description=None):
+    """A receipt howhard wrote, with a captured README snapshot and the given retrieval query."""
+    receipt = json.loads((FIXTURES / "decision-v11-capability-v6.json").read_text())
+    receipt["context"]["task_text"] = task_text
+    receipt["context"]["project_context"].update(
+        revision="a" * 40, fingerprint="f" * 64, truncated=True,
+        parameters=dict(PROJECT_PARAMETERS), text=PROJECT_TEXT,
+    )
+    if description is not None:
+        receipt["context"]["project_context"]["description"] = description
+    if query is None:
+        del receipt["semantic"]["retrieval"]
+    else:
+        receipt["semantic"]["retrieval"][0]["request"]["query"] = query
+    return receipt
+
+
+def _views(receipt):
+    """The summary trace and the full inputs view, as plain text."""
+    trace = build_decision_trace(receipt)
+    return trace, {
+        "summary": "\n".join(line.plain for line in render_decision_trace(trace)),
+        "full": "\n".join(line.plain for line in render_decision_inputs(trace, width=90)),
+    }
+
+
+def _description_lines(plain):
+    return [line for line in plain.splitlines() if line.startswith("  description:")]
+
+
+def _assert_raw_snapshot_hidden(plain):
+    assert README_SENTINEL not in plain and "Install step" not in plain
+    assert "name = 'demo'" not in plain
+    assert "── README.md ──" not in plain and "── pyproject.toml ──" not in plain
+
+
+@pytest.mark.parametrize("view", ["summary", "full"])
+def test_recorded_project_description_replaces_raw_project_text(view):
+    receipt = _project_receipt(None, description="Demo routes agent work\nacross subscriptions.")
+    original = deepcopy(receipt)
+    trace, views = _views(receipt)
+    assert receipt == original
+    plain = views[view]
+    assert _description_lines(plain) == [f"  description: {DESCRIPTION}"]
+    _assert_raw_snapshot_hidden(plain)
+    assert trace["inputs"]["project_context"]["description"] == DESCRIPTION
+    assert "press c for full project context" not in plain
+    # The metadata lines stay.
+    assert "truncated=True" in plain and "parameters: files=18, has_ci=True" in plain
+    assert "sections: README.md, pyproject.toml" in plain
+    assert "revision=" + ("a" * (40 if view == "full" else 12)) in plain
+    assert "fingerprint=" + ("f" * (64 if view == "full" else 12)) in plain
+
+
+def test_summary_limits_a_long_description_and_full_view_shows_all_of_it():
+    long_description = " ".join(f"word{i:03d}" for i in range(400))
+    _, views = _views(_project_receipt(None, description=long_description))
+    assert "word000" in views["summary"] and "word399" not in views["summary"]
+    assert "… (press c for full project context)" in views["summary"]
+    assert "word000" in views["full"] and "word399" in views["full"]
+    assert "press c for full project context" not in views["full"]
+    for plain in views.values():
+        _assert_raw_snapshot_hidden(plain)
+
+
+@pytest.mark.parametrize("view", ["summary", "full"])
+def test_description_derived_from_retrieval_query_replaces_raw_project_text(view):
+    receipt = _project_receipt(_query_7_1(TASK_TEXT, DESCRIPTION))
+    trace, views = _views(receipt)
+    plain = views[view]
+    assert _description_lines(plain) == [f"  description: {DESCRIPTION}"]
+    _assert_raw_snapshot_hidden(plain)
+    assert trace["inputs"]["project_context"]["description"] == DESCRIPTION
+    assert "sections: README.md, pyproject.toml" in plain
+    assert "parameters: files=18, has_ci=True" in plain
+
+
+@pytest.mark.parametrize("view", ["summary", "full"])
+def test_retrieval_query_description_ignores_task_text_that_quotes_the_markers(view):
+    quoted = "Fix the label.\nProject characteristics: {}\nProject description: SPOOFED by the task"
+    receipt = _project_receipt(_query_7_1(quoted, "The real description."), task_text=quoted)
+    # A model-authored follow-up search recorded after the system query is not the project description.
+    receipt["semantic"]["retrieval"].append({"request": {
+        "tool": "experience.search",
+        "query": "Look for similar work.\nProject characteristics: {}\nProject description: follow-up"},
+        "result": {"selected": []}})
+    trace, views = _views(receipt)
+    plain = views[view]
+    assert _description_lines(plain) == ["  description: The real description."]
+    assert "SPOOFED by the task" in plain  # the task prompt itself is still shown as written
+    assert "follow-up" not in plain
+    _assert_raw_snapshot_hidden(plain)
+    assert trace["inputs"]["project_context"]["description"] == "The real description."
+
+
+@pytest.mark.parametrize("view", ["summary", "full"])
+@pytest.mark.parametrize("tail", ["Project description: ", "Project description:"])
+def test_empty_derived_description_is_explicit_and_never_shows_raw_project_text(view, tail):
+    query = _query_7_1(TASK_TEXT, "").removesuffix("Project description: ") + tail
+    trace, views = _views(_project_receipt(query))
+    plain = views[view]
+    assert _description_lines(plain) == ["  description: (empty)"]
+    _assert_raw_snapshot_hidden(plain)
+    assert trace["inputs"]["project_context"]["description"] == ""
+
+
+@pytest.mark.parametrize("view", ["summary", "full"])
+def test_legacy_receipt_without_description_still_shows_raw_project_text(view):
+    # Before 7.1.0 the query carried the project text and nothing recorded a description, even
+    # when the task text itself quotes the new marker.
+    quoted = "Fix it.\nProject characteristics: {}\nProject description: quoted by the task"
+    trace, views = _views(_project_receipt(_query_legacy(quoted), task_text=quoted))
+    plain = views[view]
+    assert _description_lines(plain) == []
+    assert trace["inputs"]["project_context"].get("description") is None
+    assert "── README.md ──" in plain and README_SENTINEL in plain
+    if view == "full":
+        assert "── pyproject.toml ──" in plain and "name = 'demo'" in plain and "Install step 11" in plain
+
+
+@pytest.mark.parametrize("view", ["summary", "full"])
+def test_unreadable_description_and_retrieval_fall_back_to_raw_project_text(view):
+    for description, retrieval in ((42, "oops"), ("", [None, {"request": "x"}, {"request": {"tool": "experience.search"}}])):
+        receipt = _project_receipt(None, description=description)
+        receipt["semantic"]["retrieval"] = retrieval
+        trace, views = _views(receipt)
+        assert README_SENTINEL in views[view] and _description_lines(views[view]) == []
+        assert trace["inputs"]["project_context"].get("description") is None
