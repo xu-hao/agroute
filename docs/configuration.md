@@ -22,6 +22,7 @@ numeric caps; see the {ref}`selection rules <candidate-qualification>`.
 Explicit candidate lists override discovery for their respective surface. `candidates`
 and `inventory` emit the full eligible inventory; `--include-agents` restricts agents
 by policy, and never serves as an automatic size limit.
+Named profiles add reusable agent, model, and effort filters while keeping discovery active.
 
 Prices follow the {ref}`rate-card precedence <price-precedence>`:
 
@@ -40,6 +41,70 @@ A configured candidate `rate_card`'s `model` must match the cell's emitted quali
 (`<agent><namespace_separator><model>`, for example `agy/gpt-oss-120b-medium` or
 `claude:claude-sonnet-5-5`); `agroute` refuses mismatches at config load with an error naming
 `agents.<agent>.<surface>[i].rate_card.model`, before `howhard` can reject the inventory.
+
+(candidate-filter-profiles)=
+## Named candidate-filter profiles
+
+Define optional `[profiles.<name>]` tables in user or project configuration, then pass
+`--profile <name>` to `agr candidates`, `agr inventory`, and `agr plan`:
+
+```toml
+[profiles.review]
+include_agents = ["claude", "agy"]
+include_models = ["claude/*opus*", "agy/gemini-*"]
+exclude_models = ["*experimental*"]
+include_efforts = ["high", "fixed"]
+
+[profiles.quick]
+exclude_agents = ["claude"]
+exclude_efforts = ["max", "xhigh"]
+```
+
+Names contain only ASCII letters, digits, `_`, or `-`, with a maximum of 64 characters.
+Each profile must specify at least one of these filter keys; unknown keys and wrong types
+are rejected at load time:
+
+| Key | List items | Effect |
+| --- | --- | --- |
+| `include_agents` | Registered agent IDs (`codex`, `claude`, `agy`) | Keep only these agents. |
+| `exclude_agents` | Registered agent IDs | Remove these agents before quota refresh. |
+| `include_models` | Non-empty trimmed glob strings | Keep cells matching at least one pattern. |
+| `exclude_models` | Non-empty trimmed glob strings | Remove matching cells, even if included. |
+| `include_efforts` | Valid effort IDs or `"fixed"` | Keep cells with a listed effort. |
+| `exclude_efforts` | Valid effort IDs or `"fixed"` | Remove cells with a listed effort, even if included. |
+
+All values are lists of strings, deduplicated in their original order. Omit a key to leave
+that dimension unconstrained. An `include_*` list must be non-empty; `exclude_* = []` is
+allowed. Effort IDs follow the ordinary `effort_id` validation (letters, digits, `_`, `-`,
+at most 64 characters; no `model_default`, `none`, or `null` sentinels).
+`"fixed"` selects only cells with `effort = null`, including configured candidates that
+omit effort. It does not select a string effort label of `"fixed"`.
+
+Model globs use case-sensitive Python `fnmatchcase` rules (`*`, `?`, and bracket classes).
+Patterns without `/` or `:` match the bare model ID. Patterns containing either separator
+match both `<agent>/<model>` and `<agent>:<model>`, regardless of `routing.namespace_separator`.
+For example, `*opus*`, `claude/*opus*`, and `claude:*opus*` can select the same Claude model.
+Includes apply before exclusions, and exclusions win. Filters apply to configured and
+discovered cells on the surface selected for the current host.
+
+Layers merge profiles by name (`default -> user -> project`): a later definition replaces
+the entire earlier definition of the same profile, preserving profiles with other names.
+Packaged defaults contain `profiles = {}`. `agr config show --json` exposes the effective
+`profiles` table; `agr config set-plan` preserves profile tables and comments.
+
+Use the same profile when generating candidates and planning the resulting decision:
+
+```sh
+agr candidates --host agy --profile review --output candidates.json --json
+agr inventory --host agy --profile quick --name quick
+agr plan --host agy --profile review --decision decision.json --prompt-file task.txt --json
+```
+
+`--include-agents` intersects with the profile's agent filters. Agents removed by either
+constraint are never quota-probed. Unknown profiles fail closed and list configured names;
+an empty eligible pool fails with structured exclusion details. Planning rechecks the
+profile against the chosen cell and every host-affinity alternative. See the
+{ref}`profile output contract <profile-filter-contract>` for metadata and diagnostics.
 
 ## Example `agroute.toml`
 

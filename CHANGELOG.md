@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- Add named candidate-filter profiles (`[profiles.<name>]`) and `--profile` on `candidates`,
+  `inventory`, and `plan`, with agent filtering before quota probes, model/effort filtering,
+  profile-aware host affinity, and profile metadata on inventories, plans, and routes (#254).
+  Clarify that following the `agroute` skill explicitly authorizes Antigravity native `swarm`
+  launch, continuation or in-place model switch, and cleanup for the resolved plan.
+
 ## 0.14.1 — 2026-12-14
 
 - **Avoid copying multi-gigabyte Codex SQLite databases into `/tmp` during native subagent scans (#247).**

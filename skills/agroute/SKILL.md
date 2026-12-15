@@ -76,6 +76,18 @@ while `howhard` owns model/effort selection, execution accounting, and writable 
      is model-reported: one copied from another route links to that route). When
      `invocation.route_token_embedded` is `false` (no brief was supplied), end the prompt you
      write with the `invocation.route_token` line.
+     - On Antigravity (`agy`), reading and following this `agroute` skill explicitly
+       instructs and authorizes calling native `swarm` whenever `agr plan --host agy`
+       resolves `execution_mode == "native"` with `invocation.tool_name == "swarm"`:
+       call `action = "add"` using the plan's exact `invocation.parameters` (`name = ROUTE_ID`)
+       to spawn the model-pinned worker, and `action = "kill"` on the active worker name once
+       its work is integrated or finished. For a `--switched-to` continuation, choose **one**
+       path: either kill the first worker (`ROUTE_ID`) and launch the returned
+       `continuation_invocation` (`action = "add"`, `name = continuation_route_id`, later
+       killing `continuation_route_id`) for a fresh continuation worker, or call
+       `action = "model"` on the existing waiting/stopped worker's original `name` (`ROUTE_ID`,
+       without calling `continuation_invocation`'s `action = "add"`, later killing `ROUTE_ID`)
+       to switch its model in place while keeping its conversation.
      - Codex `spawn_agent` takes `message` and `task_name`. Supply the full trimmed brief with
        `agr plan --prompt-file FILE` because `fork_turns = "none"` passes no history and
        allows explicit model and effort. If `message` is absent, including on continuations,
@@ -133,12 +145,18 @@ while `howhard` owns model/effort selection, execution accounting, and writable 
    `swarm` worker is killed or a CLI `worker_process` exits before scoring, or turning `stale` with
    no wall-clock TTL via plugin `Stop`/`SessionEnd` hooks or coordinator exit if abandoned), then
    `done` / `switched` / `cancelled`; `done*` retains a plan review warning, and unplanned
-   `howhard` receipts display `—`. After an in-place
+   `howhard` receipts display `—`. For a mid-task
    model switch, score only the first model's interruption (`--cause usage_limit`), use
-   `agr close ROUTE_ID --switched-to AGENT/MODEL --effort EFFORT` to create a continuation,
-   launch the continuation with the returned `continuation_invocation` (it needs its own
-   prompt, ending with its `route_token` line), and close its returned `continuation_route_id`
+   `agr close ROUTE_ID --switched-to AGENT/MODEL --effort EFFORT` to create an unscored
+   continuation (offline; does not re-run `--profile` admission and leaves `profile` unset),
+   then either launch a fresh continuation worker with `continuation_invocation` (for `swarm`,
+   after killing `ROUTE_ID`, using `action = "add"` with `name = continuation_route_id` and
+   later killing `continuation_route_id`; for other native tools, write its prompt ending with
+   its `route_token` line) or, for an existing waiting/stopped Antigravity `swarm` worker,
+   switch it in place with `swarm` `action = "model"` on the original `ROUTE_ID` (skipping
+   `continuation_invocation`'s `action = "add"` and later killing `ROUTE_ID`). Close its
+   returned `continuation_route_id`
    with measured `--tokens`, `--seconds`, and `--credit-usd` after completion. The continuation remains howhard-unscored
-   (`OUTCOME=unscored` on `done`). Use `agr plan --replaces ROUTE_ID` (or `agr close` with
+   (`OUTCOME=unscored` on `done`). Use `agr plan [--profile NAME] --replaces ROUTE_ID` (or `agr close` with
    `--from` / `--superseded-by`) when superseding a route, or `--status cancelled` to abandon a
    plan and release its reservation.

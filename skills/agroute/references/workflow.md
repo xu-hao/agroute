@@ -137,6 +137,18 @@ The returned `agroute-execution-plan-v1` object includes:
 
 ## 4. Execute and record outcome in `howhard`
 
+On Antigravity (`agy`), reading and following the `agroute` skill explicitly instructs and
+authorizes invoking native `swarm` whenever `agr plan --host agy` resolves
+`execution_mode == "native"` with `invocation.tool_name == "swarm"`. Spawn the model-pinned
+worker with `action = "add"` using the plan's exact `invocation.parameters` (`name = ROUTE_ID`),
+and call `action = "kill"` on the active worker name once its work is integrated or finished.
+For a `--switched-to` continuation, choose **one** path: either kill the first worker
+(`ROUTE_ID`) and launch `continuation_invocation` (`action = "add"`,
+`name = continuation_route_id`, later killing `continuation_route_id`) for a fresh worker, or
+call `action = "model"` on the existing waiting/stopped worker's original `name` (`ROUTE_ID`,
+without calling `continuation_invocation`'s `action = "add"`, later killing `ROUTE_ID`) to
+switch its model in place while keeping its conversation.
+
 Execute the native tool or CLI command in `invocation`. For native Codex, pass
 `invocation.parameters` to `spawn_agent`. Keep `task_name`,
 `fork_turns = "none"`, `model` and any `reasoning_effort`. With no inherited turns, supply
@@ -214,7 +226,7 @@ agr close ROUTE_ID --obs EXECUTION_ID --json
 ```
 
 This suppresses the duplicate standalone raw row and sets `outcome_source=linked_raw`;
-it does not score the unexecuted howhard receipt. For an in-place mid-task model switch,
+it does not score the unexecuted howhard receipt. For a mid-task model switch,
 record Model 1 as interrupted with `--cause usage_limit`, then create a continuation:
 
 ```sh
@@ -222,8 +234,17 @@ agr close ROUTE_ID --switched-to agy/gemini-4-argon-high --effort high --json
 agr close CONTINUATION_ROUTE_ID --tokens 19000 --seconds 180 --credit-usd 1.4 --json
 ```
 
-Use the returned `continuation_route_id` for the second command after Model 2 finishes.
-The first route is `switched`; the continuation is `done` with `OUTCOME=unscored`.
+Either launch a fresh continuation worker from the returned `continuation_invocation` (for
+Antigravity `swarm`, kill `ROUTE_ID` first, launch `action = "add"` with
+`name = continuation_route_id`, and later kill `continuation_route_id`) or, when keeping an
+existing waiting/stopped Antigravity `swarm` worker's conversation in place, skip
+`continuation_invocation`'s `action = "add"`, call `swarm` `action = "model"` on the original
+`ROUTE_ID`, and later kill that original `ROUTE_ID`. Use the returned `continuation_route_id`
+for the second command after Model 2 finishes. The first route is `switched`; the continuation
+is `done` with `OUTCOME=unscored`. Because `agr close --switched-to` is offline, it does not
+re-run `--profile` candidate admission and leaves `profile` unset (`null`) on the continuation
+route (use `agr plan --profile NAME --replaces OLD_ROUTE_ID` when full profile admission and
+`profile` metadata are required on a replacement route).
 The continuation record freezes Model 2's offline `rate_card` or `usd_per_mtok` when known,
 without probing usage; read it with `agr show CONTINUATION_ROUTE_ID --json`.
 Do not attribute the whole task's capability outcome to Model 2. When re-planning after a

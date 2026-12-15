@@ -396,6 +396,7 @@ def _modal_detail(row: dict) -> str:
     lines = [
         f"Route ID: {row['route_id']}",
         f"Decision ID: {row.get('decision_id') or '—'}",
+        f"Profile: {row.get('profile') or '—'}",
         f"Route status (agroute): {route_lbl}",
         f"Status: {row['status']}",
         f"Execution mode: {row['execution_mode']}",

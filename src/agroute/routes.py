@@ -297,9 +297,16 @@ def mint_route_id(
     target_agent: str,
     model: str,
     effort: str | None,
+    *,
+    profile: str | None = None,
+    replaces: str | None = None,
 ) -> str:
     """Compute the deterministic `route-<12hex>` ID for a planned or switched route."""
     seed = f"{evaluated_at}:{decision_id or 'switched'}:{host_agent}:{target_agent}:{model}:{'' if effort is None else effort}"
+    if profile:
+        seed = f"{seed}:{profile}"
+    if replaces:
+        seed = f"{seed}:replaces:{replaces}"
     return "route-" + hashlib.sha256(seed.encode("utf-8")).hexdigest()[:12]
 
 
@@ -317,6 +324,7 @@ def record_plan_route(
     reservation_snapshot: bytes | None = None,
 ) -> str:
     """Persist an agr plan execution record (plus optional atomic close record) and return its route_id."""
+    effective_from = switched_from if switched_from is not None else plan.get("switched_from")
     if route_id is None:
         route_id = mint_route_id(
             plan["evaluated_at"],
@@ -325,6 +333,8 @@ def record_plan_route(
             plan["target_agent"],
             plan["resolved_target"]["model"],
             plan["resolved_target"]["effort"],
+            profile=plan.get("profile"),
+            replaces=effective_from if isinstance(effective_from, str) and effective_from else None,
         )
     record = {
         "format": "agroute-route-v1",
@@ -351,13 +361,14 @@ def record_plan_route(
         "fallback": deepcopy(plan.get("fallback")),
         "feedback": deepcopy(plan["feedback"]),
     }
+    if plan.get("profile") is not None:
+        record["profile"] = plan["profile"]
     effective_owner = owner_process if owner_process is not None else plan.get("owner_process")
     if isinstance(effective_owner, dict):
         record["owner_process"] = deepcopy(effective_owner)
     effective_session = owner_session if owner_session is not None else plan.get("owner_session")
     if isinstance(effective_session, dict):
         record["owner_session"] = deepcopy(effective_session)
-    effective_from = switched_from if switched_from is not None else plan.get("switched_from")
     if isinstance(effective_from, str) and effective_from:
         record["switched_from"] = effective_from
     if isinstance(task_text, str) and task_text.strip():
@@ -973,7 +984,9 @@ def close_plan_route(
             ),
             {"model": cont_model, "effort": cont_effort},
         )
-        # Offline by design: closing a route never probes usage or discovers models.
+        # Offline by design: closing never probes usage, discovers models, or re-runs --profile
+        # candidate admission, so the unscored continuation route intentionally leaves `profile`
+        # unset (exposed as `null` on read; use `agr plan --profile ... --replaces ...` instead).
         price_fields, price_warning = planned_cell_price(
             config, cont_agent, configured_cell, cont_mode, qualified_cont, now_dt
         )
@@ -1539,6 +1552,7 @@ def load_repository_routes(
         route_entry = {
             "route_id": route_id,
             "decision_id": dec_id,
+            "profile": rec.get("profile"),
             "status": status,
             "route_status": route_status,
             "execution_mode": str(rec.get("execution_mode") or ("native" if host_agent == target_agent else "cli")),

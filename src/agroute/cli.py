@@ -143,6 +143,7 @@ def _build_parser():
     p_cands = subparsers.add_parser("candidates", help="Emit filtered howhard-compatible candidates")
     p_cands.add_argument("--host", default=None, help="Current host agent (codex|claude|agy)")
     p_cands.add_argument("--include-agents", default=None, help="Comma-separated subset of agents to consider")
+    p_cands.add_argument("--profile", default=None, help="Named candidate-filter profile from configuration")
     p_cands.add_argument("--output", default=None, help="Write the howhard candidate JSON array to this file")
     _add_common_flags(p_cands)
 
@@ -174,6 +175,7 @@ def _build_parser():
     p_inv.add_argument("--host", default=None, help="Current host agent (codex|claude|agy)")
     p_inv.add_argument("--name", default="router", help="Inventory name in howhard.toml (default: router)")
     p_inv.add_argument("--include-agents", default=None, help="Comma-separated subset of agents to consider")
+    p_inv.add_argument("--profile", default=None, help="Named candidate-filter profile from configuration")
     p_inv.add_argument("--format", choices=("toml", "json"), default="toml", help="Output format")
     p_inv.add_argument("--output", default=None, help="Write inventory output to this file")
     _add_common_flags(p_inv)
@@ -190,6 +192,7 @@ def _build_parser():
     p_plan.add_argument("--subagent-type", default=None, help="Host-specific subagent type override")
     p_plan.add_argument("--workspace", default="inherit", help="Antigravity subagent workspace mode")
     p_plan.add_argument("--include-agents", default=None, help="Comma-separated subset of agents to consider")
+    p_plan.add_argument("--profile", default=None, help="Named candidate-filter profile from configuration")
     p_plan.add_argument("--pid", type=int, default=None, help="Owning coordinator or worker OS PID override")
     p_plan.add_argument("--session-id", default=None, help="Owning coordinator conversation/session ID override")
     p_plan.add_argument(
@@ -463,7 +466,7 @@ def main(argv=None):
 
         if args.command == "candidates":
             include = _parse_include_agents(args.include_agents)
-            res = router.candidates(args.host, include_agents=include, now=args.now)
+            res = router.candidates(args.host, include_agents=include, profile=args.profile, now=args.now)
             if args.output:
                 atomic_write(args.output, json.dumps(res["candidates"], indent=2) + "\n")
             _emit(res if args.json else res["candidates"], as_json=True)
@@ -493,14 +496,14 @@ def main(argv=None):
             include = _parse_include_agents(args.include_agents)
             if args.format == "toml" and not args.json:
                 rendered = router.format_inventory_toml(
-                    args.host, name=args.name, include_agents=include, now=args.now
+                    args.host, name=args.name, include_agents=include, profile=args.profile, now=args.now
                 )
                 if args.output:
                     atomic_write(args.output, rendered)
                 _emit(rendered, as_json=False)
             else:
                 res = router.inventory(
-                    args.host, name=args.name, include_agents=include, now=args.now
+                    args.host, name=args.name, include_agents=include, profile=args.profile, now=args.now
                 )
                 if args.output:
                     atomic_write(args.output, json.dumps(res, indent=2) + "\n")
@@ -540,6 +543,7 @@ def main(argv=None):
                 subagent_type=args.subagent_type,
                 workspace=args.workspace,
                 include_agents=include,
+                profile=args.profile,
                 pid=args.pid,
                 caller_pid=os.getppid(),
                 session_id=args.session_id,

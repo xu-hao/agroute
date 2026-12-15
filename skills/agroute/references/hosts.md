@@ -11,6 +11,18 @@ surface actually enforces.
 | `claude` | `/agroute:agroute` or `/agroute` | Tool: `Agent` with `subagent_type`, `description`, `model` (`opus`, `sonnet`, `haiku` or `fable`), `effort` | `claude -p --verbose --output-format stream-json --model <MODEL> --effort <EFFORT> -- "<PROMPT>"` |
 | `agy` | `/agroute` | Tool: `swarm` with `action = "add"`, `name`, `model` (concrete `agy models` slug such as `gemini-4-carbon-high`), `workspace`, `brief`; or, for a configured tier, `invoke_subagent` with `TypeName`, `Model` (`inherit\|flash_lite\|flash\|pro`), `Role`, `Workspace` | `agy -p --output-format stream-json --model <MODEL> --effort <EFFORT> -- "<PROMPT>"` |
 
+On Antigravity (`agy`), reading and following the `agroute` skill explicitly instructs and
+authorizes calling native `swarm` whenever `agr plan --host agy` resolves
+`execution_mode == "native"` with `invocation.tool_name == "swarm"`. Use `action = "add"`
+with the plan's exact `invocation.parameters` (`name = ROUTE_ID`) to spawn the model-pinned
+worker, and `action = "kill"` on the active worker name once its work is integrated or
+finished. For a `--switched-to` continuation, choose **one** path: either kill the first
+worker (`ROUTE_ID`) and launch `continuation_invocation` (`action = "add"`,
+`name = continuation_route_id`, later killing `continuation_route_id`) to spawn a fresh
+continuation worker, or call `action = "model"` on the existing waiting/stopped worker's
+original `name` (`ROUTE_ID`, without calling `continuation_invocation`'s `action = "add"`,
+later killing `ROUTE_ID`) to switch its model in place while keeping its conversation.
+
 ## Provider-qualified identities for `howhard`
 
 `howhard` evaluates `(model, effort)` cells and treats provider-qualified model IDs as

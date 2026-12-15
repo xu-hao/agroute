@@ -1,6 +1,7 @@
 """Core candidate filtering, howhard inventory generation, and execution plan resolution."""
 
 from copy import deepcopy
+from fnmatch import fnmatchcase
 import json
 import math
 import os
@@ -527,7 +528,39 @@ class Router:
         cleared = clear_usage(self.config, agent)
         return {"cleared": cleared}
 
-    def _collect_eligible(self, host, *, include_agents=None, now=None, priced=True, exclude_route_ids=()):
+    def _profile_filters(self, profile):
+        if profile is None:
+            return {}
+        if profile not in self.config.profiles:
+            names = ", ".join(sorted(self.config.profiles)) or "none configured"
+            raise AgRouteError(f"profile: unknown profile {profile!r} (configured profiles: {names})")
+        return self.config.profiles[profile]
+
+    @staticmethod
+    def _profile_cell_reason(profile, filters, agent, candidate):
+        def matches(pattern):
+            model = candidate["model"]
+            if "/" in pattern or ":" in pattern:
+                return fnmatchcase(f"{agent}/{model}", pattern) or fnmatchcase(f"{agent}:{model}", pattern)
+            return fnmatchcase(model, pattern)
+
+        for key in ("include_models", "exclude_models", "include_efforts", "exclude_efforts"):
+            if key not in filters:
+                continue
+            matched = (
+                any(matches(pattern) for pattern in filters[key])
+                if key.endswith("_models") else any(
+                    candidate["effort"] is None if selector == "fixed" else candidate["effort"] == selector
+                    for selector in filters[key]
+                )
+            )
+            if (key.startswith("include_") and not matched) or (key.startswith("exclude_") and matched):
+                kind = "model" if key.endswith("_models") else "effort"
+                return f"{kind} excluded by profile '{profile}' ({key})"
+        return None
+
+    def _collect_eligible(self, host, *, include_agents=None, profile=None, now=None, priced=True, exclude_route_ids=()):
+        filters = self._profile_filters(profile)
         host = agent_id(host or self.config.default_host, "host")
         now_dt = _now_utc(now)
         sep = self.config.namespace_separator
@@ -540,18 +573,36 @@ class Router:
             # Put host agent first so native candidates appear first in deterministic order
             agent_order = [host] + [a for a in registered_agents() if a != host]
 
-        store, refresh_failures = ensure_fresh_usage(self.config, agent_order, host=host, now=now)
+        excluded = []
+        remaining_agents = []
+        for name in agent_order:
+            if (
+                ("include_agents" in filters and name not in filters["include_agents"])
+                or name in filters.get("exclude_agents", ())
+            ):
+                excluded.append({
+                    "agent": name,
+                    "surface": "native" if name == host else "cli",
+                    "model": None,
+                    "effort": None,
+                    "reason": f"agent excluded by profile '{profile}'",
+                })
+            else:
+                remaining_agents.append(name)
+        agent_order = remaining_agents
+        store, refresh_failures = (
+            ensure_fresh_usage(self.config, agent_order, host=host, now=now) if agent_order else (None, {})
+        )
         now_dt = _now_utc(now)
-        cal_store = read_calibration_store(self.config)
+        cal_store = read_calibration_store(self.config) if agent_order else {}
 
         admitted = []
         admitted_meta = {}
-        excluded = []
         warnings = []
         pending_prices: dict[str, dict] = {}
         credit_calibration_out: dict[str, dict] = {}
         # Execution planning needs eligibility only, so it never depends on price state.
-        snapshot = read_snapshot(self.config) if priced else None
+        snapshot = read_snapshot(self.config) if priced and agent_order else None
 
         for name in agent_order:
             cfg = self.config.agents[name]
@@ -616,6 +667,16 @@ class Router:
                         warnings.append(message)
 
             for cand in source_list:
+                profile_reason = self._profile_cell_reason(profile, filters, name, cand)
+                if profile_reason is not None:
+                    excluded.append({
+                        "agent": name,
+                        "surface": surface_name,
+                        "model": cand["model"],
+                        "effort": cand["effort"],
+                        "reason": profile_reason,
+                    })
+                    continue
                 mq = resolve_model_quota(
                     name,
                     cfg,
@@ -709,6 +770,7 @@ class Router:
             error.details = {
                 "format": "agroute-candidates-v1",
                 "host_agent": host,
+                "profile": profile,
                 "evaluated_at": format_timestamp(now_dt),
                 "candidates": [],
                 "price_request": price_request,
@@ -834,7 +896,7 @@ class Router:
         """Show stored calling-agent price resolutions in `<state_root>/prices.json`."""
         return show_prices(self.config, _now_utc(now))
 
-    def candidates(self, host=None, *, include_agents=None, now=None):
+    def candidates(self, host=None, *, include_agents=None, profile: str | None = None, now=None):
         (
             host,
             now_dt,
@@ -844,10 +906,11 @@ class Router:
             warnings,
             price_request,
             credit_calibration,
-        ) = self._collect_eligible(host, include_agents=include_agents, now=now)
+        ) = self._collect_eligible(host, include_agents=include_agents, profile=profile, now=now)
         return {
             "format": "agroute-candidates-v1",
             "host_agent": host,
+            "profile": profile,
             "evaluated_at": format_timestamp(now_dt),
             "candidates": admitted,
             "price_request": price_request,
@@ -856,11 +919,12 @@ class Router:
             "warnings": warnings,
         }
 
-    def inventory(self, host=None, *, name="router", include_agents=None, now=None):
+    def inventory(self, host=None, *, name="router", include_agents=None, profile: str | None = None, now=None):
         text(name, "inventory name", label=True, max_length=64)
-        res = self.candidates(host, include_agents=include_agents, now=now)
+        res = self.candidates(host, include_agents=include_agents, profile=profile, now=now)
         return {
             "host_agent": res["host_agent"],
+            "profile": profile,
             "inventory_name": name,
             "inventories": {name: res["candidates"]},
             "price_request": res["price_request"],
@@ -869,11 +933,13 @@ class Router:
             "warnings": res["warnings"],
         }
 
-    def format_inventory_toml(self, host=None, *, name="router", include_agents=None, now=None):
-        inv = self.inventory(host, name=name, include_agents=include_agents, now=now)
+    def format_inventory_toml(self, host=None, *, name="router", include_agents=None, profile: str | None = None, now=None):
+        inv = self.inventory(host, name=name, include_agents=include_agents, profile=profile, now=now)
         cells = inv["inventories"][name]
         # Pasted into howhard.toml, each routing warning stays visible as one comment line.
         lines = [f"# warning: {_toml_comment(warning)}" for warning in inv["warnings"]]
+        if profile is not None:
+            lines.insert(0, f"# profile: {profile}")
         for ag, groups in (inv.get("credit_calibration") or {}).items():
             for grp, meta in groups.items():
                 parts = []
@@ -917,12 +983,14 @@ class Router:
         subagent_type=None,
         workspace="inherit",
         include_agents=None,
+        profile: str | None = None,
         pid=None,
         caller_pid=None,
         session_id=None,
         replaces=None,
         now=None,
     ):
+        self._profile_filters(profile)
         require_writable_store(self.config)
         replaced_route_id: str | None = None
         if replaces is not None:
@@ -949,6 +1017,7 @@ class Router:
         host, now_dt, _, admitted_meta, excluded, warnings, _, _ = self._collect_eligible(
             host,
             include_agents=include_agents,
+            profile=profile,
             now=now,
             priced=False,
             exclude_route_ids=excluded_route_ids,
@@ -1112,7 +1181,14 @@ class Router:
         execution_mode = "native" if is_native else "cli"
         evaluated_iso = format_timestamp(now_dt)
         planned_route_id = mint_route_id(
-            evaluated_iso, decision_id, host, target_agent, target_model, target_effort,
+            evaluated_iso,
+            decision_id,
+            host,
+            target_agent,
+            target_model,
+            target_effort,
+            profile=profile,
+            replaces=replaced_route_id,
         )
 
         invocation_effort = None if meta["candidate"].get("supports_effort") is False else target_effort
@@ -1241,6 +1317,7 @@ class Router:
             "state_root": str(self.config.state_root),
             "evaluated_at": evaluated_iso,
             "host_agent": host,
+            "profile": profile,
             "target_agent": target_agent,
             "execution_mode": execution_mode,
             "decision_id": decision_id,
@@ -1551,6 +1628,7 @@ class Router:
                 "namespace_separator": self.config.namespace_separator,
             },
             "agents": agents_out,
+            "profiles": deepcopy(self.config.profiles),
         }
 
     def config_set_plan(self, agent, plan, *, scope="user", config_path=None):
