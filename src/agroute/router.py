@@ -574,10 +574,13 @@ class Router:
         for name, cfg in self.config.agents.items():
             if not cfg["enabled"]:
                 continue
-            if not manual and _refresh_trigger(name, store["agents"][name], cfg, _now_utc(now))[0] is None:
-                continue
+            scoped_only = False
+            if not manual:
+                reason, scoped_only = _refresh_trigger(name, store["agents"][name], cfg, _now_utc(now))
+                if reason is None:
+                    continue
             try:
-                self.usage_probe(name, now=now)
+                probe_usage(self.config, name, now=now, contained=scoped_only)
             except (AgRouteError, OSError):
                 continue
 

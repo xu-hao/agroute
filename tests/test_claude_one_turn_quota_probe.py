@@ -353,3 +353,15 @@ def test_failed_refresh_is_an_incident_when_every_candidate_depends_on_the_stale
     assert len(fake.one_turn_calls()) == 2
     probe = router.usage_show("claude", now=T_1231)["agents"]["claude"]["probe"]
     assert probe["failed_at"] == T_1231 and not any("scoped windows" in warning for warning in probe["warnings"])
+
+
+def test_terminal_dashboard_failure_owed_only_to_a_scoped_window_is_contained(tmp_path, monkeypatch):
+    fake = FakeClaude(tmp_path, monkeypatch, canary="connection reset", canary_exit=1)
+    router = Router(config(tmp_path), project=tmp_path)
+    seed_fresh_shared_windows_and_stale_fable(router)
+    router.tui_probe(now=T_1231)
+    assert len(fake.one_turn_calls()) == 1
+    state = router.usage_show("claude", now=T_1231)["agents"]["claude"]
+    assert "failed_at" not in state["probe"] and state["eligible_as_target"]
+    router.tui_probe(manual=True, now=T_1233)
+    assert router.usage_show("claude", now=T_1233)["agents"]["claude"]["probe"]["failed_at"] == T_1233
