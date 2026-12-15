@@ -1422,6 +1422,9 @@ session state, never from model text. Every signal becomes an `agroute-agent-eve
 = `completed`, `killed`, `failed` or `owner_gone`, `source`, `at`, `route_id`, `model`) in
 the owning repository's `<state_root>/routes.sqlite3` (the repository holding the `route_id`
 route, else the hook's configured or `cwd` repository; never other registered repositories).
+The hook finds the repository holding a `route_id` from stored plan records only (continuations
+included); it runs no tracker scan, transcript read or howhard join, so the lookup fits within the
+hook timeout.
 Events are idempotent and carry the time the host state changed in `at`. Agent event records
 are never loaded as planned routes. The `Agent` hook no longer ends the newest
 route that matches the requested model; routes are linked only through the optional
@@ -1441,7 +1444,11 @@ counting never requires).
 | Open handle on `<tasks_root>/<project>/<session>/tasks` (default `$TMPDIR/claude-<uid>`) per live `claude` process, read through `/proc/<pid>/fd` | No (same) | Read by `scan`: a session no live `claude` process holds ends its agents with `ended`/`owner_gone` (`process`). |
 
 `SubagentStop` and `TaskStop` carry no route token, so `ended` goes to each candidate repository whose store recorded `started` for that agent id. A `started` with no route token (for example `SubagentStart`) goes to the hook's configured repository and to the one resolved from `cwd`, which can be two stores when they differ. Hooks ignore `SubagentStop` and `TaskStop` for agent ids never seen launched in the store and
-ignore `SubagentStop` with an empty `agent_type`. A killed agent never gets `finished` in its
+ignore `SubagentStop` with an empty `agent_type`. A Claude subagent seen by several of these
+signals counts once. Earlier releases stored `hook:SubagentStart` and `hook:SubagentStop` records
+with `host = "agy"`; reading the route store treats those as `host = "claude"`, so the Claude
+tracker scan of their owner session can supply a missing end. Antigravity never emits these two
+sources. A killed agent never gets `finished` in its
 `meta.json`; its end comes from `TaskStop` or the task notification.
 
 `ClaudeAdapter.native_agent_tracker(*, projects_dir=None, tasks_root=None, proc_root=None,

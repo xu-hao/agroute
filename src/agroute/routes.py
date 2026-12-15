@@ -1314,6 +1314,22 @@ def _route_run_fields(
     return {"run_state": "unknown", "run_evidence": None, "run_source": None}
 
 
+_NON_PLAN_FORMATS = frozenset(
+    {ROUTE_CLOSE_FORMAT, ROUTE_ATTACH_FORMAT, ROUTE_ENDED_FORMAT, ROUTE_STALE_FORMAT, AGENT_EVENT_FORMAT}
+)
+
+
+def store_holds_route(state_root: Path, route_id: str) -> bool:
+    """Whether a plan record (continuations included) in the store has `route_id`.
+
+    Reads stored records only: no tracker scan, transcript read or howhard join.
+    """
+    return any(
+        r.get("format") not in _NON_PLAN_FORMATS and r.get("route_id") == route_id
+        for r in read_route_records(state_root)
+    )
+
+
 def load_repository_routes(
     capture_root: Path, state_root: Path, repository_id: str, *,
     agents_out: list[dict] | None = None, agents_detail_out: list[dict] | None = None,

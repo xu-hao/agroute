@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- Count each Claude subagent once and link tokened launches to their routes (#264).
+  `SubagentStart` and `SubagentStop` records now carry `host = "claude"`, so `SubagentStop`
+  ends an agent even without a `PostToolUse` `Agent` record, and records stored as `agy` by
+  earlier releases are read as Claude's. The `agroute-route:` token lookup reads stored route
+  records only, so it no longer outlives the hook timeout on hosts with many registered
+  repositories.
+
 ## 0.15.0 — 2026-12-15
 
 - Show the short project description instead of the captured README in the `agr tui` decision

@@ -15,6 +15,9 @@ from .validation import AgRouteError
 DATABASE = "routes.sqlite3"
 HOWHARD_PAYLOADS_DB = "payloads.sqlite3"
 _HEX64 = frozenset("0123456789abcdef")
+# Earlier releases stored Claude `SubagentStart`/`SubagentStop` records with host "agy" (#264).
+# Antigravity never emits these sources, so the pair identifies those records exactly.
+_CLAUDE_SUBAGENT_HOOK_SOURCES = frozenset({"hook:SubagentStart", "hook:SubagentStop"})
 
 
 def writable_store(root: Path) -> bool:
@@ -103,6 +106,12 @@ def read_route_records(root: Path) -> list[dict]:
         for (payload,) in db.execute("SELECT payload FROM route_events ORDER BY sequence"):
             record = _decode(payload)
             if record is not None:
+                if (
+                    record.get("format") == "agroute-agent-event-v1"
+                    and record.get("host") == "agy"
+                    and record.get("source") in _CLAUDE_SUBAGENT_HOOK_SOURCES
+                ):
+                    record["host"] = "claude"
                 rows.append(record)
         return rows
 
