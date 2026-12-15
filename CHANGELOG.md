@@ -12,7 +12,8 @@
   refresh on every routing call or terminal-dashboard tick: once a refresh attempted after the window went
   stale has not reported it, the omission counts for one freshness interval, and a failed refresh owed only to
   such windows warns instead of recording the agent-wide probe failure that made fresh shared windows
-  untrusted. A failed refresh of a shared window remains an infrastructure incident.
+  untrusted. This also holds for a low-headroom per-model window, which goes stale after 60 seconds, and when
+  every configured candidate needs the stale window; newer quota evidence removes the warning. A failed refresh of a shared window remains an infrastructure incident.
 
 ## 0.15.0 — 2026-12-15
 

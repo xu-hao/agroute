@@ -643,10 +643,15 @@ Scoped windows (`tiers` and `scope_availability`) are optional evidence, while t
 and `weekly_7d` windows, availability, and agent-wide state are mandatory. A stale or expired scoped
 window still triggers a refresh, but once a refresh has been attempted after that window went stale,
 whether it failed or succeeded without reporting the window, the omission counts for one freshness
-interval: repeated routing calls and `agr tui` do not repeat it. While another bucket is fresh, a refresh
-owed only to scoped windows is contained. If it fails, it records `probe.attempted_at` and a
-`probe.warnings` entry, leaves `probe.failed_at` unset, and the stale scope excludes only the candidates
-that consume it. A failed refresh of a mandatory window remains an infrastructure incident. Claude evidence newer
+interval (`usage_stale_after_seconds`): repeated routing calls and `agr tui` do not repeat it. Whether the
+window was stale at the attempt follows its own bound, so a low-headroom scoped window counts as stale
+after `usage_low_headroom_stale_after_seconds` but is still refreshed only once per freshness interval.
+While another bucket is fresh, a refresh owed only to scoped windows is contained. Fresh shared windows
+satisfy this even when every configured candidate consumes the stale scope: routing then has no eligible
+candidate from that provider, each excluded for its own window, but records no provider incident. If a
+contained refresh fails, it records `probe.attempted_at` and a `probe.warnings` entry, leaves
+`probe.failed_at` unset, and the stale scope excludes only the candidates that consume it. Quota evidence
+newer than that attempt removes the warning. A failed refresh of a mandatory window remains an infrastructure incident. Claude evidence newer
 than a failed probe (an ingested or transcript `rate_limit_event`, or a successful probe) clears that
 failure record, so a stale scoped window cannot keep it alive.
 
@@ -801,8 +806,8 @@ distinguish an active subscription from a stopped one. Only a real exchange carr
 `rate_limit_event` with the live windows, or the billing refusal. The built-in probe therefore runs the
 zero-token `/usage` first and, when it reports only the null windows for an account that
 `claude auth status` reports as signed in with `authMethod` `claude.ai`, makes one minimal call
-(`claude -p` on the cheapest model alias, with no tools, no skills, a one-line system prompt, and
-`--no-session-persistence`) and applies the rules above to its stream. `unifiedWindows.five_hour` and
+(`claude -p` on the cheapest model alias, limited to one turn, with no built-in or MCP tools, no skills, a
+one-line system prompt, and `--no-session-persistence`) and applies the rules above to its stream. `unifiedWindows.five_hour` and
 `seven_day` supply `session_5h` and `weekly_7d`, a stopped or past-due subscription yields its
 billing refusal, and a call that answers without windows, exits unsuccessfully, or exceeds 60 seconds
 fails the probe, naming both the null report and the call's reason; the usual two-attempt budget and

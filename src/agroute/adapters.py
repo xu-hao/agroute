@@ -21,11 +21,13 @@ _AGY_PRINT_RE = re.compile(r"(?:^|[\s/\"'])agy\b[^\n;|&]*(?:\s(?:-p|--prompt)\b)
 # The zero-token headless report. Claude Code 2.1.341+ answers it with `rate_limits: null` until the process
 # has seen an API response, so it cannot supply subscription windows on its own.
 CLAUDE_USAGE_ARGV = ["claude", "-p", "/usage", "--output-format", "stream-json", "--verbose", "--no-session-persistence"]
-# The smallest real exchange: no tools, no skills, no persisted session, the cheapest model. Its response
-# carries `rate_limit_event` windows (or the billing refusal) for the account.
+# The smallest real exchange: one turn, no built-in or MCP tools, no skills, no persisted session, the
+# cheapest model. Its response carries `rate_limit_event` windows (or the billing refusal) for the account.
+# `--max-turns` is accepted but not listed by `claude --help`.
 CLAUDE_ONE_TURN_ARGV = [
     "claude", "-p", "ok", "--model", "haiku", "--tools", "", "--system-prompt", "Reply with the single word ok.",
-    "--disable-slash-commands", "--output-format", "stream-json", "--verbose", "--no-session-persistence",
+    "--disable-slash-commands", "--strict-mcp-config", "--max-turns", "1",
+    "--output-format", "stream-json", "--verbose", "--no-session-persistence",
 ]
 # A model response also starts the user's session hooks and plugins, which can take longer than a local report.
 CLAUDE_ONE_TURN_TIMEOUT_SECONDS = 60
@@ -99,7 +101,11 @@ class AgentAdapter(abc.ABC):
 
     @abc.abstractmethod
     def probe_usage(self, cwd: Path) -> dict | None:
-        """Probe live usage using agent-specific zero-token probe or app server."""
+        """Probe live usage through the agent's own report command or app server.
+
+        These cost no tokens, except that Claude follows a report without windows with one minimal model
+        call for a `claude.ai` subscription login.
+        """
         ...
 
     def probe_plan_tier(self, cwd: Path) -> str | None:

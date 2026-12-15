@@ -716,6 +716,7 @@ def _read_reconciled_store(config, raw_store=None):
                 ag["updated_at"] = max(times + ([ag["updated_at"]] if ag["updated_at"] else []), key=parse_timestamp)
             if patch and list(_patch_windows(patch)):
                 ag["source"] = "discovered" if ag["updated_at"] is None else ag["source"]
+            _clear_superseded_scoped_refresh_warning(name, ag)
             continue
         # Passive evidence has its own window clocks and never represents a
         # local probe attempt. Reconcile both sources independently, allowing
@@ -747,6 +748,7 @@ def _read_reconciled_store(config, raw_store=None):
         times = [win["observed_at"] for _, win in _patch_windows(ag) if win.get("observed_at")]
         if times:
             ag["updated_at"] = max(times + ([ag["updated_at"]] if ag["updated_at"] else []), key=parse_timestamp)
+        _clear_superseded_scoped_refresh_warning(name, ag)
     recovered = any(
         win.get("superseded_events") != _get_window(stored_claude, key).get("superseded_events")
         for key, win in _patch_windows(store["agents"]["claude"])
@@ -1042,7 +1044,7 @@ def _is_scoped_window(key):
     return key.startswith(("tiers.", "scope_availability."))
 
 
-def _refresh_attempted_while_stale(win, state, cfg, now_dt):
+def _refresh_attempted_while_stale(key, win, state, cfg, now_dt, *, is_host=False):
     """True when a refresh attempted within one freshness interval began after this window had gone stale.
 
     That attempt either failed or succeeded without reporting the window, so repeating it on every
@@ -1056,10 +1058,31 @@ def _refresh_attempted_while_stale(win, state, cfg, now_dt):
     attempted_dt = parse_timestamp(attempted)
     if not 0 <= (now_dt - attempted_dt).total_seconds() <= interval:
         return False
-    if win.get("reset_at") and parse_timestamp(win["reset_at"]) <= attempted_dt:
-        return True
     observed = _window_observed_at(win, state)
-    return observed is None or (attempted_dt - parse_timestamp(observed)).total_seconds() >= interval
+    if observed is not None and parse_timestamp(observed) > attempted_dt:
+        return False
+    # Judge the window at the attempt by the routing rule itself, which scales staleness down near a cutoff
+    # (`effective_stale_after_seconds`) and keeps an unexpired refusal current.
+    return _window_freshness_issue(
+        key, win, state, cfg, attempted_dt, is_host=is_host, include_invalid=False
+    ) is not None
+
+
+def _scoped_refresh_warning_prefix(name):
+    return f"{name} quota refresh for stale scoped windows failed"
+
+
+def _clear_superseded_scoped_refresh_warning(name, state):
+    """Drop a contained-failure warning once quota evidence newer than that attempt has arrived.
+
+    The attempt time stays: it bounds repeats for a scoped window the newer evidence still omits.
+    """
+    probe = state.get("probe") or {}
+    attempted, updated = probe.get("attempted_at"), state.get("updated_at")
+    if attempted and updated and parse_timestamp(updated) > parse_timestamp(attempted):
+        prefix = _scoped_refresh_warning_prefix(name)
+        if any(warning.startswith(prefix) for warning in probe.get("warnings", [])):
+            probe["warnings"] = [warning for warning in probe["warnings"] if not warning.startswith(prefix)]
 
 
 def _probe_failure_reason(state):
@@ -1113,7 +1136,9 @@ def _freshness_reason(state, cfg, now_dt, *, is_host=False, include_invalid=Fals
         issue = _window_freshness_issue(
             key, win, state, cfg, now_dt, is_host=is_host, include_invalid=include_invalid
         )
-        if issue is None or (scopes == "scoped" and _refresh_attempted_while_stale(win, state, cfg, now_dt)):
+        if issue is None or (
+            scopes == "scoped" and _refresh_attempted_while_stale(key, win, state, cfg, now_dt, is_host=is_host)
+        ):
             continue
         return issue
     return None
@@ -1195,7 +1220,11 @@ def candidate_freshness_reason(agent_name, raw_state, cfg, candidate, now_dt, *,
 
 
 def _has_any_fresh_bucket(agent_name, state, cfg, now_dt, *, is_host=False):
-    """True when at least one quota group on `agent_name` has valid, fresh evidence across its windows."""
+    """True when at least one quota group on `agent_name` has valid, fresh evidence across its windows.
+
+    The shared pool counts even when every configured candidate also needs a stale scoped window: those
+    candidates are excluded one by one, and the agent itself has current evidence.
+    """
     has_any_win = any(_window_has_evidence(win) for _, win in _patch_windows(state))
     if not has_any_win:
         observed = state.get("updated_at")
@@ -1203,6 +1232,12 @@ def _has_any_fresh_bucket(agent_name, state, cfg, now_dt, *, is_host=False):
             observed is not None
             and 0 <= (now_dt - parse_timestamp(observed)).total_seconds() <= cfg["usage_stale_after_seconds"]
         )
+
+    shared = [(key, state[key]) for key in ("session_5h", "weekly_7d") if _window_has_evidence(state[key])]
+    if shared and all(
+        _window_freshness_issue(key, win, state, cfg, now_dt, is_host=is_host) is None for key, win in shared
+    ):
+        return True
 
     from .adapters import get_adapter
     from .discovery import discover_agent_candidates
@@ -3286,6 +3321,7 @@ def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pendin
                                     warnings=patch.get("warnings", []))
             current["probe"].pop("error", None)
             current["probe"].pop("failed_at", None)
+        _clear_superseded_scoped_refresh_warning(agent, current)
         store["agents"][agent] = current
         if pending_refresh is not None:
             pending_refresh.dirty = True
@@ -3411,7 +3447,7 @@ def _record_probe_failure(config, name, exc, now, *, pending_refresh=None, conta
         ag = store["agents"][name]
         probe = ag.setdefault("probe", {})
         if contained:
-            prefix = f"{name} quota refresh for stale scoped windows failed"
+            prefix = _scoped_refresh_warning_prefix(name)
             warning = f"{prefix}: {str(exc)[:512]}; retry with agr usage probe --agent {name}"
             probe.update(attempted_at=now_iso)
             probe["warnings"] = [*(w for w in probe.get("warnings", []) if not w.startswith(prefix)), warning]
