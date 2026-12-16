@@ -25,6 +25,7 @@ from .routes import (
     _agent_events_by_agent,
     load_repository_routes,
     registered_repositories,
+    store_holds_route,
 )
 from .state import claim
 from .usage import _now_utc, _usage_locked, reconcile_reservation_on_close_locked
@@ -437,12 +438,7 @@ def _owning_repositories(config, payload: dict, route_id: str | None) -> list[di
         holders = [
             repo
             for repo in candidates
-            if any(
-                r.get("route_id") == route_id
-                for r in load_repository_routes(
-                    Path(repo["capture_root"]), Path(repo["state_root"]), str(repo["repository_id"])
-                )
-            )
+            if store_holds_route(Path(repo["state_root"]), route_id)
         ]
         if holders:
             return holders
@@ -533,7 +529,7 @@ def _handle_subagent(config, payload: dict, event: str, now_dt) -> dict:
     started = event == "subagent-start"
     _record_claude_agent_events(
         config, payload, agent_id,
-        lambda sr: [agent_event(
+        lambda sr: [claude_agent_event(
             agent_id=agent_id, owner_session_id=sid, event="started" if started else "ended",
             reason=None if started else "completed",
             source="hook:SubagentStart" if started else "hook:SubagentStop", at=now_iso,

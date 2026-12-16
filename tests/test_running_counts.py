@@ -445,3 +445,40 @@ def test_missing_or_unparseable_at_sorts_oldest(setup):
         _event("bad-2", "started", at=None),
     ])
     assert r["run_state"] == "ended"
+
+
+
+def test_stored_agy_subagent_hook_records_are_read_as_claude(setup, monkeypatch):
+    """#264: earlier releases stored Claude `SubagentStart`/`SubagentStop` records with host agy."""
+    router, _, plan = setup
+    rid = plan("tokened")
+    scanned: dict[str, list] = {"claude": [], "agy": []}
+
+    def tracker(host, events):
+        class Tracker:
+            def scan(self, owner_sessions):
+                scanned[host].extend(owner_sessions)
+                return events
+
+        return lambda self: Tracker()
+
+    from agroute import adapters
+    monkeypatch.setattr(type(adapters.get_adapter("claude")), "native_agent_tracker",
+                        tracker("claude", [_event("gone-1", "ended", source="state:subagent-log",
+                                                  at="2026-11-30T10:05:00Z")]), raising=False)
+    monkeypatch.setattr(type(adapters.get_adapter("agy")), "native_agent_tracker",
+                        tracker("agy", []), raising=False)
+    root = router.config.state_root
+    append_route_records(root, [
+        _event("w1", "started", host="agy"),  # old SubagentStart for a tokened launch
+        _event("w1", "started", route_id=rid, source="hook:PostToolUse:Agent"),
+        _event("done-1", "started", host="agy"),
+        _event("done-1", "ended", host="agy", source="hook:SubagentStop"),
+        _event("gone-1", "started", host="agy"),  # its end comes from the Claude tracker scan
+        _event("agy-1", "started", host="agy", source="state:conversation"),  # genuine Antigravity
+    ])
+    snap = router.snapshot(all_repos=False)
+    assert _route(snap, rid)["run_state"] == "running"
+    assert snap["running_verified_count"] == 2  # w1 once, plus the genuine agy-1
+    assert [(a["host"], a["agent_id"]) for a in snap["unrouted_agents"]] == [("agy", "agy-1")]
+    assert {"host": "claude", "session_id": "s1"} in scanned["claude"]
