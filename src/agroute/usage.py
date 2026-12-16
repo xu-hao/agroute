@@ -24,6 +24,7 @@ from .validation import (
     AGENTS,
     AgRouteAuthError,
     AgRouteError,
+    AgRouteNoQuotaWindowsError,
     agent_id,
     boolean,
     format_timestamp,
@@ -715,6 +716,7 @@ def _read_reconciled_store(config, raw_store=None):
                 ag["updated_at"] = max(times + ([ag["updated_at"]] if ag["updated_at"] else []), key=parse_timestamp)
             if patch and list(_patch_windows(patch)):
                 ag["source"] = "discovered" if ag["updated_at"] is None else ag["source"]
+            _clear_superseded_scoped_refresh_warning(name, ag)
             continue
         # Passive evidence has its own window clocks and never represents a
         # local probe attempt. Reconcile both sources independently, allowing
@@ -746,6 +748,7 @@ def _read_reconciled_store(config, raw_store=None):
         times = [win["observed_at"] for _, win in _patch_windows(ag) if win.get("observed_at")]
         if times:
             ag["updated_at"] = max(times + ([ag["updated_at"]] if ag["updated_at"] else []), key=parse_timestamp)
+        _clear_superseded_scoped_refresh_warning(name, ag)
     recovered = any(
         win.get("superseded_events") != _get_window(stored_claude, key).get("superseded_events")
         for key, win in _patch_windows(store["agents"]["claude"])
@@ -1023,12 +1026,63 @@ def _window_freshness_issue(key, win, state, cfg, now_dt, *, is_host=False, incl
     ):
         # An explicit, unexpired tier/scoped refusal remains authoritative until reset or probe recovery.
         return None
-    observed = win.get("measured_at") if win.get("used_pct") is not None else None
-    observed = observed or win.get("observed_at") or state.get("updated_at")
+    observed = _window_observed_at(win, state)
     max_age = effective_stale_after_seconds(key, win, cfg, is_host=is_host)
     if observed is None or not 0 <= (now_dt - parse_timestamp(observed)).total_seconds() <= max_age:
         return f"{key} evidence stale since {observed or 'unknown'}"
     return None
+
+
+def _window_observed_at(win, state):
+    """The time that dates a window's evidence: the measurement for a percentage, else its observation."""
+    observed = win.get("measured_at") if win.get("used_pct") is not None else None
+    return observed or win.get("observed_at") or state.get("updated_at")
+
+
+def _is_scoped_window(key):
+    """Per-model or per-scope windows are optional evidence; the shared pool and availability are not."""
+    return key.startswith(("tiers.", "scope_availability."))
+
+
+def _refresh_attempted_while_stale(key, win, state, cfg, now_dt, *, is_host=False):
+    """True when a refresh attempted within one freshness interval began after this window had gone stale.
+
+    That attempt either failed or succeeded without reporting the window, so repeating it on every
+    routing call would only repeat the omission. A report that does cover the window advances its own
+    clock and never matches here.
+    """
+    attempted = (state.get("probe") or {}).get("attempted_at")
+    if not attempted:
+        return False
+    interval = float(cfg["usage_stale_after_seconds"])
+    attempted_dt = parse_timestamp(attempted)
+    if not 0 <= (now_dt - attempted_dt).total_seconds() <= interval:
+        return False
+    observed = _window_observed_at(win, state)
+    if observed is not None and parse_timestamp(observed) > attempted_dt:
+        return False
+    # Judge the window at the attempt by the routing rule itself, which scales staleness down near a cutoff
+    # (`effective_stale_after_seconds`) and keeps an unexpired refusal current.
+    return _window_freshness_issue(
+        key, win, state, cfg, attempted_dt, is_host=is_host, include_invalid=False
+    ) is not None
+
+
+def _scoped_refresh_warning_prefix(name):
+    return f"{name} quota refresh for stale scoped windows failed"
+
+
+def _clear_superseded_scoped_refresh_warning(name, state):
+    """Drop a contained-failure warning once quota evidence newer than that attempt has arrived.
+
+    The attempt time stays: it bounds repeats for a scoped window the newer evidence still omits.
+    """
+    probe = state.get("probe") or {}
+    attempted, updated = probe.get("attempted_at"), state.get("updated_at")
+    if attempted and updated and parse_timestamp(updated) > parse_timestamp(attempted):
+        prefix = _scoped_refresh_warning_prefix(name)
+        if any(warning.startswith(prefix) for warning in probe.get("warnings", [])):
+            probe["warnings"] = [warning for warning in probe["warnings"] if not warning.startswith(prefix)]
 
 
 def _probe_failure_reason(state):
@@ -1065,18 +1119,45 @@ def _agent_wide_freshness_reason(agent_name, state, cfg, now_dt, *, is_host=Fals
     return None
 
 
-def _freshness_reason(state, cfg, now_dt, *, is_host=False, include_invalid=False):
-    """Check each known scope for refresh triggers; a recent sibling never renews its clock."""
-    wide = _agent_wide_freshness_reason("agent", state, cfg, now_dt, is_host=is_host)
-    if wide is not None:
-        return wide
+def _freshness_reason(state, cfg, now_dt, *, is_host=False, include_invalid=False, scopes="all"):
+    """Check each known scope for refresh triggers; a recent sibling never renews its clock.
+
+    `scopes` selects the evidence: `"all"` checks agent-wide state and every window, `"shared"` skips the
+    optional scoped windows, and `"scoped"` checks only those, ignoring a window that a refresh attempted
+    after it went stale has already failed to refresh.
+    """
+    if scopes != "scoped":
+        wide = _agent_wide_freshness_reason("agent", state, cfg, now_dt, is_host=is_host)
+        if wide is not None:
+            return wide
     for key, win in _patch_windows(state):
+        if scopes != "all" and _is_scoped_window(key) != (scopes == "scoped"):
+            continue
         issue = _window_freshness_issue(
             key, win, state, cfg, now_dt, is_host=is_host, include_invalid=include_invalid
         )
-        if issue is not None:
-            return issue
+        if issue is None or (
+            scopes == "scoped" and _refresh_attempted_while_stale(key, win, state, cfg, now_dt, is_host=is_host)
+        ):
+            continue
+        return issue
     return None
+
+
+def _refresh_trigger(agent_name, state, cfg, now_dt, *, is_host=False):
+    """Return `(reason, scoped_only)` for an automatic refresh, or `(None, False)` when none is due.
+
+    Agent-wide state and the shared windows are mandatory evidence. A stale scoped window requires a refresh
+    too, but only once per freshness interval, and `scoped_only` is true while another bucket stays fresh: the
+    scoped window then excludes only the candidates that consume it.
+    """
+    reason = _freshness_reason(state, cfg, now_dt, is_host=is_host, scopes="shared")
+    if reason is not None:
+        return reason, False
+    reason = _freshness_reason(state, cfg, now_dt, is_host=is_host, scopes="scoped")
+    if reason is None:
+        return None, False
+    return reason, _has_any_fresh_bucket(agent_name, state, cfg, now_dt, is_host=is_host)
 
 
 def candidate_freshness_reason(agent_name, raw_state, cfg, candidate, now_dt, *, is_host=False):
@@ -1139,7 +1220,11 @@ def candidate_freshness_reason(agent_name, raw_state, cfg, candidate, now_dt, *,
 
 
 def _has_any_fresh_bucket(agent_name, state, cfg, now_dt, *, is_host=False):
-    """True when at least one quota group on `agent_name` has valid, fresh evidence across its windows."""
+    """True when at least one quota group on `agent_name` has valid, fresh evidence across its windows.
+
+    The shared pool counts even when every configured candidate also needs a stale scoped window: those
+    candidates are excluded one by one, and the agent itself has current evidence.
+    """
     has_any_win = any(_window_has_evidence(win) for _, win in _patch_windows(state))
     if not has_any_win:
         observed = state.get("updated_at")
@@ -1147,6 +1232,12 @@ def _has_any_fresh_bucket(agent_name, state, cfg, now_dt, *, is_host=False):
             observed is not None
             and 0 <= (now_dt - parse_timestamp(observed)).total_seconds() <= cfg["usage_stale_after_seconds"]
         )
+
+    shared = [(key, state[key]) for key in ("session_5h", "weekly_7d") if _window_has_evidence(state[key])]
+    if shared and all(
+        _window_freshness_issue(key, win, state, cfg, now_dt, is_host=is_host) is None for key, win in shared
+    ):
+        return True
 
     from .adapters import get_adapter
     from .discovery import discover_agent_candidates
@@ -1267,6 +1358,7 @@ def ensure_fresh_usage(config, targets, *, host=None, now=None, pending_refresh=
     names = list(dict.fromkeys(targets))
     attempts = dict.fromkeys(names, 0)
     failures = {}
+    scoped_only = set()
     while True:
         now_dt = _now_utc(now)
         pending = []
@@ -1277,7 +1369,10 @@ def ensure_fresh_usage(config, targets, *, host=None, now=None, pending_refresh=
                 failures.pop(name, None)
                 continue
             if attempts[name] == 0:
-                needs_probe = _freshness_reason(state, cfg, now_dt, is_host=is_host, include_invalid=False) is not None
+                reason, only_scoped = _refresh_trigger(name, state, cfg, now_dt, is_host=is_host)
+                needs_probe = reason is not None
+                if only_scoped:
+                    scoped_only.add(name)
             else:
                 needs_probe = routing_freshness_reason(state, cfg, now_dt, agent_name=name, is_host=is_host) is not None
             if not needs_probe:
@@ -1302,8 +1397,12 @@ def ensure_fresh_usage(config, targets, *, host=None, now=None, pending_refresh=
                 continue
             attempts[name] += 1
             cfg = config.agents[name]
+            # Only the first attempt can be an optional-scope refresh; a later one is owed to a mandatory window.
+            contained = name in scoped_only and attempts[name] == 1
+            probed = False
             try:
-                probe_usage(config, name, now=now, pending_refresh=pending_refresh)
+                probe_usage(config, name, now=now, pending_refresh=pending_refresh, contained=contained)
+                probed = True
                 store = current_store()
                 now_dt = _now_utc(now)
                 state = store["agents"][name]
@@ -1315,6 +1414,10 @@ def ensure_fresh_usage(config, targets, *, host=None, now=None, pending_refresh=
                 attempts[name] = REFRESH_ATTEMPTS
                 failures[name] = f"{name} authentication unavailable: {exc.auth_reason}"
             except AgRouteError as exc:
+                if contained and not probed:
+                    # `probe_usage` recorded a scoped failure; the shared windows stay fresh and usable.
+                    failures.pop(name, None)
+                    continue
                 _record_probe_failure(config, name, exc, now, pending_refresh=pending_refresh)
                 failures[name] = (f"{name} quota refresh infrastructure incident after {REFRESH_ATTEMPTS} attempts: "
                                   f"{exc}; retry with agr usage probe --agent {name}")
@@ -3061,7 +3164,8 @@ def parse_native_usage(agent, raw_text, *, tier=None, now=None, claude_logged_in
         raise AgRouteError(f"usage ingest: no recognizable native usage or rate-limit data found for '{agent}'")
     availability = patch.get("availability", {})
     if agent == "claude" and availability.get("status") == "invalid":
-        raise AgRouteError(f"usage ingest: {availability['error']}")
+        message = f"usage ingest: {availability['error']}"
+        raise (AgRouteNoQuotaWindowsError if availability["error"] == _CLAUDE_NO_RATE_LIMITS else AgRouteError)(message)
     if agent == "claude" and availability.get("status") == "rejected" and availability.get("error"):
         patch.pop("rate_limited", None)
         patch.pop("cooldown_until", None)
@@ -3217,6 +3321,7 @@ def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pendin
                                     warnings=patch.get("warnings", []))
             current["probe"].pop("error", None)
             current["probe"].pop("failed_at", None)
+        _clear_superseded_scoped_refresh_warning(agent, current)
         store["agents"][agent] = current
         if pending_refresh is not None:
             pending_refresh.dirty = True
@@ -3331,11 +3436,26 @@ def _builtin_probe_patch(name: str, cwd: Path, *, now=None) -> dict | None:
     return fn(cwd)
 
 
-def _record_probe_failure(config, name, exc, now, *, pending_refresh=None):
+def _record_probe_failure(config, name, exc, now, *, pending_refresh=None, contained=False):
+    """Persist a failed refresh; `contained` marks one owed only to optional scoped windows.
+
+    A contained failure keeps the attempt time, which bounds repeats to one per freshness interval, and
+    warns without the `failed_at` that would make the whole agent's fresh shared windows untrusted.
+    """
     now_iso = format_timestamp(_now_utc(now))
     with _usage_update(config, pending_refresh) as store:
         ag = store["agents"][name]
         probe = ag.setdefault("probe", {})
+        if contained:
+            prefix = _scoped_refresh_warning_prefix(name)
+            warning = f"{prefix}: {str(exc)[:512]}; retry with agr usage probe --agent {name}"
+            probe.update(attempted_at=now_iso)
+            probe["warnings"] = [*(w for w in probe.get("warnings", []) if not w.startswith(prefix)), warning]
+            if pending_refresh is not None:
+                pending_refresh.dirty = True
+            else:
+                write_store(config, store)
+            return
         probe.update(attempted_at=now_iso, failed_at=now_iso, error=str(exc)[:4096])
         if isinstance(exc, AgRouteAuthError):
             prev_auth = ag.get("auth") or {}
@@ -3360,7 +3480,7 @@ def _record_probe_failure(config, name, exc, now, *, pending_refresh=None):
             _write_shared_probe_cache(name, ag)
 
 
-def probe_usage(config, agent=None, *, now=None, pending_refresh=None):
+def probe_usage(config, agent=None, *, now=None, pending_refresh=None, contained=False):
     targets = [agent_id(agent, "agent")] if agent is not None else [
         name for name in registered_agents() if config.agents[name]["enabled"]
     ]
@@ -3410,7 +3530,10 @@ def probe_usage(config, agent=None, *, now=None, pending_refresh=None):
         except (AgRouteError, OSError, subprocess.TimeoutExpired) as exc:
             if not isinstance(exc, AgRouteError):
                 exc = AgRouteError(f"usage probe: provider '{name}' failed: {exc}")
-            _record_probe_failure(config, name, exc, now, pending_refresh=pending_refresh)
+            _record_probe_failure(
+                config, name, exc, now, pending_refresh=pending_refresh,
+                contained=contained and not isinstance(exc, AgRouteAuthError),
+            )
             if agent is not None or config.agents[name]["usage_probe_cmd"]:
                 raise exc
     return results

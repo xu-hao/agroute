@@ -76,7 +76,11 @@ agr usage clear --agent codex --json
 
 Refresh quota state across enabled agents using zero-token built-in live probes (`agy -p /usage`,
 `claude -p /usage`, and `codex app-server` `account/rateLimits/read`), local session logs, or
-custom `agents.<name>.usage_probe_cmd` commands:
+custom `agents.<name>.usage_probe_cmd` commands. Claude Code 2.1.341 and later answer a headless
+`/usage` with `rate_limits: null` until the process has seen an API response, so for a `claude.ai`
+subscription login the built-in Claude probe follows that null report with one minimal tool-free
+`haiku` call and reads the live windows from its `rate_limit_event`. API-key logins never receive the
+call:
 
 ```sh
 agr usage probe --json
