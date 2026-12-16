@@ -9,6 +9,8 @@
   records only, so it no longer outlives the hook timeout on hosts with many registered
   repositories.
 
+## 0.15.1 — 2026-12-16
+
 - **Fix Claude quota refresh when headless `/usage` reports no windows (#258).** Claude Code 2.1.341 and
   later answer a zero-turn `claude -p /usage` with `usage_report.rate_limits: null` for every account, so
   `agr usage probe --agent claude` failed and `agr candidates` reported a quota refresh infrastructure
