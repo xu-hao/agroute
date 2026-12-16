@@ -568,16 +568,19 @@ class Router:
 
     def tui_probe(self, manual=False, *, now=None):
         """Probe enabled providers, restricting automatic attempts to stale data."""
-        from .usage import _freshness_reason, _now_utc, read_store
+        from .usage import _now_utc, _refresh_trigger, read_store
 
         store = read_store(self.config)
         for name, cfg in self.config.agents.items():
             if not cfg["enabled"]:
                 continue
-            if not manual and _freshness_reason(store["agents"][name], cfg, _now_utc(now)) is None:
-                continue
+            scoped_only = False
+            if not manual:
+                reason, scoped_only = _refresh_trigger(name, store["agents"][name], cfg, _now_utc(now))
+                if reason is None:
+                    continue
             try:
-                self.usage_probe(name, now=now)
+                probe_usage(self.config, name, now=now, contained=scoped_only)
             except (AgRouteError, OSError):
                 continue
 

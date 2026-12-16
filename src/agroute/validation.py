@@ -11,6 +11,10 @@ class AgRouteError(ValueError):
     """Invalid input or an unsuccessful routing operation, suitable for a CLI diagnostic."""
 
 
+class AgRouteNoQuotaWindowsError(AgRouteError):
+    """A Claude usage report carried no subscription quota windows (`usage_report.rate_limits` is null)."""
+
+
 class AgRouteAuthError(AgRouteError):
     """Authentication expired or missing for an agent CLI."""
 
