@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.15.2 — 2026-12-16
+
 - Count each Claude subagent once and link tokened launches to their routes (#264).
   `SubagentStart` and `SubagentStop` records now carry `host = "claude"`, so `SubagentStop`
   ends an agent even without a `PostToolUse` `Agent` record, and records stored as `agy` by
