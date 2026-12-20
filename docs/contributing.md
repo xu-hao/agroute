@@ -51,8 +51,9 @@ locked `setuptools` and `build` are used), wheel and sdist verification in a cle
 and Sphinx with warnings treated as errors. Nothing exported by the submitter (`VIRTUAL_ENV`,
 virtual-environment `PATH` entries, `PYTHON*`, `PIP_*`, `UV_*`) changes what is tested. Still
 read from outside the tree: the Python interpreter (never downloaded by the gate), `uv`, and
-uv's package cache and index, which supply only the files the lock names. `uv` must be on
-`PATH`. If the environment cannot be built after three attempts the script exits 75 with an
+uv's package cache and index, which supply only the files the lock names. `uv` is looked
+for on `PATH`, then in `$HOME/.local/bin` (where uv's installer puts it); the gate says so if
+neither has it. If the environment cannot be built after three attempts the script exits 75 with an
 infrastructure message; a lock that does not match exits 1 at once with the command to fix it.
 Run it without any activated environment, for example
 `agc run --label "agroute gate" --resource cpu=4 --resource memory=4294967296 -- bash scripts/check`. Gate and publish through a single `agc land` request using that
