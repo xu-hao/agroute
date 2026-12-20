@@ -1303,6 +1303,69 @@ not create a howhard capability observation. JSON exposes `route_status`, `outco
     routes as well as threads whose effective canonical `cwd` lies within the repository, so
     both routed and unlinked live Codex workers appear in Active agents with bound message logs
     even without an open plan.
+  - **Reads shared by one refresh (#282).** A refresh over every registered repository reads each
+    machine-wide source once, however many repositories there are: Codex's thread table and turn
+    history, Antigravity's conversation summaries, the live `claude` processes, `/proc/locks` and
+    the process table. Threads and sessions are then grouped by repository. A refresh keeps between
+    refreshes only what it can show has not changed: a SQLite database counts as changed when its
+    file, its `-wal`, its `-journal` or the change counter in its `-shm` header changed (so a commit
+    that reached only the write-ahead log is seen), a transcript, a rollout or another runtime file when its size or one of its times changed (a file whose
+    times are less than two clock ticks old, 20 ms, is read again, because a change within the tick it was
+    read in could leave them as they are), and a directory listing when its modification time changed more than two
+    seconds ago. The howhard log files of a repository (`outcomes.jsonl`, `pending.jsonl` and
+    `decision-events.jsonl`) are read as logs that only grow, where a correction is a new line that
+    amends an earlier one: a refresh reads the lines added since its last read, after checking that
+    the file is the same one (device and inode), is at least as long, and has the same 4 KiB before
+    the point where that read ended. A line changed in place before those 4 KiB is therefore not seen
+    while the file stays the same file. To have such an edit seen, replace the file (write the new
+    content to a new file and rename it over the old one) or make it shorter than it was: either is
+    read from its first line. Failing that, delete `snapshot-cache/` and start `agr` again; a
+    running `agr tui` keeps what it read until it is restarted. A source that cannot be read is
+    read again by the next refresh, and a source or repository that fails hides nothing of the others. The nested values of a snapshot can be shared
+    between refreshes, so a consumer must not modify them. The periodic refresh of `agr tui` waits four
+    times as long as the previous read took, at most five seconds (so a read that takes 0.4 s leaves the
+    read thread idle four fifths of the time), and `r` reads at once.
+  - **Snapshot cache (#282).** What a refresh over every registered repository derived from files
+    that have not changed is saved for the next `agr` process, so `agr list`, `agr show` and the first
+    read of `agr tui` start from it instead of reading every rollout, receipt and task file again. It
+    is kept in `snapshot-cache/` below the directory that holds the Claude transcript offsets:
+    `${AGROUTE_SPOOL_DIR:-${XDG_DATA_HOME:-~/.local/share}/agroute}`, or `AGROUTE_STATE_DIR` when only
+    that is set. With `AGROUTE_DISABLE_SPOOL` there is no cache and nothing is written.
+    - It works like git's index. Every entry carries the change stamp of the source it was read from
+      and is used only while that stamp is identical, so a changed source, also one rewritten to the
+      same size, is read again.
+    - It holds what was read from files, never who is alive. Owner and worker processes, held locks
+      and the live `claude` processes are looked at by every process on every refresh. An entry built
+      for a route is saved only once the route is over, and is used only while the route's records,
+      observation, owner and worker liveness and agent states are exactly those it was built from. A
+      route that may still be running is built again from its records by every process.
+    - `facts.bin` holds what the trackers read from runtime files (thread and turn rows, the route
+      token of a rollout, conversation summaries, subagent and roster states, open background tasks,
+      the fields read from a Claude subagent's meta file, usage evidence and the credit fields of
+      howhard observations). It holds no prompt or message text. One `routes-<hash>.bin` per repository
+      holds that repository's stored route records, the observation fields a snapshot shows, and the
+      finished entries. These repeat task text and invocations that the repository's own route store
+      and howhard directory already hold, and for no longer than they hold them: when the route store
+      or the howhard directory of a registered repository is deleted, the next refresh over every
+      repository leaves out what was read from it when it saves the cache, and removes the file once
+      neither is left. A route store or howhard directory that cannot be looked at is not taken for a
+      deleted one, and its file stays as it is. The directory has mode `0700` and its files `0600`.
+      A cache file is read only when the file and its directory belong to the user running `agr`
+      and neither is writable by its group or by others; any other file counts as missing, and
+      nothing is saved into such a directory.
+    - It is disposable. A file that is missing, truncated, damaged (each file carries its length and a
+      checksum), written by other agroute code or another Python version, or not of the expected
+      shape is ignored and written again: the result is the same and only that read is slower. The
+      first line of each file carries a digest of agroute's own source files, so another release, and
+      also a development build with the same version number, reads none of what other code saved.
+      A process takes the digest once, when it first uses the cache (about 2 ms). A cache file can name only a fixed list of agroute data classes, so decoding one
+      runs no code. Deleting the directory is always safe.
+    - Writing never delays a refresh or another process. A process writes when it ends, only the
+      files whose content changed, each as a complete temporary file renamed over the old one, so a
+      reader never waits and never sees part of a file, and of two processes writing at once one
+      complete file remains. Entries of sources that are gone and files of repositories that are no
+      longer registered are removed, and a temporary file left by a killed writer is removed after a
+      day. Hooks neither read nor write the cache.
   - **`QUOTAS` view (`u` / `Tab`)**: full-height, cursor-navigable `#quotas` Textual `DataTable`
     with 16 columns (`POOL`, `PLAN`, `ROLE`, `STATUS`, `WIN`, `%USED`, `%RSV(nom)`, `%RSV(eff)`,
     `%LEFT`, `$CAP`, `$USED`, `$RSV(nom)`, `$LIVE`, `$RSV(eff)`, `$LEFT`, and `RESETS`) across multi-pool
@@ -1524,7 +1587,9 @@ transcript ends before the offset, the transcript was rewritten, replaced or sho
 drops the saved state and reads from the start. The check reads at most 4 KiB, so an unchanged or
 appended transcript still resumes without a whole-file read. A rewrite that leaves those 4 KiB as
 they were is not noticed. The offset and its digest are also saved every 256 MiB during a long read,
-so a hook stopped by its timeout resumes from there. `state_root` defaults to
+so a hook stopped by its timeout resumes from there. A save replaces the file in one step and is not
+flushed to disk, so it costs a refresh or a hook no disk wait; a state file lost or cut short by a
+power failure is not a recognized state, and its transcript is read from the start. `state_root` defaults to
 `${AGROUTE_SPOOL_DIR:-${XDG_DATA_HOME:-~/.local/share}/agroute}`, shared by every repository on the
 machine, or to `AGROUTE_STATE_DIR` when only that is set; with `AGROUTE_DISABLE_SPOOL` nothing is
 kept and each call reads from the start. When `scan` creates a state file, it first removes the

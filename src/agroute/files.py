@@ -16,7 +16,9 @@ def append_jsonl(path, item):
         os.fsync(handle.fileno())
 
 
-def atomic_write(path, data):
+def atomic_write(path, data, *, durable=True):
+    """Replace `path` with `data` in one step. `durable=False` skips the flush to disk, for a file
+    whose loss in a power failure only costs reading its source again."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     if isinstance(data, str):
@@ -27,7 +29,8 @@ def atomic_write(path, data):
             name = handle.name
             handle.write(data)
             handle.flush()
-            os.fsync(handle.fileno())
+            if durable:
+                os.fsync(handle.fileno())
         os.replace(name, path)
     finally:
         if name and os.path.exists(name):
