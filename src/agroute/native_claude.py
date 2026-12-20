@@ -29,6 +29,7 @@ from typing import BinaryIO
 from .files import atomic_write
 from .liveness import _binary_base, _list_live_entries, process_start_time
 from .routes import AGENT_EVENT_FORMAT, _spool_dir
+from .source_reads import SourceReads, file_stamp, kept, listing
 from .validation import format_timestamp
 
 TRACKER_STATE_FORMAT = "agroute-claude-native-tracker-v5"
@@ -184,6 +185,8 @@ def _unchanged_block(handle: BinaryIO, entry: dict) -> bytes | None:
 
 class ClaudeNativeTracker:
     """Derive agent events for Claude Code subagents from runtime-written session state."""
+
+    supports_snapshot_reads = True
 
     def __init__(
         self,
@@ -347,29 +350,49 @@ class ClaudeNativeTracker:
 
     # -- scan ------------------------------------------------------------------------------
 
-    def scan(self, owner_sessions: Iterable[object] | None) -> list[dict]:
+    def scan(self, owner_sessions: Iterable[object] | None, *, reads: SourceReads | None = None) -> list[dict]:
         """Return agent events for the subagents of `owner_sessions` found in runtime state."""
         sessions = _session_ids(owner_sessions)
         if not sessions or not self.projects_dir.is_dir():
             return []
+        reads = reads if reads is not None else SourceReads()
+        projects = reads.once(
+            ("claude-projects", str(self.projects_dir)),
+            lambda: sorted(p for p in self.projects_dir.iterdir() if p.is_dir()),
+        )
+        names = reads.once(
+            ("claude-names", str(self.projects_dir)), lambda: {project: listing(project) for project in projects}
+        )
         at = format_timestamp(self._now) if self._now is not None else _utc_now_iso()
         live: dict[str, float | None] | None = None
         live_loaded = False
         events: list[dict] = []
         for session in sessions:
-            for project in sorted(p for p in self.projects_dir.iterdir() if p.is_dir()):
+            for project in projects:
+                if names[project] is not None and session not in names[project]:
+                    continue  # no such session here; the listing is of the project directory itself
                 sub_dir = project / session / "subagents"
                 if not sub_dir.is_dir():
                     continue
                 notes = self._notifications(project / f"{session}.jsonl")
-                for meta_path in sorted(sub_dir.glob("agent-*.meta.json")):
-                    name = _META_NAME_RE.match(meta_path.name)
-                    meta = _read_meta(meta_path) if name else None
-                    if name is None or meta is None:
+                sub_names = listing(sub_dir)
+                if sub_names is None:
+                    sub_names = frozenset(p.name for p in sub_dir.glob("agent-*.meta.json"))
+                for meta_name in sorted(n for n in sub_names if n.startswith("agent-") and n.endswith(".meta.json")):
+                    meta_path = sub_dir / meta_name
+                    name = _META_NAME_RE.match(meta_name)
+                    if name is None:
+                        continue
+                    meta, meta_mtime = kept(
+                        ("claude-meta", str(meta_path)),
+                        file_stamp(meta_path),
+                        lambda meta_path=meta_path: (_read_meta(meta_path), _mtime_iso(meta_path)),
+                    )
+                    if meta is None:
                         continue
                     agent_id = name.group(1)
                     model = meta.get("model") if isinstance(meta.get("model"), str) else None
-                    meta_at = _mtime_iso(meta_path) or at
+                    meta_at = meta_mtime or at
                     ended: tuple[str, str, str] | None = None
                     if meta.get("finished") is True:
                         ended = ("completed", SOURCE_META, meta_at)
@@ -379,7 +402,10 @@ class ClaudeNativeTracker:
                             ended = (_STATUS_REASONS[status], SOURCE_NOTIFICATION, note_at or at)
                     if ended is None:
                         if not live_loaded:
-                            live, live_loaded = self._live_sessions(), True
+                            live = reads.once(
+                                ("claude-live", str(self.tasks_root), str(self.proc_root)), self._live_sessions
+                            )
+                            live_loaded = True
                         if live is not None and session not in live:
                             ended = ("owner_gone", SOURCE_PROCESS, at)  # the runtime gives no time
                         elif live is not None and live[session] is not None:

@@ -24,6 +24,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 import errno
+from functools import lru_cache
 import json
 import os
 from pathlib import Path
@@ -34,6 +35,7 @@ from typing import Iterable
 
 from .proc_locks import ProcLocksSnapshot, lock_held, read_proc_locks
 from .routes import AGENT_EVENT_FORMAT, ScanTime
+from .source_reads import SourceReads, db_change_stamp, file_stamp, kept
 
 STATE_DIR_ENV = "AGROUTE_AGY_STATE_DIR"
 
@@ -155,6 +157,11 @@ def _iso(value: datetime) -> str:
     return value.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
+def _read_json_kept(path: Path) -> dict | None:
+    """`_read_json`, reusing the answer while the file is unchanged; the dict is not to be modified."""
+    return kept(("agy-json", str(path)), file_stamp(path), lambda: _read_json(path))
+
+
 def _read_json(path: Path) -> dict | None:
     try:
         if path.is_symlink() or not path.is_file():
@@ -165,8 +172,26 @@ def _read_json(path: Path) -> dict | None:
     return data if isinstance(data, dict) else None
 
 
+@lru_cache(maxsize=8192)
+def _task_patterns(conversation_id: str) -> tuple[re.Pattern[str], re.Pattern[str]]:
+    start = re.compile(re.escape(_TASK_START) + r"\s*" + re.escape(conversation_id) + r"/task-(\d+)(?=\s|$)")
+    return start, re.compile(re.escape(conversation_id) + r"/task-(\d+)")
+
+
+class _Summaries(dict):
+    """The conversation summaries, with each conversation's children found once instead of once per owner."""
+
+    def __init__(self, rows: dict[str, dict]) -> None:
+        super().__init__(rows)
+        self.children_of: dict[str, set[str]] = {}
+        for cid, row in rows.items():
+            self.children_of.setdefault(row["parent"], set()).add(cid)
+
+
 class AgyNativeTracker:
     """Derive `agroute-agent-event-v1` records for Antigravity subagents from runtime state."""
+
+    supports_snapshot_reads = True
 
     def __init__(self, state_dir: Path | None = None, *, proc_root: Path | None = None) -> None:
         self.state_dir = Path(state_dir) if state_dir is not None else default_state_dir()
@@ -219,12 +244,12 @@ class AgyNativeTracker:
                 "not_fully_idle": not_fully_idle_flag,
                 "at": _iso_from_db(modified),
             }
-        return summaries
+        return _Summaries(summaries)
 
     def _system_dir(self, conversation_id: str) -> Path:
         return self.state_dir / "brain" / conversation_id / ".system_generated"
 
-    def subagent_states(self, owner: str) -> dict[str, str]:
+    def subagent_states(self, owner: str, *, kept_reads: bool = False) -> dict[str, str]:
         """Child conversation id -> runtime subagent state for one owning conversation."""
         out: dict[str, str] = {}
         directory = self._system_dir(owner) / "subagents"
@@ -235,7 +260,7 @@ class AgyNativeTracker:
         for path in entries:
             if path.suffix != ".json":
                 continue
-            data = _read_json(path)
+            data = (_read_json_kept if kept_reads else _read_json)(path)
             if data is None:
                 continue
             cid = data.get("conversationId")
@@ -264,9 +289,9 @@ class AgyNativeTracker:
             )
         }
 
-    def swarm_members(self, owner: str) -> dict[str, dict]:
+    def swarm_members(self, owner: str, *, kept_reads: bool = False) -> dict[str, dict]:
         """Worker conversation id -> `{name, killed, model}` from a coordinator's swarm roster."""
-        data = _read_json(self._system_dir(owner) / "swarm" / "members.json")
+        data = (_read_json_kept if kept_reads else _read_json)(self._system_dir(owner) / "swarm" / "members.json")
         members = data.get("members") if isinstance(data, dict) else None
         out: dict[str, dict] = {}
         if not isinstance(members, dict):
@@ -315,8 +340,27 @@ class AgyNativeTracker:
             if directory_fd is not None:
                 os.close(directory_fd)
 
-    def _transcript_head(self, conversation_id: str) -> tuple[str | None, str | None]:
-        """`(route_id, model)` from the first transcript steps: launch prompt token and first model reply."""
+    def _transcript_stamp(self, conversation_id: str) -> tuple | None:
+        """What identifies one state of a conversation's transcript file, or None when it has none.
+
+        A stamp that matches an earlier one only reuses what a full, symlink-safe read of that state
+        produced: a path swapped for a symlink or another file shows another inode or time.
+        """
+        return file_stamp(f"{self.state_dir}/brain/{conversation_id}/.system_generated/logs/transcript.jsonl")
+
+    def _transcript_head(
+        self, conversation_id: str, reads: SourceReads | None = None, stamp: tuple | None = None
+    ) -> tuple[str | None, str | None]:
+        """`(route_id, model)` from the first transcript steps, kept while the transcript is unchanged."""
+        if reads is None:
+            return self._read_transcript_head(conversation_id)
+        return kept(
+            ("agy-head", str(self.state_dir), conversation_id),
+            stamp if stamp is not None else self._transcript_stamp(conversation_id),
+            lambda: self._read_transcript_head(conversation_id),
+        ) or (None, None)
+
+    def _read_transcript_head(self, conversation_id: str) -> tuple[str | None, str | None]:
         route_id: str | None = None
         model: str | None = None
         data = self._transcript_bytes(conversation_id, _TRANSCRIPT_HEAD_BYTES)
@@ -336,13 +380,27 @@ class AgyNativeTracker:
                 model = candidate if isinstance(candidate, str) and candidate else None
         return route_id, model
 
-    def _uncompleted_background_tasks(self, conversation_id: str) -> bool | None:
-        """Whether a runtime task remains open, or None if the bounded read is incomplete."""
+    def _uncompleted_background_tasks(
+        self, conversation_id: str, reads: SourceReads | None = None, stamp: tuple | None = None
+    ) -> bool | None:
+        """Whether a runtime task remains open, or None if the bounded read is incomplete.
+
+        With `reads`, an answer is kept while the transcript is unchanged (an incomplete read is not kept).
+        """
+        if reads is None:
+            return self._read_uncompleted_background_tasks(conversation_id)
+        known = kept(
+            ("agy-tasks", str(self.state_dir), conversation_id),
+            stamp if stamp is not None else self._transcript_stamp(conversation_id),
+            lambda: None if (open_ := self._read_uncompleted_background_tasks(conversation_id)) is None else (open_,),
+        )
+        return known[0] if known is not None else None
+
+    def _read_uncompleted_background_tasks(self, conversation_id: str) -> bool | None:
         data = self._transcript_bytes(conversation_id, _TRANSCRIPT_TASK_BYTES)
         if data is None or len(data) > _TRANSCRIPT_TASK_BYTES:
             return None
-        start_re = re.compile(re.escape(_TASK_START) + r"\s*" + re.escape(conversation_id) + r"/task-(\d+)(?=\s|$)")
-        sender_re = re.compile(re.escape(conversation_id) + r"/task-(\d+)")
+        start_re, sender_re = _task_patterns(conversation_id)
         tasks: dict[str, bool] = {}
         for line in data.splitlines():
             try:
@@ -407,7 +465,18 @@ class AgyNativeTracker:
 
     # -- public API -------------------------------------------------------------
 
-    def scan(self, owner_sessions: Iterable[str | dict], *, now: datetime | None = None) -> list[dict]:
+    def _shared_summaries(self, reads: SourceReads) -> dict[str, dict] | None:
+        """The conversation summaries, read once per snapshot and kept while the database is unchanged."""
+        db_path = self.state_dir / "conversation_summaries.db"
+        return reads.fresh(("agy-summaries", str(db_path)), db_change_stamp(db_path), self._summaries)
+
+    def scan(
+        self,
+        owner_sessions: Iterable[str | dict],
+        *,
+        now: datetime | None = None,
+        reads: SourceReads | None = None,
+    ) -> list[dict]:
         """Agent events for every native child of each owning Antigravity conversation.
 
         Each child yields one event describing its current state: `started` while it runs, or
@@ -429,25 +498,39 @@ class AgyNativeTracker:
         if not owners:
             return []
         scan_at = ScanTime(_iso(now if now is not None else datetime.now(timezone.utc)))
-        summaries = self._summaries()
-        locks = read_proc_locks(self.proc_root)
+        reads = reads if reads is not None else SourceReads()
+        summaries = self._shared_summaries(reads)
+        def locks() -> ProcLocksSnapshot | None:
+            return reads.once(("proc-locks", str(self.proc_root)), lambda: read_proc_locks(self.proc_root))
+
         if summaries is None:
             return []
         events: list[dict] = []
         for owner in owners:
-            subagents = self.subagent_states(owner)
-            members = self.swarm_members(owner)
-            children = {cid for cid, row in summaries.items() if row["parent"] == owner}
+            subagents = self.subagent_states(owner, kept_reads=True)
+            members = self.swarm_members(owner, kept_reads=True)
+            children = set(summaries.children_of.get(owner, ())) if isinstance(summaries, _Summaries) else {
+                cid for cid, row in summaries.items() if row["parent"] == owner
+            }
             children |= set(subagents) | set(members)
             children.discard(owner)
             root = self._root_of(owner, summaries)
-            alive = self._owner_alive(root, locks) if root is not None else None
+            owner_alive: list[bool | None] = []
+
+            def alive_now(root=root, owner_alive=owner_alive) -> bool | None:
+                # The owner's presence lock matters only to a child that is still active, so it is
+                # looked at (once per owner) when the first such child is met.
+                if not owner_alive:
+                    owner_alive.append(self._owner_alive(root, locks()) if root is not None else None)
+                return owner_alive[0]
+
             for child in sorted(children):
                 if not valid_conversation_id(child):
                     continue
                 row = summaries.get(child)
                 member = members.get(child)
-                token_route, transcript_model = self._transcript_head(child)
+                stamp = self._transcript_stamp(child)
+                token_route, transcript_model = self._transcript_head(child, reads, stamp)
                 route_id = roster_route_id(member["name"]) if member else None
                 route_id = route_id or token_route
                 model = (member or {}).get("model") or transcript_model
@@ -476,7 +559,7 @@ class AgyNativeTracker:
                 else:
                     active = row["status"] == _STATUS_RUNNING or row["not_fully_idle"]
                     if not active:
-                        active = self._uncompleted_background_tasks(child)
+                        active = self._uncompleted_background_tasks(child, reads, stamp)
                     if active is None:
                         continue
                     if active and subagents.get(child) == _SUBAGENT_KILLED:
@@ -487,7 +570,7 @@ class AgyNativeTracker:
                         if row["at"] is None and subagents.get(child) == _SUBAGENT_KILLED:
                             continue
                         emit("ended", "state:conversation_summaries", "completed")
-                    elif alive is None:
+                    elif (alive := alive_now()) is None:
                         continue
                     elif not alive:
                         emit("ended", "state:presence-lock", "owner_gone")
