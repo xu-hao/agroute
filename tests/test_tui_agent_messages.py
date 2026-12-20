@@ -20,7 +20,7 @@ from textual.widgets import DataTable, Input, OptionList, Static
 async def test_active_agent_picker_scope_and_bound_live_log():
     snapshot = _make_snapshot()
     running = snapshot["routes"][0]
-    running.update(run_state="running", run_evidence="deterministic", agent_id="worker-1")
+    running.update(run_state="running", run_evidence="deterministic", agent_id="worker-1", running_verified=True)
     snapshot["routes"][1].update(run_state="planned")
     snapshot["unrouted_agents"] = [
         {"host": "agy", "agent_id": "child-1", "repository": "example-project",
@@ -54,7 +54,7 @@ async def test_active_agent_picker_scope_and_bound_live_log():
         await pilot.pause()
         assert "ASSISTANT\nfirst" in str(app.screen.query_one("#show-body", Static).render())
         content["worker-1"] = "ASSISTANT\nsecond"
-        running["run_state"] = "ended"
+        running.update(run_state="ended", running_verified=False)
         app.action_refresh()
         await pilot.pause()
         await pilot.press("r")
