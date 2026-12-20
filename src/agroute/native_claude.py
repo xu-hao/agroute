@@ -23,13 +23,15 @@ import os
 from pathlib import Path
 import re
 import tempfile
+import time
+from typing import BinaryIO
 
 from .files import atomic_write
 from .liveness import _binary_base, _list_live_entries, process_start_time
 from .routes import AGENT_EVENT_FORMAT, _spool_dir
 from .validation import format_timestamp
 
-TRACKER_STATE_FORMAT = "agroute-claude-native-tracker-v4"
+TRACKER_STATE_FORMAT = "agroute-claude-native-tracker-v5"
 TRACKER_STATE_DIR = "claude-native-tracker"
 SOURCE_META = "state:subagent-meta"
 SOURCE_NOTIFICATION = "state:task-notification"
@@ -43,6 +45,9 @@ _META_NAME_RE = re.compile(r"^agent-([A-Za-z0-9_-]+)\.meta\.json$")
 _SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _READ_BUFFER_BYTES = 1 << 20
 _CHECKPOINT_BYTES = 256 << 20
+_FINGERPRINT_BYTES = 4096  # how much of a transcript, ending at its saved offset, is digested
+_TEMP_FILE_RE = re.compile(r"tmp[a-z0-9_]{8}")  # the default name tempfile gives `atomic_write`'s files
+_STALE_TEMP_SECONDS = 24 * 3600  # a save takes milliseconds: an older temporary file is a killed one's
 _STATUS_REASONS = {"completed": "completed", "killed": "killed", "failed": "failed"}
 
 
@@ -130,8 +135,19 @@ def _read_meta(path: Path) -> dict | None:
     return raw
 
 
+def _fingerprint(block: bytes) -> str:
+    """The digest saved with an offset, to tell later whether the bytes before it are still there."""
+    return hashlib.sha256(block).hexdigest()
+
+
 def _new_state(transcript: Path) -> dict:
-    return {"format": TRACKER_STATE_FORMAT, "transcript": str(transcript), "offset": 0, "notifications": {}}
+    return {
+        "format": TRACKER_STATE_FORMAT,
+        "transcript": str(transcript),
+        "offset": 0,
+        "fingerprint": _fingerprint(b""),
+        "notifications": {},
+    }
 
 
 def _read_state(path: Path) -> dict | None:
@@ -146,7 +162,24 @@ def _read_state(path: Path) -> dict | None:
         return None
     if type(raw.get("offset")) is not int or raw["offset"] < 0:
         return None
+    if not isinstance(raw.get("fingerprint"), str):
+        return None
     return raw
+
+
+def _unchanged_block(handle: BinaryIO, entry: dict) -> bytes | None:
+    """Return the bytes the saved fingerprint covers if the transcript still has them, else `None`.
+
+    Reads at most `_FINGERPRINT_BYTES`, the ones just before the saved offset. A transcript that
+    ends before the offset, or has other bytes there, was shortened, rewritten or replaced.
+    """
+    offset = entry["offset"]
+    start = max(0, offset - _FINGERPRINT_BYTES)
+    handle.seek(start)
+    block = handle.read(offset - start)
+    if len(block) != offset - start or _fingerprint(block) != entry["fingerprint"]:
+        return None
+    return block
 
 
 class ClaudeNativeTracker:
@@ -183,22 +216,31 @@ class ClaudeNativeTracker:
             return raw
         return _new_state(transcript)
 
-    def _save(self, transcript: Path, entry: dict) -> None:
+    def _save(self, transcript: Path, entry: dict, window: bytes) -> None:
+        """Save `entry` with the fingerprint of `window`, the bytes read just before its offset."""
         path = self._state_file(transcript)
         if path is None:
             return
         try:
             if not path.exists():
-                self._drop_deleted_transcripts()
-            atomic_write(path, json.dumps(entry, sort_keys=True))
+                self._prune()
+            atomic_write(path, json.dumps({**entry, "fingerprint": _fingerprint(window)}, sort_keys=True))
         except OSError:
             pass  # an unwritable store only costs a longer read next time
 
-    def _drop_deleted_transcripts(self) -> None:
+    def _prune(self) -> None:
+        """Drop the state of deleted transcripts and the temporary files killed saves left behind."""
         for path in self.state_dir.glob("*.json"):
             state = _read_state(path)
             if state is None or not os.path.exists(state["transcript"]):
                 path.unlink(missing_ok=True)
+        too_old = time.time() - _STALE_TEMP_SECONDS
+        for path in self.state_dir.glob("tmp*"):
+            try:
+                if _TEMP_FILE_RE.fullmatch(path.name) and path.stat().st_mtime < too_old:
+                    path.unlink()
+            except OSError:
+                continue  # already gone, or not ours to remove
 
     def _notifications(self, transcript: Path) -> dict[str, tuple[str, str | None]]:
         """Return `{task-id or tool-use-id: (status, record time)}` read incrementally from `transcript`.
@@ -210,33 +252,33 @@ class ClaudeNativeTracker:
 
         A transcript can reach gigabytes, so it is read one record at a time, and the offset is
         saved along the way: a hook stopped by its timeout resumes instead of starting over.
+        The offset is saved with a digest of the last `_FINGERPRINT_BYTES` read before it. A
+        transcript that no longer has those bytes there was shortened, rewritten or replaced:
+        its saved state is dropped and it is read again from the start.
         """
         entry = self._load(transcript)
-        try:
-            size = transcript.stat().st_size
-        except OSError:
-            return self._found(entry)
         saved = entry["offset"]
-        if entry["offset"] > size:
-            entry = _new_state(transcript)
-            saved = -1  # replace the stale offset even when nothing is left to read
-        if entry["offset"] < size:
-            try:
-                with transcript.open("rb", buffering=_READ_BUFFER_BYTES) as handle:
-                    handle.seek(entry["offset"])
-                    for raw in handle:
-                        if not raw.endswith(b"\n"):
-                            break  # a partial trailing line is read again next time
-                        if b"<task-notification>" in raw:
-                            self._collect(raw, entry["notifications"])
-                        entry["offset"] += len(raw)
-                        if entry["offset"] - saved >= _CHECKPOINT_BYTES:
-                            self._save(transcript, entry)
-                            saved = entry["offset"]
-            except OSError:
-                pass  # keep what was read; the rest is read next time
+        window = b""  # the last bytes read before the offset, which the saved digest covers
+        try:
+            with transcript.open("rb", buffering=_READ_BUFFER_BYTES) as handle:
+                window = _unchanged_block(handle, entry)
+                if window is None:
+                    entry, saved, window = _new_state(transcript), -1, b""  # -1: replace the stale file
+                handle.seek(entry["offset"])
+                for raw in handle:
+                    if not raw.endswith(b"\n"):
+                        break  # a partial trailing line is read again next time
+                    if b"<task-notification>" in raw:
+                        self._collect(raw, entry["notifications"])
+                    entry["offset"] += len(raw)
+                    window = (raw if len(raw) >= _FINGERPRINT_BYTES else window + raw)[-_FINGERPRINT_BYTES:]
+                    if entry["offset"] - saved >= _CHECKPOINT_BYTES:
+                        self._save(transcript, entry, window)
+                        saved = entry["offset"]
+        except OSError:
+            pass  # keep what was read; the rest is read next time
         if entry["offset"] != saved:
-            self._save(transcript, entry)
+            self._save(transcript, entry, window)
         return self._found(entry)
 
     @staticmethod

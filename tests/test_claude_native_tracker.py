@@ -2,11 +2,13 @@
 
 from __future__ import annotations
 
+import contextlib
 from datetime import datetime, timezone
 import io
 import json
 import os
 from pathlib import Path
+import tempfile
 import time
 import tracemalloc
 
@@ -295,6 +297,13 @@ class _Runtime:
         with self.transcript(session).open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record) + ("\n" if newline else ""))
 
+    def pad(self, size: int, session: str = SESSION) -> None:
+        """Append one ordinary record of about `size` bytes."""
+        self.record(
+            {"type": "assistant", "timestamp": NOTE_TS, "message": {"role": "assistant", "content": "x" * size}},
+            session,
+        )
+
     @staticmethod
     def _xml(task_id: str, status: str, tool_use_id: str | None) -> str:
         tool = f"<tool-use-id>{tool_use_id}</tool-use-id>\n" if tool_use_id else ""
@@ -560,8 +569,12 @@ def test_scan_only_covers_requested_sessions(runtime):
 
 def test_transcripts_are_read_incrementally_from_a_stored_offset(runtime):
     runtime.meta("inc")
+    runtime.meta("kept")
     runtime.claude_process(100, SESSION)
     runtime.notify("other", "completed")
+    runtime.notify("kept", "completed")
+    earlier = runtime.transcript().stat().st_size
+    runtime.pad(_BIG_RECORD)
     first = runtime.tracker()
     assert _by_agent(first.scan([SESSION]))["inc"] == [("started", None, "state:subagent-meta")]
     (state_file,) = (runtime.state / "claude-native-tracker").iterdir()
@@ -569,13 +582,15 @@ def test_transcripts_are_read_incrementally_from_a_stored_offset(runtime):
     assert stored["transcript"] == str(runtime.transcript())
     assert stored["offset"] == runtime.transcript().stat().st_size
 
-    # The earlier bytes are never re-read: corrupt them in place (same size) and a new tracker
-    # still resumes from the stored offset and sees only the appended notification.
-    data = runtime.transcript().read_bytes()
-    runtime.transcript().write_bytes(b"x" * (len(data) - 1) + b"\n")
+    # The earlier bytes are never re-read: blank them in place (same size) and a new tracker
+    # still resumes from the stored offset, keeps the notification found before, and sees the
+    # appended one.
+    _blank(runtime.transcript(), earlier)
     runtime.notify("inc", "killed")
     second = runtime.tracker()
-    assert _by_agent(second.scan([SESSION]))["inc"][-1][:2] == ("ended", "killed")
+    events = _by_agent(second.scan([SESSION]))
+    assert events["inc"][-1][:2] == ("ended", "killed")
+    assert events["kept"][-1][:2] == ("ended", "completed")
 
     # A partial trailing line is not consumed until its newline arrives.
     runtime.meta("late")
@@ -762,9 +777,19 @@ def _run_source(repo) -> str | None:
     return next(row for row in snapshot["routes"] if row["route_id"] == repo[3])["run_source"]
 
 
-def _blank(path: Path) -> None:
-    """Overwrite a transcript in place, so only a reader that kept its offset still knows its content."""
-    path.write_bytes(b"x" * (path.stat().st_size - 1) + b"\n")
+# The tracker digests a few KiB before its saved offset. Tests that blank earlier bytes leave at least
+# `_BLOCK_MARGIN` after them, and `_BIG_RECORD` is a record larger than that digested block.
+_BLOCK_MARGIN = 32 << 10
+_BIG_RECORD = 2 * _BLOCK_MARGIN
+
+
+def _blank(path: Path, upto: int) -> None:
+    """Overwrite the first `upto` bytes of a transcript in place, so only a reader that kept its
+    offset and notifications still knows them. The bytes the tracker digests stay untouched,
+    because changing them would be a rewrite, not a resume."""
+    data = path.read_bytes()
+    assert len(data) - upto >= _BLOCK_MARGIN
+    path.write_bytes(b"x" * upto + data[upto:])
 
 
 def test_snapshot_memory_is_bounded_by_one_record_not_the_transcript(repo, default_runtime, monkeypatch, capsys):
@@ -793,23 +818,28 @@ def test_every_repository_resumes_from_the_offset_an_earlier_call_kept(
         _hook(monkeypatch, capsys, repo, "post-tool", _agent_post("async_launched", agent, token=repo[3]))
         default_runtime.meta(agent)
         default_runtime.notify(agent, "completed", ts=AFTER_LAUNCH)
+    earlier = default_runtime.transcript().stat().st_size
+    default_runtime.pad(_BIG_RECORD)
     assert _run_source(one) == "state:task-notification"
-    _blank(default_runtime.transcript())
+    _blank(default_runtime.transcript(), earlier)
     assert _run_source(one) == "state:task-notification"
     assert _run_source(two) == "state:task-notification"
 
 
 def test_interleaved_trackers_keep_each_others_offsets(runtime):
+    earlier = {}
     for agent, session in (("mine", SESSION), ("theirs", OTHER_SESSION)):
         runtime.meta(agent, session=session)
         runtime.notify(agent, "killed", session=session)
+        earlier[session] = runtime.transcript(session).stat().st_size
+        runtime.pad(_BIG_RECORD, session=session)
     first, second = runtime.tracker(), runtime.tracker()
     first.scan([SESSION])
     second.scan([OTHER_SESSION])
     runtime.notify("later", "completed")
     first.scan([SESSION])
-    _blank(runtime.transcript())
-    _blank(runtime.transcript(OTHER_SESSION))
+    _blank(runtime.transcript(), earlier[SESSION])
+    _blank(runtime.transcript(OTHER_SESSION), earlier[OTHER_SESSION])
     events = _by_agent(runtime.tracker().scan([SESSION, OTHER_SESSION]))
     assert events["mine"][-1] == ("ended", "killed", "state:task-notification")
     assert events["theirs"][-1] == ("ended", "killed", "state:task-notification")
@@ -819,7 +849,8 @@ def test_a_read_stopped_partway_resumes_from_its_last_checkpoint(runtime, monkey
     runtime.meta("early")
     runtime.meta("late")
     runtime.notify("early", "failed")
-    kept = runtime.transcript().stat().st_size
+    earlier = runtime.transcript().stat().st_size
+    runtime.pad(_BIG_RECORD)
     runtime.notify("late", "completed")
     monkeypatch.setattr("agroute.native_claude._CHECKPOINT_BYTES", 1)
     parse = native_claude._runtime_notifications
@@ -833,8 +864,7 @@ def test_a_read_stopped_partway_resumes_from_its_last_checkpoint(runtime, monkey
         patch.setattr("agroute.native_claude._runtime_notifications", stopped_at_late)
         with pytest.raises(KeyboardInterrupt):
             runtime.tracker().scan([SESSION])
-    data = runtime.transcript().read_bytes()
-    runtime.transcript().write_bytes(b"x" * (kept - 1) + b"\n" + data[kept:])
+    _blank(runtime.transcript(), earlier)
     events = _by_agent(runtime.tracker().scan([SESSION]))
     assert events["early"][-1] == ("ended", "failed", "state:task-notification")
     assert events["late"][-1] == ("ended", "completed", "state:task-notification")
@@ -900,3 +930,196 @@ def test_offsets_of_deleted_transcripts_are_dropped(runtime):
     runtime.notify("next", "completed", session=OTHER_SESSION)
     runtime.tracker().scan([OTHER_SESSION])
     assert len([p for p in runtime.state.rglob("*") if p.is_file()]) == 1
+
+
+# -- #278: the part of a transcript already read was rewritten -------------------------------
+
+
+def test_a_last_record_replaced_by_a_longer_one_is_read_again(runtime):
+    runtime.meta("rewritten")
+    runtime.claude_process(100, SESSION)
+    runtime.notify("first", "completed")
+    runtime.record({"type": "assistant", "timestamp": NOTE_TS, "message": {"role": "assistant", "content": "ok"}})
+    runtime.tracker().scan([SESSION])
+    stored = runtime.transcript().stat().st_size
+
+    # The last record goes and a longer one takes its place, so the file ends past the saved offset.
+    *kept, _ = runtime.transcript().read_bytes().splitlines(keepends=True)
+    runtime.transcript().write_bytes(b"".join(kept))
+    runtime.notify("rewritten", "killed")
+    assert runtime.transcript().stat().st_size > stored
+
+    events = _by_agent(runtime.tracker().scan([SESSION]))
+    assert events["rewritten"][-1] == ("ended", "killed", "state:task-notification")
+
+
+def test_a_transcript_replaced_by_a_longer_one_is_read_again(runtime):
+    runtime.meta("swapped")
+    runtime.claude_process(100, SESSION)
+    runtime.notify("earlier", "completed")
+    runtime.tracker().scan([SESSION])
+    stored = runtime.transcript().stat().st_size
+
+    runtime.transcript().unlink()
+    runtime.notify("swapped", "killed")
+    runtime.notify("padding" * 20, "completed")
+    assert runtime.transcript().stat().st_size > stored
+
+    events = _by_agent(runtime.tracker().scan([SESSION]))
+    assert events["swapped"][-1] == ("ended", "killed", "state:task-notification")
+
+
+@pytest.mark.parametrize("fingerprint", [None, 7], ids=["missing", "not-a-digest"])
+def test_a_saved_state_without_a_usable_fingerprint_is_not_trusted(runtime, fingerprint):
+    runtime.meta("shaped")
+    runtime.claude_process(100, SESSION)
+    runtime.notify("shaped", "killed")
+    runtime.tracker().scan([SESSION])
+    (state_file,) = (runtime.state / "claude-native-tracker").iterdir()
+    stored = json.loads(state_file.read_text(encoding="utf-8"))
+    stored["notifications"] = {}  # what a trusted state would not know
+    if fingerprint is None:
+        stored.pop("fingerprint", None)
+    else:
+        stored["fingerprint"] = fingerprint
+    state_file.write_text(json.dumps(stored), encoding="utf-8")
+    assert _by_agent(runtime.tracker().scan([SESSION]))["shaped"][-1][:2] == ("ended", "killed")
+
+
+@pytest.mark.parametrize(
+    ("before", "pad", "after"),
+    [(3, 0, 0), (40, 0, 0), (2, _BIG_RECORD, 0), (2, _BIG_RECORD, 5)],
+    ids=["shorter-than-the-block", "block-spans-records", "record-larger-than-the-block", "small-after-large"],
+)
+def test_a_checkpoint_resumes_without_reading_earlier_records_again(runtime, monkeypatch, before, pad, after):
+    early = [f"early{number}" for number in range(before + after)]
+    for ident in [*early, "late"]:
+        runtime.meta(ident)
+    for ident in early[:before]:
+        runtime.notify(ident, "killed")
+    if pad:
+        runtime.pad(pad)
+    for ident in early[before:]:
+        runtime.notify(ident, "killed")
+    runtime.notify("late", "completed")
+    monkeypatch.setattr("agroute.native_claude._CHECKPOINT_BYTES", 1)  # a checkpoint after every record
+    parse = native_claude._runtime_notifications
+
+    def stopped_at_late(record):
+        if "toolu_late" in json.dumps(record):
+            raise KeyboardInterrupt
+        return parse(record)
+
+    with monkeypatch.context() as patch:
+        patch.setattr("agroute.native_claude._runtime_notifications", stopped_at_late)
+        with pytest.raises(KeyboardInterrupt):
+            runtime.tracker().scan([SESSION])
+
+    parsed = []
+
+    def counting(record):
+        parsed.append(record)
+        return parse(record)
+
+    monkeypatch.setattr("agroute.native_claude._runtime_notifications", counting)
+    events = _by_agent(runtime.tracker().scan([SESSION]))
+    assert len(parsed) == 1  # only the record after the last checkpoint is read again
+    assert all(events[ident][-1][:2] == ("ended", "killed") for ident in early)
+    assert events["late"][-1][:2] == ("ended", "completed")
+
+
+class _CountingFile(io.RawIOBase):
+    """A transcript file that counts the bytes read from it."""
+
+    def __init__(self, path: Path, counter: list[int]) -> None:
+        super().__init__()
+        self._file = io.FileIO(path, "rb")
+        self._counter = counter
+
+    def readable(self) -> bool:
+        return True
+
+    def seekable(self) -> bool:
+        return True
+
+    def readinto(self, buffer) -> int:
+        count = self._file.readinto(buffer) or 0
+        self._counter[0] += count
+        return count
+
+    def seek(self, offset: int, whence: int = os.SEEK_SET) -> int:
+        return self._file.seek(offset, whence)
+
+    def tell(self) -> int:
+        return self._file.tell()
+
+    def close(self) -> None:
+        self._file.close()
+        super().close()
+
+
+@contextlib.contextmanager
+def _counted_reads(transcript: Path):
+    """Count the bytes read from `transcript` while the block runs."""
+    counter = [0]
+    real_open = Path.open
+
+    def counting_open(self, mode="r", buffering=-1, *args, **kwargs):
+        if self != transcript or mode != "rb":
+            return real_open(self, mode, buffering, *args, **kwargs)
+        return io.BufferedReader(_CountingFile(self, counter), buffer_size=max(buffering, io.DEFAULT_BUFFER_SIZE))
+
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(Path, "open", counting_open)
+        yield counter
+
+
+@pytest.mark.parametrize("small_last_records", [False, True], ids=["large-last-record", "small-last-records"])
+def test_resuming_reads_a_small_block_and_what_was_appended_not_the_whole_transcript(runtime, small_last_records):
+    runtime.meta("quick")
+    runtime.claude_process(100, SESSION)
+    for _ in range(8):
+        runtime.pad(128 << 10)
+    for number in range(5 if small_last_records else 0):
+        runtime.notify(f"note{number}", "completed")
+    size = runtime.transcript().stat().st_size
+    small = 16 << 10
+
+    with _counted_reads(runtime.transcript()) as read:
+        runtime.tracker().scan([SESSION])
+    assert read[0] >= size  # a first read is a whole read, so the counter sees the reads
+
+    with _counted_reads(runtime.transcript()) as read:
+        runtime.tracker().scan([SESSION])
+    assert read[0] <= small
+
+    runtime.notify("quick", "killed")
+    appended = runtime.transcript().stat().st_size - size
+    with _counted_reads(runtime.transcript()) as read:
+        events = _by_agent(runtime.tracker().scan([SESSION]))
+    assert events["quick"][-1][:2] == ("ended", "killed")
+    assert read[0] <= small + appended
+
+
+def test_stale_temporary_files_are_removed_and_fresh_ones_kept(runtime):
+    runtime.meta("one")
+    runtime.notify("one", "completed")
+    runtime.tracker().scan([SESSION])
+    state_dir = runtime.state / "claude-native-tracker"
+
+    def left_by_a_killed_save(age_seconds: float) -> Path:
+        # What a process killed inside `atomic_write` leaves: tempfile's default name, half written.
+        with tempfile.NamedTemporaryFile(dir=state_dir, delete=False) as handle:
+            handle.write(b'{"format": "agroute-')
+        stamp = time.time() - age_seconds
+        os.utime(handle.name, (stamp, stamp))
+        return Path(handle.name)
+
+    stale = left_by_a_killed_save(3 * 24 * 3600)
+    fresh = left_by_a_killed_save(60)
+    runtime.meta("two", session=OTHER_SESSION)
+    runtime.notify("two", "completed", session=OTHER_SESSION)
+    runtime.tracker().scan([OTHER_SESSION])  # the first save for a new transcript prunes the directory
+    assert not stale.exists()
+    assert fresh.exists()
+    assert len(list(state_dir.glob("*.json"))) == 2
