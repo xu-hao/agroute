@@ -1,6 +1,78 @@
 #!/usr/bin/env bash
+# Gate: build a virtual environment from uv.lock inside this checkout, then run every
+# step from it. Nothing the submitter exported (VIRTUAL_ENV, PATH entries of another
+# environment, PYTHON*, PIP_*, UV_*) changes what is tested.
+#
+# Still outside the tree: the Python interpreter (found by uv on PATH or among uv's
+# installed interpreters; never downloaded), uv itself, and uv's package cache and
+# package index, which only supply the exact files the lock names.
+#
+# Exit 1: a test or build step failed, or uv.lock does not match pyproject.toml.
+# Exit 75: the environment could not be built (infrastructure failure, not a test failure).
 set -euo pipefail
-python -m pytest -q
-python -m build
-python scripts/verify-wheel.py
-python -m sphinx -W --keep-going -b html docs docs/_build/html
+
+root=$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)
+cd "$root"
+env_dir="$root/.venv-gate"
+attempts=3
+retry_wait=${AGROUTE_GATE_RETRY_WAIT:-5}
+
+# Drop the submitter's interpreter and tool configuration.
+while IFS= read -r name; do
+  case "$name" in
+    VIRTUAL_ENV|PYTHON*|PIP_*|UV_*|CONDA_*) unset "$name" ;;
+  esac
+done < <(compgen -e)
+
+# Drop PATH entries that belong to any virtual environment.
+clean_path=""
+IFS=: read -r -a path_entries <<<"${PATH:-}"
+for entry in "${path_entries[@]}"; do
+  [ -n "$entry" ] || continue
+  [ -e "$entry/../pyvenv.cfg" ] && continue
+  clean_path="${clean_path:+$clean_path:}$entry"
+done
+export PATH="$clean_path"
+
+if ! uv=$(command -v uv); then
+  echo "scripts/check: uv is not installed; looked for 'uv' in PATH directories: $PATH" >&2
+  echo "scripts/check: this is a missing tool on the gate host, not a test failure." >&2
+  exit 75
+fi
+
+if [ ! -f uv.lock ]; then
+  echo "scripts/check: uv.lock is missing. Run 'uv lock' and commit uv.lock." >&2
+  exit 1
+fi
+
+export UV_PROJECT_ENVIRONMENT="$env_dir"
+attempt=1
+while :; do
+  if output=$("$uv" sync --locked --all-extras --no-config --no-python-downloads 2>&1); then
+    printf '%s\n' "$output" >&2
+    break
+  fi
+  printf '%s\n' "$output" >&2
+  if grep -qiE 'needs to be updated|unable to find lockfile' <<<"$output"; then
+    echo "scripts/check: uv.lock does not match pyproject.toml. Run 'uv lock' and commit uv.lock." >&2
+    exit 1
+  fi
+  if [ "$attempt" -ge "$attempts" ]; then
+    echo "scripts/check: INFRASTRUCTURE FAILURE, not a test failure: the gate environment could not be built from uv.lock after $attempts attempts. Last error:" >&2
+    printf '%s\n' "$output" | tail -n 5 >&2
+    exit 75
+  fi
+  echo "scripts/check: environment build attempt $attempt of $attempts failed; retrying in ${retry_wait}s" >&2
+  sleep "$retry_wait"
+  attempt=$((attempt + 1))
+done
+
+export VIRTUAL_ENV="$env_dir"
+export PATH="$env_dir/bin:$PATH"
+hash -r
+python="$env_dir/bin/python"
+
+"$python" -m pytest -q
+"$python" -m build --no-isolation
+"$python" scripts/verify-wheel.py
+"$python" -m sphinx -W --keep-going -b html docs docs/_build/html
