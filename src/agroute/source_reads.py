@@ -33,7 +33,7 @@ _KEPT_LOCK = threading.Lock()
 # or stale verdict, nothing that depends on the clock or on a process, and no prompt or message text.
 SAVED_KINDS = frozenset({
     "codex-rollout", "codex-threads", "codex-rows", "codex-turns", "codex-turn-rows", "agy-summaries", "claude-live-patch",
-    "agy-head", "agy-tasks", "agy-sub", "agy-members", "claude-meta", "hh-payload-rows", "hh-credit-rows", "hh-credit-tail",
+    "agy-head", "agy-tasks", "agy-sub", "agy-members", "claude-meta", "hh-payload-rows", "hh-credit-rows", "hh-credit-tail", "hh-observations",
 })
 # The keys asked for since `track` (so the entries of sources that are gone can be dropped), and whether
 # a saved kind's entry changed since the entries were last loaded or saved.

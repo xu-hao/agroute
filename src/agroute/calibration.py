@@ -456,12 +456,25 @@ def _load_hh_observations(hh_root: Path) -> tuple[dict[str, dict], list[dict]]:
     if cached is not None and cached[0] == sig_out and cached[1] == sig_pend:
         return cached[2]
 
+    # What the two files read to is kept while both are unchanged, also for the next process; the rows
+    # it was built from stay in use, so that a file that grew is read only from where it ended.
+    for kind, path in (("hh-credit-tail", outcomes_path), ("hh-credit-rows", outcomes_path), ("hh-credit-rows", pending_path)):
+        touch((kind, str(path)))
+    stamps = tuple(file_stamp(path) if os.path.lexists(path) else ("absent",) for path in (outcomes_path, pending_path))
+    result = kept(
+        ("hh-observations", cache_key),
+        (stamps, _MAX_OUTCOMES_TAIL_BYTES) if None not in stamps else None,
+        lambda: _read_hh_observations(outcomes_path, pending_path),
+    )
+    _OBS_CACHE[cache_key] = (sig_out, sig_pend, result)
+    return result
+
+
+def _read_hh_observations(outcomes_path: Path, pending_path: Path) -> tuple[dict[str, dict], list[dict]]:
     raw_rows = _credit_rows(outcomes_path, max_bytes=_MAX_OUTCOMES_TAIL_BYTES)
     raw_rows.extend(_credit_rows(pending_path))
     if not raw_rows:
-        result: tuple[dict[str, dict], list[dict]] = ({}, [])
-        _OBS_CACHE[cache_key] = (sig_out, sig_pend, result)
-        return result
+        return {}, []
 
     by_id: dict[str, dict] = {}
     ordered_ids: list[str] = []
@@ -535,9 +548,7 @@ def _load_hh_observations(hh_root: Path) -> tuple[dict[str, dict], list[dict]]:
         if normalized_obs["decision_id"]:
             obs_by_decision[normalized_obs["decision_id"]] = normalized_obs
 
-    result = (obs_by_decision, effective_list)
-    _OBS_CACHE[cache_key] = (sig_out, sig_pend, result)
-    return result
+    return obs_by_decision, effective_list
 
 
 def _load_routes_file(routes_path: Path) -> list[dict]:
