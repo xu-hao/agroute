@@ -163,5 +163,19 @@ def test_missing_uv_is_named_plainly(gate: Gate) -> None:
     result = gate.run(with_uv=False)
     assert result.returncode == 75
     assert "uv is not installed" in result.stderr
-    assert "looked for 'uv' in PATH directories" in result.stderr
+    assert "looked for 'uv' in the PATH directories" in result.stderr
+    assert f"{gate.state}/.local/bin" in result.stderr
     assert gate.uv_calls() == 0
+
+
+def test_uv_is_looked_up_on_path_first_then_in_home_local_bin(gate: Gate) -> None:
+    home_uv = gate.state / ".local" / "bin" / "uv"
+    _executable(home_uv, FAKE_UV.replace("uv $*", "home-uv $*"))
+    on_path = gate.run()
+    assert on_path.returncode == 0, on_path.stderr
+    assert [line for line in gate.lines() if line.startswith("uv ")]
+    assert not [line for line in gate.lines() if line.startswith("home-uv ")]
+    gate.log.unlink()
+    fallback = gate.run(with_uv=False)
+    assert fallback.returncode == 0, fallback.stderr
+    assert [line for line in gate.lines() if line.startswith("home-uv ")]

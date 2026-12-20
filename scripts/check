@@ -34,8 +34,14 @@ for entry in "${path_entries[@]}"; do
 done
 export PATH="$clean_path"
 
-if ! uv=$(command -v uv); then
-  echo "scripts/check: uv is not installed; looked for 'uv' in PATH directories: $PATH" >&2
+# uv: PATH first, then the directory uv's installer uses by default (a gate PATH of
+# /usr/bin:/bin does not contain it; this lookup can go once the host sets a gate PATH).
+if uv=$(command -v uv); then
+  :
+elif [ -x "${HOME:-/nonexistent}/.local/bin/uv" ]; then
+  uv="$HOME/.local/bin/uv"
+else
+  echo "scripts/check: uv is not installed; looked for 'uv' in the PATH directories ($PATH) and in ${HOME:-<HOME unset>}/.local/bin" >&2
   echo "scripts/check: this is a missing tool on the gate host, not a test failure." >&2
   exit 75
 fi
