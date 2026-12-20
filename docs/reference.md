@@ -614,12 +614,14 @@ reports only `"Gemini Models"` and `"Claude and GPT models"`. Without a separate
 Argon models resolve against the combined Gemini quota (`gemini-weekly` / `gemini-5h`).
 Antigravity ends a worker that has used up its third-party quota with `Third-party quota reached.
 … Resets in 148h30m35s.` `agr usage ingest --agent agy` reads that refusal from the `error:` line,
-the `AGY_ERROR:` line, the stream's `result` event with `status = "ERROR"`, or the same text after
-`HTTP 429:`. It marks only the `3p` group as rejected, so Claude and GPT models are excluded until the
-reset and Gemini models stay eligible. The message names no window: a reset more than five hours away
-(or not given) is recorded on `3p-weekly`, a closer one on `3p-5h`, and `--tier` overrides both. The
-reset is counted from the time of the ingest, or from `--now`. The same words in a worker's own
-output are ignored.
+the `AGY_ERROR:` line or its JSON alone, the stream's `result` event with `status = "ERROR"`, or the
+same text after `HTTP 429:` or on its own. The sentence must come first: a line that only quotes it is
+ignored, and so is a worker's own output. A later `result` with `status = "SUCCESS"` cancels the
+refusal. The refusal marks only the `3p` group as rejected, so Claude and GPT models are excluded until
+the reset and Gemini models stay eligible. Another rate-limit line in the same plain text still blocks
+the whole agent. The message names no window: a reset more than five hours away, missing, or too far off
+to be a date is recorded on `3p-weekly`, a closer one on `3p-5h`, and `--tier` overrides both. The
+reset is counted from the time of the ingest, or from `--now`.
 Individual malformed buckets or rows are isolated as `status = "invalid"` with `probe.warnings`
 while sibling buckets in the same report still apply. A
 partial or failed report keeps existing valid tiers. `agr usage clear` (with `--agent X`
