@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **Make `agr list` and `agr tui` fast over all repositories (#282).** A refresh over 97 registered
+  repositories took about 15 s because machine-wide sources (Codex's thread table and turn history,
+  Antigravity's summaries, the live `claude` processes, `/proc/locks`) were read once per repository.
+  A refresh now reads each source once and groups the results by repository, keeps what it can show
+  has not changed (SQLite databases are compared by file, `-wal`, `-journal` and `-shm` header, so a
+  write that reached only the write-ahead log is still seen), and reads route events and howhard
+  receipts incrementally. The output is unchanged. The periodic refresh of `agr tui` now waits four
+  times as long as the last read took (at most five seconds), so it no longer keeps a core busy.
+
 - **Read Claude session transcripts one record at a time and resume between calls (#273, #278).**
   Every `agr list`, `agr show`, `agr tui` refresh and hook that covered a Claude session loaded its
   whole transcript into memory twice, so a 6.4 GB transcript cost one call about 13 GB. Memory now

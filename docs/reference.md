@@ -1303,6 +1303,19 @@ not create a howhard capability observation. JSON exposes `route_status`, `outco
     routes as well as threads whose effective canonical `cwd` lies within the repository, so
     both routed and unlinked live Codex workers appear in Active agents with bound message logs
     even without an open plan.
+  - **Reads shared by one refresh (#282).** A refresh over every registered repository reads each
+    machine-wide source once, however many repositories there are: Codex's thread table and turn
+    history, Antigravity's conversation summaries, the live `claude` processes, `/proc/locks` and
+    the process table. Threads and sessions are then grouped by repository. A refresh keeps between
+    refreshes only what it can show has not changed: a SQLite database counts as changed when its
+    file, its `-wal`, its `-journal` or the change counter in its `-shm` header changed (so a commit
+    that reached only the write-ahead log is seen), a transcript or a rollout when its size or
+    modification time changed, and a directory listing when its modification time changed more than two
+    seconds ago. A source that cannot be read is read again by the next refresh, and a source or
+    repository that fails hides nothing of the others. The nested values of a snapshot can be shared
+    between refreshes, so a consumer must not modify them. The periodic refresh of `agr tui` waits four
+    times as long as the previous read took, at most five seconds (so a read that takes 0.4 s leaves the
+    read thread idle four fifths of the time), and `r` reads at once.
   - **`QUOTAS` view (`u` / `Tab`)**: full-height, cursor-navigable `#quotas` Textual `DataTable`
     with 16 columns (`POOL`, `PLAN`, `ROLE`, `STATUS`, `WIN`, `%USED`, `%RSV(nom)`, `%RSV(eff)`,
     `%LEFT`, `$CAP`, `$USED`, `$RSV(nom)`, `$LIVE`, `$RSV(eff)`, `$LEFT`, and `RESETS`) across multi-pool
