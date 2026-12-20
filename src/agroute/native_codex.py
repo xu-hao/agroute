@@ -25,17 +25,20 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable, Iterable
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import shutil
 import sqlite3
+import stat
 import tempfile
 from typing import BinaryIO, TypeVar
 
 from .proc_locks import ProcLocksSnapshot, lock_held, read_proc_locks
 from .routes import AGENT_EVENT_FORMAT, ScanTime
+from .source_reads import KEPT, SourceReads, _KEPT_LOCK, db_change_stamp, file_stamp, kept, touch
 from .validation import format_timestamp
 
 T = TypeVar("T")
@@ -660,10 +663,102 @@ def _resolve_turn_sequence(
     return resolved_last
 
 
+_UNPARSED = object()
+
+
+def _parse_thread_row(row: tuple) -> tuple[str, str | None, dict | None] | None:
+    """`(thread id, own cwd, spawned thread or None)` of one `threads` row, or `None` for an unusable row."""
+    (
+        id_t, raw_id, rp_t, raw_rp, created_at, updated_at, src_t, raw_src, model_t, raw_model,
+        archived, ap_t, raw_ap, cwd_t, raw_cwd, created_ms, updated_ms, archived_at,
+    ) = row
+    try:
+        tid = _decode_db_text(id_t, raw_id)
+        rollout_path = _decode_db_text(rp_t, raw_rp)
+        source = _decode_db_text(src_t, raw_src)
+        model = _decode_db_text(model_t, raw_model)
+        col_agent_path = _decode_db_text(ap_t, raw_ap)
+        cwd_val = _decode_db_text(cwd_t, raw_cwd)
+    except UnicodeDecodeError:
+        return None
+    archived_flag = _db_flag(archived)
+    if not valid_thread_id(tid) or archived_flag is None or source is None:
+        return None
+    own_cwd = cwd_val.strip() if isinstance(cwd_val, str) and cwd_val.strip() else None
+    spawn = _parse_spawn_source(source)
+    if spawn is None:
+        return tid, own_cwd, None
+    parent_id, src_agent_path = spawn
+    if parent_id == tid:
+        return tid, own_cwd, None
+    created_dt = _parse_dt(created_ms) or _parse_dt(created_at)
+    updated_dt = _parse_dt(updated_ms) or _parse_dt(updated_at)
+    archived_dt = _parse_dt(archived_at)
+    return tid, own_cwd, {
+        "id": tid,
+        "parent": parent_id,
+        "rollout_path": rollout_path or "",
+        "model": model if isinstance(model, str) and model else None,
+        "archived": archived_flag,
+        "col_agent_path": col_agent_path if isinstance(col_agent_path, str) and col_agent_path.strip() else None,
+        "src_agent_path": src_agent_path,
+        "created_dt": created_dt,
+        "updated_dt": updated_dt,
+        "archived_dt": archived_dt,
+        "created_at": format_timestamp(created_dt) if created_dt is not None else None,
+        "updated_at": format_timestamp(updated_dt) if updated_dt is not None else None,
+        "archived_at": format_timestamp(archived_dt) if archived_dt is not None else None,
+    }
+
+
+class _ThreadIndex:
+    """The spawned threads of one read of the state database, indexed for the scans that share it."""
+
+    __slots__ = ("threads", "cwd_by_tid", "children", "by_cwd")
+
+    def __init__(self, threads, cwd_by_tid, children, by_cwd) -> None:
+        self.threads = threads  # spawned thread id -> row
+        self.cwd_by_tid = cwd_by_tid  # thread id -> own cwd
+        self.children = children  # parent id -> sorted spawned child ids
+        self.by_cwd = by_cwd  # effective cwd, inherited from the root thread -> sorted thread ids
+
+
+class _RealPaths:
+    """Canonical paths worked out once per snapshot, so a directory is resolved once whatever asks."""
+
+    def __init__(self) -> None:
+        self._real: dict[str, str | None] = {}
+        self._roots: dict[Path, str] = {}
+
+    def __call__(self, path: object) -> str | None:
+        key = str(path)
+        if key not in self._real:
+            raw = key.strip()
+            try:
+                self._real[key] = os.path.realpath(raw) if raw and os.path.isabs(raw) else None
+            except (OSError, ValueError):
+                self._real[key] = None
+        return self._real[key]
+
+    def inside(self, cwd: str, project_root: Path) -> bool:
+        """Whether `cwd` resolves canonically inside or equal to `project_root` (as `_cwd_matches_project`)."""
+        where = self(cwd)
+        if where is None:
+            return False
+        root = self._roots.get(project_root)
+        if root is None:
+            try:
+                root = self._roots[project_root] = os.path.realpath(project_root)
+            except (OSError, ValueError):
+                return False
+        return where == root or where.startswith(root if root.endswith(os.sep) else root + os.sep)
+
+
 class CodexNativeTracker:
     """Derive `agroute-agent-event-v1` records for Codex native subagents from runtime state."""
 
     supports_project_root = True
+    supports_snapshot_reads = True
 
     def __init__(self, state_dir: Path | None = None, *, proc_root: Path | None = None) -> None:
         self.state_dir = Path(state_dir) if state_dir is not None else default_state_dir()
@@ -700,66 +795,31 @@ class CodexNativeTracker:
         if rows is None:
             return None
 
+        memo_key = ("codex-rows", str(db_path))
+        prior = KEPT.get(memo_key, (None, {}))[1]
+        current: dict[bytes, tuple | None] = {}
         threads: dict[str, dict] = {}
         cwd_by_tid: dict[str, str] = {}
-        for (
-            id_t,
-            raw_id,
-            rp_t,
-            raw_rp,
-            created_at,
-            updated_at,
-            src_t,
-            raw_src,
-            model_t,
-            raw_model,
-            archived,
-            ap_t,
-            raw_ap,
-            cwd_t,
-            raw_cwd,
-            created_ms,
-            updated_ms,
-            archived_at,
-        ) in rows:
-            try:
-                tid = _decode_db_text(id_t, raw_id)
-                rollout_path = _decode_db_text(rp_t, raw_rp)
-                source = _decode_db_text(src_t, raw_src)
-                model = _decode_db_text(model_t, raw_model)
-                col_agent_path = _decode_db_text(ap_t, raw_ap)
-                cwd_val = _decode_db_text(cwd_t, raw_cwd)
-            except UnicodeDecodeError:
+        parsed_new = False
+        for row in rows:
+            # A row that is the same as in the last read parses to the same thread, so only new or
+            # changed rows are parsed again. Rows are told apart by a digest of all their columns.
+            digest = hashlib.blake2b(repr(row).encode("utf-8", "backslashreplace"), digest_size=16).digest()
+            parsed = prior.get(digest, _UNPARSED)
+            if parsed is _UNPARSED:
+                parsed = _parse_thread_row(row)
+                parsed_new = True
+            current[digest] = parsed
+            if parsed is None:
                 continue
-            archived_flag = _db_flag(archived)
-            if not valid_thread_id(tid) or archived_flag is None or source is None:
-                continue
-            if isinstance(cwd_val, str) and cwd_val.strip():
-                cwd_by_tid[tid] = cwd_val.strip()
-            spawn = _parse_spawn_source(source)
-            if spawn is None:
-                continue
-            parent_id, src_agent_path = spawn
-            if parent_id == tid:
-                continue
-            created_dt = _parse_dt(created_ms) or _parse_dt(created_at)
-            updated_dt = _parse_dt(updated_ms) or _parse_dt(updated_at)
-            archived_dt = _parse_dt(archived_at)
-            threads[tid] = {
-                "id": tid,
-                "parent": parent_id,
-                "rollout_path": rollout_path or "",
-                "model": model if isinstance(model, str) and model else None,
-                "archived": archived_flag,
-                "col_agent_path": col_agent_path if isinstance(col_agent_path, str) and col_agent_path.strip() else None,
-                "src_agent_path": src_agent_path,
-                "created_dt": created_dt,
-                "updated_dt": updated_dt,
-                "archived_dt": archived_dt,
-                "created_at": format_timestamp(created_dt) if created_dt is not None else None,
-                "updated_at": format_timestamp(updated_dt) if updated_dt is not None else None,
-                "archived_at": format_timestamp(archived_dt) if archived_dt is not None else None,
-            }
+            tid, cwd_val, thread = parsed
+            if cwd_val is not None:
+                cwd_by_tid[tid] = cwd_val
+            if thread is not None:
+                threads[tid] = thread
+        with _KEPT_LOCK:
+            KEPT[memo_key] = (None, current)
+        touch(memo_key, changed=parsed_new or len(current) != len(prior))
         return threads, cwd_by_tid
 
     def _read_threads(self) -> dict[str, dict] | None:
@@ -827,9 +887,12 @@ class CodexNativeTracker:
         return self._resolve_child_rollout_path(threads[thread_id]["rollout_path"])
 
     def _read_turns_by_thread(
-        self, thread_ids: Iterable[str] | None = None
-    ) -> tuple[bool, dict[str, list[dict]]] | None:
-        """Return `(history_present, {thread_id: ordered_turns})` or `None` if a present DB is invalid."""
+        self, thread_ids: Iterable[str] | None = None, *, parse: Callable[[list[tuple]], T] | None = None
+    ) -> tuple[bool, dict[str, list[dict]]] | T | None:
+        """Return `(history_present, {thread_id: ordered_turns})` or `None` if a present DB is invalid.
+
+        `parse` replaces the reading of the fetched rows into that pair.
+        """
         target_ids: list[str] | None = None
         if thread_ids is not None:
             target_ids = [tid for tid in dict.fromkeys(thread_ids) if valid_thread_id(tid)]
@@ -867,7 +930,12 @@ class CodexNativeTracker:
         rows = _query_sqlite_zero_write(db_path, fetch_rows)
         if rows is None:
             return None
+        if parse is not None:
+            return parse(rows)
+        return self._turns_from_rows(rows)
 
+    @staticmethod
+    def _turns_from_rows(rows: list[tuple]) -> tuple[bool, dict[str, list[dict]]]:
         raw_by_thread: dict[str, list[dict]] = {}
         for tid_t, raw_tid, ordinal, rowid, status_t, raw_status, started_at, completed_at, turn_id_t, raw_turn_id in rows:
             try:
@@ -1164,13 +1232,19 @@ class CodexNativeTracker:
             return None
         return lock_held(lock_path, locks)
 
-    def _discover_descendants(self, owners: Iterable[str], threads: dict[str, dict]) -> list[str]:
+    def _discover_descendants(
+        self,
+        owners: Iterable[str],
+        threads: dict[str, dict],
+        children_by_parent: dict[str, list[str]] | None = None,
+    ) -> list[str]:
         """Discover spawned children and nested descendants of `owners` up to `_MAX_SPAWN_DEPTH`."""
-        children_by_parent: dict[str, list[str]] = {}
-        for tid, row in threads.items():
-            children_by_parent.setdefault(row["parent"], []).append(tid)
-        for kids in children_by_parent.values():
-            kids.sort()
+        if children_by_parent is None:
+            children_by_parent = {}
+            for tid, row in threads.items():
+                children_by_parent.setdefault(row["parent"], []).append(tid)
+            for kids in children_by_parent.values():
+                kids.sort()
 
         visited: set[str] = set()
         discovered: list[str] = []
@@ -1192,159 +1266,288 @@ class CodexNativeTracker:
 
     # -- public API -------------------------------------------------------------
 
+    def _threads_index(self, reads: SourceReads) -> _ThreadIndex | None:
+        """The spawned threads of the state database, read once per snapshot and kept while it is unchanged."""
+
+        def load() -> _ThreadIndex | None:
+            if self.state_dir.is_symlink() or not self.state_dir.is_dir():
+                return None
+            db_path = _highest_numbered_sqlite(self.state_dir, _STATE_DB_RE)
+            if db_path is None:
+                return None
+            stamp = db_change_stamp(db_path)
+            key = ("codex-threads", str(self.state_dir))
+            touch(("codex-rows", str(db_path)))  # read below only when the table changed, but still in use
+
+            def build() -> _ThreadIndex | None:
+                loaded = self._read_threads_table()
+                return None if loaded is None else self._index_threads(*loaded)
+
+            # The size limit on a snapshot copy decides whether the table can be read at all.
+            limits = _MAX_SQLITE_SNAPSHOT_COPY_BYTES
+            return reads.fresh(key, (str(db_path), stamp, limits) if stamp is not None else None, build)
+
+        return reads.once(("codex-threads-index", str(self.state_dir)), load)
+
+    def _shared_turns(
+        self, reads: SourceReads, wanted: list[str]
+    ) -> tuple[bool, dict[str, list[dict]]] | None:
+        """The turn history of `wanted`, read once per snapshot and kept while its database is unchanged."""
+        history = _highest_numbered_sqlite(self.state_dir, _HISTORY_DB_RE)
+        stamp = db_change_stamp(history) if history is not None else None
+        asked = hashlib.blake2b("\n".join(wanted).encode("utf-8", "backslashreplace"), digest_size=16).digest()
+        key = ("codex-turn-rows", str(self.state_dir))
+        touch(key)  # read below only when the history changed, but still in use
+
+        def rows_unchanged_or_parsed(rows: list[tuple]) -> tuple[bool, dict[str, list[dict]]]:
+            # The database changes with every turn of any thread, the rows of one thread far less: the
+            # same rows read to the same turns, whichever state of the database they came from.
+            groups: dict[tuple, list[tuple]] = {}
+            for row in rows:
+                groups.setdefault(row[:2], []).append(row)
+            held = KEPT.get(key)
+            prior = held[1] if held is not None and held[0] == "by-thread" else {}
+            current: dict[tuple, tuple[list[tuple], dict[str, list[dict]]]] = {}
+            by_thread: dict[str, list[dict]] = {}
+            changed = len(prior) != len(groups)
+            for ident, group in groups.items():
+                was = prior.get(ident)
+                if was is not None and was[0] == group:  # ids, statuses and times: no text to keep out
+                    parsed = was[1]
+                else:
+                    parsed, changed = self._turns_from_rows(group)[1], True
+                if any(tid in by_thread for tid in parsed):
+                    return self._turns_from_rows(rows)  # two spellings of one thread id: read them together
+                by_thread.update(parsed)
+                current[ident] = (group, parsed)
+            with _KEPT_LOCK:
+                KEPT[key] = ("by-thread", current)
+            touch(key, changed=changed)
+            return True, by_thread
+
+        return reads.fresh(
+            ("codex-turns", str(self.state_dir)),
+            (str(history), stamp, asked, _MAX_SQLITE_SNAPSHOT_COPY_BYTES) if stamp is not None else None,
+            lambda: self._read_turns_by_thread(wanted, parse=rows_unchanged_or_parsed),
+        )
+
+    def _index_threads(self, threads: dict[str, dict], cwd_by_tid: dict[str, str]) -> _ThreadIndex:
+        children: dict[str, list[str]] = {}
+        for tid, row in threads.items():
+            children.setdefault(row["parent"], []).append(tid)
+        for kids in children.values():
+            kids.sort()
+        by_cwd: dict[str, list[str]] = {}
+        for tid in sorted(threads):
+            cwd, valid_depth = self._effective_cwd(tid, threads, cwd_by_tid, include_root=True)
+            if valid_depth and cwd is not None:
+                by_cwd.setdefault(cwd, []).append(tid)
+        return _ThreadIndex(threads, cwd_by_tid, children, by_cwd)
+
+    def _select_threads(
+        self,
+        index: _ThreadIndex,
+        owners: Iterable[str],
+        project_root: Path | None,
+        real: _RealPaths,
+    ) -> list[str]:
+        """The spawned threads one owner set and project root ask for, sorted."""
+        selected: set[str] = set()
+        owners = list(owners)
+        if owners:
+            for cid in self._discover_descendants(owners, index.threads, index.children):
+                if project_root is not None:
+                    sub_cwd, valid_depth = self._effective_cwd(
+                        cid, index.threads, index.cwd_by_tid, include_root=False
+                    )
+                    if not valid_depth or (sub_cwd is not None and not real.inside(sub_cwd, project_root)):
+                        continue
+                selected.add(cid)
+        if project_root is not None:
+            for cwd, tids in index.by_cwd.items():
+                if real.inside(cwd, project_root):
+                    selected.update(tids)
+        return sorted(selected)
+
+    def _rollout_stamp(self, raw_path: str, reads: SourceReads) -> tuple | None:
+        """The identity of a rollout file when it is plainly inside the state directory, else `None`.
+
+        Each directory below the state directory and the file itself must be a real one (no symlink), the
+        checks `_safe_file_within` makes; the directories are looked at once per snapshot. A path this
+        cannot vouch for has no stamp, and is read through `_resolve_child_rollout_path` in full.
+        """
+        if not raw_path:
+            return None
+        root = str(self.state_dir)
+        candidate = raw_path if os.path.isabs(raw_path) else os.path.join(root, raw_path)
+        candidate = os.path.normpath(candidate)
+        if not candidate.startswith(root.rstrip(os.sep) + os.sep) or candidate != os.path.abspath(candidate):
+            return None
+        if not reads.once(("codex-root-ok", root), lambda: not self.state_dir.is_symlink() and self.state_dir.is_dir()):
+            return None
+        safe_dirs = reads.once(("codex-safe-dirs", root), dict)
+        current = root.rstrip(os.sep)
+        *dirs, name = candidate[len(current) + 1 :].split(os.sep)
+        for part in dirs:
+            current = current + os.sep + part
+            ok = safe_dirs.get(current)
+            if ok is None:
+                try:
+                    mode = os.lstat(current).st_mode
+                except OSError:
+                    return None
+                ok = safe_dirs[current] = stat.S_ISDIR(mode)
+            if not ok:
+                return None
+        return file_stamp(current + os.sep + name)
+
+    def _inspect_rollout_shared(
+        self, reads: SourceReads, raw_path: str, *, need_turn_state: bool, own_agent_path: str | None
+    ) -> tuple[str, str | None, list[dict], bool]:
+        """`_inspect_rollout`, reusing the result of an earlier snapshot while the rollout file is unchanged."""
+        key = ("codex-rollout", str(self.state_dir), raw_path, need_turn_state, own_agent_path)
+        return kept(  # type: ignore[return-value]
+            key,
+            self._rollout_stamp(raw_path, reads),
+            lambda: self._inspect_rollout(
+                raw_path, need_turn_state=need_turn_state, own_agent_path=own_agent_path
+            ),
+        )
+
+    def _thread_event(
+        self,
+        child_id: str,
+        thread: dict,
+        db_turns: list[dict] | None,
+        reads: SourceReads,
+        scan_at: str,
+    ) -> dict | None:
+        """The event describing the current state of one spawned thread, or `None` when it has none."""
+        token_state, token_route, rollout_turns, exact_rollout_seq = self._inspect_rollout_shared(
+            reads,
+            thread["rollout_path"],
+            need_turn_state=not db_turns,
+            own_agent_path=thread["col_agent_path"] or thread["src_agent_path"],
+        )
+        if db_turns:
+            turn = _resolve_turn_sequence(db_turns, thread, exact_sequence=True)
+        else:
+            turn = _resolve_turn_sequence(rollout_turns, thread, exact_sequence=exact_rollout_seq)
+        if turn is None:
+            return None
+        status = turn["status"]
+        route_id = self._resolve_route_id(thread, token_state, token_route)
+        parent_id = thread["parent"]
+        model = thread["model"]
+        turn_source = str(turn.get("source") or SOURCE_THREADS)
+        turn_seq = turn.get("turn_seq")
+
+        def event(kind: str, source: str, at: str, reason: str | None = None) -> dict:
+            return agent_event(
+                agent_id=child_id,
+                owner_session_id=parent_id,
+                event=kind,
+                reason=reason,
+                source=source,
+                at=at,
+                route_id=route_id,
+                model=model,
+                turn_seq=turn_seq,
+            )
+
+        if status in ("completed", "interrupted", "failed"):
+            reason = "completed" if status == "completed" else ("killed" if status == "interrupted" else "failed")
+            end_dt = turn["completed_dt"]
+            return event("ended", turn_source, format_timestamp(end_dt) if end_dt is not None else scan_at, reason)
+        if status != "inProgress":
+            return None
+        start_iso = format_timestamp(turn["started_dt"]) if turn["started_dt"] is not None else None
+        if thread["archived"]:
+            at = thread["archived_at"] or thread["updated_at"] or start_iso or scan_at
+            return event("ended", SOURCE_THREADS, at, "killed")
+        locks = reads.once(("proc-locks", str(self.proc_root)), lambda: read_proc_locks(self.proc_root))
+        held = self._writer_lock_held(child_id, locks)
+        if held is None:
+            return None
+        if held:
+            return event("started", SOURCE_THREADS, start_iso or thread["updated_at"] or thread["created_at"] or scan_at)
+        owner_gone_dt = thread["updated_dt"]
+        if turn["started_dt"] is not None and (owner_gone_dt is None or owner_gone_dt < turn["started_dt"]):
+            owner_gone_dt = turn["started_dt"]
+        at = format_timestamp(owner_gone_dt) if owner_gone_dt is not None else (thread["created_at"] or scan_at)
+        return event("ended", SOURCE_LOCK, at, "owner_gone")
+
+    # -- public API -------------------------------------------------------------
+
     def scan(
         self,
         owner_sessions: Iterable[str | dict],
         *,
         now: datetime | None = None,
         project_root: Path | None = None,
+        reads: SourceReads | None = None,
     ) -> list[dict]:
         """Return `agroute-agent-event-v1` records for spawned Codex subagents of `owner_sessions`."""
-        owners: dict[str, None] = {}
-        for session in owner_sessions or ():
-            if isinstance(session, dict):
-                if session.get("host") not in (None, "codex"):
-                    continue
-                session = session.get("session_id")
-            if valid_thread_id(session):
-                owners[session] = None
-        if not owners and project_root is None:
-            return []
+        return self.scan_many([(owner_sessions, project_root)], now=now, reads=reads)[0]
 
-        loaded = self._read_threads_table()
-        if loaded is None:
-            return []
-        threads, cwd_by_tid = loaded
+    def scan_many(
+        self,
+        requests: Iterable[tuple[Iterable[str | dict], Path | None]],
+        *,
+        now: datetime | None = None,
+        reads: SourceReads | None = None,
+    ) -> list[list[dict]]:
+        """`scan` for several `(owner_sessions, project_root)` requests that share one set of reads.
 
-        descendants_set: set[str] = set()
-        if owners:
-            for cid in self._discover_descendants(owners.keys(), threads):
-                if project_root is not None:
-                    sub_cwd, valid_depth = self._effective_cwd(
-                        cid, threads, cwd_by_tid, include_root=False
-                    )
-                    if not valid_depth or (
-                        sub_cwd is not None and not _cwd_matches_project(sub_cwd, project_root)
-                    ):
+        The thread table, the turn history, the rollouts and the writer locks are each read once for
+        all requests, and a thread asked for by several requests is worked out once. Each request gets
+        what `scan` alone would return for it.
+        """
+        reads = reads if reads is not None else SourceReads()
+        asked: list[tuple[dict[str, None], Path | None]] = []
+        for owner_sessions, project_root in requests:
+            owners: dict[str, None] = {}
+            for session in owner_sessions or ():
+                if isinstance(session, dict):
+                    if session.get("host") not in (None, "codex"):
                         continue
-                descendants_set.add(cid)
-        if project_root is not None:
-            descendants_set.update(self._discover_project_threads(project_root, threads, cwd_by_tid))
-        descendants = sorted(descendants_set)
-        if not descendants:
-            return []
+                    session = session.get("session_id")
+                if valid_thread_id(session):
+                    owners[session] = None
+            asked.append((owners, project_root))
+        results: list[list[dict]] = [[] for _ in asked]
+        active = [n for n, (owners, root) in enumerate(asked) if owners or root is not None]
+        if not active:
+            return results
+        index = self._threads_index(reads)
+        if index is None:
+            return results
 
-        turns_result = self._read_turns_by_thread(descendants)
+        real = reads.once(("codex-real-paths", str(self.state_dir)), _RealPaths)
+        chosen: dict[int, list[str]] = {}
+        for n in active:
+            try:
+                chosen[n] = self._select_threads(index, asked[n][0].keys(), asked[n][1], real)
+            except Exception:
+                chosen[n] = []  # one repository's unreadable path hides no other repository
+        wanted = sorted({tid for tids in chosen.values() for tid in tids})
+        if not wanted:
+            return results
+
+        turns_result = self._shared_turns(reads, wanted)
         if turns_result is None:
-            return []
+            return results
         _, turns_by_thread = turns_result
 
         scan_at = ScanTime(format_timestamp(now if now is not None else datetime.now(timezone.utc)))
-        locks: ProcLocksSnapshot | None = None
-        locks_loaded = False
-        events: list[dict] = []
-
-        for child_id in descendants:
-            thread = threads[child_id]
-            db_turns = turns_by_thread.get(child_id)
-            token_state, token_route, rollout_turns, exact_rollout_seq = self._inspect_rollout(
-                thread["rollout_path"],
-                need_turn_state=not db_turns,
-                own_agent_path=thread["col_agent_path"] or thread["src_agent_path"],
-            )
-            if db_turns:
-                turn = _resolve_turn_sequence(db_turns, thread, exact_sequence=True)
-            else:
-                turn = _resolve_turn_sequence(
-                    rollout_turns, thread, exact_sequence=exact_rollout_seq
+        event_by_thread: dict[str, dict | None] = {}
+        for child_id in wanted:
+            try:
+                event_by_thread[child_id] = self._thread_event(
+                    child_id, index.threads[child_id], turns_by_thread.get(child_id), reads, scan_at
                 )
-            if turn is None:
-                continue
-            status = turn["status"]
-            route_id = self._resolve_route_id(thread, token_state, token_route)
-            parent_id = thread["parent"]
-            model = thread["model"]
-            turn_source = str(turn.get("source") or SOURCE_THREADS)
-            turn_seq = turn.get("turn_seq")
-
-            if status in ("completed", "interrupted", "failed"):
-                reason = "completed" if status == "completed" else ("killed" if status == "interrupted" else "failed")
-                end_dt = turn["completed_dt"]
-                at: str = format_timestamp(end_dt) if end_dt is not None else scan_at
-                events.append(
-                    agent_event(
-                        agent_id=child_id,
-                        owner_session_id=parent_id,
-                        event="ended",
-                        reason=reason,
-                        source=turn_source,
-                        at=at,
-                        route_id=route_id,
-                        model=model,
-                        turn_seq=turn_seq,
-                    )
-                )
-            elif status == "inProgress":
-                start_iso = format_timestamp(turn["started_dt"]) if turn["started_dt"] is not None else None
-                if thread["archived"]:
-                    at = thread["archived_at"] or thread["updated_at"] or start_iso or scan_at
-                    events.append(
-                        agent_event(
-                            agent_id=child_id,
-                            owner_session_id=parent_id,
-                            event="ended",
-                            reason="killed",
-                            source=SOURCE_THREADS,
-                            at=at,
-                            route_id=route_id,
-                            model=model,
-                            turn_seq=turn_seq,
-                        )
-                    )
-                    continue
-                if not locks_loaded:
-                    locks = read_proc_locks(self.proc_root)
-                    locks_loaded = True
-                held = self._writer_lock_held(child_id, locks)
-                if held is None:
-                    continue
-                if held:
-                    at = start_iso or thread["updated_at"] or thread["created_at"] or scan_at
-                    events.append(
-                        agent_event(
-                            agent_id=child_id,
-                            owner_session_id=parent_id,
-                            event="started",
-                            source=SOURCE_THREADS,
-                            at=at,
-                            route_id=route_id,
-                            model=model,
-                            turn_seq=turn_seq,
-                        )
-                    )
-                else:
-                    owner_gone_dt = thread["updated_dt"]
-                    if turn["started_dt"] is not None and (
-                        owner_gone_dt is None or owner_gone_dt < turn["started_dt"]
-                    ):
-                        owner_gone_dt = turn["started_dt"]
-                    at = (
-                        format_timestamp(owner_gone_dt)
-                        if owner_gone_dt is not None
-                        else (thread["created_at"] or scan_at)
-                    )
-                    events.append(
-                        agent_event(
-                            agent_id=child_id,
-                            owner_session_id=parent_id,
-                            event="ended",
-                            reason="owner_gone",
-                            source=SOURCE_LOCK,
-                            at=at,
-                            route_id=route_id,
-                            model=model,
-                            turn_seq=turn_seq,
-                        )
-                    )
-
-        return events
+            except Exception:
+                event_by_thread[child_id] = None
+        for n, tids in chosen.items():
+            results[n] = [dict(event_by_thread[t]) for t in tids if event_by_thread.get(t) is not None]
+        return results

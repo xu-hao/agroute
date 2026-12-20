@@ -9,12 +9,25 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 
+from .source_reads import KEPT, db_change_stamp, touch
 from .validation import AgRouteError
 
 DATABASE = "routes.sqlite3"
 HOWHARD_PAYLOADS_DB = "payloads.sqlite3"
 _HEX64 = frozenset("0123456789abcdef")
+# A decision's summary never changes once it was read from the receipt's own row (the id is the receipt's
+# hash), so the process keeps its JSON text and decodes a fresh copy for each caller. A summary taken from a
+# store while the receipt database was unreadable is not kept.
+_SUMMARY_TEXT: dict[tuple, str] = {}
+# `<store>` -> (the stamps of the store and the receipt database, the decisions found without a receipt
+# row under those stamps).
+_SUMMARY_MISS: dict[str, tuple[tuple, set[tuple]]] = {}
+# `<store>` -> (highest event sequence, event count, decoded records), for `read_route_records_kept`.
+_ROUTE_EVENTS: dict[str, tuple[int, int, list[dict]]] = {}
+# The stores whose kept records, entries or misses changed since they were last saved for other processes.
+CHANGED_STORES: set[str] = set()
 # Earlier releases stored Claude `SubagentStart`/`SubagentStop` records with host "agy" (#264).
 # Antigravity never emits these sources, so the pair identifies those records exactly.
 _CLAUDE_SUBAGENT_HOOK_SOURCES = frozenset({"hook:SubagentStart", "hook:SubagentStop"})
@@ -94,6 +107,17 @@ def _decode(payload):
     return record if isinstance(record, dict) else None
 
 
+def _event_record(payload) -> dict | None:
+    record = _decode(payload)
+    if record is not None and (
+        record.get("format") == "agroute-agent-event-v1"
+        and record.get("host") == "agy"
+        and record.get("source") in _CLAUDE_SUBAGENT_HOOK_SOURCES
+    ):
+        record["host"] = "claude"
+    return record
+
+
 def read_route_records(root: Path) -> list[dict]:
     """Read all route and close events from `<state_root>/routes.sqlite3`."""
     db_path = root / DATABASE
@@ -104,16 +128,66 @@ def read_route_records(root: Path) -> list[dict]:
             return []
         rows: list[dict] = []
         for (payload,) in db.execute("SELECT payload FROM route_events ORDER BY sequence"):
-            record = _decode(payload)
+            record = _event_record(payload)
             if record is not None:
-                if (
-                    record.get("format") == "agroute-agent-event-v1"
-                    and record.get("host") == "agy"
-                    and record.get("source") in _CLAUDE_SUBAGENT_HOOK_SOURCES
-                ):
-                    record["host"] = "claude"
                 rows.append(record)
         return rows
+
+
+# What a plan record carries for `agr exec` and `agr close` alone. The snapshot does not read these
+# fields, so the records it keeps go without them.
+_UNREAD_BY_SNAPSHOT = ("fallback", "feedback")
+
+
+def _kept_record(payload) -> dict | None:
+    record = _event_record(payload)
+    if record is not None:
+        for field in _UNREAD_BY_SNAPSHOT:
+            record.pop(field, None)
+    return record
+
+
+def read_route_records_kept(root: Path) -> list[dict]:
+    """`read_route_records` without `_UNREAD_BY_SNAPSHOT`, for a reader that does not modify the records.
+
+    Events are only ever appended, so a later call reads just the events after the last one it saw, and
+    the records it saw before come back as the same objects. It checks the row count too: a store that
+    lost or rewrote events is read again in full. A store that is gone takes the records read from it
+    along; one that cannot be looked at raises, and what was read from it stays.
+    """
+    key = str(root)
+    try:
+        there = stat.S_ISREG(os.lstat(root / DATABASE).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        there = False
+    if not there:
+        if _ROUTE_EVENTS.pop(key, None) is not None:
+            CHANGED_STORES.add(key)
+        return []
+    with _connect(root, writable=False) as db:
+        if db is None:
+            return []
+        db.execute("BEGIN")  # one view of the store for the count and the new rows
+        try:
+            count, top = db.execute("SELECT COUNT(*), COALESCE(MAX(sequence), 0) FROM route_events").fetchone()
+            held = _ROUTE_EVENTS.get(key)
+            if held is not None and held[0] <= top:
+                new = db.execute(
+                    "SELECT payload FROM route_events WHERE sequence > ? ORDER BY sequence", (held[0],)
+                ).fetchall()
+                if held[1] + len(new) == count:
+                    if new:
+                        rows = held[2] + [r for r in (_kept_record(p) for (p,) in new) if r is not None]
+                        _ROUTE_EVENTS[key] = (top, count, rows)
+                        CHANGED_STORES.add(key)
+                    return list(_ROUTE_EVENTS[key][2])
+            rows = [r for r in (_kept_record(p) for (p,) in db.execute(
+                "SELECT payload FROM route_events ORDER BY sequence")) if r is not None]
+            _ROUTE_EVENTS[key] = (top, count, rows)
+            CHANGED_STORES.add(key)
+            return list(rows)
+        finally:
+            db.execute("COMMIT")
 
 
 def read_reservation_snapshot(root: Path) -> bytes | None:
@@ -234,25 +308,63 @@ def _summary_from_howhard_columns(
 
 
 def howhard_payload_decisions(hh_root: Path | None) -> list[dict]:
-    """List indexed decision rows from `<hh_root>/payloads.sqlite3` without inflating blobs."""
+    """List indexed decision rows from `<hh_root>/payloads.sqlite3` without inflating blobs.
+
+    A decision's row never changes (its id is the hash of its receipt), and reading a row's columns
+    walks the receipt blob stored before them. A database that changed since the last call is
+    therefore listed by id alone, and only the ids not seen before are read in full.
+    """
+    if hh_root is None:
+        return []
+    path = hh_root / HOWHARD_PAYLOADS_DB
+    key = ("hh-payload-rows", str(path))
+    stamp = db_change_stamp(path)
+    held = KEPT.get(key)
+    if stamp is not None and held is not None and held[0] == stamp:
+        touch(key)
+        rows = held[1]
+    else:
+        rows = _read_payload_rows(hh_root, held[1] if held is not None else {})
+        if rows is None:
+            touch(key, changed=KEPT.pop(key, None) is not None)
+            return []
+        if stamp is not None:
+            KEPT[key] = (stamp, rows)
+        touch(key, changed=True)
+    ordered = sorted(rows.items(), key=lambda item: (item[1][0] or "", item[0]), reverse=True)
+    return [
+        {
+            "decision_id": dec_id,
+            "at_utc": created_at,
+            "task_type": task_type,
+        }
+        for dec_id, (created_at, task_type) in ordered
+    ]
+
+
+def _read_payload_rows(hh_root: Path | None, known: dict[str, tuple]) -> dict[str, tuple] | None:
+    """`{decision_id: (created_at, task_type)}`, reading in full only the ids missing from `known`."""
     db = _connect_howhard_payloads_ro(hh_root)
     if db is None:
-        return []
+        return None
     try:
-        rows = db.execute(
-            "SELECT decision_id, created_at, task_type FROM decisions ORDER BY created_at DESC, decision_id DESC"
-        ).fetchall()
-        return [
-            {
-                "decision_id": str(dec_id),
-                "at_utc": str(created_at) if created_at is not None else None,
-                "task_type": str(task_type) if isinstance(task_type, str) else None,
-            }
-            for dec_id, created_at, task_type in rows
-            if isinstance(dec_id, str) and dec_id
-        ]
+        ids = [row[0] for row in db.execute("SELECT decision_id FROM decisions")]
+        rows = {dec_id: known[dec_id] for dec_id in ids if isinstance(dec_id, str) and dec_id in known}
+        new = [dec_id for dec_id in ids if isinstance(dec_id, str) and dec_id and dec_id not in known]
+        for start in range(0, len(new), 500):
+            batch = new[start : start + 500]
+            for dec_id, created_at, task_type in db.execute(
+                "SELECT decision_id, created_at, task_type FROM decisions WHERE decision_id IN "
+                f"({','.join('?' for _ in batch)})",
+                batch,
+            ):
+                rows[str(dec_id)] = (
+                    str(created_at) if created_at is not None else None,
+                    str(task_type) if isinstance(task_type, str) else None,
+                )
+        return rows
     except sqlite3.Error:
-        return []
+        return None
     finally:
         db.close()
 
@@ -285,6 +397,37 @@ def decision_summary(root: Path, decision_id: str, hh_root: Path | None, extract
     """Decompress a `howhard` 4.0 receipt at most once across writable-store processes."""
     if not decision_id:
         return None
+    memo_key = ("decision-summary", str(root), decision_id, getattr(extract, "__qualname__", ""))
+    memo = _SUMMARY_TEXT.get(memo_key)
+    if memo is not None:
+        return json.loads(memo)
+    # No receipt row, and nothing changed in either store since that was found: still none.
+    stamp = (db_change_stamp(root / DATABASE), db_change_stamp(hh_root / HOWHARD_PAYLOADS_DB)) if hh_root is not None else None
+    if stamp is not None and None in stamp:
+        stamp = None
+    store = str(root)
+    held = _SUMMARY_MISS.get(store)
+    if held is not None and held[0] != stamp:
+        del _SUMMARY_MISS[store]  # either store changed: every decision is looked up again
+        CHANGED_STORES.add(store)
+        held = None
+    if held is not None and memo_key in held[1]:
+        return None
+    summary = _decision_summary(root, decision_id, hh_root, extract, memo_key, cache=cache)
+    if summary is None and stamp is not None:
+        if held is None:
+            held = _SUMMARY_MISS[store] = (stamp, set())
+        held[1].add(memo_key)
+        CHANGED_STORES.add(store)
+    return summary
+
+
+def decision_summary_final(root: Path, decision_id: str, extract) -> bool:
+    """Whether the summary of `decision_id` was read from its inflated receipt, so it cannot change."""
+    return ("decision-summary", str(root), decision_id, getattr(extract, "__qualname__", "")) in _SUMMARY_TEXT
+
+
+def _decision_summary(root: Path, decision_id: str, hh_root: Path | None, extract, memo_key, *, cache=True) -> dict | None:
     writable = cache and writable_store(root)
     with _connect(root, writable=writable) as db:
         if db is not None and writable:
@@ -299,6 +442,7 @@ def decision_summary(root: Path, decision_id: str, hh_root: Path | None, extract
                 else None
             )
             if cached is not None and cached[1] > 0:
+                _SUMMARY_TEXT[memo_key] = cached[0]
                 return json.loads(cached[0])
 
             hh_db = _connect_howhard_payloads_ro(hh_root)
@@ -324,6 +468,7 @@ def decision_summary(root: Path, decision_id: str, hh_root: Path | None, extract
             if document is not None:
                 summary = extract(document)
                 del document, raw
+                _SUMMARY_TEXT[memo_key] = json.dumps(summary)
                 size_marker = max(1, len(blob))
                 if db is not None and writable:
                     db.execute("DELETE FROM decision_summaries WHERE decision_id=? AND mtime_ns=-1", (decision_id,))
@@ -333,6 +478,7 @@ def decision_summary(root: Path, decision_id: str, hh_root: Path | None, extract
                     )
                 return summary
 
+            # A summary rebuilt from the columns stands in for the receipt, so it is not kept as final.
             if cached is not None:
                 return json.loads(cached[0])
 

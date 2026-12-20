@@ -56,12 +56,21 @@ _HOST_INIT_NAMES = frozenset({
 })
 
 
+_REAL_BOOT_ID: list[str] = []
+
+
 def _read_boot_id(proc: Path) -> str | None:
+    # The machine's own boot id cannot change until it reboots, which ends this process: it is read once.
+    real = proc == Path("/proc")
+    if real and _REAL_BOOT_ID:
+        return _REAL_BOOT_ID[0]
     try:
         val = (proc / "sys" / "kernel" / "random" / "boot_id").read_text(encoding="utf-8").strip()
-        return val or None
     except OSError:
         return None
+    if real and val:
+        _REAL_BOOT_ID.append(val)
+    return val or None
 
 
 def _read_boot_time(proc: Path) -> int | None:
@@ -100,10 +109,23 @@ def process_start_time(entry: dict, *, proc_root: Path | None = None) -> float |
     return boot + int(token) / ticks_per_second
 
 
-def _parse_proc_entry(proc: Path, pid: int, boot_id: str | None) -> dict | None:
-    pdir = proc / str(pid)
+def _slurp(path: str) -> bytes:
+    """A whole small file, read without the layers of `Path.read_bytes`; `OSError` as it would."""
+    fd = os.open(path, os.O_RDONLY)
     try:
-        raw_stat = (pdir / "stat").read_text(encoding="utf-8", errors="replace")
+        chunks = []
+        while chunk := os.read(fd, 65536):
+            chunks.append(chunk)
+        return b"".join(chunks)
+    finally:
+        os.close(fd)
+
+
+def _parse_proc_entry(proc: Path, pid: int, boot_id: str | None, *, identity_only: bool = False) -> dict | None:
+    """The `/proc` entry of a live process; `identity_only` leaves out `comm` and `argv` (two files fewer)."""
+    pdir = f"{proc}/{pid}"
+    try:
+        raw_stat = _slurp(f"{pdir}/stat").decode("utf-8", "replace")
     except OSError:
         return None
     close_paren = raw_stat.rfind(")")
@@ -111,12 +133,13 @@ def _parse_proc_entry(proc: Path, pid: int, boot_id: str | None) -> dict | None:
     if open_paren < 0 or close_paren <= open_paren:
         return None
     comm = raw_stat[open_paren + 1 : close_paren]
-    try:
-        comm_file = (pdir / "comm").read_text(encoding="utf-8", errors="replace").strip()
-        if comm_file:
-            comm = comm_file
-    except OSError:
-        pass
+    if not identity_only:
+        try:
+            comm_file = _slurp(f"{pdir}/comm").decode("utf-8", "replace").strip()
+            if comm_file:
+                comm = comm_file
+        except OSError:
+            pass
     fields = raw_stat[close_paren + 1 :].split()
     if len(fields) < 20:
         return None
@@ -130,12 +153,13 @@ def _parse_proc_entry(proc: Path, pid: int, boot_id: str | None) -> dict | None:
         return None
     start_token = fields[19]
     argv: list[str] = []
-    try:
-        raw_cmd = (pdir / "cmdline").read_bytes()
-        if raw_cmd:
-            argv = [part.decode("utf-8", "replace") for part in raw_cmd.rstrip(b"\x00").split(b"\x00") if part]
-    except OSError:
-        argv = []
+    if not identity_only:
+        try:
+            raw_cmd = _slurp(f"{pdir}/cmdline")
+            if raw_cmd:
+                argv = [part.decode("utf-8", "replace") for part in raw_cmd.rstrip(b"\x00").split(b"\x00") if part]
+        except OSError:
+            argv = []
     return {
         "pid": pid,
         "ppid": ppid,
@@ -206,13 +230,13 @@ def _parse_ps_entry(pid: int) -> dict | None:
     }
 
 
-def _inspect_pid(pid: int, *, proc_root: Path | None = None) -> dict | None:
+def _inspect_pid(pid: int, *, proc_root: Path | None = None, identity_only: bool = False) -> dict | None:
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return None
     proc = proc_root if proc_root is not None else Path("/proc")
     if proc_root is not None or proc.is_dir():
         boot_id = _read_boot_id(proc)
-        return _parse_proc_entry(proc, pid, boot_id)
+        return _parse_proc_entry(proc, pid, boot_id, identity_only=identity_only)
     return _parse_ps_entry(pid)
 
 
@@ -226,7 +250,7 @@ def _to_identity(entry: dict) -> dict:
 
 def capture_process_identity(pid: int, *, proc_root: Path | None = None) -> dict | None:
     """Capture `{pid, start_token, boot_id}` for a live non-zombie process, or return `None`."""
-    entry = _inspect_pid(pid, proc_root=proc_root)
+    entry = _inspect_pid(pid, proc_root=proc_root, identity_only=True)
     return _to_identity(entry) if entry is not None else None
 
 
