@@ -1236,6 +1236,13 @@ def _usage_modal_body(snapshot: dict) -> str:
     return "\n".join(lines).rstrip()
 
 
+# The periodic refresh waits this many times as long as the last read took (at most READ_REST_MAX_SECONDS), so
+# the read thread is busy for about 1/(1 + factor) of the time, and a slow first read does not leave the
+# screen unrefreshed for long.
+READ_REST_FACTOR = 4.0
+READ_REST_MAX_SECONDS = 5.0
+
+
 def build_app(
     snapshot_factory: Callable[[], dict],
     *,
@@ -1550,6 +1557,7 @@ def build_app(
             self._reading = False
             self._probing = False
             self._refresh_pending = False
+            self._next_timed_read = 0.0
             self._last_probe = float("-inf")
             self._message = "loading …"
             self._snapshot: dict | None = None
@@ -1626,24 +1634,38 @@ def build_app(
             table.focus()
             self.action_refresh()
             self._start_probe(False)
-            self.set_interval(refresh_interval, self.action_refresh)
+            self.set_interval(refresh_interval, self._timed_refresh)
 
         def _render_resized_table(self) -> None:
             if self._snapshot is not None:
                 self._render_snapshot(self._snapshot)
+
+        def _timed_refresh(self) -> None:
+            """The periodic refresh. It waits READ_REST_FACTOR times as long as the last read took, up to a limit.
+
+            A read of every repository costs a fixed amount even when nothing changed, so reading again
+            the moment one ends would keep a core busy. `r` and a finished probe still read at once.
+            """
+            if time.monotonic() >= self._next_timed_read:
+                self.action_refresh()
 
         def action_refresh(self) -> None:
             self._start_probe(False)
             if self._reading:
                 return
             self._reading = True
+            started = time.monotonic()
 
             async def work() -> None:
                 try:
-                    result = await _off_loop(self._snapshot_factory)
-                except AgRouteError as exc:
-                    self._read_failed(exc)
-                    return
+                    try:
+                        result = await _off_loop(self._snapshot_factory)
+                    except AgRouteError as exc:
+                        self._read_failed(exc)
+                        return
+                finally:
+                    now = time.monotonic()
+                    self._next_timed_read = now + min(READ_REST_FACTOR * (now - started), READ_REST_MAX_SECONDS)
                 self._apply_snapshot(result)  # type: ignore[arg-type]
 
             self.run_worker(work(), group="route-snapshot")
