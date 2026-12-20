@@ -295,6 +295,47 @@ def test_a_commit_that_only_reaches_the_wal_changes_the_database_stamp(tmp_path)
         writer.close()
 
 
+def test_a_wal_commit_in_the_clock_tick_of_the_one_before_changes_the_database_stamp(tmp_path):
+    """The log can keep its size, header, last bytes and times through a commit; its index cannot."""
+    db = tmp_path / "state.sqlite"
+    wal = Path(f"{db}-wal")
+    writer = sqlite3.connect(db)
+    try:
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute("PRAGMA synchronous=OFF")  # no wait for the disk: two commits fit in one clock tick
+        writer.execute("CREATE TABLE notes (n INTEGER PRIMARY KEY, note TEXT)")
+
+        def commit() -> None:
+            writer.execute("INSERT INTO notes (note) VALUES ('a note')")
+            writer.commit()
+
+        def log_times() -> tuple[int, int, int]:
+            status = wal.stat()
+            return status.st_size, status.st_mtime_ns, status.st_ctime_ns
+
+        # A long log that is all in the database: the next commits write over it from its start, so it
+        # stays as long as it is.
+        for _ in range(400):
+            commit()
+        writer.execute("PRAGMA wal_checkpoint(RESTART)").fetchall()
+        commit()
+
+        same_tick = 0
+        for _ in range(100):
+            commit()
+            before, times = source_reads.db_change_stamp(db), log_times()
+            commit()
+            if log_times() != times:
+                continue  # the clock ticked between the two commits
+            same_tick += 1
+            assert source_reads.db_change_stamp(db) != before
+        if not same_tick:
+            pytest.skip("this file system gave every commit its own time")
+    finally:
+        writer.close()
+
+
 def test_a_directory_listing_sees_a_file_created_just_after_it_was_read(tmp_path):
     directory = tmp_path / "projects"
     directory.mkdir()

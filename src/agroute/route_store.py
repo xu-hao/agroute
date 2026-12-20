@@ -9,6 +9,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 
 from .source_reads import KEPT, db_change_stamp, touch
 from .validation import AgRouteError
@@ -151,12 +152,18 @@ def read_route_records_kept(root: Path) -> list[dict]:
 
     Events are only ever appended, so a later call reads just the events after the last one it saw, and
     the records it saw before come back as the same objects. It checks the row count too: a store that
-    lost or rewrote events is read again in full.
+    lost or rewrote events is read again in full. A store that is gone takes the records read from it
+    along; one that cannot be looked at raises, and what was read from it stays.
     """
-    db_path = root / DATABASE
-    if db_path.is_symlink() or not db_path.is_file():
-        return []
     key = str(root)
+    try:
+        there = stat.S_ISREG(os.lstat(root / DATABASE).st_mode)
+    except (FileNotFoundError, NotADirectoryError):
+        there = False
+    if not there:
+        if _ROUTE_EVENTS.pop(key, None) is not None:
+            CHANGED_STORES.add(key)
+        return []
     with _connect(root, writable=False) as db:
         if db is None:
             return []

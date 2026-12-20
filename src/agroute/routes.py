@@ -1696,8 +1696,13 @@ def load_repository_routes(
     raw_observations: list[dict] = []
     hh_events: list[dict] = []
     store = str(state_root)
+    logs = tuple(str(hh_root / name) for name in ("outcomes.jsonl", "pending.jsonl", "decision-events.jsonl")) if hh_root is not None else ()
+    for path in _STORE_JSONL.get(store, ()):
+        if path not in logs:  # read under a howhard directory that is gone: not kept, and not saved again
+            KEPT.pop(("store-rows", path), None)
+            CHANGED_STORES.add(store)
+    _STORE_JSONL[store] = logs
     if hh_root is not None:
-        _STORE_JSONL[store] = tuple(str(hh_root / name) for name in ("outcomes.jsonl", "pending.jsonl", "decision-events.jsonl"))
         obs_by_decision, raw_observations = _load_howhard_observations(
             hh_root, lambda path: _jsonl_rows(path, _observation_fields, store)
         )
@@ -2126,23 +2131,33 @@ def _restore_store(cache: Path, store: str) -> None:
         _SUMMARY_MISS[store] = misses
     for path, rows in jsonl.items():
         KEPT.setdefault(("store-rows", path), rows)
+    if jsonl:
+        _STORE_JSONL[store] = tuple(jsonl)
 
 
 def _save_store(cache: Path, store: str) -> bool:
     """Save one repository's records, observation rows and settled entries in one file.
 
     One file, so the entries keep pointing at the very records they were built from. It holds the task
-    text and invocations that the repository's own route store and howhard files already hold.
+    text and invocations that the repository's own route store and howhard files already hold, and no
+    longer than they do: with its route store and its howhard directory gone, the file is removed.
     """
-    return snapshot_cache.save(_store_file(cache, store), (
-        store,
-        _ROUTE_EVENTS.get(store),
-        KEPT.get(("route-records", store)),
-        {route_id: held for route_id, held in _PLAN_ENTRIES.get(store, {}).items() if held[3]},
-        _OBSERVED_ENTRIES.get(store, {}),
-        _SUMMARY_MISS.get(store),
-        {path: KEPT[("store-rows", path)] for path in _STORE_JSONL.get(store, ()) if ("store-rows", path) in KEPT},
-    ))
+    events = _ROUTE_EVENTS.get(store)
+    records = KEPT.get(("route-records", store))
+    plans = {route_id: held for route_id, held in _PLAN_ENTRIES.get(store, {}).items() if held[3]}
+    observed = _OBSERVED_ENTRIES.get(store, {})
+    jsonl = {path: KEPT[("store-rows", path)] for path in _STORE_JSONL.get(store, ()) if ("store-rows", path) in KEPT}
+    if events is None and records is None and not plans and not observed and not jsonl:
+        try:
+            _store_file(cache, store).unlink()
+        except FileNotFoundError:
+            pass
+        except OSError:
+            return False
+        return True
+    return snapshot_cache.save(
+        _store_file(cache, store), (store, events, records, plans, observed, _SUMMARY_MISS.get(store), jsonl)
+    )
 
 
 def flush_snapshot_cache() -> None:

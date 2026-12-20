@@ -1312,8 +1312,16 @@ not create a howhard capability observation. JSON exposes `route_status`, `outco
     that reached only the write-ahead log is seen), a transcript, a rollout or another runtime file when its size or one of its times changed (a file whose
     times are less than two clock ticks old, 20 ms, is read again, because a change within the tick it was
     read in could leave them as they are), and a directory listing when its modification time changed more than two
-    seconds ago. A source that cannot be read is read again by the next refresh, and a source or
-    repository that fails hides nothing of the others. The nested values of a snapshot can be shared
+    seconds ago. The howhard log files of a repository (`outcomes.jsonl`, `pending.jsonl` and
+    `decision-events.jsonl`) are read as logs that only grow, where a correction is a new line that
+    amends an earlier one: a refresh reads the lines added since its last read, after checking that
+    the file is the same one (device and inode), is at least as long, and has the same 4 KiB before
+    the point where that read ended. A line changed in place before those 4 KiB is therefore not seen
+    while the file stays the same file. To have such an edit seen, replace the file (write the new
+    content to a new file and rename it over the old one) or make it shorter than it was: either is
+    read from its first line. Failing that, delete `snapshot-cache/` and start `agr` again; a
+    running `agr tui` keeps what it read until it is restarted. A source that cannot be read is
+    read again by the next refresh, and a source or repository that fails hides nothing of the others. The nested values of a snapshot can be shared
     between refreshes, so a consumer must not modify them. The periodic refresh of `agr tui` waits four
     times as long as the previous read took, at most five seconds (so a read that takes 0.4 s leaves the
     read thread idle four fifths of the time), and `r` reads at once.
@@ -1337,11 +1345,20 @@ not create a howhard capability observation. JSON exposes `route_status`, `outco
       howhard observations). It holds no prompt or message text. One `routes-<hash>.bin` per repository
       holds that repository's stored route records, the observation fields a snapshot shows, and the
       finished entries. These repeat task text and invocations that the repository's own route store
-      and howhard directory already hold. The directory has mode `0700` and its files `0600`.
+      and howhard directory already hold, and for no longer than they hold them: when the route store
+      or the howhard directory of a registered repository is deleted, the next refresh over every
+      repository leaves out what was read from it when it saves the cache, and removes the file once
+      neither is left. A route store or howhard directory that cannot be looked at is not taken for a
+      deleted one, and its file stays as it is. The directory has mode `0700` and its files `0600`.
+      A cache file is read only when the file and its directory belong to the user running `agr`
+      and neither is writable by its group or by others; any other file counts as missing, and
+      nothing is saved into such a directory.
     - It is disposable. A file that is missing, truncated, damaged (each file carries its length and a
-      checksum), written by another agroute release or Python version (named in its first line), or
-      not of the expected shape is ignored and written again: the result is the same and only that
-      read is slower. A cache file can name only a fixed list of agroute data classes, so decoding one
+      checksum), written by other agroute code or another Python version, or not of the expected
+      shape is ignored and written again: the result is the same and only that read is slower. The
+      first line of each file carries a digest of agroute's own source files, so another release, and
+      also a development build with the same version number, reads none of what other code saved.
+      A process takes the digest once, when it first uses the cache (about 2 ms). A cache file can name only a fixed list of agroute data classes, so decoding one
       runs no code. Deleting the directory is always safe.
     - Writing never delays a refresh or another process. A process writes when it ends, only the
       files whose content changed, each as a complete temporary file renamed over the old one, so a

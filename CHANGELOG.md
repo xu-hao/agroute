@@ -16,8 +16,13 @@
   under one, and a refresh takes about half the time it did. The cache works like git's index (an
   entry is used only while its source's change stamp is identical), holds no liveness (who is running
   is evaluated by every process on every refresh), keeps prompt and message text out of the tracker
-  facts, and is disposable: a missing, damaged or other-version file only makes one read slower. A
-  file changed within the clock tick it was read in is read again. The output is unchanged. The
+  facts, and is disposable: a missing or damaged file, or one written by other agroute code (each
+  file names a digest of agroute's source, so a development build with the same version reads none
+  of it), only makes one read slower. A cache file is read only when it and its directory belong to
+  the user and nobody else can write them, and what it held of a deleted route store or howhard
+  directory is dropped when the cache is next saved. A file changed within the clock tick it was
+  read in is read again. The howhard log files are read as logs that only grow; the reference says
+  what an in-place edit of an earlier line needs to be seen. The output is unchanged. The
   periodic refresh of `agr tui` now waits four times as long as the last read took (at most five
   seconds), so it no longer keeps a core busy.
 

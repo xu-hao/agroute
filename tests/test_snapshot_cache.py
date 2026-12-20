@@ -12,17 +12,22 @@ from pathlib import Path
 import pickle
 import shutil
 import sqlite3
+import subprocess
+import sys
 import threading
 import zlib
 
 import pytest
 
+import agroute
 from agroute import Router, native_codex, routes, snapshot_cache, source_reads
 from agroute.adapters import get_adapter
 from agroute.cli import main
+from agroute.liveness import capture_process_identity
 from agroute.native_agy import AgyNativeTracker
 from agroute.native_claude import default_state_root
 from agroute.native_codex import CodexNativeTracker
+from agroute.route_store import append_route_records
 
 import snapshot_world
 from snapshot_world import (
@@ -71,6 +76,19 @@ def _without_cache(world) -> dict:
     """What a process with no cache at all reads: the reference every cached read must equal."""
     shutil.rmtree(world.cache, ignore_errors=True)
     return read_in_new_process(world)["snapshot"]
+
+
+def _cache_text(world) -> bytes:
+    return b"".join(path.read_bytes() for path in _cache_files(world))
+
+
+def _router_here(world, monkeypatch) -> Router:
+    """A router of this process that sees the fixture's claude processes, as the child processes do."""
+    claude = get_adapter("claude")
+    real_tracker = claude.native_agent_tracker
+    monkeypatch.setattr(claude, "native_agent_tracker", lambda **paths: real_tracker(
+        proc_root=world.claude_machine.proc, tasks_root=world.claude_machine.tasks, **paths))
+    return Router(world.cfg, project=world.repos["one"], include_user_config=False)
 
 
 # -- a new process starts from what the last one read ----------------------------------------------------
@@ -244,7 +262,7 @@ class _RunsACommand:
 
 def _naming_a_command(path: Path, marker: Path) -> None:
     payload = pickle.dumps({("codex-rollout", "x"): (1, _RunsACommand(marker))}, protocol=5)
-    path.write_bytes(snapshot_cache.MAGIC + snapshot_cache._FRAME.pack(len(payload), zlib.crc32(payload)) + payload)
+    path.write_bytes(snapshot_cache.magic() + snapshot_cache._FRAME.pack(len(payload), zlib.crc32(payload)) + payload)
 
 
 @pytest.mark.parametrize("damage", [
@@ -276,6 +294,85 @@ def test_a_cache_file_that_is_a_symlink_is_not_followed(world, tmp_path):
     facts.symlink_to(elsewhere)
     assert snapshot_cache.load(facts) is None
     assert read_in_new_process(world)["snapshot"] == expected
+
+
+def test_a_cache_written_by_other_agroute_source_is_not_read(world, tmp_path):
+    def code(name: str, added: str = "") -> dict[str, str]:
+        """A copy of the agroute that runs these tests, with the same version and maybe one more line."""
+        root = tmp_path / name
+        shutil.copytree(Path(agroute.__file__).parent, root / "agroute", ignore=shutil.ignore_patterns("__pycache__"))
+        if added:
+            with (root / "agroute" / "validation.py").open("a", encoding="utf-8") as handle:
+                handle.write(added)
+        return {"PYTHONPATH": os.pathsep.join(filter(None, [str(root), os.environ.get("PYTHONPATH")]))}
+
+    def read(env: dict[str, str]) -> dict:
+        result = read_in_new_process(world, env=env)
+        copy = env["PYTHONPATH"].split(os.pathsep)[0]
+        assert any(entry.startswith(copy) for entry in result["opened"])  # the process ran that copy
+        return result
+
+    def read_again(result: dict) -> bool:
+        return all(opened(result, world.sources[name]) for name in FILES)
+
+    def read_nothing(result: dict) -> bool:
+        return not any(opened(result, world.sources[name]) for name in FILES)
+
+    first = read_in_new_process(world)
+    # The same source installed somewhere else is the same code: it starts from the cache.
+    assert read_nothing(read(code("same")))
+    # One more line in one module, under the same version number, is other code: it reads everything.
+    changed = code("changed", "\n# a development build: the same version, another source\n")
+    other = read(changed)
+    assert read_again(other)
+    assert other["snapshot"] == first["snapshot"]
+    # It left its own cache, which it reads, and which the first code in turn does not.
+    assert read_nothing(read(changed))
+    assert read_again(read_in_new_process(world))
+
+
+@pytest.mark.parametrize("what, mode", [("file", 0o620), ("file", 0o602), ("directory", 0o720), ("directory", 0o702)])
+def test_a_cache_someone_else_could_have_written_is_not_read(tmp_path, what, mode):
+    path = tmp_path / "cache" / "facts.bin"
+    assert snapshot_cache.save(path, {"value": 1})
+    assert snapshot_cache.load(path) == {"value": 1}
+
+    os.chmod(path if what == "file" else path.parent, mode)
+
+    assert snapshot_cache.load(path) is None
+    if what == "directory":  # and nothing is saved where others can write
+        before = {entry.name: entry.read_bytes() for entry in path.parent.iterdir()}
+        assert snapshot_cache.save(path, {"value": 2}) is False
+        assert {entry.name: entry.read_bytes() for entry in path.parent.iterdir()} == before
+    else:  # a save replaces the file with one only its owner can write
+        assert snapshot_cache.save(path, {"value": 2})
+        assert path.stat().st_mode & 0o077 == 0
+        assert snapshot_cache.load(path) == {"value": 2}
+
+
+def test_a_cache_of_another_user_is_neither_read_nor_written(tmp_path, monkeypatch):
+    path = tmp_path / "cache" / "facts.bin"
+    assert snapshot_cache.save(path, {"value": 1})
+    before = path.read_bytes()
+
+    someone_else = os.geteuid() + 1
+    monkeypatch.setattr(os, "geteuid", lambda: someone_else)
+
+    assert snapshot_cache.load(path) is None
+    assert snapshot_cache.save(path, {"value": 2}) is False
+    assert [entry.name for entry in path.parent.iterdir()] == ["facts.bin"] and path.read_bytes() == before
+
+
+def test_a_cache_directory_others_can_write_is_left_alone_by_a_snapshot(world):
+    expected = read_in_new_process(world)["snapshot"]
+    os.chmod(world.cache, 0o777)
+    before = _tree(world.cache)
+
+    second = read_in_new_process(world)
+
+    assert second["snapshot"] == expected
+    assert all(opened(second, world.sources[name]) for name in FILES)  # read again, not taken from there
+    assert _tree(world.cache) == before
 
 
 def test_two_processes_writing_at_once_both_leave_a_valid_cache(world):
@@ -335,6 +432,116 @@ def test_entries_of_deleted_sources_and_unregistered_repositories_are_removed(wo
     assert not any(names(path) for path in gone)
     assert len(_cache_files(world)) == 2
     assert after["snapshot"] == _without_cache(world)
+
+
+# What the cache of a repository holds of its route store, and of its howhard directory.
+_STORE_TEXT = {"one": [b"work for codex"], "two": [b"work for claude"]}
+_HOWHARD_TEXT = {"one": [b"Observed in one", b"Task of the closed route"], "two": [b"Observed in two", b"A decision nobody planned"]}
+
+
+def _observe(world) -> None:
+    """An outcome nobody planned, with its task text, in the howhard log of each repository."""
+    for name, repo in world.repos.items():
+        with (repo / ".git" / "howhard" / "outcomes.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({
+                "id": f"execution-{name}", "outcome": "passed", "observed_at": "2026-12-13T09:08:00Z",
+                "task_text": f"Observed in {name}", "model": "codex/gpt-5.4", "effort": "high",
+            }) + "\n")
+
+
+def _delete(world, repo: str, what: str) -> list[bytes]:
+    """Delete the route store, the howhard directory or both of a repository; the text that went with them."""
+    gone: list[bytes] = []
+    if what in ("store", "both"):
+        for path in (world.repos[repo] / ".agroute").glob("routes.sqlite3*"):
+            path.unlink()
+        gone += _STORE_TEXT[repo]
+    if what in ("howhard", "both"):
+        shutil.rmtree(world.repos[repo] / ".git" / "howhard")
+        gone += _HOWHARD_TEXT[repo]
+    return gone
+
+
+@pytest.mark.parametrize("repo, what", [
+    ("two", "store"), ("two", "howhard"), ("two", "both"), ("one", "howhard"), ("one", "both"),
+])
+def test_what_was_read_from_a_deleted_store_or_howhard_directory_leaves_the_cache(world, repo, what):
+    _observe(world)
+    read_in_new_process(world)
+    assert all(text in _cache_text(world) for text in _STORE_TEXT[repo] + _HOWHARD_TEXT[repo])
+
+    gone = _delete(world, repo, what)  # the repository itself stays, and stays registered
+    after = read_in_new_process(world)
+
+    assert not [text for text in gone if text in _cache_text(world)]
+    if (repo, what) == ("two", "both"):
+        assert len(_cache_files(world)) == 2  # nothing is left to keep of it
+    # The next processes start from a cache without it and do not write it again. (The first of them may
+    # find the empty route store the one before made for its receipt summaries; then nothing changes.)
+    assert read_in_new_process(world)["snapshot"] == after["snapshot"]
+    tree = _tree(world.cache)
+    assert read_in_new_process(world)["snapshot"] == after["snapshot"]
+    assert _tree(world.cache) == tree
+    assert not [text for text in gone if text in _cache_text(world)]
+    assert after["snapshot"] == _without_cache(world)
+
+
+def test_a_store_deleted_under_a_running_process_is_not_saved_by_it(world, monkeypatch):
+    _observe(world)
+    router = _router_here(world, monkeypatch)
+    router.snapshot(now=NOW)
+    routes.flush_snapshot_cache()  # as when the process ends
+    assert all(text in _cache_text(world) for text in _STORE_TEXT["two"] + _HOWHARD_TEXT["two"])
+    assert len(_cache_files(world)) == 3
+
+    gone = _delete(world, "two", "both")
+    router.snapshot(now=NOW)
+    routes.flush_snapshot_cache()
+
+    assert not [text for text in gone if text in _cache_text(world)]
+    assert len(_cache_files(world)) == 2
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+def test_the_rows_of_a_deleted_howhard_log_leave_the_cache_when_nothing_else_changed(world, replaced):
+    world.sources["receipts-two"].unlink()  # the second repository has a howhard log and no receipts
+    _observe(world)
+    read_in_new_process(world)
+    assert b"Observed in two" in _cache_text(world)
+
+    shutil.rmtree(world.repos["two"] / ".git" / "howhard")
+    if replaced:  # another, empty howhard directory is found in its place
+        (world.repos["two"] / ".howhard").mkdir()
+    after = read_in_new_process(world)
+
+    assert b"Observed in two" not in _cache_text(world)
+    assert after["snapshot"] == _without_cache(world)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root reads a directory whatever its mode")
+@pytest.mark.parametrize("unreadable", [".agroute", ".git"])
+def test_a_store_that_cannot_be_read_for_a_moment_keeps_its_cache(world, unreadable):
+    # A finished route in the second repository, so its cache holds an entry built from its records.
+    Router(world.repos["two"] / "agroute.toml", project=world.repos["two"], include_user_config=False).close_route(
+        world.routes["claude"], status="done", now="2026-12-13T09:05:00Z")
+    _observe(world)
+    first = read_in_new_process(world)
+    saved = {path: path.read_bytes() for path in _cache_files(world)}
+    directory = world.repos["two"] / unreadable  # of the route store, or of the howhard directory
+    mode = directory.stat().st_mode & 0o777
+
+    os.chmod(directory, 0)
+    try:
+        # Whether or not this process can show the other repositories: it is not told that anything is gone.
+        read_in_new_process(world, wait=False).communicate(timeout=120)
+    finally:
+        os.chmod(directory, mode)
+
+    assert {path: path.read_bytes() for path in _cache_files(world)} == saved
+    after = read_in_new_process(world)
+    assert after["snapshot"] == first["snapshot"]
+    assert not any(opened(after, world.sources[name]) for name in FILES)
+    assert world.decisions["claude"] not in after["summaries"]
 
 
 def test_files_left_by_a_killed_writer_are_removed_once_they_are_old(world):
@@ -659,6 +866,88 @@ def test_an_appended_file_is_read_from_where_the_last_read_ended(tmp_path, monke
     assert [row["n"] for row in read()] == [4]
     path.unlink()
     assert source_reads.appended_rows(("test-rows", str(path)), path, fields)[0] == []
+
+
+def test_an_earlier_line_changed_in_a_log_is_seen_once_the_file_is_replaced(tmp_path):
+    path = tmp_path / "outcomes.jsonl"
+
+    def lines(first: str, count: int) -> str:
+        outcomes = [first] + ["failed"] * (count - 1)
+        return "".join(json.dumps({"id": n, "outcome": outcome, "pad": "x" * 2000}) + "\n" for n, outcome in enumerate(outcomes))
+
+    def read() -> list[str]:
+        rows, _ = source_reads.appended_rows(("test-rows", str(path)), path, lambda row: row["outcome"])
+        return rows
+
+    path.write_text(lines("failed", 10), encoding="utf-8")
+    assert read() == ["failed"] * 10
+    # The log is read as one that only grows. A new file in its place is read from its first line.
+    replacement = tmp_path / "outcomes.jsonl.new"
+    replacement.write_text(lines("passed", 11), encoding="utf-8")
+    replacement.replace(path)
+    assert read() == ["passed"] + ["failed"] * 10
+
+
+@pytest.mark.parametrize("dies", ["owner", "worker"])
+def test_a_process_that_died_between_two_refreshes_is_seen_by_the_second(world, monkeypatch, dies):
+    router = _router_here(world, monkeypatch)
+    decision, _ = _insert_howhard_v9_decision(
+        world.repos["one"] / ".git" / "howhard", task_text="A task with a process",
+        created_at="2026-12-13T09:07:00+00:00", giant_bytes=2_000,
+    )
+    route_id = router.plan(
+        "codex", {"decision_id": decision, "chosen": {"model": "codex/gpt-5.4", "effort": "high"}},
+        prompt="work of a process", session_id="a-session-no-tracker-knows", now="2026-12-13T09:07:30Z",
+    )["route_id"]
+    process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+    try:
+        attach = {"format": "agroute-route-attach-v1", "route_id": route_id}
+        dying = capture_process_identity(process.pid)
+        append_route_records(router.config.state_root, [
+            {**attach, "owner_process": dying, "worker_name": "worker"},
+        ] if dies == "owner" else [
+            {**attach, "owner_process": capture_process_identity(os.getpid())}, {**attach, "worker_process": dying},
+        ])
+        other = "worker" if dies == "owner" else "owner"
+
+        first = router.show_route(route_id, now=NOW)
+        assert first[f"{dies}_alive"] is True
+        assert first["run_state"] == "running"
+
+        process.kill()
+        process.wait()
+        # Nothing the route was read from changed: no record, no file. Only the process is gone.
+        second = router.show_route(route_id, now=NOW)
+        assert second[f"{dies}_alive"] is False
+        assert second["run_state"] == "ended"
+        assert second[f"{other}_alive"] == first[f"{other}_alive"]
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait()
+
+
+def test_a_route_changed_by_its_reader_is_as_it_was_read_in_the_next_snapshot(world, monkeypatch):
+    """The nested values of a route are shared between refreshes; the route itself is the reader's own."""
+    router = _router_here(world, monkeypatch)
+
+    def change(snapshot: dict) -> None:
+        for route in snapshot["routes"]:
+            route["label"] = "changed by the reader"
+            route["added by the reader"] = True
+            del route["status"]
+
+    first = router.snapshot(now=NOW)
+    as_read = deepcopy(first)
+    # A route with stored records and a decision nobody planned: both kinds of entry a refresh keeps.
+    assert {world.decisions["closed"], world.decisions["unplanned"]} <= {r.get("decision_id") for r in as_read["routes"]}
+    change(first)  # the routes this refresh built
+
+    second = router.snapshot(now=NOW)
+    assert second == as_read
+    change(second)  # the routes this refresh kept from the first
+
+    assert router.snapshot(now=NOW) == as_read
 
 
 def test_a_new_turn_reads_only_the_turns_of_its_own_thread(tmp_path, monkeypatch):
