@@ -612,6 +612,14 @@ carries valid quota evidence) replaces the agent's stored quota-window set, drop
 older plan (such as `argon`, `argon-weekly`, and `gemini-argon-wtu-weekly`) when the new plan
 reports only `"Gemini Models"` and `"Claude and GPT models"`. Without a separate Argon bucket,
 Argon models resolve against the combined Gemini quota (`gemini-weekly` / `gemini-5h`).
+Antigravity ends a worker that has used up its third-party quota with `Third-party quota reached.
+… Resets in 148h30m35s.` `agr usage ingest --agent agy` reads that refusal from the `error:` line,
+the `AGY_ERROR:` line, the stream's `result` event with `status = "ERROR"`, or the same text after
+`HTTP 429:`. It marks only the `3p` group as rejected, so Claude and GPT models are excluded until the
+reset and Gemini models stay eligible. The message names no window: a reset more than five hours away
+(or not given) is recorded on `3p-weekly`, a closer one on `3p-5h`, and `--tier` overrides both. The
+reset is counted from the time of the ingest, or from `--now`. The same words in a worker's own
+output are ignored.
 Individual malformed buckets or rows are isolated as `status = "invalid"` with `probe.warnings`
 while sibling buckets in the same report still apply. A
 partial or failed report keeps existing valid tiers. `agr usage clear` (with `--agent X`
@@ -1044,7 +1052,9 @@ to the route's live `agr exec` and prints `{"route_id", "action": "send", "mode"
 <session>` for Claude, `--conversation <id>` for Antigravity, or `thread/resume` for Codex,
 appends to the recorded output files, and reads the message from stdin) and prints
 `"mode": "resumed"` with `session_id` and `exec_pid`. Without recorded output files the
-resumed turn writes to `<state_root>/exec/<route_id>.resume.log`.
+resumed turn writes its stream to `<state_root>/exec/<route_id>.resume.log` and its stderr to
+`<state_root>/exec/<route_id>.resume.stderr.log`, so the stream stays collectable by
+`howhard usage collect`.
 
 **`agr interrupt <route_id>`** stops the current turn of the route's live `agr exec` worker
 and prints the same shape with `"action": "interrupt"`. The worker reports the interrupted

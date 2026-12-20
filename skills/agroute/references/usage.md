@@ -56,6 +56,9 @@ agr usage ingest --agent claude --tier fable-weekly --text "HTTP 429: You've hit
 
 # Antigravity quota/status output
 agr usage ingest --agent agy --file /tmp/agy-usage.txt --json
+
+# Antigravity third-party quota refusal: blocks only its Claude and GPT models until the reset
+agr usage ingest --agent agy --text "error: Third-party quota reached. ... Resets in 148h30m35s." --json
 ```
 
 ## Explicitly set or clear quota windows and cooldowns

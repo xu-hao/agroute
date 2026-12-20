@@ -2,7 +2,7 @@
 
 from contextlib import contextmanager
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
 import inspect
@@ -3149,6 +3149,57 @@ def _parse_text_usage(raw_text, patch, *, agent=None):
     return changed
 
 
+_AGY_HOST_ERROR_LINE_RE = re.compile(
+    r"(?:error:|AGY_ERROR:|HTTP 429\b|Third-party quota reached\b)", re.IGNORECASE
+)
+_AGY_THIRD_PARTY_REFUSAL_RE = re.compile(
+    r"\bThird-party quota reached\b"
+    r"(?:.*?\bResets in (?=\d)(?:(?P<days>\d+)d)?(?:(?P<hours>\d+)h)?(?:(?P<minutes>\d+)m)?(?:(?P<seconds>\d+)s)?)?",
+    re.IGNORECASE,
+)
+
+
+def _agy_host_error_texts(raw_text):
+    """Yield error text Antigravity itself wrote: its stderr lines and the stream's failed `result`.
+
+    Worker messages and successful results are model output, so a quoted refusal there is not one.
+    """
+    try:
+        values = [json.loads(raw_text)]
+    except ValueError:
+        values = []
+        for line in raw_text.splitlines():
+            line = line.strip()
+            if _AGY_HOST_ERROR_LINE_RE.match(line):
+                yield line
+                continue
+            try:
+                values.append(json.loads(line))
+            except ValueError:
+                continue
+    for value in values:
+        result = value.get("result") if isinstance(value, dict) and value.get("event") == "result" else None
+        if isinstance(result, dict) and result.get("status") == "ERROR" and isinstance(result.get("error"), str):
+            yield result["error"]
+
+
+def _agy_third_party_refusal(raw_text, now_dt):
+    """Return `(tier, window)` for the last third-party quota refusal in `raw_text`, or `None`.
+
+    The refusal names no window, only the time left, so more than five hours means the weekly one.
+    """
+    found = None
+    for error in _agy_host_error_texts(raw_text):
+        found = _AGY_THIRD_PARTY_REFUSAL_RE.search(error) or found
+    if found is None:
+        return None
+    left = timedelta(**{unit: int(value) for unit, value in found.groupdict().items() if value})
+    window = {**_empty_window(), "status": "rejected"}
+    if left:
+        window["reset_at"] = format_timestamp((now_dt or _now_utc()) + left)
+    return ("3p-5h" if timedelta(0) < left <= timedelta(hours=5) else "3p-weekly"), window
+
+
 def parse_native_usage(agent, raw_text, *, tier=None, now=None, claude_logged_in=False):
     agent_id(agent, "agent")
     if tier is not None:
@@ -3160,6 +3211,13 @@ def parse_native_usage(agent, raw_text, *, tier=None, now=None, claude_logged_in
     recognized = _parse_json_events(raw_text, patch, agent=agent, now_dt=now_dt, claude_logged_in=claude_logged_in)
     if recognized is None:
         recognized = _parse_text_usage(raw_text, patch, agent=agent)
+    if agent == "agy" and (refusal := _agy_third_party_refusal(raw_text, now_dt)):
+        refused_tier, window = refusal
+        patch.setdefault("tiers", {})[tier or refused_tier] = window
+        if patch.get("rate_limited") is True:  # an "HTTP 429" prefix must not block Gemini too
+            patch.pop("rate_limited")
+            patch.pop("cooldown_until", None)
+        recognized = True
     if not recognized:
         raise AgRouteError(f"usage ingest: no recognizable native usage or rate-limit data found for '{agent}'")
     availability = patch.get("availability", {})
