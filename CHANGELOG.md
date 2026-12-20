@@ -11,6 +11,20 @@
   was rewritten or replaced, those bytes no longer match, so it is read again from the start instead
   of from the middle of content that was never read. Temporary files that a killed save leaves in
   that directory are removed once they are a day old.
+- **Stop counting subagents of a killed Claude session as running, and make Active agents match the
+  running count (#275).** A killed `claude` process records no end for its subagents. Once the session
+  was resumed, a new process held it and the dead subagents counted as running again, so `agr tui`
+  showed 11 running while **Active agents** listed 5. A subagent last written before the live process
+  started now ends with `owner_gone`. One the live process started or resumed keeps running, and so does
+  one whose process start time cannot be read. **Active agents** now lists exactly the agents the header
+  counts, including a running agent whose route is `done`, `switched` or `cancelled`. Route rows carry
+  a new `running_verified` field for this.
+- **Recognize Antigravity's third-party quota refusal in `agr usage ingest` (#270).** `Third-party quota
+  reached. … Resets in 148h30m35s.` was refused as unrecognized, and behind an `HTTP 429:` prefix it
+  blocked all of Antigravity without a reset time. It now excludes only the Claude and GPT models, until
+  the reset it names.
+- Write a resumed `agr exec` worker's stderr to `<route_id>.resume.stderr.log`, so `<route_id>.resume.log`
+  holds only the stream and `howhard usage collect` can read it (#270).
 
 ## 0.15.2 — 2026-12-16
 

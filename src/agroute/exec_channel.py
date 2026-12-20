@@ -1065,16 +1065,14 @@ def deliver(config, target: dict, op: str, message: str | None, *, exec_command:
             return {"route_id": route_id, "action": op, "mode": "live", **{k: v for k, v in reply.items() if k != "ok"}}
         if not meta.get("session_id"):
             raise AgRouteError(f"send: route '{route_id}' worker reported no session id to resume")
-        log = Path(meta_path_for(state_root, route_id)).with_suffix(".resume.log")
-        log_handle = open(log, "ab")
-        try:
+        meta_path = Path(meta_path_for(state_root, route_id))
+        error_log = meta_path.with_suffix(".resume.stderr.log")
+        with open(meta_path.with_suffix(".resume.log"), "ab") as log_handle, open(error_log, "ab") as error_handle:
             child = subprocess.Popen(
                 [*exec_command, "exec", route_id, "--resume", "--state-dir", str(state_root), *exec_args],
-                stdin=subprocess.PIPE, stdout=log_handle, stderr=log_handle,
+                stdin=subprocess.PIPE, stdout=log_handle, stderr=error_handle,
                 cwd=meta.get("cwd") or None, start_new_session=True,
             )
-        finally:
-            log_handle.close()
         child.stdin.write(message.encode("utf-8"))
         child.stdin.close()
         start_deadline = time.monotonic() + wait_s
@@ -1087,7 +1085,7 @@ def deliver(config, target: dict, op: str, message: str | None, *, exec_command:
                 break
             time.sleep(0.05)
         if child.poll() is not None and child.returncode != 0:
-            raise AgRouteError(f"send: resumed agr exec exited with code {child.returncode}; see {log}")
+            raise AgRouteError(f"send: resumed agr exec exited with code {child.returncode}; see {error_log}")
     return {"route_id": route_id, "action": "send", "mode": "resumed", "host": meta.get("host"),
             "session_id": meta.get("session_id"), "exec_pid": child.pid}
 

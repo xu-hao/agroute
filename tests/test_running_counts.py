@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 
@@ -482,3 +483,115 @@ def test_stored_agy_subagent_hook_records_are_read_as_claude(setup, monkeypatch)
     assert snap["running_verified_count"] == 2  # w1 once, plus the genuine agy-1
     assert [(a["host"], a["agent_id"]) for a in snap["unrouted_agents"]] == [("agy", "agy-1")]
     assert {"host": "claude", "session_id": "s1"} in scanned["claude"]
+
+
+# -- #275: the Active agents filter lists exactly what the header counts ----------------------
+
+
+@pytest.fixture
+def counted_world(setup, capsys):
+    """Routes in every state the header count and the Active agents filter must agree on."""
+    router, cfg, _ = setup
+    root = router.config.state_root
+    ids: dict[str, str] = {}
+
+    def route(name: str, n: int) -> str:
+        ids[name] = router.plan(
+            "claude",
+            {"decision_id": f"{n:02x}" * 32, "chosen": {"model": "claude/claude-opus-5-5", "effort": "high"}},
+            prompt=name, now=f"2026-11-30T10:01:{n:02d}Z",
+        )["route_id"]
+        return ids[name]
+
+    workers: list[subprocess.Popen] = []
+
+    def attach_worker(rid: str) -> None:
+        worker = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(60)"])
+        workers.append(worker)
+        assert main(["attach", rid, "--worker-pid", str(worker.pid), "--json", "--config", str(cfg),
+                     "--no-user-config", "--state-dir", str(root)]) == 0
+        capsys.readouterr()
+
+    try:
+        events = [_event("a-open", "started", route_id=route("open", 20))]
+        for n, (name, status) in enumerate((("switched", "switched"), ("finished", "done"),
+                                           ("cancelled", "cancelled")), start=21):
+            events.append(_event(f"a-{name}", "started", route_id=route(name, n)))
+        events += [
+            _event("a-ended", "started", route_id=route("ended", 24)),
+            _event("a-ended", "ended", route_id=ids["ended"], source="hook:SubagentStop"),
+            _event("a-lone", "started"),
+        ]
+        reported = route("reported", 25)  # a launch only the model reported
+        append_route_records(root, events + [
+            {"format": ROUTE_ATTACH_FORMAT, "route_id": reported, "attached_at": NOW, "subagent_id": "m1"},
+        ])
+        for name, status in (("switched", "switched"), ("finished", "done"), ("cancelled", "cancelled")):
+            router.close_route(ids[name], status=status, now="2026-11-30T10:05:00Z")
+        attach_worker(route("wrapped", 26))
+        attach_worker(route("outcome", 27))  # its howhard outcome finished the route; the worker lives on
+        (router.config.capture_root / ".git" / "howhard" / "outcomes.jsonl").write_text(json.dumps({
+            "id": "obs-outcome", "decision_id": f"{27:02x}" * 32, "model": "claude/claude-opus-5-5",
+            "effort": "high", "outcome": "clean", "observed_at": "2026-11-30T10:06:00Z",
+        }) + "\n", encoding="utf-8")
+        yield router, ids
+    finally:
+        for worker in workers:
+            worker.kill()
+            worker.wait()
+
+
+COUNTED = {"open", "switched", "finished", "cancelled", "wrapped"}  # plus the unrouted agent a-lone
+
+
+def test_the_header_counts_a_running_agent_whose_route_is_closed(counted_world):
+    router, ids = counted_world
+    snap = router.snapshot(all_repos=False)
+    by_name = {name: _route(snap, rid) for name, rid in ids.items()}
+    assert by_name["switched"]["route_status"] == "switched" and by_name["switched"]["run_state"] == "running"
+    outcome = by_name["outcome"]  # the case the count leaves out: a finished route's worker process
+    assert (outcome["route_status"], outcome["run_state"], outcome["run_source"]) == ("done", "running", "process")
+    assert snap["running_verified_count"] == len(COUNTED) + 1
+
+
+def test_snapshot_marks_the_routes_the_header_counts(counted_world):
+    router, ids = counted_world
+    snap = router.snapshot(all_repos=False)
+    marked = {name for name, rid in ids.items() if _route(snap, rid)["running_verified"]}
+    assert marked == COUNTED
+    assert len(marked) + len(snap["unrouted_agents"]) == snap["running_verified_count"]
+    assert all(row["running_verified"] is False for row in snap["routes"] if row["route_id"] not in ids.values())
+
+
+@pytest.mark.parametrize("history", ["shown", "hidden"])
+def test_active_agents_lists_exactly_the_agents_the_header_counts(counted_world, history):
+    pytest.importorskip("textual")
+    import asyncio
+    from agroute.tui import build_app
+    from textual.widgets import DataTable, Input, Static
+
+    router, ids = counted_world
+
+    async def run():
+        app = build_app(lambda: router.snapshot(all_repos=False), refresh_interval=3600, probe_factory=None)
+        async with app.run_test(size=(220, 60)) as pilot:
+            await _wait_for_tui_snapshot(app, pilot)
+            if history == "hidden":
+                await pilot.press("h")
+                await pilot.pause()
+            await pilot.press("s")
+            await pilot.pause()
+            app.screen.query_one("#filter-query", Input).value = "Active agents"
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+            table = app.query_one("#routes", DataTable)
+            return (str(app.query_one("#route-subject", Static).render()),
+                    [str(row.key.value) for row in table.ordered_rows], table.row_count)
+
+    header, keys, row_count = asyncio.run(run())
+    counted = int(re.search(r"(\d+) running", header).group(1))
+    assert counted == len(COUNTED) + 1
+    assert row_count == counted and len(keys) == counted
+    assert {ids[name] for name in COUNTED} <= set(keys)
+    assert [key for key in keys if key.startswith("agent:")] == [f"agent:claude:a-lone:{router.config.project_identity}"]

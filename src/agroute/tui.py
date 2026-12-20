@@ -218,10 +218,18 @@ def _is_active_row(row: dict) -> bool:
     return rs in ("routed", "review")
 
 
+def _counts_as_running(row: dict) -> bool:
+    """Whether the header's running count includes this row.
+
+    The snapshot decides (`running_verified`), whatever the route's status, so the filter and the
+    count cannot drift apart. An unrouted agent is running by construction.
+    """
+    return bool(row.get("running_verified") or row.get("unrouted_agent"))
+
+
 def _row_matches_state(row: dict, needle: str) -> bool:
     if needle == "active_agents":
-        return (_row_route_status(row) in ("routed", "review")
-                and row.get("run_state") == "running") or bool(row.get("unrouted_agent"))
+        return _counts_as_running(row)
     rs = _row_route_status(row)
     out = _row_outcome_label(row)
     return needle in (
@@ -1738,7 +1746,7 @@ def build_app(
                 completed = 0
                 visible = []
                 for row in ordered:
-                    if _is_active_row(row):
+                    if _is_active_row(row) or _counts_as_running(row):
                         visible.append(row)
                     elif completed < limit:
                         visible.append(row)
@@ -2089,7 +2097,7 @@ def build_app(
                 return []
             rows = list(self._snapshot.get("routes") or []) + self._unrouted_rows(self._snapshot)
             if not self._show_history:
-                rows = [r for r in rows if _is_active_row(r)]
+                rows = [r for r in rows if _is_active_row(r) or _counts_as_running(r)]
             return rows
 
         @staticmethod
@@ -2105,7 +2113,7 @@ def build_app(
                 "agent_id": a["agent_id"], "owner_session_id": a.get("owner_session_id"),
                 "model": a.get("model") or "—", "qualified_model": a.get("model") or "—",
                 "effort": None, "label": f"agent {a['agent_id']}",
-                "created_at": a.get("at"), "run_state": "running",
+                "created_at": a.get("at"), "run_state": "running", "running_verified": True,
             } for a in snapshot.get("unrouted_agents") or []]
 
         def action_repository(self) -> None:
