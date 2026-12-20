@@ -517,6 +517,8 @@ def test_agy_unreadable_background_transcript_is_unknown_to_scan_and_kill_all(ag
         return original_open(path, flags, *args, **kwargs)
 
     monkeypatch.setattr(os, "open", deny_transcript)
+    # The refusal comes with a change the file stamp sees (as a real chmod does), so no kept answer is reused.
+    (agy_state.system(BACKGROUND) / "logs" / "transcript.jsonl").touch()
     assert _task_event(agy_state) is None
     assert BACKGROUND not in tracker.kill_all_children(ROOT)
 

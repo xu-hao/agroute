@@ -112,10 +112,10 @@ def test_dead_owner_does_not_override_live_worker(env, monkeypatch, worker, need
                         "worker_process": capture_process_identity(os.getpid())})
     append_route_records(router.config.state_root, records)
     if worker.startswith("native"):
-        monkeypatch.setattr(routes, "_tracker_events", lambda sessions, **_: [{
+        monkeypatch.setattr(routes, "_batch_tracker_events", lambda requests, reads=None: [[{
             "format": "agroute-agent-event-v1", "host": "codex", "agent_id": "child",
             "route_id": rid, "event": "started", "source": "tracker:test", "at": "2026-12-01T01:00:00Z",
-        }])
+        }] for _ in requests])
     shown = router.show_route(rid, all_repos=False)
     assert shown["owner_alive"] is False
     assert shown["route_status"] == ("review" if needs_review else "routed")
@@ -222,10 +222,10 @@ def test_running_native_with_expired_worker_is_open_for_any_owner(env, monkeypat
                         "owner_process": capture_process_identity(os.getpid())})
     records.append({"format": "agroute-route-attach-v1", "route_id": rid, "worker_process": dead})
     append_route_records(router.config.state_root, records)
-    monkeypatch.setattr(routes, "_tracker_events", lambda sessions, **_: [{
+    monkeypatch.setattr(routes, "_batch_tracker_events", lambda requests, reads=None: [[{
         "format": "agroute-agent-event-v1", "host": "codex", "agent_id": "child",
         "route_id": rid, "event": "started", "source": "tracker:test", "at": "2026-12-01T01:00:00Z",
-    }])
+    }] for _ in requests])
     shown = router.show_route(rid, all_repos=False)
     assert (shown["route_status"], shown["run_state"]) == ("routed", "running")
 
@@ -265,10 +265,10 @@ def test_two_native_agents_count_with_expired_worker(env, monkeypatch):
     append_route_records(router.config.state_root, [
         {"format": "agroute-route-attach-v1", "route_id": rid, "owner_process": dead, "worker_process": dead},
     ])
-    monkeypatch.setattr(routes, "_tracker_events", lambda sessions, **_: [{
+    monkeypatch.setattr(routes, "_batch_tracker_events", lambda requests, reads=None: [[{
         "format": "agroute-agent-event-v1", "host": "codex", "agent_id": f"child-{n}",
         "route_id": rid, "event": "started", "source": "tracker:test", "at": "2026-12-01T01:00:00Z",
-    } for n in (1, 2)])
+    } for n in (1, 2)] for _ in requests])
     snapshot = router.snapshot(all_repos=False, now="2026-12-01T01:30:00Z")
     assert snapshot["running_verified_count"] == 2
 

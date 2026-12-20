@@ -18,6 +18,7 @@ import time
 from .adapters import get_adapter
 from .discovery import _claude_home, _codex_home
 from .files import atomic_write
+from .source_reads import file_stamp, kept
 from .route_store import append_route_records, read_reservation_snapshot
 from .state import StoreWriteError, _is_writable_dir, check, claim, identity_locked, store_write_error
 from .validation import (
@@ -405,10 +406,34 @@ def _discover_claude_live_patch() -> dict:
     projects_dir = _claude_home() / "projects"
     if not projects_dir.is_dir():
         return {}
-    try:
-        files = sorted(projects_dir.rglob("*.jsonl"), key=lambda p: p.stat().st_mtime_ns, reverse=True)[:5]
-    except OSError:
+    files = _newest_transcripts(projects_dir, 5)
+    if files is None:
         return {}
+    stamps = tuple((str(path), file_stamp(path)) for path in files)
+    stamp = None if any(s is None for _, s in stamps) else stamps
+    # The result follows from the newest transcripts alone, so it is kept while they are unchanged.
+    return deepcopy(kept(("claude-live-patch", str(projects_dir)), stamp, lambda: _claude_live_patch(files)))
+
+
+def _newest_transcripts(projects_dir: Path, count: int) -> list[Path] | None:
+    """The `count` most recently modified `*.jsonl` files below `projects_dir`, newest first; `None` if unreadable."""
+    found: list[tuple[int, str]] = []
+    pending = [str(projects_dir)]
+    try:
+        while pending:
+            with os.scandir(pending.pop()) as entries:
+                for entry in entries:
+                    if entry.is_dir(follow_symlinks=False):
+                        pending.append(entry.path)
+                    elif entry.name.endswith(".jsonl"):
+                        found.append((entry.stat().st_mtime_ns, entry.path))
+    except OSError:
+        return None
+    found.sort(reverse=True)
+    return [Path(path) for _, path in found[:count]]
+
+
+def _claude_live_patch(files: list[Path]) -> dict:
     patch = {}
     latest_explicit_valid_ts: str | None = None
     auth_explicit_ts = False
