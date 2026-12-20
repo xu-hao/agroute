@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Read Claude session transcripts one record at a time and resume between calls (#273).** Every
+  `agr list`, `agr show`, `agr tui` refresh and hook that covered a Claude session loaded its whole
+  transcript into memory twice, so a 6.4 GB transcript cost one call about 13 GB. Memory now follows
+  the largest record. The read offset, which the commands never saved, is kept per transcript in the
+  machine-local data directory and shared by every repository, so later calls read only what was
+  appended.
+
 ## 0.15.2 — 2026-12-16
 
 - Count each Claude subagent once and link tokened launches to their routes (#264).

@@ -1504,9 +1504,16 @@ sources. A killed agent never gets `finished` in its
 state_root=None)` returns a `ClaudeNativeTracker`; `scan(owner_sessions)` takes session ids (or
 `{host, session_id}` mappings) and returns the events above for those sessions' subagents. Paths
 default to `${CLAUDE_CONFIG_DIR:-~/.claude}/projects` and `${TMPDIR:-/tmp}/claude-<uid>`.
-Transcripts reach tens of megabytes, so `scan` reads each parent transcript incrementally from
-an offset kept (with the notifications found so far) in `<state_root>/claude-native-tracker.json`,
-consuming complete lines only and restarting when a transcript shrinks. `started` events carry
+A transcript can reach gigabytes, so `scan` reads each parent transcript one record at a time
+(memory follows the largest record, not the file) and resumes from an offset kept with the
+notifications found so far. Each transcript has its own file,
+`<state_root>/claude-native-tracker/<hash of the transcript path>.json`, so concurrent calls do not
+drop each other's offsets. The offset is also saved every 256 MiB during a long read, so a hook
+stopped by its timeout resumes from there. `state_root` defaults to
+`${AGROUTE_SPOOL_DIR:-${XDG_DATA_HOME:-~/.local/share}/agroute}`, shared by every repository on the
+machine, or to `AGROUTE_STATE_DIR` when only that is set; with `AGROUTE_DISABLE_SPOOL` nothing is
+kept and each call reads from the start. `scan` consumes complete lines only and restarts when a
+transcript shrinks. `started` events carry
 the `meta.json` modified time, so a later scan cannot supersede an earlier `ended`; `owner_gone`
 carries the scan time because the runtime gives none. Unrecognized state yields no event for
 that agent: a `meta.json` without a string `toolUseId` (or with a non-boolean `finished`), an
