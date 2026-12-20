@@ -17,18 +17,20 @@ from __future__ import annotations
 
 from collections.abc import Iterable
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
 import re
 import tempfile
 
+from .files import atomic_write
 from .liveness import _binary_base, _list_live_entries
-from .routes import AGENT_EVENT_FORMAT
+from .routes import AGENT_EVENT_FORMAT, _spool_dir
 from .validation import format_timestamp
 
-TRACKER_STATE_FORMAT = "agroute-claude-native-tracker-v3"
-TRACKER_STATE_FILE = "claude-native-tracker.json"
+TRACKER_STATE_FORMAT = "agroute-claude-native-tracker-v4"
+TRACKER_STATE_DIR = "claude-native-tracker"
 SOURCE_META = "state:subagent-meta"
 SOURCE_NOTIFICATION = "state:task-notification"
 SOURCE_PROCESS = "process"
@@ -39,6 +41,8 @@ _TOOL_USE_ID_RE = re.compile(r"<tool-use-id>([^<]+)</tool-use-id>")
 _STATUS_RE = re.compile(r"<status>(completed|killed|failed)</status>")
 _META_NAME_RE = re.compile(r"^agent-([A-Za-z0-9_-]+)\.meta\.json$")
 _SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+_READ_BUFFER_BYTES = 1 << 20
+_CHECKPOINT_BYTES = 256 << 20
 _STATUS_REASONS = {"completed": "completed", "killed": "killed", "failed": "failed"}
 
 
@@ -84,6 +88,16 @@ def default_projects_dir() -> Path:
     return (Path(base) if base else Path.home() / ".claude") / "projects"
 
 
+def default_state_root() -> Path | None:
+    """Where transcript offsets are kept: machine-wide, because every repository reads the same transcripts."""
+    if os.environ.get("AGROUTE_DISABLE_SPOOL"):
+        return None
+    isolated = os.environ.get("AGROUTE_STATE_DIR")
+    if isolated and not os.environ.get("AGROUTE_SPOOL_DIR"):
+        return Path(isolated).expanduser().resolve()
+    return _spool_dir()
+
+
 def default_tasks_root() -> Path:
     uid = os.getuid() if hasattr(os, "getuid") else 0
     return Path(os.environ.get("TMPDIR") or tempfile.gettempdir()) / f"claude-{uid}"
@@ -116,6 +130,25 @@ def _read_meta(path: Path) -> dict | None:
     return raw
 
 
+def _new_state(transcript: Path) -> dict:
+    return {"format": TRACKER_STATE_FORMAT, "transcript": str(transcript), "offset": 0, "notifications": {}}
+
+
+def _read_state(path: Path) -> dict | None:
+    """Return the saved state of one transcript, or `None` when absent or not the current shape."""
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(raw, dict) or raw.get("format") != TRACKER_STATE_FORMAT:
+        return None
+    if not isinstance(raw.get("transcript"), str) or not isinstance(raw.get("notifications"), dict):
+        return None
+    if type(raw.get("offset")) is not int or raw["offset"] < 0:
+        return None
+    return raw
+
+
 class ClaudeNativeTracker:
     """Derive agent events for Claude Code subagents from runtime-written session state."""
 
@@ -131,38 +164,41 @@ class ClaudeNativeTracker:
         self.projects_dir = Path(projects_dir) if projects_dir is not None else default_projects_dir()
         self.tasks_root = Path(tasks_root) if tasks_root is not None else default_tasks_root()
         self.proc_root = Path(proc_root) if proc_root is not None else None
-        self.state_path = Path(state_root) / TRACKER_STATE_FILE if state_root is not None else None
+        state_root = state_root if state_root is not None else default_state_root()
+        self.state_dir = Path(state_root) / TRACKER_STATE_DIR if state_root is not None else None
         self._now = now
-        self._cache: dict | None = None
 
     # -- persisted incremental transcript offsets ------------------------------------------
 
-    def _load(self) -> dict:
-        if self._cache is not None:
-            return self._cache
-        cache: dict = {"format": TRACKER_STATE_FORMAT, "transcripts": {}}
-        if self.state_path is not None:
-            try:
-                raw = json.loads(self.state_path.read_text(encoding="utf-8"))
-                if isinstance(raw, dict) and raw.get("format") == TRACKER_STATE_FORMAT and isinstance(
-                    raw.get("transcripts"), dict
-                ):
-                    cache = raw
-            except (OSError, ValueError):
-                pass
-        self._cache = cache
-        return cache
+    def _state_file(self, transcript: Path) -> Path | None:
+        """One file per transcript: concurrent calls cannot drop each other's offsets."""
+        if self.state_dir is None:
+            return None
+        return self.state_dir / f"{hashlib.sha256(os.fsencode(transcript)).hexdigest()[:32]}.json"
 
-    def _save(self) -> None:
-        if self.state_path is None or self._cache is None:
+    def _load(self, transcript: Path) -> dict:
+        path = self._state_file(transcript)
+        raw = _read_state(path) if path is not None else None
+        if raw is not None and raw["transcript"] == str(transcript):
+            return raw
+        return _new_state(transcript)
+
+    def _save(self, transcript: Path, entry: dict) -> None:
+        path = self._state_file(transcript)
+        if path is None:
             return
         try:
-            self.state_path.parent.mkdir(parents=True, exist_ok=True)
-            tmp = self.state_path.with_name(self.state_path.name + f".{os.getpid()}.tmp")
-            tmp.write_text(json.dumps(self._cache, sort_keys=True), encoding="utf-8")
-            os.replace(tmp, self.state_path)
+            if not path.exists():
+                self._drop_deleted_transcripts()
+            atomic_write(path, json.dumps(entry, sort_keys=True))
         except OSError:
-            pass
+            pass  # an unwritable store only costs a longer read next time
+
+    def _drop_deleted_transcripts(self) -> None:
+        for path in self.state_dir.glob("*.json"):
+            state = _read_state(path)
+            if state is None or not os.path.exists(state["transcript"]):
+                path.unlink(missing_ok=True)
 
     def _notifications(self, transcript: Path) -> dict[str, tuple[str, str | None]]:
         """Return `{task-id or tool-use-id: (status, record time)}` read incrementally from `transcript`.
@@ -171,42 +207,51 @@ class ClaudeNativeTracker:
         `{kind: task-notification, producer: session-task}` and whose message content is the
         notification text. The same text inside assistant messages, tool results, queue echoes or
         human input is model- or user-controlled and is ignored.
+
+        A transcript can reach gigabytes, so it is read one record at a time, and the offset is
+        saved along the way: a hook stopped by its timeout resumes instead of starting over.
         """
-        entry = self._load()["transcripts"].setdefault(str(transcript), {"offset": 0, "notifications": {}})
+        entry = self._load(transcript)
         try:
             size = transcript.stat().st_size
         except OSError:
             return self._found(entry)
-        offset = entry.get("offset", 0)
-        if not isinstance(offset, int) or offset < 0 or offset > size:
-            offset = 0
-            entry["notifications"] = {}
-        if offset < size:
+        saved = entry["offset"]
+        if entry["offset"] > size:
+            entry = _new_state(transcript)
+            saved = -1  # replace the stale offset even when nothing is left to read
+        if entry["offset"] < size:
             try:
-                with transcript.open("rb") as handle:
-                    handle.seek(offset)
-                    chunk = handle.read(size - offset)
+                with transcript.open("rb", buffering=_READ_BUFFER_BYTES) as handle:
+                    handle.seek(entry["offset"])
+                    for raw in handle:
+                        if not raw.endswith(b"\n"):
+                            break  # a partial trailing line is read again next time
+                        if b"<task-notification>" in raw:
+                            self._collect(raw, entry["notifications"])
+                        entry["offset"] += len(raw)
+                        if entry["offset"] - saved >= _CHECKPOINT_BYTES:
+                            self._save(transcript, entry)
+                            saved = entry["offset"]
             except OSError:
-                return self._found(entry)
-            # Only consume complete lines; a partial trailing line is read again next time.
-            end = chunk.rfind(b"\n") + 1
-            found = entry.setdefault("notifications", {})
-            for raw in chunk[:end].splitlines():
-                if b"<task-notification>" not in raw:
-                    continue
-                try:
-                    record = json.loads(raw)
-                except ValueError:
-                    continue
-                for ident, status in _runtime_notifications(record):
-                    found[ident] = [status, _record_time(record)]
-            entry["offset"] = offset + end
+                pass  # keep what was read; the rest is read next time
+        if entry["offset"] != saved:
+            self._save(transcript, entry)
         return self._found(entry)
+
+    @staticmethod
+    def _collect(raw: bytes, found: dict) -> None:
+        try:
+            record = json.loads(raw)
+        except ValueError:
+            return
+        for ident, status in _runtime_notifications(record):
+            found[ident] = [status, _record_time(record)]
 
     @staticmethod
     def _found(entry: dict) -> dict[str, tuple[str, str | None]]:
         out: dict[str, tuple[str, str | None]] = {}
-        for ident, value in (entry.get("notifications") or {}).items():
+        for ident, value in entry["notifications"].items():
             if isinstance(value, list) and len(value) == 2 and isinstance(value[0], str):
                 out[ident] = (value[0], value[1] if isinstance(value[1], str) else None)
         return out
@@ -287,7 +332,6 @@ class ClaudeNativeTracker:
                         events.append(
                             agent_event(event="ended", reason=ended[0], source=ended[1], at=ended[2], **common)
                         )
-        self._save()
         return events
 
 
