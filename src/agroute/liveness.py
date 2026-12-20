@@ -64,6 +64,42 @@ def _read_boot_id(proc: Path) -> str | None:
         return None
 
 
+def _read_boot_time(proc: Path) -> int | None:
+    """Return the epoch second the machine booted, from the `btime` line of `<proc>/stat`."""
+    try:
+        lines = (proc / "stat").read_text(encoding="utf-8", errors="replace").splitlines()
+    except OSError:
+        return None
+    for line in lines:
+        key, _, value = line.partition(" ")
+        if key == "btime":
+            try:
+                return int(value)
+            except ValueError:
+                return None
+    return None
+
+
+def process_start_time(entry: dict, *, proc_root: Path | None = None) -> float | None:
+    """Return the epoch second a live process started, or `None` when it cannot be read.
+
+    `entry` comes from `_list_live_entries`. Its `start_token` counts clock ticks since the machine
+    booted, so the wall-clock time needs the boot time and the tick rate. The boot time is a whole
+    second rounded down, so the result is never later than the true start.
+    """
+    token = entry.get("start_token")
+    if not isinstance(token, str) or not token.isdigit():
+        return None  # the `ps` fallback gives a date, not ticks
+    boot = _read_boot_time(proc_root if proc_root is not None else Path("/proc"))
+    try:
+        ticks_per_second = os.sysconf("SC_CLK_TCK")
+    except (AttributeError, ValueError, OSError):
+        return None
+    if boot is None or ticks_per_second <= 0:
+        return None
+    return boot + int(token) / ticks_per_second
+
+
 def _parse_proc_entry(proc: Path, pid: int, boot_id: str | None) -> dict | None:
     pdir = proc / str(pid)
     try:

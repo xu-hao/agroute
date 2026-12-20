@@ -1847,6 +1847,12 @@ def build_snapshot(router, *, all_repos: bool = True, now=None) -> dict:
     }
     running_verified_count = len(wrapped_live) + len(running_agents)
     route_ids = {r["route_id"] for r in all_routes}
+    # The routes the count rests on, whatever their status, so no consumer repeats the rule.
+    running_verified_routes = wrapped_live | {
+        a["route_id"] for a in agent_states if a["state"] == "running" and a.get("route_id") in route_ids
+    }
+    for route in all_routes:
+        route["running_verified"] = route["route_id"] in running_verified_routes
     linked_agents = {
         (a["host"], a["agent_id"])
         for a in agent_states if a.get("route_id") in route_ids

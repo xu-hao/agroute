@@ -25,7 +25,7 @@ import re
 import tempfile
 
 from .files import atomic_write
-from .liveness import _binary_base, _list_live_entries
+from .liveness import _binary_base, _list_live_entries, process_start_time
 from .routes import AGENT_EVENT_FORMAT, _spool_dir
 from .validation import format_timestamp
 
@@ -258,8 +258,13 @@ class ClaudeNativeTracker:
 
     # -- live claude processes -------------------------------------------------------------
 
-    def _live_sessions(self) -> set[str] | None:
-        """Session ids held open by live `claude` processes, or `None` when that is unknowable."""
+    def _live_sessions(self) -> dict[str, float | None] | None:
+        """Sessions held open by live `claude` processes, each with when its holders started.
+
+        The value is the earliest start (epoch seconds) among the processes holding the session, or
+        `None` when one of their start times cannot be read. The whole result is `None` when the
+        live processes are unknowable.
+        """
         proc = self.proc_root if self.proc_root is not None else Path("/proc")
         try:
             if not proc.is_dir():
@@ -268,7 +273,7 @@ class ClaudeNativeTracker:
         except OSError:
             return None
         roots = {os.path.normpath(str(self.tasks_root)), os.path.realpath(self.tasks_root)}
-        live: set[str] = set()
+        live: dict[str, float | None] = {}
         for pid, entry in _list_live_entries(proc).items():
             if _binary_base(entry) != "claude":
                 continue
@@ -276,6 +281,7 @@ class ClaudeNativeTracker:
                 links = list((proc / str(pid) / "fd").iterdir())
             except OSError:
                 return None  # cannot prove which session this process owns
+            held: set[str] = set()
             for link in links:
                 try:
                     target = os.path.normpath(os.readlink(link))
@@ -286,7 +292,15 @@ class ClaudeNativeTracker:
                         continue
                     parts = target[len(root) + 1 :].split(os.sep)
                     if len(parts) >= 3 and parts[2] == "tasks":
-                        live.add(parts[1])
+                        held.add(parts[1])
+            started = process_start_time(entry, proc_root=proc)
+            for session in held:
+                if session not in live:
+                    live[session] = started
+                elif live[session] is None or started is None:
+                    live[session] = None  # the earliest holder is unknown
+                else:
+                    live[session] = min(live[session], started)
         return live
 
     # -- scan ------------------------------------------------------------------------------
@@ -297,7 +311,7 @@ class ClaudeNativeTracker:
         if not sessions or not self.projects_dir.is_dir():
             return []
         at = format_timestamp(self._now) if self._now is not None else _utc_now_iso()
-        live: set[str] | None = None
+        live: dict[str, float | None] | None = None
         live_loaded = False
         events: list[dict] = []
         for session in sessions:
@@ -326,6 +340,12 @@ class ClaudeNativeTracker:
                             live, live_loaded = self._live_sessions(), True
                         if live is not None and session not in live:
                             ended = ("owner_gone", SOURCE_PROCESS, at)  # the runtime gives no time
+                        elif live is not None and live[session] is not None:
+                            # A subagent cannot outlive the process that started it, so one last
+                            # written before the live process started belongs to a dead process.
+                            written = _last_written(sub_dir, agent_id)
+                            if written is not None and written < live[session]:
+                                ended = ("owner_gone", SOURCE_PROCESS, _epoch_iso(live[session]))
                     common = {"agent_id": agent_id, "owner_session_id": session, "model": model}
                     events.append(agent_event(event="started", source=SOURCE_META, at=meta_at, **common))
                     if ended is not None:
@@ -344,6 +364,30 @@ def _mtime_iso(path: Path) -> str | None:
         return format_timestamp(datetime.fromtimestamp(path.stat().st_mtime, timezone.utc))
     except (OSError, ValueError, OverflowError):
         return None
+
+
+def _epoch_iso(epoch: float) -> str:
+    return format_timestamp(datetime.fromtimestamp(epoch, timezone.utc))
+
+
+def _last_written(sub_dir: Path, agent_id: str) -> float | None:
+    """Epoch second a subagent's runtime state was last written, or `None` when unreadable.
+
+    The state is its `agent-<id>.meta.json` and, once it has run, its own `agent-<id>.jsonl`
+    transcript, which a resumed subagent keeps appending to.
+    """
+    newest: float | None = None
+    for name, required in ((f"agent-{agent_id}.meta.json", True), (f"agent-{agent_id}.jsonl", False)):
+        try:
+            written = (sub_dir / name).stat().st_mtime
+        except FileNotFoundError:
+            if required:
+                return None
+            continue
+        except OSError:
+            return None
+        newest = written if newest is None else max(newest, written)
+    return newest
 
 
 def _record_time(record: dict) -> str | None:
