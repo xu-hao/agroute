@@ -8,6 +8,12 @@
   the largest record. The read offset, which the commands never saved, is kept per transcript in the
   machine-local data directory and shared by every repository, so later calls read only what was
   appended.
+- **Recognize Antigravity's third-party quota refusal in `agr usage ingest` (#270).** `Third-party quota
+  reached. … Resets in 148h30m35s.` was refused as unrecognized, and behind an `HTTP 429:` prefix it
+  blocked all of Antigravity without a reset time. It now excludes only the Claude and GPT models, until
+  the reset it names.
+- Write a resumed `agr exec` worker's stderr to `<route_id>.resume.stderr.log`, so `<route_id>.resume.log`
+  holds only the stream and `howhard usage collect` can read it (#270).
 
 ## 0.15.2 — 2026-12-16
 
