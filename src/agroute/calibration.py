@@ -27,6 +27,7 @@ import threading
 from .adapters import get_adapter
 from .config import resolve_plan_credit_sources, resolve_plan_monthly_cost
 from .files import atomic_write
+from .source_reads import appended_rows, file_stamp, kept, touch
 from .state import check, claim
 from .validation import (
     AgRouteError,
@@ -383,6 +384,68 @@ def _extract_observation_credit_usd(obs: dict) -> float | None:
     return None
 
 
+# The fields of a howhard observation that its credit and its place in the calibration are worked out
+# from. Only these are kept of a line: none of them is task or note text.
+_CREDIT_KEYS = (
+    "id", "amends", "decision_id", "outcome", "observed_at", "model", "effort",
+    "cost_usd", "credit_usd", "needed_credit_usd",
+)
+_CREDIT_CORRECTION_KEYS = ("cost_usd", "credit_usd", "needed_credit_usd")
+
+
+def _usage_fields(usage):
+    """What `_extract_observation_credit_usd` reads of an `execution_usage` value."""
+    if not isinstance(usage, dict):
+        return None if isinstance(usage, list) else usage
+    provenance, segments = usage.get("provenance"), usage.get("segments")
+    return {
+        "provenance": {"completed": True} if isinstance(provenance, dict) and provenance.get("completed") is True else None,
+        "segments": [
+            {
+                field: {"usd": cost.get("usd")} if isinstance(cost := segment[field], dict) else None
+                for field in ("billed_cost", "estimated_cost") if field in segment
+            } if isinstance(segment, dict) else None
+            for segment in segments
+        ] if isinstance(segments, list) else None,
+    }
+
+
+def _credit_fields(item: dict) -> dict:
+    row = {key: item[key] for key in _CREDIT_KEYS if key in item}
+    if "execution_usage" in item:
+        row["execution_usage"] = _usage_fields(item["execution_usage"])
+    corrections = item.get("measurement_corrections")
+    if isinstance(corrections, dict):
+        row["measurement_corrections"] = {key: corrections[key] for key in _CREDIT_CORRECTION_KEYS if key in corrections}
+        if "execution_usage" in corrections:
+            row["measurement_corrections"]["execution_usage"] = _usage_fields(corrections["execution_usage"])
+    return row
+
+
+def _credit_rows(path: Path, *, max_bytes: int | None = None) -> list[dict]:
+    """The credit fields of each observation in `path`, or in its last `max_bytes` when it is longer.
+
+    A file read whole is read only as far as it grew since the last read (see `appended_rows`).
+    """
+    if not path.is_file():
+        return []
+    if max_bytes is not None:
+        try:
+            if path.stat().st_size > max_bytes:
+                stamp = file_stamp(path)
+                return list(kept(
+                    ("hh-credit-tail", str(path)),
+                    (stamp, max_bytes) if stamp is not None else None,
+                    lambda: [_credit_fields(row) for row in _read_jsonl_tail(path, max_bytes=max_bytes)],
+                ))
+        except OSError:
+            return []
+    key = ("hh-credit-rows", str(path))
+    rows, changed = appended_rows(key, path, _credit_fields)
+    touch(key, changed=changed)
+    return list(rows)
+
+
 def _load_hh_observations(hh_root: Path) -> tuple[dict[str, dict], list[dict]]:
     outcomes_path = hh_root / "outcomes.jsonl"
     pending_path = hh_root / "pending.jsonl"
@@ -393,8 +456,8 @@ def _load_hh_observations(hh_root: Path) -> tuple[dict[str, dict], list[dict]]:
     if cached is not None and cached[0] == sig_out and cached[1] == sig_pend:
         return cached[2]
 
-    raw_rows = _read_jsonl_tail(outcomes_path, max_bytes=_MAX_OUTCOMES_TAIL_BYTES)
-    raw_rows.extend(_read_jsonl_tail(pending_path))
+    raw_rows = _credit_rows(outcomes_path, max_bytes=_MAX_OUTCOMES_TAIL_BYTES)
+    raw_rows.extend(_credit_rows(pending_path))
     if not raw_rows:
         result: tuple[dict[str, dict], list[dict]] = ({}, [])
         _OBS_CACHE[cache_key] = (sig_out, sig_pend, result)
@@ -427,7 +490,8 @@ def _load_hh_observations(hh_root: Path) -> tuple[dict[str, dict], list[dict]]:
             by_id[amends] = merged
             by_id[obs_id] = merged
         else:
-            entry = deepcopy(item)
+            # The rows are kept between reads: copy what is nested in them, as `deepcopy` would.
+            entry = {key: deepcopy(value) if isinstance(value, (dict, list)) else value for key, value in item.items()}
             entry["_orig_observed_at"] = item.get("observed_at")
             by_id[obs_id] = entry
             ordered_ids.append(obs_id)

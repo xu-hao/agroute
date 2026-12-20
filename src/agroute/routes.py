@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import atexit
 from copy import deepcopy
 from contextlib import ExitStack, nullcontext
 from datetime import datetime, timezone
@@ -28,7 +29,10 @@ from .liveness import (
 )
 from .price_store import planned_cell_price
 from .route_store import (
+    CHANGED_STORES,
     DATABASE,
+    _ROUTE_EVENTS,
+    _SUMMARY_MISS,
     append_route_records,
     decision_summary,
     decision_summary_final,
@@ -40,7 +44,8 @@ from .route_store import (
 from .state import claim, store_write_error
 from .usage import _now_utc, _usage_locked, reconcile_reservation_on_close_locked
 from .adapters import get_adapter
-from .source_reads import SourceReads, db_change_stamp, kept
+from . import snapshot_cache, source_reads
+from .source_reads import KEPT, SourceReads, db_change_stamp, kept
 from .validation import AgRouteError, effort_id, format_timestamp, number, registered_agents, text
 
 SNAPSHOT_FORMAT = "agroute-snapshot-v1"
@@ -55,14 +60,27 @@ CLOSE_STATUSES = ("done", "switched", "cancelled")
 TERMINAL_ROUTE_STATUSES = frozenset(CLOSE_STATUSES)
 
 _JSON_CACHE: dict[str, tuple[int, int, object]] = {}
-_ABSENT = object()
+# Stands for a field an observation does not have. No JSON value is a tuple, so it equals none of them.
+_ABSENT = ("absent",)
 # The observation fields an observed-decision entry reads.
 _OBSERVED_FIELDS = (
     "id", "outcome", "observed_at", "cause", "tokens", "seconds", "cost_usd", "note", "task_text",
     "task_type", "risk_class", "model", "effort",
 )
-_OBSERVED_ENTRIES: dict[tuple, dict] = {}
-_PLAN_ENTRIES: dict[tuple, tuple[tuple, tuple, dict]] = {}
+# `<store>` -> the entries built for its routes and for the decisions no route covers, each with the
+# inputs it was built from. An entry is only reused while every one of those inputs is the same.
+_OBSERVED_ENTRIES: dict[str, dict[tuple, dict]] = {}
+_PLAN_ENTRIES: dict[str, dict[str, tuple[tuple, tuple, dict, bool]]] = {}
+# The fields of a howhard observation, of its measurement corrections and of a decision event that a
+# route entry reads. Only these are kept of a line, which can be many times their size.
+_OBSERVATION_KEYS = (
+    "id", "amends", "decision_id", "outcome", "observed_at", "cause", "tokens", "seconds", "cost_usd",
+    "note", "task_text", "task_type", "risk_class", "model", "effort",
+)
+_CORRECTION_KEYS = ("tokens", "seconds", "cost_usd")
+_EVENT_KEYS = ("decision_id", "at_utc", "task_type")
+# `<store>` -> the files of its howhard directory, whose rows are kept under `("store-rows", <file>)`.
+_STORE_JSONL: dict[str, tuple[str, ...]] = {}
 
 
 def _stat_key(path: Path) -> tuple[int, int] | None:
@@ -118,6 +136,26 @@ def _read_cached_jsonl(path: Path) -> list[dict]:
         if isinstance(item, dict):
             rows.append(item)
     _JSON_CACHE[key] = (sig[0], sig[1], rows)
+    return rows
+
+
+def _observation_fields(item: dict) -> dict:
+    row = {key: item[key] for key in _OBSERVATION_KEYS if key in item}
+    corrections = item.get("measurement_corrections")
+    if isinstance(corrections, dict):
+        row["measurement_corrections"] = {key: corrections[key] for key in _CORRECTION_KEYS if key in corrections}
+    return row
+
+
+def _event_fields(item: dict) -> dict:
+    return {key: item[key] for key in _EVENT_KEYS if key in item}
+
+
+def _jsonl_rows(path: Path, fields, store: str | None = None) -> list[dict]:
+    """The `fields` of each line of a howhard JSONL file, read only as far as it grew (see `appended_rows`)."""
+    rows, changed = source_reads.appended_rows(("store-rows", str(path)), path, fields)
+    if changed and store is not None:
+        CHANGED_STORES.add(store)
     return rows
 
 
@@ -511,9 +549,9 @@ def _summarize_decision(document: dict) -> dict:
     return summary
 
 
-def _load_howhard_observations(hh_root: Path) -> tuple[dict[str, dict], list[dict]]:
-    entries = list(_read_cached_jsonl(hh_root / "outcomes.jsonl"))
-    entries.extend(_read_cached_jsonl(hh_root / "pending.jsonl"))
+def _load_howhard_observations(hh_root: Path, read=_read_cached_jsonl) -> tuple[dict[str, dict], list[dict]]:
+    entries = list(read(hh_root / "outcomes.jsonl"))
+    entries.extend(read(hh_root / "pending.jsonl"))
     if not entries:
         return {}, []
     by_id: dict[str, dict] = {}
@@ -1162,6 +1200,44 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
     strictly by `(at, ended_wins_ties)` otherwise.
     """
     buckets: dict[tuple[str, str], dict] = {}
+    _fold_agent_events(buckets, records)
+    return {key: _agent_state(bucket) for key, bucket in buckets.items()}
+
+
+# `<store>` -> (its stored records, their events folded per agent, the state of each agent from them),
+# and `<store>` -> (those records, the last tracker events, the state of each agent from both).
+_AGENT_FOLDS: dict[str, tuple[list, dict, dict]] = {}
+_TRACKED_STATES: dict[str, tuple[list, list, dict]] = {}
+
+
+def _agent_states(store: str, stored: list[dict], tracker_events: list[dict]) -> dict[tuple[str, str], dict]:
+    """`_agent_events_by_agent(stored + tracker_events)`, folding the stored records once while they stay the same list.
+
+    The stored records are folded again only when the store was read again; each refresh folds just the
+    tracker events onto a copy of the agents they name. The result is not to be modified.
+    """
+    held = _AGENT_FOLDS.get(store)
+    if held is None or held[0] is not stored:
+        buckets: dict[tuple[str, str], dict] = {}
+        _fold_agent_events(buckets, stored)
+        held = _AGENT_FOLDS[store] = (stored, buckets, {key: _agent_state(bucket) for key, bucket in buckets.items()})
+    if not tracker_events:
+        return held[2]
+    last = _TRACKED_STATES.get(store)
+    if last is not None and last[0] is stored and last[1] == tracker_events:
+        return last[2]  # the trackers report what they did last time: mostly agents that ended long ago
+    buckets = dict(held[1])
+    named: dict[tuple[str, str], None] = {}
+    _fold_agent_events(buckets, tracker_events, named)
+    states = dict(held[2])
+    for key in named:
+        states[key] = _agent_state(buckets[key])
+    _TRACKED_STATES[store] = (stored, tracker_events, states)
+    return states
+
+
+def _fold_agent_events(buckets: dict, records: list[dict], named: dict | None = None) -> None:
+    """Fold `records` into `buckets`. With `named`, a bucket is copied before its first change and noted there."""
     for rec in records:
         if rec.get("format") != AGENT_EVENT_FORMAT:
             continue
@@ -1172,6 +1248,10 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
             continue
         key = (host, agent_id)
         bucket = buckets.get(key)
+        if named is not None and key not in named:
+            named[key] = None
+            if bucket is not None:
+                bucket = buckets[key] = dict(bucket)
         route_id = rec.get("route_id") if isinstance(rec.get("route_id"), str) and rec.get("route_id") else None
         if bucket is None:
             bucket = {
@@ -1239,26 +1319,25 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
                     "reason": reason,
                 }
 
-    states: dict[tuple[str, str], dict] = {}
-    for key, bucket in buckets.items():
-        timed_winner = _pick_timed_vs_unseq(bucket["seq_timed"], bucket["unseq_timed"])
-        scan_winner = _pick_timed_vs_unseq(bucket["seq_scan"], bucket["unseq_scan"])
-        winner = _combine_timed_and_scan(timed_winner, scan_winner)
-        assert winner is not None
-        state_entry: dict = {
-            "host": bucket["host"],
-            "agent_id": bucket["agent_id"],
-            "route_id": bucket["route_id"],
-            "state": winner["state"],
-            "source": winner["source"],
-            "at": winner["at"],
-            "reason": winner["reason"],
-        }
-        for field in ("owner_session_id", "model"):
-            if bucket[field] is not None:
-                state_entry[field] = bucket[field]
-        states[key] = state_entry
-    return states
+
+def _agent_state(bucket: dict) -> dict:
+    timed_winner = _pick_timed_vs_unseq(bucket["seq_timed"], bucket["unseq_timed"])
+    scan_winner = _pick_timed_vs_unseq(bucket["seq_scan"], bucket["unseq_scan"])
+    winner = _combine_timed_and_scan(timed_winner, scan_winner)
+    assert winner is not None
+    state_entry: dict = {
+        "host": bucket["host"],
+        "agent_id": bucket["agent_id"],
+        "route_id": bucket["route_id"],
+        "state": winner["state"],
+        "source": winner["source"],
+        "at": winner["at"],
+        "reason": winner["reason"],
+    }
+    for field in ("owner_session_id", "model"):
+        if bucket[field] is not None:
+            state_entry[field] = bucket[field]
+    return state_entry
 
 
 def _scan_with(tracker, sessions: list[dict], project_root: Path | None, reads) -> list[dict]:
@@ -1394,11 +1473,16 @@ class _RouteRecords(NamedTuple):
 
 def _parse_route_records(state_root: Path) -> _RouteRecords:
     """The stored records of one repository; kept while its route store is unchanged, so read-only."""
-    return kept(  # type: ignore[return-value]
-        ("route-records", str(state_root)),
-        db_change_stamp(state_root / DATABASE),
-        lambda: _read_route_records(state_root),
-    )
+    store = str(state_root)
+
+    stamp = db_change_stamp(state_root / DATABASE)
+
+    def read() -> _RouteRecords:
+        if stamp is not None:
+            CHANGED_STORES.add(store)  # kept under the new stamp, so saved again
+        return _read_route_records(state_root)
+
+    return kept(("route-records", store), stamp, read)  # type: ignore[return-value]
 
 
 def _read_route_records(state_root: Path) -> _RouteRecords:
@@ -1600,9 +1684,7 @@ def load_repository_routes(
             return is_process_alive(process)
         return shared.once(key, lambda: is_process_alive(process))
 
-    agent_states = _agent_events_by_agent(
-        raw_route_records + tracker_events
-    )
+    agent_states = _agent_states(str(state_root), raw_route_records, tracker_events)
     agents_by_route: dict[str, list[dict]] = {}
     for state in agent_states.values():
         if state["route_id"]:
@@ -1613,10 +1695,18 @@ def load_repository_routes(
     obs_by_decision: dict[str, dict] = {}
     raw_observations: list[dict] = []
     hh_events: list[dict] = []
+    store = str(state_root)
     if hh_root is not None:
-        obs_by_decision, raw_observations = _load_howhard_observations(hh_root)
-        hh_events = list(_read_cached_jsonl(hh_root / "decision-events.jsonl"))
+        _STORE_JSONL[store] = tuple(str(hh_root / name) for name in ("outcomes.jsonl", "pending.jsonl", "decision-events.jsonl"))
+        obs_by_decision, raw_observations = _load_howhard_observations(
+            hh_root, lambda path: _jsonl_rows(path, _observation_fields, store)
+        )
+        hh_events = list(_jsonl_rows(hh_root / "decision-events.jsonl", _event_fields, store))
         hh_events.extend(howhard_payload_decisions(hh_root))
+    plans = _PLAN_ENTRIES.setdefault(store, {})
+    observed = _OBSERVED_ENTRIES.setdefault(store, {})
+    seen_plans: set[str] = set()
+    seen_observed: set[tuple] = set()
 
     raw_by_id = {str(o.get("id")): o for o in raw_observations if o.get("id")}
     linked_raw_ids: set[str] = set()
@@ -1676,9 +1766,10 @@ def load_repository_routes(
                 None if obs is None else tuple(obs.get(k, _ABSENT) for k in _OBSERVED_FIELDS + ("tokens",)),
                 outcome_source,
             )
-            plan_key = (str(state_root), route_id)
-            held_plan = _PLAN_ENTRIES.get(plan_key)
+            plan_key = route_id
+            held_plan = plans.get(plan_key)
             hash(values)
+            seen_plans.add(route_id)
         except TypeError:
             plan_key, held_plan = None, None
         if (
@@ -1829,7 +1920,8 @@ def load_repository_routes(
             "tokens": close_tokens if close_tokens is not None else obs_tokens,
             "seconds": close_secs if close_secs is not None else obs_secs,
             "cost_usd": float(obs["cost_usd"]) if isinstance(obs, dict) and type(obs.get("cost_usd")) in (int, float) else None,
-            "invocation": _clone(rec["invocation"]) if isinstance(rec.get("invocation"), dict) else None,
+            # Shared with the stored record, like every nested value of a kept entry: read-only for consumers.
+            "invocation": rec["invocation"] if isinstance(rec.get("invocation"), dict) else None,
             "forecasts": _extract_forecasts(dec_doc),
             "note": combined_note,
             "task_text": task_text[:4000] if isinstance(task_text, str) else None,
@@ -1861,8 +1953,22 @@ def load_repository_routes(
         if isinstance(rec.get("rate_card"), dict):
             route_entry["rate_card"] = _clone(rec["rate_card"])
         if plan_key is not None and not (dec_id and hh_root is not None and not decision_summary_final(state_root, dec_id, _summarize_decision)):
-            _PLAN_ENTRIES[plan_key] = (refs, values, dict(route_entry))
+            # Only the entry of a route that is not running, with no live worker and no running agent, is
+            # also saved for other processes; like every kept entry it is reused only while the owner
+            # and worker are found exactly as alive, and the agents in exactly the states, it was built with.
+            settled = (
+                worker_alive is not True
+                and (owner_alive is not True or route_entry["run_state"] == "ended")
+                and not any(a["state"] == "running" or isinstance(a["at"], ScanTime) for a in route_agents)
+            )
+            plans[plan_key] = (refs, values, dict(route_entry), settled)
+            if settled or (held_plan is not None and held_plan[3]):
+                CHANGED_STORES.add(store)  # what is saved of this store changed
         routes.append(route_entry)
+    if len(plans) != len(seen_plans):  # also when an entry was not kept: then nothing is gone
+        for gone in [route_id for route_id in plans if route_id not in seen_plans]:
+            if plans.pop(gone)[3]:
+                CHANGED_STORES.add(store)
 
     for ev in hh_events:
         dec_id = ev.get("decision_id")
@@ -1877,7 +1983,8 @@ def load_repository_routes(
                 str(state_root), str(capture_root), repository_id, dec_id, ev.get("at_utc"), ev.get("task_type"),
                 None if obs is None else tuple(obs.get(k, _ABSENT) for k in _OBSERVED_FIELDS),
             )
-            held = _OBSERVED_ENTRIES.get(key)
+            held = observed.get(key)
+            seen_observed.add(key)
         except TypeError:  # an unhashable value in a malformed row: build the entry without keeping it
             key, held = None, None
         if held is not None:
@@ -1886,8 +1993,13 @@ def load_repository_routes(
         dec_doc = decision_summary(state_root, dec_id, hh_root, _summarize_decision, cache=cache_decisions) if hh_root is not None else None
         entry = _observed_entry(ev, dec_id, dec_doc, obs, capture_root, repository_id)
         if key is not None and hh_root is not None and decision_summary_final(state_root, dec_id, _summarize_decision):
-            _OBSERVED_ENTRIES[key] = dict(entry)
+            observed[key] = dict(entry)
+            CHANGED_STORES.add(store)
         routes.append(entry)
+    if len(observed) != len(seen_observed):
+        for gone in [key for key in observed if key not in seen_observed]:
+            del observed[gone]
+            CHANGED_STORES.add(store)
 
     for obs in raw_observations:
         obs_id = str(obs.get("id") or "")
@@ -1955,8 +2067,139 @@ def load_repository_routes(
     return routes
 
 
+_SNAPSHOT_LOCK = threading.RLock()
+# The cache files this process looked for, and the cache directory, stores and registry scope of its last
+# complete snapshot of all repositories: what `flush_snapshot_cache` saves when the process ends.
+_RESTORED: set[tuple[str, str]] = set()
+_LAST_FULL: list = []
+_FLUSH_AT_EXIT = [False]
+
+
+def _snapshot_cache_dir() -> Path | None:
+    """The machine-local cache directory, beside the Claude tracker's state; `None` when the spool is off."""
+    from .native_claude import default_state_root
+
+    root = default_state_root()
+    return root / snapshot_cache.CACHE_DIR if root is not None else None
+
+
+def _store_file(cache: Path, store: str) -> Path:
+    name = hashlib.blake2b(os.fsencode(store), digest_size=12).hexdigest()
+    return cache / f"{snapshot_cache.STORE_FILE_PREFIX}{name}.bin"
+
+
+def _restore_store(cache: Path, store: str) -> None:
+    """Take over what another process saved about one repository's store, once, if this one read nothing yet.
+
+    What is restored is used exactly like what this process read itself: the records only under the
+    store's change stamp or after the appended events were read, the observation rows only under their
+    files' stamps, and an entry only while each input it was built from is the same now.
+    """
+    mark = (str(cache), store)
+    if mark in _RESTORED:
+        return
+    _RESTORED.add(mark)
+    if store in _ROUTE_EVENTS or store in _PLAN_ENTRIES or ("route-records", store) in KEPT:
+        return
+    saved = snapshot_cache.load(_store_file(cache, store))
+    if not (isinstance(saved, tuple) and len(saved) == 7 and saved[0] == store):
+        return
+    _, events, records, plans, observed, misses, jsonl = saved
+    if not (
+        (events is None or (isinstance(events, tuple) and len(events) == 3 and isinstance(events[2], list)))
+        and (records is None or (isinstance(records, tuple) and len(records) == 2 and isinstance(records[1], _RouteRecords)))
+        and isinstance(plans, dict) and all(isinstance(v, tuple) and len(v) == 4 for v in plans.values())
+        and isinstance(observed, dict)
+        and (misses is None or (isinstance(misses, tuple) and len(misses) == 2 and isinstance(misses[1], set)))
+        and isinstance(jsonl, dict)
+        and all(isinstance(v, tuple) and len(v) == 2 and isinstance(v[1], tuple) and len(v[1]) == 4 for v in jsonl.values())
+    ):
+        CHANGED_STORES.add(store)  # not this format's shape: written again
+        return
+    if events is not None:
+        _ROUTE_EVENTS[store] = events
+    if records is not None:
+        KEPT[("route-records", store)] = records
+    _PLAN_ENTRIES[store] = plans
+    _OBSERVED_ENTRIES[store] = observed
+    if misses is not None:
+        _SUMMARY_MISS[store] = misses
+    for path, rows in jsonl.items():
+        KEPT.setdefault(("store-rows", path), rows)
+
+
+def _save_store(cache: Path, store: str) -> bool:
+    """Save one repository's records, observation rows and settled entries in one file.
+
+    One file, so the entries keep pointing at the very records they were built from. It holds the task
+    text and invocations that the repository's own route store and howhard files already hold.
+    """
+    return snapshot_cache.save(_store_file(cache, store), (
+        store,
+        _ROUTE_EVENTS.get(store),
+        KEPT.get(("route-records", store)),
+        {route_id: held for route_id, held in _PLAN_ENTRIES.get(store, {}).items() if held[3]},
+        _OBSERVED_ENTRIES.get(store, {}),
+        _SUMMARY_MISS.get(store),
+        {path: KEPT[("store-rows", path)] for path in _STORE_JSONL.get(store, ()) if ("store-rows", path) in KEPT},
+    ))
+
+
+def flush_snapshot_cache() -> None:
+    """Save what the last complete snapshot of all repositories found changed, for the next process.
+
+    Runs when the process ends, so no refresh waits for it. Only what changed is written, each file is
+    replaced whole, and the files of repositories that are no longer registered are removed.
+    """
+    if not _SNAPSHOT_LOCK.acquire(timeout=2.0):
+        return  # a snapshot is still being built in another thread: its state is not saved half-done
+    try:
+        if not _LAST_FULL:
+            return
+        cache, stores, whole_registry = _LAST_FULL
+        del _LAST_FULL[:]
+        if not cache.parent.is_dir():
+            return
+        source_reads.save_asked(cache / snapshot_cache.FACTS_FILE)
+        for store in stores:
+            if store in CHANGED_STORES:
+                CHANGED_STORES.discard(store)
+                _save_store(cache, store)
+        try:
+            names = os.listdir(cache)
+        except OSError:
+            return
+        expected = {_store_file(cache, store).name for store in stores}
+        too_old = time.time() - 24 * 3600
+        for name in names:
+            path = cache / name
+            try:
+                if name.startswith(snapshot_cache.STORE_FILE_PREFIX):
+                    if whole_registry and name not in expected:
+                        path.unlink()
+                elif name.startswith(snapshot_cache.TEMPORARY_PREFIX) and path.stat().st_mtime < too_old:
+                    path.unlink()  # left by a writer that was killed
+            except OSError:
+                continue
+    except Exception:
+        pass  # the cache is only older next time
+    finally:
+        _SNAPSHOT_LOCK.release()
+
+
 def build_snapshot(router, *, all_repos: bool = True, now=None) -> dict:
     """Build a complete usage + routes snapshot for the TUI and CLI."""
+    with _SNAPSHOT_LOCK:
+        try:
+            return _build_snapshot(router, all_repos=all_repos, now=now)
+        except BaseException:
+            if all_repos:
+                source_reads.untrack()
+                del _LAST_FULL[:]
+            raise
+
+
+def _build_snapshot(router, *, all_repos: bool, now) -> dict:
     now_dt = _now_utc(now)
     cache_decisions = os.environ.get("AGROUTE_IN_PRE_PLAN") != "1"
     if cache_decisions and writable_store(router.config.state_root) and _resolve_howhard_root(
@@ -1964,6 +2207,11 @@ def build_snapshot(router, *, all_repos: bool = True, now=None) -> dict:
     ) is not None:
         with _usage_locked(router.config):
             claim(router.config)
+    cache = _snapshot_cache_dir() if all_repos else None
+    if cache is not None:
+        with snapshot_cache.loading():
+            source_reads.load_saved(cache / snapshot_cache.FACTS_FILE)
+        source_reads.track()
     usage = router.usage_show(now=now)
     repos = registered_repositories(router.config) if all_repos else [
         {
@@ -1974,6 +2222,10 @@ def build_snapshot(router, *, all_repos: bool = True, now=None) -> dict:
     ]
     all_routes: list[dict] = []
     agent_states: list[dict] = []
+    if cache is not None:
+        with snapshot_cache.loading():
+            for repo in repos:
+                _restore_store(cache, str(Path(repo["state_root"])))
     reads = SourceReads()
     parsed = [(repo, Path(repo["capture_root"]), _parse_route_records(Path(repo["state_root"]))) for repo in repos]
     tracked = _batch_tracker_events([(rec.tracked_sessions, root) for _, root, rec in parsed], reads)
@@ -2040,6 +2292,14 @@ def build_snapshot(router, *, all_repos: bool = True, now=None) -> dict:
         and r.get("run_state") == "running"
         and r.get("run_evidence") == "model"
     )
+    if cache is not None:
+        _LAST_FULL[:] = [
+            cache, [str(Path(repo["state_root"])) for repo in repos],
+            not getattr(router.config, "explicit_state", False),
+        ]
+        if not _FLUSH_AT_EXIT[0]:
+            _FLUSH_AT_EXIT[0] = True
+            atexit.register(flush_snapshot_cache)
     return {
         "format": SNAPSHOT_FORMAT,
         "captured_at": format_timestamp(now_dt),

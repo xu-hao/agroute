@@ -26,6 +26,12 @@ def isolated_env(monkeypatch, tmp_path, request):
         monkeypatch.setattr(get_adapter(agent), "probe_usage", probe)
         monkeypatch.setattr(get_adapter(agent), "probe_plan_tier", lambda cwd: None)
 
+    # A file a test wrote a moment ago is not "just written" to the reads that keep results while a
+    # source is unchanged (#282): the tests of that rule set the clock themselves.
+    from agroute import source_reads
+
+    monkeypatch.setattr(source_reads, "_clock_ns", lambda: time.time_ns() + 60 * 10**9)
+
     work_cwd = tmp_path / "cwd"
     work_cwd.mkdir(parents=True, exist_ok=True)
     monkeypatch.chdir(work_cwd)

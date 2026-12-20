@@ -136,6 +136,11 @@ def _read_meta(path: Path) -> dict | None:
     return raw
 
 
+def _meta_fields(meta: dict | None) -> dict | None:
+    """The fields of a subagent's meta file a scan reads; nothing else of the file is kept."""
+    return None if meta is None else {key: meta[key] for key in ("toolUseId", "finished", "model") if key in meta}
+
+
 def _fingerprint(block: bytes) -> str:
     """The digest saved with an offset, to tell later whether the bytes before it are still there."""
     return hashlib.sha256(block).hexdigest()
@@ -227,7 +232,9 @@ class ClaudeNativeTracker:
         try:
             if not path.exists():
                 self._prune()
-            atomic_write(path, json.dumps({**entry, "fingerprint": _fingerprint(window)}, sort_keys=True))
+            # Not flushed to disk: a file lost or cut short by a power failure is not a recognized
+            # state, so its transcript is read again from the start.
+            atomic_write(path, json.dumps({**entry, "fingerprint": _fingerprint(window)}, sort_keys=True), durable=False)
         except OSError:
             pass  # an unwritable store only costs a longer read next time
 
@@ -352,10 +359,41 @@ class ClaudeNativeTracker:
 
     def scan(self, owner_sessions: Iterable[object] | None, *, reads: SourceReads | None = None) -> list[dict]:
         """Return agent events for the subagents of `owner_sessions` found in runtime state."""
-        sessions = _session_ids(owner_sessions)
-        if not sessions or not self.projects_dir.is_dir():
-            return []
+        return self._scan_requests([(owner_sessions, None)], reads, strict=True)[0]
+
+    def scan_many(self, requests: Iterable[tuple], *, reads: SourceReads | None = None) -> list[list[dict]]:
+        """`scan` for several `(owner_sessions, project_root)` requests at once; the root is not used.
+
+        The project directories and the live processes are read once for all of them, and a session
+        several requests name is worked out once. Each request gets what `scan` alone would return for
+        it, and a request whose scan would fail gets no events, without hiding those of the others.
+        """
+        return self._scan_requests(requests, reads, strict=False)
+
+    def _scan_requests(self, requests, reads: SourceReads | None, *, strict: bool) -> list[list[dict]]:
+        asked = [_session_ids(owner_sessions) for owner_sessions, _ in requests]
+        results: list[list[dict]] = [[] for _ in asked]
+        if not any(asked) or not self.projects_dir.is_dir():
+            return results
         reads = reads if reads is not None else SourceReads()
+        by_session: dict[str, list[dict] | Exception] = {}
+        for n, sessions in enumerate(asked):
+            for session in sessions:
+                if session not in by_session:
+                    try:
+                        by_session[session] = self._session_events(session, reads)
+                    except Exception as exc:
+                        by_session[session] = exc
+                if isinstance(by_session[session], Exception):
+                    if strict:
+                        raise by_session[session]
+                    break  # this request's scan fails, as it would alone; the others are unaffected
+            else:
+                results[n] = [dict(event) for session in sessions for event in by_session[session]]
+        return results
+
+    def _session_events(self, session: str, reads: SourceReads) -> list[dict]:
+        """The events of the subagents of one owning session."""
         projects = reads.once(
             ("claude-projects", str(self.projects_dir)),
             lambda: sorted(p for p in self.projects_dir.iterdir() if p.is_dir()),
@@ -363,63 +401,65 @@ class ClaudeNativeTracker:
         names = reads.once(
             ("claude-names", str(self.projects_dir)), lambda: {project: listing(project) for project in projects}
         )
-        at = format_timestamp(self._now) if self._now is not None else _utc_now_iso()
+        at = reads.once(
+            ("claude-scan-at", id(self)),
+            lambda: format_timestamp(self._now) if self._now is not None else _utc_now_iso(),
+        )
         live: dict[str, float | None] | None = None
         live_loaded = False
         events: list[dict] = []
-        for session in sessions:
-            for project in projects:
-                if names[project] is not None and session not in names[project]:
-                    continue  # no such session here; the listing is of the project directory itself
-                sub_dir = project / session / "subagents"
-                if not sub_dir.is_dir():
+        for project in projects:
+            if names[project] is not None and session not in names[project]:
+                continue  # no such session here; the listing is of the project directory itself
+            sub_dir = project / session / "subagents"
+            if not sub_dir.is_dir():
+                continue
+            notes = self._notifications(project / f"{session}.jsonl")
+            sub_names = listing(sub_dir)
+            if sub_names is None:
+                sub_names = frozenset(p.name for p in sub_dir.glob("agent-*.meta.json"))
+            for meta_name in sorted(n for n in sub_names if n.startswith("agent-") and n.endswith(".meta.json")):
+                meta_path = sub_dir / meta_name
+                name = _META_NAME_RE.match(meta_name)
+                if name is None:
                     continue
-                notes = self._notifications(project / f"{session}.jsonl")
-                sub_names = listing(sub_dir)
-                if sub_names is None:
-                    sub_names = frozenset(p.name for p in sub_dir.glob("agent-*.meta.json"))
-                for meta_name in sorted(n for n in sub_names if n.startswith("agent-") and n.endswith(".meta.json")):
-                    meta_path = sub_dir / meta_name
-                    name = _META_NAME_RE.match(meta_name)
-                    if name is None:
-                        continue
-                    meta, meta_mtime = kept(
-                        ("claude-meta", str(meta_path)),
-                        file_stamp(meta_path),
-                        lambda meta_path=meta_path: (_read_meta(meta_path), _mtime_iso(meta_path)),
-                    )
-                    if meta is None:
-                        continue
-                    agent_id = name.group(1)
-                    model = meta.get("model") if isinstance(meta.get("model"), str) else None
-                    meta_at = meta_mtime or at
-                    ended: tuple[str, str, str] | None = None
-                    if meta.get("finished") is True:
-                        ended = ("completed", SOURCE_META, meta_at)
-                    else:
-                        status, note_at = notes.get(agent_id) or notes.get(meta["toolUseId"]) or (None, None)
-                        if status in _STATUS_REASONS:
-                            ended = (_STATUS_REASONS[status], SOURCE_NOTIFICATION, note_at or at)
-                    if ended is None:
-                        if not live_loaded:
-                            live = reads.once(
-                                ("claude-live", str(self.tasks_root), str(self.proc_root)), self._live_sessions
-                            )
-                            live_loaded = True
-                        if live is not None and session not in live:
-                            ended = ("owner_gone", SOURCE_PROCESS, at)  # the runtime gives no time
-                        elif live is not None and live[session] is not None:
-                            # A subagent cannot outlive the process that started it, so one last
-                            # written before the live process started belongs to a dead process.
-                            written = _last_written(sub_dir, agent_id)
-                            if written is not None and written < live[session]:
-                                ended = ("owner_gone", SOURCE_PROCESS, _epoch_iso(live[session]))
-                    common = {"agent_id": agent_id, "owner_session_id": session, "model": model}
-                    events.append(agent_event(event="started", source=SOURCE_META, at=meta_at, **common))
-                    if ended is not None:
-                        events.append(
-                            agent_event(event="ended", reason=ended[0], source=ended[1], at=ended[2], **common)
+                meta, meta_mtime = kept(
+                    ("claude-meta", str(meta_path)),
+                    file_stamp(meta_path),
+                    lambda meta_path=meta_path: (_meta_fields(_read_meta(meta_path)), _mtime_iso(meta_path)),
+                )
+                if meta is None:
+                    continue
+                agent_id = name.group(1)
+                model = meta.get("model") if isinstance(meta.get("model"), str) else None
+                meta_at = meta_mtime or at
+                ended: tuple[str, str, str] | None = None
+                if meta.get("finished") is True:
+                    ended = ("completed", SOURCE_META, meta_at)
+                else:
+                    status, note_at = notes.get(agent_id) or notes.get(meta["toolUseId"]) or (None, None)
+                    if status in _STATUS_REASONS:
+                        ended = (_STATUS_REASONS[status], SOURCE_NOTIFICATION, note_at or at)
+                if ended is None:
+                    if not live_loaded:
+                        live = reads.once(
+                            ("claude-live", str(self.tasks_root), str(self.proc_root)), self._live_sessions
                         )
+                        live_loaded = True
+                    if live is not None and session not in live:
+                        ended = ("owner_gone", SOURCE_PROCESS, at)  # the runtime gives no time
+                    elif live is not None and live[session] is not None:
+                        # A subagent cannot outlive the process that started it, so one last
+                        # written before the live process started belongs to a dead process.
+                        written = _last_written(sub_dir, agent_id)
+                        if written is not None and written < live[session]:
+                            ended = ("owner_gone", SOURCE_PROCESS, _epoch_iso(live[session]))
+                common = {"agent_id": agent_id, "owner_session_id": session, "model": model}
+                events.append(agent_event(event="started", source=SOURCE_META, at=meta_at, **common))
+                if ended is not None:
+                    events.append(
+                        agent_event(event="ended", reason=ended[0], source=ended[1], at=ended[2], **common)
+                    )
         return events
 
 

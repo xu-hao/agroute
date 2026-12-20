@@ -10,7 +10,7 @@ import os
 from pathlib import Path
 import sqlite3
 
-from .source_reads import db_change_stamp
+from .source_reads import KEPT, db_change_stamp, touch
 from .validation import AgRouteError
 
 DATABASE = "routes.sqlite3"
@@ -20,10 +20,13 @@ _HEX64 = frozenset("0123456789abcdef")
 # hash), so the process keeps its JSON text and decodes a fresh copy for each caller. A summary taken from a
 # store while the receipt database was unreadable is not kept.
 _SUMMARY_TEXT: dict[tuple, str] = {}
-_SUMMARY_MISS: dict[tuple, tuple] = {}
-_PAYLOAD_ROWS: dict[str, tuple[object, dict[str, tuple]]] = {}
+# `<store>` -> (the stamps of the store and the receipt database, the decisions found without a receipt
+# row under those stamps).
+_SUMMARY_MISS: dict[str, tuple[tuple, set[tuple]]] = {}
 # `<store>` -> (highest event sequence, event count, decoded records), for `read_route_records_kept`.
 _ROUTE_EVENTS: dict[str, tuple[int, int, list[dict]]] = {}
+# The stores whose kept records, entries or misses changed since they were last saved for other processes.
+CHANGED_STORES: set[str] = set()
 # Earlier releases stored Claude `SubagentStart`/`SubagentStop` records with host "agy" (#264).
 # Antigravity never emits these sources, so the pair identifies those records exactly.
 _CLAUDE_SUBAGENT_HOOK_SOURCES = frozenset({"hook:SubagentStart", "hook:SubagentStop"})
@@ -130,8 +133,21 @@ def read_route_records(root: Path) -> list[dict]:
         return rows
 
 
+# What a plan record carries for `agr exec` and `agr close` alone. The snapshot does not read these
+# fields, so the records it keeps go without them.
+_UNREAD_BY_SNAPSHOT = ("fallback", "feedback")
+
+
+def _kept_record(payload) -> dict | None:
+    record = _event_record(payload)
+    if record is not None:
+        for field in _UNREAD_BY_SNAPSHOT:
+            record.pop(field, None)
+    return record
+
+
 def read_route_records_kept(root: Path) -> list[dict]:
-    """`read_route_records` for a reader that does not modify the records.
+    """`read_route_records` without `_UNREAD_BY_SNAPSHOT`, for a reader that does not modify the records.
 
     Events are only ever appended, so a later call reads just the events after the last one it saw, and
     the records it saw before come back as the same objects. It checks the row count too: a store that
@@ -153,12 +169,15 @@ def read_route_records_kept(root: Path) -> list[dict]:
                     "SELECT payload FROM route_events WHERE sequence > ? ORDER BY sequence", (held[0],)
                 ).fetchall()
                 if held[1] + len(new) == count:
-                    rows = held[2] + [r for r in (_event_record(p) for (p,) in new) if r is not None]
-                    _ROUTE_EVENTS[key] = (top, count, rows)
-                    return list(rows)
-            rows = [r for r in (_event_record(p) for (p,) in db.execute(
+                    if new:
+                        rows = held[2] + [r for r in (_kept_record(p) for (p,) in new) if r is not None]
+                        _ROUTE_EVENTS[key] = (top, count, rows)
+                        CHANGED_STORES.add(key)
+                    return list(_ROUTE_EVENTS[key][2])
+            rows = [r for r in (_kept_record(p) for (p,) in db.execute(
                 "SELECT payload FROM route_events ORDER BY sequence")) if r is not None]
             _ROUTE_EVENTS[key] = (top, count, rows)
+            CHANGED_STORES.add(key)
             return list(rows)
         finally:
             db.execute("COMMIT")
@@ -291,18 +310,20 @@ def howhard_payload_decisions(hh_root: Path | None) -> list[dict]:
     if hh_root is None:
         return []
     path = hh_root / HOWHARD_PAYLOADS_DB
-    key = str(path)
+    key = ("hh-payload-rows", str(path))
     stamp = db_change_stamp(path)
-    held = _PAYLOAD_ROWS.get(key)
+    held = KEPT.get(key)
     if stamp is not None and held is not None and held[0] == stamp:
+        touch(key)
         rows = held[1]
     else:
         rows = _read_payload_rows(hh_root, held[1] if held is not None else {})
         if rows is None:
-            _PAYLOAD_ROWS.pop(key, None)
+            touch(key, changed=KEPT.pop(key, None) is not None)
             return []
         if stamp is not None:
-            _PAYLOAD_ROWS[key] = (stamp, rows)
+            KEPT[key] = (stamp, rows)
+        touch(key, changed=True)
     ordered = sorted(rows.items(), key=lambda item: (item[1][0] or "", item[0]), reverse=True)
     return [
         {
@@ -375,13 +396,22 @@ def decision_summary(root: Path, decision_id: str, hh_root: Path | None, extract
         return json.loads(memo)
     # No receipt row, and nothing changed in either store since that was found: still none.
     stamp = (db_change_stamp(root / DATABASE), db_change_stamp(hh_root / HOWHARD_PAYLOADS_DB)) if hh_root is not None else None
-    if stamp is not None and _SUMMARY_MISS.get(memo_key) == stamp and None not in stamp:
+    if stamp is not None and None in stamp:
+        stamp = None
+    store = str(root)
+    held = _SUMMARY_MISS.get(store)
+    if held is not None and held[0] != stamp:
+        del _SUMMARY_MISS[store]  # either store changed: every decision is looked up again
+        CHANGED_STORES.add(store)
+        held = None
+    if held is not None and memo_key in held[1]:
         return None
     summary = _decision_summary(root, decision_id, hh_root, extract, memo_key, cache=cache)
     if summary is None and stamp is not None:
-        _SUMMARY_MISS[memo_key] = stamp
-    else:
-        _SUMMARY_MISS.pop(memo_key, None)
+        if held is None:
+            held = _SUMMARY_MISS[store] = (stamp, set())
+        held[1].add(memo_key)
+        CHANGED_STORES.add(store)
     return summary
 
 

@@ -92,7 +92,8 @@ class _ProcFdLockIndex:
                 # Kernel `exit_files()` closes all FDs and releases flocks before `EXIT_ZOMBIE`.
                 continue
 
-            fd_dir = entry / "fd"
+            # Plain strings: one path object per open file of every process costs more than the reads.
+            fd_dir = f"{entry}/fd"
             try:
                 fd_names = os.listdir(fd_dir)
             except (FileNotFoundError, ProcessLookupError):
@@ -103,7 +104,7 @@ class _ProcFdLockIndex:
 
             inspected_any_pid = True
             for fd_name in fd_names:
-                fd_link = fd_dir / fd_name
+                fd_link = f"{fd_dir}/{fd_name}"
                 try:
                     target = os.readlink(fd_link)
                 except (FileNotFoundError, ProcessLookupError):
@@ -114,7 +115,7 @@ class _ProcFdLockIndex:
                 if target.startswith(("socket:", "pipe:", "anon_inode:", "memfd:")):
                     continue
                 try:
-                    fd_st = fd_link.stat()
+                    fd_st = os.stat(fd_link)
                 except (FileNotFoundError, ProcessLookupError):
                     continue
                 except OSError:

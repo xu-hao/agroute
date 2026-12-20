@@ -157,9 +157,15 @@ def _iso(value: datetime) -> str:
     return value.astimezone(timezone.utc).replace(microsecond=0).isoformat().replace("+00:00", "Z")
 
 
-def _read_json_kept(path: Path) -> dict | None:
-    """`_read_json`, reusing the answer while the file is unchanged; the dict is not to be modified."""
-    return kept(("agy-json", str(path)), file_stamp(path), lambda: _read_json(path))
+def _subagent_state(path: Path) -> tuple:
+    """`(conversation id, state)` of one subagent state file, or `()` when it names no recognized state."""
+    data = _read_json(path)
+    if data is None:
+        return ()
+    cid, state = data.get("conversationId"), data.get("state")
+    if valid_conversation_id(cid) and state in (_SUBAGENT_ALIVE, _SUBAGENT_KILLED):
+        return (cid, state)
+    return ()
 
 
 def _read_json(path: Path) -> dict | None:
@@ -260,13 +266,13 @@ class AgyNativeTracker:
         for path in entries:
             if path.suffix != ".json":
                 continue
-            data = (_read_json_kept if kept_reads else _read_json)(path)
-            if data is None:
-                continue
-            cid = data.get("conversationId")
-            state = data.get("state")
-            if valid_conversation_id(cid) and state in (_SUBAGENT_ALIVE, _SUBAGENT_KILLED):
-                out[cid] = state
+            if kept_reads:
+                # Kept while the file is unchanged: only the two fields read here, not the file.
+                found = kept(("agy-sub", str(path)), file_stamp(path), lambda path=path: _subagent_state(path))
+            else:
+                found = _subagent_state(path)
+            if found:
+                out[found[0]] = found[1]
         return out
 
     def kill_all_children(self, owner: str) -> dict[str, bool]:
@@ -291,7 +297,15 @@ class AgyNativeTracker:
 
     def swarm_members(self, owner: str, *, kept_reads: bool = False) -> dict[str, dict]:
         """Worker conversation id -> `{name, killed, model}` from a coordinator's swarm roster."""
-        data = (_read_json_kept if kept_reads else _read_json)(self._system_dir(owner) / "swarm" / "members.json")
+        path = self._system_dir(owner) / "swarm" / "members.json"
+        if kept_reads:
+            # Kept while the roster file is unchanged; the copy keeps a caller from changing the kept one.
+            found = kept(("agy-members", str(path), owner), file_stamp(path), lambda: (self._members(path, owner),))
+            return {cid: dict(member) for cid, member in found[0].items()}
+        return self._members(path, owner)
+
+    def _members(self, path: Path, owner: str) -> dict[str, dict]:
+        data = _read_json(path)
         members = data.get("members") if isinstance(data, dict) else None
         out: dict[str, dict] = {}
         if not isinstance(members, dict):
@@ -487,93 +501,132 @@ class AgyNativeTracker:
         because that fabricated time could replace an explicit kill hook. Children whose state
         cannot be read or is not recognized yield nothing unless the roster or DB says killed.
         """
-        owners = {}
-        for session in owner_sessions:
-            if isinstance(session, dict):
-                if session.get("host") not in (None, "agy"):
-                    continue
-                session = session.get("session_id")
-            if valid_conversation_id(session):
-                owners[session] = None
-        if not owners:
-            return []
+        return self._scan_requests([(owner_sessions, None)], now, reads, strict=True)[0]
+
+    def scan_many(
+        self,
+        requests: Iterable[tuple[Iterable[str | dict], Path | None]],
+        *,
+        now: datetime | None = None,
+        reads: SourceReads | None = None,
+    ) -> list[list[dict]]:
+        """`scan` for several `(owner_sessions, project_root)` requests at once; the root is not used.
+
+        The summaries and the lock table are read once for all of them, and an owner several requests
+        name is worked out once. Each request gets what `scan` alone would return for it, and a request
+        whose scan would fail gets no events, without hiding those of the others.
+        """
+        return self._scan_requests(requests, now, reads, strict=False)
+
+    def _scan_requests(self, requests, now: datetime | None, reads: SourceReads | None, *, strict: bool) -> list[list[dict]]:
+        asked: list[dict[str, None]] = []
+        for owner_sessions, _ in requests:
+            owners: dict[str, None] = {}
+            for session in owner_sessions or ():
+                if isinstance(session, dict):
+                    if session.get("host") not in (None, "agy"):
+                        continue
+                    session = session.get("session_id")
+                if valid_conversation_id(session):
+                    owners[session] = None
+            asked.append(owners)
+        results: list[list[dict]] = [[] for _ in asked]
+        if not any(asked):
+            return results
         scan_at = ScanTime(_iso(now if now is not None else datetime.now(timezone.utc)))
         reads = reads if reads is not None else SourceReads()
         summaries = self._shared_summaries(reads)
+        if summaries is None:
+            return results
+        by_owner: dict[str, list[dict] | Exception] = {}
+        for n, owners in enumerate(asked):
+            for owner in owners:
+                if owner not in by_owner:
+                    try:
+                        by_owner[owner] = self._owner_events(owner, summaries, reads, scan_at)
+                    except Exception as exc:
+                        by_owner[owner] = exc
+                if isinstance(by_owner[owner], Exception):
+                    if strict:
+                        raise by_owner[owner]
+                    break  # this request's scan fails, as it would alone; the others are unaffected
+            else:
+                results[n] = [dict(event) for owner in owners for event in by_owner[owner]]
+        return results
+
+    def _owner_events(self, owner: str, summaries: dict[str, dict], reads: SourceReads, scan_at: str) -> list[dict]:
+        """The events of every native child of one owning conversation."""
         def locks() -> ProcLocksSnapshot | None:
             return reads.once(("proc-locks", str(self.proc_root)), lambda: read_proc_locks(self.proc_root))
 
-        if summaries is None:
-            return []
         events: list[dict] = []
-        for owner in owners:
-            subagents = self.subagent_states(owner, kept_reads=True)
-            members = self.swarm_members(owner, kept_reads=True)
-            children = set(summaries.children_of.get(owner, ())) if isinstance(summaries, _Summaries) else {
-                cid for cid, row in summaries.items() if row["parent"] == owner
-            }
-            children |= set(subagents) | set(members)
-            children.discard(owner)
-            root = self._root_of(owner, summaries)
-            owner_alive: list[bool | None] = []
+        subagents = self.subagent_states(owner, kept_reads=True)
+        members = self.swarm_members(owner, kept_reads=True)
+        children = set(summaries.children_of.get(owner, ())) if isinstance(summaries, _Summaries) else {
+            cid for cid, row in summaries.items() if row["parent"] == owner
+        }
+        children |= set(subagents) | set(members)
+        children.discard(owner)
+        root = self._root_of(owner, summaries)
+        owner_alive: list[bool | None] = []
 
-            def alive_now(root=root, owner_alive=owner_alive) -> bool | None:
-                # The owner's presence lock matters only to a child that is still active, so it is
-                # looked at (once per owner) when the first such child is met.
-                if not owner_alive:
-                    owner_alive.append(self._owner_alive(root, locks()) if root is not None else None)
-                return owner_alive[0]
+        def alive_now(root=root, owner_alive=owner_alive) -> bool | None:
+            # The owner's presence lock matters only to a child that is still active, so it is
+            # looked at (once per owner) when the first such child is met.
+            if not owner_alive:
+                owner_alive.append(self._owner_alive(root, locks()) if root is not None else None)
+            return owner_alive[0]
 
-            for child in sorted(children):
-                if not valid_conversation_id(child):
-                    continue
-                row = summaries.get(child)
-                member = members.get(child)
-                stamp = self._transcript_stamp(child)
-                token_route, transcript_model = self._transcript_head(child, reads, stamp)
-                route_id = roster_route_id(member["name"]) if member else None
-                route_id = route_id or token_route
-                model = (member or {}).get("model") or transcript_model
-                at = (row["at"] if row else None) or scan_at
+        for child in sorted(children):
+            if not valid_conversation_id(child):
+                continue
+            row = summaries.get(child)
+            member = members.get(child)
+            stamp = self._transcript_stamp(child)
+            token_route, transcript_model = self._transcript_head(child, reads, stamp)
+            route_id = roster_route_id(member["name"]) if member else None
+            route_id = route_id or token_route
+            model = (member or {}).get("model") or transcript_model
+            at = (row["at"] if row else None) or scan_at
 
-                def emit(event: str, source: str, reason: str | None = None) -> None:
-                    events.append(
-                        agent_event(
-                            agent_id=child,
-                            owner_session_id=owner,
-                            event=event,
-                            reason=reason,
-                            source=source,
-                            at=at,
-                            route_id=route_id,
-                            model=model,
-                        )
+            def emit(event: str, source: str, reason: str | None = None) -> None:
+                events.append(
+                    agent_event(
+                        agent_id=child,
+                        owner_session_id=owner,
+                        event=event,
+                        reason=reason,
+                        source=source,
+                        at=at,
+                        route_id=route_id,
+                        model=model,
                     )
+                )
 
-                if member is not None and member["killed"]:
-                    emit("ended", "state:swarm-members", "killed")
-                elif row is not None and row["killed"]:
-                    emit("ended", "state:conversation_summaries", "killed")
-                elif row is None or row["status"] not in (_STATUS_RUNNING, _STATUS_IDLE):
+            if member is not None and member["killed"]:
+                emit("ended", "state:swarm-members", "killed")
+            elif row is not None and row["killed"]:
+                emit("ended", "state:conversation_summaries", "killed")
+            elif row is None or row["status"] not in (_STATUS_RUNNING, _STATUS_IDLE):
+                continue
+            else:
+                active = row["status"] == _STATUS_RUNNING or row["not_fully_idle"]
+                if not active:
+                    active = self._uncompleted_background_tasks(child, reads, stamp)
+                if active is None:
                     continue
+                if active and subagents.get(child) == _SUBAGENT_KILLED:
+                    emit("ended", "state:subagents", "killed")
+                elif not active:
+                    # A non-killed IDLE row normally stays completed when kill_all also marks its
+                    # subagent file. Without a usable DB timestamp, scan time could outrank a kill hook.
+                    if row["at"] is None and subagents.get(child) == _SUBAGENT_KILLED:
+                        continue
+                    emit("ended", "state:conversation_summaries", "completed")
+                elif (alive := alive_now()) is None:
+                    continue
+                elif not alive:
+                    emit("ended", "state:presence-lock", "owner_gone")
                 else:
-                    active = row["status"] == _STATUS_RUNNING or row["not_fully_idle"]
-                    if not active:
-                        active = self._uncompleted_background_tasks(child, reads, stamp)
-                    if active is None:
-                        continue
-                    if active and subagents.get(child) == _SUBAGENT_KILLED:
-                        emit("ended", "state:subagents", "killed")
-                    elif not active:
-                        # A non-killed IDLE row normally stays completed when kill_all also marks its
-                        # subagent file. Without a usable DB timestamp, scan time could outrank a kill hook.
-                        if row["at"] is None and subagents.get(child) == _SUBAGENT_KILLED:
-                            continue
-                        emit("ended", "state:conversation_summaries", "completed")
-                    elif (alive := alive_now()) is None:
-                        continue
-                    elif not alive:
-                        emit("ended", "state:presence-lock", "owner_gone")
-                    else:
-                        emit("started", "state:conversation_summaries")
+                    emit("started", "state:conversation_summaries")
         return events

@@ -25,6 +25,7 @@ from __future__ import annotations
 from collections import deque
 from collections.abc import Callable, Iterable
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -37,7 +38,7 @@ from typing import BinaryIO, TypeVar
 
 from .proc_locks import ProcLocksSnapshot, lock_held, read_proc_locks
 from .routes import AGENT_EVENT_FORMAT, ScanTime
-from .source_reads import KEPT, SourceReads, _KEPT_LOCK, db_change_stamp, file_stamp, kept
+from .source_reads import KEPT, SourceReads, _KEPT_LOCK, db_change_stamp, file_stamp, kept, touch
 from .validation import format_timestamp
 
 T = TypeVar("T")
@@ -796,16 +797,19 @@ class CodexNativeTracker:
 
         memo_key = ("codex-rows", str(db_path))
         prior = KEPT.get(memo_key, (None, {}))[1]
-        current: dict[tuple, tuple | None] = {}
+        current: dict[bytes, tuple | None] = {}
         threads: dict[str, dict] = {}
         cwd_by_tid: dict[str, str] = {}
+        parsed_new = False
         for row in rows:
             # A row that is the same as in the last read parses to the same thread, so only new or
-            # changed rows are parsed again.
-            parsed = prior.get(row, _UNPARSED)
+            # changed rows are parsed again. Rows are told apart by a digest of all their columns.
+            digest = hashlib.blake2b(repr(row).encode("utf-8", "backslashreplace"), digest_size=16).digest()
+            parsed = prior.get(digest, _UNPARSED)
             if parsed is _UNPARSED:
                 parsed = _parse_thread_row(row)
-            current[row] = parsed
+                parsed_new = True
+            current[digest] = parsed
             if parsed is None:
                 continue
             tid, cwd_val, thread = parsed
@@ -815,6 +819,7 @@ class CodexNativeTracker:
                 threads[tid] = thread
         with _KEPT_LOCK:
             KEPT[memo_key] = (None, current)
+        touch(memo_key, changed=parsed_new or len(current) != len(prior))
         return threads, cwd_by_tid
 
     def _read_threads(self) -> dict[str, dict] | None:
@@ -882,9 +887,12 @@ class CodexNativeTracker:
         return self._resolve_child_rollout_path(threads[thread_id]["rollout_path"])
 
     def _read_turns_by_thread(
-        self, thread_ids: Iterable[str] | None = None
-    ) -> tuple[bool, dict[str, list[dict]]] | None:
-        """Return `(history_present, {thread_id: ordered_turns})` or `None` if a present DB is invalid."""
+        self, thread_ids: Iterable[str] | None = None, *, parse: Callable[[list[tuple]], T] | None = None
+    ) -> tuple[bool, dict[str, list[dict]]] | T | None:
+        """Return `(history_present, {thread_id: ordered_turns})` or `None` if a present DB is invalid.
+
+        `parse` replaces the reading of the fetched rows into that pair.
+        """
         target_ids: list[str] | None = None
         if thread_ids is not None:
             target_ids = [tid for tid in dict.fromkeys(thread_ids) if valid_thread_id(tid)]
@@ -922,7 +930,12 @@ class CodexNativeTracker:
         rows = _query_sqlite_zero_write(db_path, fetch_rows)
         if rows is None:
             return None
+        if parse is not None:
+            return parse(rows)
+        return self._turns_from_rows(rows)
 
+    @staticmethod
+    def _turns_from_rows(rows: list[tuple]) -> tuple[bool, dict[str, list[dict]]]:
         raw_by_thread: dict[str, list[dict]] = {}
         for tid_t, raw_tid, ordinal, rowid, status_t, raw_status, started_at, completed_at, turn_id_t, raw_turn_id in rows:
             try:
@@ -1264,6 +1277,7 @@ class CodexNativeTracker:
                 return None
             stamp = db_change_stamp(db_path)
             key = ("codex-threads", str(self.state_dir))
+            touch(("codex-rows", str(db_path)))  # read below only when the table changed, but still in use
 
             def build() -> _ThreadIndex | None:
                 loaded = self._read_threads_table()
@@ -1274,6 +1288,48 @@ class CodexNativeTracker:
             return reads.fresh(key, (str(db_path), stamp, limits) if stamp is not None else None, build)
 
         return reads.once(("codex-threads-index", str(self.state_dir)), load)
+
+    def _shared_turns(
+        self, reads: SourceReads, wanted: list[str]
+    ) -> tuple[bool, dict[str, list[dict]]] | None:
+        """The turn history of `wanted`, read once per snapshot and kept while its database is unchanged."""
+        history = _highest_numbered_sqlite(self.state_dir, _HISTORY_DB_RE)
+        stamp = db_change_stamp(history) if history is not None else None
+        asked = hashlib.blake2b("\n".join(wanted).encode("utf-8", "backslashreplace"), digest_size=16).digest()
+        key = ("codex-turn-rows", str(self.state_dir))
+        touch(key)  # read below only when the history changed, but still in use
+
+        def rows_unchanged_or_parsed(rows: list[tuple]) -> tuple[bool, dict[str, list[dict]]]:
+            # The database changes with every turn of any thread, the rows of one thread far less: the
+            # same rows read to the same turns, whichever state of the database they came from.
+            groups: dict[tuple, list[tuple]] = {}
+            for row in rows:
+                groups.setdefault(row[:2], []).append(row)
+            held = KEPT.get(key)
+            prior = held[1] if held is not None and held[0] == "by-thread" else {}
+            current: dict[tuple, tuple[list[tuple], dict[str, list[dict]]]] = {}
+            by_thread: dict[str, list[dict]] = {}
+            changed = len(prior) != len(groups)
+            for ident, group in groups.items():
+                was = prior.get(ident)
+                if was is not None and was[0] == group:  # ids, statuses and times: no text to keep out
+                    parsed = was[1]
+                else:
+                    parsed, changed = self._turns_from_rows(group)[1], True
+                if any(tid in by_thread for tid in parsed):
+                    return self._turns_from_rows(rows)  # two spellings of one thread id: read them together
+                by_thread.update(parsed)
+                current[ident] = (group, parsed)
+            with _KEPT_LOCK:
+                KEPT[key] = ("by-thread", current)
+            touch(key, changed=changed)
+            return True, by_thread
+
+        return reads.fresh(
+            ("codex-turns", str(self.state_dir)),
+            (str(history), stamp, asked, _MAX_SQLITE_SNAPSHOT_COPY_BYTES) if stamp is not None else None,
+            lambda: self._read_turns_by_thread(wanted, parse=rows_unchanged_or_parsed),
+        )
 
     def _index_threads(self, threads: dict[str, dict], cwd_by_tid: dict[str, str]) -> _ThreadIndex:
         children: dict[str, list[str]] = {}
@@ -1478,7 +1534,7 @@ class CodexNativeTracker:
         if not wanted:
             return results
 
-        turns_result = reads.once(("codex-turns", str(self.state_dir)), lambda: self._read_turns_by_thread(wanted))
+        turns_result = self._shared_turns(reads, wanted)
         if turns_result is None:
             return results
         _, turns_by_thread = turns_result
