@@ -2,12 +2,15 @@
 
 ## Unreleased
 
-- **Read Claude session transcripts one record at a time and resume between calls (#273).** Every
-  `agr list`, `agr show`, `agr tui` refresh and hook that covered a Claude session loaded its whole
-  transcript into memory twice, so a 6.4 GB transcript cost one call about 13 GB. Memory now follows
-  the largest record. The read offset, which the commands never saved, is kept per transcript in the
-  machine-local data directory and shared by every repository, so later calls read only what was
-  appended.
+- **Read Claude session transcripts one record at a time and resume between calls (#273, #278).**
+  Every `agr list`, `agr show`, `agr tui` refresh and hook that covered a Claude session loaded its
+  whole transcript into memory twice, so a 6.4 GB transcript cost one call about 13 GB. Memory now
+  follows the largest record. The read offset, which the commands never saved, is kept per transcript
+  in the machine-local data directory and shared by every repository, so later calls read only what
+  was appended. The offset is saved with a digest of the last 4 KiB read before it. If a transcript
+  was rewritten or replaced, those bytes no longer match, so it is read again from the start instead
+  of from the middle of content that was never read. Temporary files that a killed save leaves in
+  that directory are removed once they are a day old.
 
 ## 0.15.2 — 2026-12-16
 

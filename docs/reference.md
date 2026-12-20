@@ -1498,12 +1498,18 @@ A transcript can reach gigabytes, so `scan` reads each parent transcript one rec
 (memory follows the largest record, not the file) and resumes from an offset kept with the
 notifications found so far. Each transcript has its own file,
 `<state_root>/claude-native-tracker/<hash of the transcript path>.json`, so concurrent calls do not
-drop each other's offsets. The offset is also saved every 256 MiB during a long read, so a hook
-stopped by its timeout resumes from there. `state_root` defaults to
+drop each other's offsets. The file also keeps a digest of the last 4 KiB read before the offset.
+Before resuming, `scan` reads those bytes and compares them with the digest. If they differ, or the
+transcript ends before the offset, the transcript was rewritten, replaced or shortened. `scan` then
+drops the saved state and reads from the start. The check reads at most 4 KiB, so an unchanged or
+appended transcript still resumes without a whole-file read. A rewrite that leaves those 4 KiB as
+they were is not noticed. The offset and its digest are also saved every 256 MiB during a long read,
+so a hook stopped by its timeout resumes from there. `state_root` defaults to
 `${AGROUTE_SPOOL_DIR:-${XDG_DATA_HOME:-~/.local/share}/agroute}`, shared by every repository on the
 machine, or to `AGROUTE_STATE_DIR` when only that is set; with `AGROUTE_DISABLE_SPOOL` nothing is
-kept and each call reads from the start. `scan` consumes complete lines only and restarts when a
-transcript shrinks. `started` events carry
+kept and each call reads from the start. When `scan` creates a state file, it first removes the
+state files of deleted transcripts and the temporary files that a killed save left behind, once
+they are a day old. `scan` consumes complete lines only. `started` events carry
 the `meta.json` modified time, so a later scan cannot supersede an earlier `ended`; `owner_gone`
 carries the scan time because the runtime gives none. Unrecognized state yields no event for
 that agent: a `meta.json` without a string `toolUseId` (or with a non-boolean `finished`), an
