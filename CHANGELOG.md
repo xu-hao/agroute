@@ -2,6 +2,30 @@
 
 ## Unreleased
 
+- **Make `agr list` and `agr tui` fast over all repositories (#282).** A refresh over 97 registered
+  repositories took about 15 s because machine-wide sources (Codex's thread table and turn history,
+  Antigravity's summaries, the live `claude` processes, `/proc/locks`) were read once per repository.
+  A refresh now reads each source once and groups the results by repository, keeps what it can show
+  has not changed (SQLite databases are compared by file, `-wal`, `-journal` and `-shm` header, so a
+  write that reached only the write-ahead log is still seen), and reads route events and howhard
+  receipts incrementally. Antigravity and Claude sessions are scanned in one pass for all repositories, as
+  Codex threads are. What a refresh derived from unchanged files is also saved in a machine-local
+  snapshot cache (`snapshot-cache/` in the agroute data directory, not written with
+  `AGROUTE_DISABLE_SPOOL`), so a new `agr` process no longer reads every rollout, receipt and task
+  file again: on the same machine the first read of a new process went from several seconds to well
+  under one, and a refresh takes about half the time it did. The cache works like git's index (an
+  entry is used only while its source's change stamp is identical), holds no liveness (who is running
+  is evaluated by every process on every refresh), keeps prompt and message text out of the tracker
+  facts, and is disposable: a missing or damaged file, or one written by other agroute code (each
+  file names a digest of agroute's source, so a development build with the same version reads none
+  of it), only makes one read slower. A cache file is read only when it and its directory belong to
+  the user and nobody else can write them, and what it held of a deleted route store or howhard
+  directory is dropped when the cache is next saved. A file changed within the clock tick it was
+  read in is read again. The howhard log files are read as logs that only grow; the reference says
+  what an in-place edit of an earlier line needs to be seen. The output is unchanged. The
+  periodic refresh of `agr tui` now waits four times as long as the last read took (at most five
+  seconds), so it no longer keeps a core busy.
+
 - **Read Claude session transcripts one record at a time and resume between calls (#273, #278).**
   Every `agr list`, `agr show`, `agr tui` refresh and hook that covered a Claude session loaded its
   whole transcript into memory twice, so a 6.4 GB transcript cost one call about 13 GB. Memory now
