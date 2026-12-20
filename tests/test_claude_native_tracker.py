@@ -2,10 +2,12 @@
 
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import io
 import json
 import os
 from pathlib import Path
+import time
 import tracemalloc
 
 import pytest
@@ -14,6 +16,7 @@ from agroute import Router, native_claude
 from agroute.adapters import get_adapter
 from agroute.cli import main
 from agroute.route_store import read_route_records
+from agroute.validation import format_timestamp
 
 SESSION = "11111111-aaaa-bbbb-cccc-222222222222"
 OTHER_SESSION = "99999999-aaaa-bbbb-cccc-222222222222"
@@ -21,6 +24,7 @@ PROJECT = "-work-project"
 NOTE_TS = "2026-12-09T10:00:00.000Z"
 AFTER_LAUNCH = "2099-01-01T00:00:00.000Z"  # later than any launch a hook records at the real time
 TOKEN = "route-0123456789ab"
+BOOT = 1_700_000_000  # the fake machine booted at this epoch second
 
 
 @pytest.fixture(autouse=True)
@@ -264,13 +268,22 @@ class _Runtime:
         (self.proc / "sys" / "kernel" / "random" / "boot_id").write_text("boot-1\n", encoding="utf-8")
         self.state = tmp_path / "rt" / "state"
 
-    def meta(self, agent_id: str, session: str = SESSION, **fields) -> Path:
+    def meta(self, agent_id: str, session: str = SESSION, mtime: float | None = None, **fields) -> Path:
         sub = self.projects / PROJECT / session / "subagents"
         sub.mkdir(parents=True, exist_ok=True)
         body = {"toolUseId": f"toolu_{agent_id}", "description": "w", "model": "opus", "requestShape": "background"}
         body.update(fields)
         path = sub / f"agent-{agent_id}.meta.json"
         path.write_text(json.dumps(body), encoding="utf-8")
+        if mtime is not None:
+            os.utime(path, (mtime, mtime))
+        return path
+
+    def agent_log(self, agent_id: str, mtime: float, session: str = SESSION) -> Path:
+        """The subagent's own transcript, which a resumed subagent keeps appending to."""
+        path = self.projects / PROJECT / session / "subagents" / f"agent-{agent_id}.jsonl"
+        path.write_text("{}\n", encoding="utf-8")
+        os.utime(path, (mtime, mtime))
         return path
 
     def transcript(self, session: str = SESSION) -> Path:
@@ -313,10 +326,18 @@ class _Runtime:
             record = {"type": "user", "origin": origin, "timestamp": ts, "message": {"role": "user", "content": text}}
         self.record(record, session, newline)
 
-    def claude_process(self, pid: int, session: str | None) -> None:
+    def boot(self, btime: int = BOOT) -> None:
+        """Record when the machine booted, which turns a process's start ticks into a wall-clock time."""
+        (self.proc / "stat").write_text(f"cpu  1 2 3 4\nbtime {btime}\nprocesses 9\n", encoding="utf-8")
+
+    def claude_process(self, pid: int, session: str | None, started: float | None = None,
+                       start_token: str | None = None) -> None:
+        """A live claude process; `started` is the epoch second it began, after `boot()`."""
         pdir = self.proc / str(pid)
         (pdir / "fd").mkdir(parents=True)
-        (pdir / "stat").write_text(f"{pid} (claude) S 1 " + "0 " * 17 + "4242 0 0\n", encoding="utf-8")
+        if start_token is None:
+            start_token = "4242" if started is None else str(int((started - BOOT) * os.sysconf("SC_CLK_TCK")))
+        (pdir / "stat").write_text(f"{pid} (claude) S 1 " + "0 " * 17 + f"{start_token} 0 0\n", encoding="utf-8")
         (pdir / "comm").write_text("claude\n", encoding="utf-8")
         (pdir / "cmdline").write_bytes(b"claude\x00")
         if session is not None:
@@ -332,6 +353,10 @@ class _Runtime:
 @pytest.fixture
 def runtime(tmp_path):
     return _Runtime(tmp_path)
+
+
+def _utc(epoch: float) -> datetime:
+    return datetime.fromtimestamp(epoch, timezone.utc)
 
 
 def _by_agent(events: list[dict]) -> dict[str, list[tuple]]:
@@ -417,6 +442,94 @@ def test_scan_does_not_guess_owner_gone_when_proc_is_unreadable(runtime, tmp_pat
         .scan([SESSION])
     )
     assert events["unknown"] == [("started", None, "state:subagent-meta")]
+
+
+# -- #275: a subagent cannot outlive the claude process that started it ----------------------
+
+STARTED = BOOT + 5_000  # the live claude process began here; its subagents are written after it
+
+
+def test_subagents_of_a_killed_session_are_ended_once_it_is_resumed(runtime):
+    runtime.boot()
+    runtime.claude_process(100, SESSION, started=STARTED)
+    runtime.meta("dead", mtime=STARTED - 600)  # started by the process that was killed
+    runtime.meta("new", mtime=STARTED + 60)  # started by the live process
+    events = _by_agent(runtime.tracker().scan([SESSION]))
+    assert events["dead"] == [("started", None, "state:subagent-meta"), ("ended", "owner_gone", "process")]
+    assert events["new"] == [("started", None, "state:subagent-meta")]
+
+
+def test_the_end_is_stamped_no_later_than_the_start_of_the_live_process(runtime):
+    runtime.boot()
+    runtime.claude_process(100, SESSION, started=STARTED)
+    runtime.meta("dead", mtime=STARTED - 600)
+    at = {e["event"]: e["at"] for e in runtime.tracker().scan([SESSION])}
+    assert at == {"started": format_timestamp(_utc(STARTED - 600)), "ended": format_timestamp(_utc(STARTED))}
+
+
+@pytest.mark.parametrize(
+    ("meta_time", "log_time", "ended"),
+    [
+        (STARTED - 600, None, True),  # no transcript of its own: the description is all there is
+        (STARTED - 600, STARTED - 590, True),  # both written before the restart
+        (STARTED - 600, STARTED + 30, False),  # resumed: only its own transcript moved
+        (STARTED + 30, STARTED - 600, False),  # its description was rewritten after the restart
+    ],
+)
+def test_the_newest_runtime_file_of_a_subagent_decides_whether_it_ended(runtime, meta_time, log_time, ended):
+    runtime.boot()
+    runtime.claude_process(100, SESSION, started=STARTED)
+    runtime.meta("agent", mtime=meta_time)
+    if log_time is not None:
+        runtime.agent_log("agent", log_time)
+    reasons = [e["reason"] for e in runtime.tracker().scan([SESSION]) if e["event"] == "ended"]
+    assert reasons == (["owner_gone"] if ended else [])
+
+
+def test_several_live_processes_are_compared_by_the_earliest_start(runtime):
+    runtime.boot()
+    runtime.claude_process(100, SESSION, started=STARTED)
+    runtime.claude_process(101, SESSION, started=STARTED + 1_000)
+    runtime.meta("before-both", mtime=STARTED - 5)
+    runtime.meta("between", mtime=STARTED + 500)  # may belong to the older process
+    events = _by_agent(runtime.tracker().scan([SESSION]))
+    assert events["before-both"][-1] == ("ended", "owner_gone", "process")
+    assert events["between"] == [("started", None, "state:subagent-meta")]
+
+
+@pytest.mark.parametrize("unreadable", ["no-stat-file", "no-boot-time", "bad-boot-time", "no-tick-rate"])
+def test_an_unreadable_start_time_keeps_the_subagent_running(runtime, monkeypatch, unreadable):
+    runtime.claude_process(100, SESSION, started=STARTED)
+    runtime.meta("old", mtime=STARTED - 600)
+    if unreadable != "no-stat-file":
+        runtime.boot()
+    if unreadable == "no-boot-time":
+        (runtime.proc / "stat").write_text("cpu  1 2 3 4\nprocesses 9\n", encoding="utf-8")
+    if unreadable == "bad-boot-time":
+        (runtime.proc / "stat").write_text("btime soon\n", encoding="utf-8")
+    if unreadable == "no-tick-rate":
+        monkeypatch.setattr(os, "sysconf", lambda name: (_ for _ in ()).throw(ValueError(name)))
+    assert _by_agent(runtime.tracker().scan([SESSION]))["old"] == [("started", None, "state:subagent-meta")]
+
+
+def test_finished_and_notified_subagents_keep_their_own_end(runtime):
+    runtime.boot()
+    runtime.claude_process(100, SESSION, started=STARTED)
+    runtime.meta("done", mtime=STARTED - 600, finished=True)
+    runtime.meta("noted", mtime=STARTED - 600)
+    runtime.notify("noted", "killed")
+    events = _by_agent(runtime.tracker().scan([SESSION]))
+    assert events["done"][-1] == ("ended", "completed", "state:subagent-meta")
+    assert events["noted"][-1] == ("ended", "killed", "state:task-notification")
+
+
+@pytest.mark.skipif(not Path("/proc/self/stat").exists(), reason="needs procfs")
+def test_start_time_of_this_process_is_a_recent_wall_clock_time():
+    from agroute.liveness import _parse_proc_entry, process_start_time
+
+    entry = _parse_proc_entry(Path("/proc"), os.getpid(), None)  # only this process's own entry
+    start = process_start_time(entry, proc_root=Path("/proc"))
+    assert time.time() - 7 * 86_400 < start <= time.time() + 1
 
 
 def test_scan_ignores_unrecognized_formats(runtime):

@@ -1278,8 +1278,13 @@ not create a howhard capability observation. JSON exposes `route_status`, `outco
     text. Only a receipt from before 7.1.0, which records no description, shows the captured
     project text with its section dividers (six lines in the summary, all of it with `c`).
     There is no toggle for the raw snapshot.
-    The `s` picker also offers **Active agents**. It shows routes with a running worker and
-    detected running native workers without a route; planned and ended workers are excluded.
+    The `s` picker also offers **Active agents**. It lists exactly what the `running` count in the
+    header includes: each route whose `running_verified` field is true, even when the route is
+    already `done`, `switched` or `cancelled`, and the running native workers without a route.
+    Hiding history does not change the list. Planned and ended workers are excluded. So are routes
+    whose running state is only model-reported (`running?`) and a finished route whose worker
+    process still lives, because the count leaves them out too. A route with several running
+    agents is one row.
     Repository, agent, and model filters apply to both kinds of row, including repositories and
     models represented only by unlinked workers. The same unlinked worker seen in multiple
     repository stores appears once and remains visible when either repository is selected.
@@ -1353,6 +1358,9 @@ running state, and snapshots (`agr list --json`, `agr tui`) count running agents
   event (by `at`, `ended` winning a tie) is `started`, including agents that no route links. A
   `started` later than an `ended` means the agent resumed and counts again.
 - `running_reported_count`: open routes whose running state is model-reported only.
+- `running_verified`: on every route row, `true` when `running_verified_count` rests on that route:
+  a live wrapped worker on a `routed` or `review` route, or a running native agent linked to it,
+  whatever the route's status. `agr tui` filters **Active agents** by this field.
 - `unrouted_agents`: the running native agents no route links (`host`, `agent_id`, `source`, `at`).
 
 An agent's state is its event with the latest `at`; on equal `at`, `ended` wins. A repeated or
@@ -1492,7 +1500,7 @@ counting never requires).
 | `SubagentStop` after `TaskStop` | Not documented | Not relied on; `TaskStop` ends the agent. |
 | `<projects>/<project>/<session>/subagents/agent-<id>.meta.json` with `toolUseId`, `model`, `finished` | No (measured on Claude Code 2.1.340) | Read by `scan`: `finished: true` is `ended`/`completed` (`state:subagent-meta`, stamped with the file's modified time). |
 | The runtime's task-notification record in the parent transcript `<session>.jsonl`, written either as a `user` record (dequeued between turns) with string content, or as an `attachment` record (`attachment.type = "queued_command"`, `commandMode = "task-notification"`, text in `prompt`, absorbed mid-turn), both with `origin = {kind: "task-notification", producer: "session-task"}`; the text holds `<task-id>`, `<tool-use-id>` and `<status>` | No (same) | Read by `scan`: `completed`, `killed` or `failed` ends the agent at the record `timestamp` (`state:task-notification`). Only the envelope header before `<summary>` or `<result>` is parsed, because `<result>` is the subagent's own output. The same text in assistant messages, tool results, queue echoes or other records is ignored. |
-| Open handle on `<tasks_root>/<project>/<session>/tasks` (default `$TMPDIR/claude-<uid>`) per live `claude` process, read through `/proc/<pid>/fd` | No (same) | Read by `scan`: a session no live `claude` process holds ends its agents with `ended`/`owner_gone` (`process`). |
+| Open handle on `<tasks_root>/<project>/<session>/tasks` (default `$TMPDIR/claude-<uid>`) per live `claude` process, read through `/proc/<pid>/fd` | No (same) | Read by `scan`: a session no live `claude` process holds ends its agents with `ended`/`owner_gone` (`process`). When a live process holds the session, an agent whose newest runtime file (`agent-<id>.meta.json` or `agent-<id>.jsonl` in the same `subagents` directory) was written before that process started also ends with `owner_gone`. A subagent cannot outlive the process that started it, and a killed process records no end. A subagent the live process started or resumed has a newer file and stays running. With several holders, the earliest start counts. |
 
 `SubagentStop` and `TaskStop` carry no route token, so `ended` goes to each candidate repository whose store recorded `started` for that agent id. A `started` with no route token (for example `SubagentStart`) goes to the hook's configured repository and to the one resolved from `cwd`, which can be two stores when they differ. Hooks ignore `SubagentStop` and `TaskStop` for agent ids never seen launched in the store and
 ignore `SubagentStop` with an empty `agent_type`. A Claude subagent seen by several of these
@@ -1517,11 +1525,14 @@ machine, or to `AGROUTE_STATE_DIR` when only that is set; with `AGROUTE_DISABLE_
 kept and each call reads from the start. `scan` consumes complete lines only and restarts when a
 transcript shrinks. `started` events carry
 the `meta.json` modified time, so a later scan cannot supersede an earlier `ended`; `owner_gone`
-carries the scan time because the runtime gives none. Unrecognized state yields no event for
+for a session no process holds carries the scan time because the runtime gives none, and for an
+agent written before the live process started it carries that process's start time. The start time
+is the process's start ticks in `/proc/<pid>/stat` added to the boot time in `/proc/stat`. Unrecognized state yields no event for
 that agent: a `meta.json` without a string `toolUseId` (or with a non-boolean `finished`), an
 unknown notification status, or a notification outside the runtime's own record. An unreadable
 `/proc` (missing, or no permission on its root or a `claude` process's `fd`) gives no
-`owner_gone`. The tracker does not check which `agr` version wrote the state; it checks the
+`owner_gone`. Neither does a start time that cannot be read (no boot time, or no tick rate):
+the agent stays running. The tracker does not check which `agr` version wrote the state; it checks the
 shapes it reads.
 
 (native-route-protocol)=
