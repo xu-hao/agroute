@@ -426,6 +426,27 @@ def test_agy_send_resumes_finished_conversation(harness, monkeypatch):
     assert responses == ["first task", "follow-up question"]
 
 
+def test_resume_log_without_output_files_keeps_worker_stderr_out_of_the_stream(harness, monkeypatch):
+    monkeypatch.setenv("FAKE_STEPS", "1")
+    agy = harness.bin / "agy"
+    agy.write_text(
+        agy.read_text(encoding="utf-8").replace(
+            "import fake_host_worker\n",
+            "import fake_host_worker\nprint('error: quota reached', file=sys.stderr, flush=True)\n",
+        ),
+        encoding="utf-8",
+    )
+    rid = harness.plan("agy", "gemini-4-carbon-medium", "medium", host="claude")
+    assert harness.exec(rid).wait(timeout=20) == 0
+    rc, resumed, err = harness.cli("send", rid, "follow-up question")
+    assert rc == 0, err
+    harness.wait_resumed(rid, resumed, 2)
+    exec_dir = Path(harness.router.config.state_root) / "exec"
+    stream = _events(exec_dir / f"{rid}.resume.log")
+    assert [e["result"]["response"] for e in stream if e.get("event") == "result"] == ["follow-up question"]
+    assert "error: quota reached" in (exec_dir / f"{rid}.resume.stderr.log").read_text(encoding="utf-8")
+
+
 def test_codex_turn_start_error_fails_the_exec(harness, monkeypatch):
     monkeypatch.setenv("FAKE_TURN_START_ERROR", "1")
     rid = harness.plan("codex", "gpt-6.2-sol", "high")

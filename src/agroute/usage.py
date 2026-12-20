@@ -2,7 +2,7 @@
 
 from contextlib import contextmanager
 from copy import deepcopy
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import fcntl
 import hashlib
 import inspect
@@ -3149,6 +3149,63 @@ def _parse_text_usage(raw_text, patch, *, agent=None):
     return changed
 
 
+# The host's own sentence, directly after the labels it is reported under. A quote elsewhere is worker text.
+_AGY_THIRD_PARTY_REFUSAL_RE = re.compile(
+    r"(?:error:|HTTP 429:)?\s*(?:RESOURCE_EXHAUSTED \(code 429\):)?\s*Third-party quota reached\."
+    r"(?:.*?\bResets in (?P<left>(?:\d+(?:\.\d+)?(?:ms|[dhms])\s*)+))?",
+    re.IGNORECASE | re.DOTALL,
+)
+_DURATION_PART_RE = re.compile(r"(\d+(?:\.\d+)?)(ms|[dhms])", re.IGNORECASE)
+_DURATION_UNITS = {"d": "days", "h": "hours", "m": "minutes", "s": "seconds", "ms": "milliseconds"}
+
+
+def _split_agy_third_party_refusal(raw_text, now_dt):
+    """Return `((tier, window) or None, other_text)` for the third-party quota refusals in `raw_text`.
+
+    Records are read in order: a later refusal replaces an earlier one and a later successful `result`
+    clears it. `other_text` is the input without the refusals, which say nothing about other models.
+    """
+    try:
+        json.loads(raw_text)
+        records = [raw_text]
+    except ValueError:
+        records = raw_text.split("\n")
+    refusal, others = None, []
+    for record in records:
+        error = record.strip()
+        try:
+            value = json.loads(error.removeprefix("AGY_ERROR:"))
+        except ValueError:
+            value = None
+        if isinstance(value, dict):
+            result = value.get("result") if value.get("event") == "result" else None
+            status = result.get("status") if isinstance(result, dict) else None
+            if status == "SUCCESS":
+                refusal = None
+            error = result.get("error") if status == "ERROR" else value.get("short_error")
+        match = _AGY_THIRD_PARTY_REFUSAL_RE.match(error) if isinstance(error, str) else None
+        if match:
+            refusal = _agy_third_party_window(match["left"], now_dt)
+        else:
+            others.append(record)
+    return refusal, "\n".join(others)
+
+
+def _agy_third_party_window(left, now_dt):
+    """Return `(tier, window)`. The refusal names no window, so over five hours, or no time, means weekly."""
+    window = {**_empty_window(), "status": "rejected"}
+    try:
+        parts = _DURATION_PART_RE.findall(left or "")
+        duration = sum((timedelta(**{_DURATION_UNITS[unit.lower()]: float(n)}) for n, unit in parts), timedelta())
+        reset = (now_dt or _now_utc()) + duration
+    except OverflowError:  # no date can hold it
+        parts = []
+    if not parts:
+        return "3p-weekly", window
+    window["reset_at"] = format_timestamp(reset)
+    return ("3p-5h" if duration <= timedelta(hours=5) else "3p-weekly"), window
+
+
 def parse_native_usage(agent, raw_text, *, tier=None, now=None, claude_logged_in=False):
     agent_id(agent, "agent")
     if tier is not None:
@@ -3157,9 +3214,16 @@ def parse_native_usage(agent, raw_text, *, tier=None, now=None, claude_logged_in
         raise AgRouteError("usage ingest: input text is empty")
     now_dt = _now_utc(now) if now is not None else None
     patch = {}
+    refusal = None
+    if agent == "agy":
+        refusal, raw_text = _split_agy_third_party_refusal(raw_text, now_dt)
     recognized = _parse_json_events(raw_text, patch, agent=agent, now_dt=now_dt, claude_logged_in=claude_logged_in)
     if recognized is None:
         recognized = _parse_text_usage(raw_text, patch, agent=agent)
+    if refusal:
+        refused_tier, window = refusal
+        patch.setdefault("tiers", {})[tier or refused_tier] = window
+        recognized = True
     if not recognized:
         raise AgRouteError(f"usage ingest: no recognizable native usage or rate-limit data found for '{agent}'")
     availability = patch.get("availability", {})

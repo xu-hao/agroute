@@ -456,3 +456,135 @@ def test_real_past_reset_expires_only_its_bucket_while_auth_and_command_failures
     assert exc_auth.value.details["excluded"][0]["agent"] == "agy"
     assert exc_auth.value.details["excluded"][0]["model"] is None
     assert "authentication unavailable" in exc_auth.value.details["excluded"][0]["reason"]
+
+
+# -- #270: the third-party quota refusal an Antigravity worker ends with ----------------------
+
+THIRD_PARTY_REFUSAL = (
+    "Third-party quota reached. Please switch to Gemini models or upgrade your subscription to "
+    "increase your limits. Resets in 148h30m35s."
+)
+REFUSAL_RESET = "2026-12-05T14:37:24Z"  # NOW + 148h30m35s
+GEMINI = {"agy/gemini-4-carbon-high", "agy/gemini-3.8-flash-low"}
+THIRD_PARTY = {"agy/claude-opus-5-5-medium", "agy/gpt-oss-120b-medium"}
+
+
+def _refusal_event(status: str = "ERROR", error: str = THIRD_PARTY_REFUSAL) -> str:
+    return json.dumps({"event": "result", "result": {"status": status, "error": error}})
+
+
+def _models(router, now: str) -> set[str]:
+    return {c["model"] for c in router.candidates("claude", include_agents=["agy"], now=now)["candidates"]}
+
+
+@pytest.mark.parametrize(
+    "reported",
+    [
+        f"error: {THIRD_PARTY_REFUSAL}",
+        "AGY_ERROR: " + json.dumps({"short_error": f"RESOURCE_EXHAUSTED (code 429): {THIRD_PARTY_REFUSAL}"}),
+        _refusal_event(),
+        f"HTTP 429: {THIRD_PARTY_REFUSAL}",
+        "\n".join([json.dumps({"event": "init"}), f"error: {THIRD_PARTY_REFUSAL}", _refusal_event()]),
+        f"RESOURCE_EXHAUSTED (code 429): {THIRD_PARTY_REFUSAL}",
+        json.dumps({"short_error": f"RESOURCE_EXHAUSTED (code 429): {THIRD_PARTY_REFUSAL}"}, indent=2),
+        _refusal_event(status="SUCCESS", error="") + "\n" + _refusal_event(),
+    ],
+    ids=[
+        "error-line", "agy-error-json", "stream-result", "http-429-text", "interleaved-log",
+        "bare-short-error", "error-json-without-prefix", "refusal-after-a-success",
+    ],
+)
+def test_third_party_refusal_blocks_only_third_party_models_until_the_reset(tmp_path, capsys, reported):
+    router, cfg, state_dir, *_ = _setup_agy_probe_fixture(tmp_path, _agy_command_envelope())
+    assert _models(router, NOW) == GEMINI | THIRD_PARTY
+    capsys.readouterr()
+    assert cli_main([
+        "usage", "ingest", "--agent", "agy", "--text", reported, "--config", str(cfg),
+        "--state-dir", str(state_dir), "--no-user-config", "--now", NOW, "--json",
+    ]) == 0
+    usage = json.loads(capsys.readouterr().out)["usage"]
+    assert usage["tiers"]["3p-weekly"]["status"] == "rejected"
+    assert usage["tiers"]["3p-weekly"]["reset_at"] == REFUSAL_RESET
+    assert usage["rate_limited"] is False
+    assert _models(router, "2026-11-29T10:07:00Z") == GEMINI
+    assert THIRD_PARTY <= _models(router, "2026-12-05T14:40:00Z")
+
+
+def test_third_party_refusal_with_a_short_reset_marks_the_five_hour_window(tmp_path):
+    router, *_ = _setup_agy_probe_fixture(tmp_path, _agy_command_envelope())
+    router.usage_probe("agy", now=NOW)
+    text = "error: Third-party quota reached. Resets in 42m5s."
+    tiers = router.usage_ingest("agy", text, now=NOW)["usage"]["tiers"]
+    assert (tiers["3p-5h"]["status"], tiers["3p-5h"]["reset_at"]) == ("rejected", "2026-11-29T10:48:54Z")
+    assert tiers["3p-weekly"].get("status") != "rejected"
+
+
+def test_third_party_refusal_honors_an_explicit_tier(tmp_path):
+    router, *_ = _setup_agy_probe_fixture(tmp_path, _agy_command_envelope())
+    router.usage_probe("agy", now=NOW)
+    tiers = router.usage_ingest("agy", _refusal_event(), tier="opus", now=NOW)["usage"]["tiers"]
+    assert (tiers["opus"]["status"], tiers["opus"]["reset_at"]) == ("rejected", REFUSAL_RESET)
+    assert tiers["3p-weekly"].get("status") != "rejected"
+
+
+@pytest.mark.parametrize(
+    "quoted",
+    [
+        json.dumps({"event": "message", "message": {"role": "assistant", "content": THIRD_PARTY_REFUSAL}}),
+        _refusal_event(status="SUCCESS"),
+        json.dumps({"event": "result", "result": {"status": "SUCCESS", "response": THIRD_PARTY_REFUSAL}}),
+        f'error: the test failed because the log says "{THIRD_PARTY_REFUSAL}"',
+        "Third-party quota reached is the message the parser must match. Resets in 3h.",
+        _refusal_event(error=f'the log says "{THIRD_PARTY_REFUSAL}"'),
+    ],
+)
+def test_refusal_text_in_worker_output_is_not_a_refusal(tmp_path, quoted):
+    router, *_ = _setup_agy_probe_fixture(tmp_path, _agy_command_envelope())
+    with pytest.raises(AgRouteError, match="no recognizable native usage"):
+        router.usage_ingest("agy", quoted, now=NOW)
+
+
+def test_general_rate_limit_beside_a_third_party_refusal_still_blocks_the_agent(tmp_path):
+    router, *_ = _setup_agy_probe_fixture(tmp_path, _agy_command_envelope())
+    router.usage_probe("agy", now=NOW)
+    text = f"HTTP 429: Gemini quota exceeded resets 2026-11-29T12:00:00Z\nHTTP 429: {THIRD_PARTY_REFUSAL}"
+    usage = router.usage_ingest("agy", text, now=NOW)["usage"]
+    assert (usage["rate_limited"], usage["cooldown_until"]) == (True, "2026-11-29T12:00:00Z")
+    assert usage["tiers"]["3p-weekly"]["reset_at"] == REFUSAL_RESET
+    with pytest.raises(AgRouteError):
+        _models(router, "2026-11-29T10:07:00Z")
+
+
+@pytest.mark.parametrize("refusal", [_refusal_event(), f"HTTP 429: {THIRD_PARTY_REFUSAL}"])
+def test_later_successful_turn_supersedes_a_third_party_refusal(tmp_path, refusal):
+    router, *_ = _setup_agy_probe_fixture(tmp_path, _agy_command_envelope())
+    router.usage_probe("agy", now=NOW)
+    quota = json.dumps({"rate_limits": {"rate_limited": False}})
+    router.usage_ingest("agy", "\n".join([refusal, _refusal_event("SUCCESS", ""), quota]), now=NOW)
+    assert _models(router, NOW) == GEMINI | THIRD_PARTY
+
+
+@pytest.mark.parametrize(
+    ("left", "tier", "reset_at"),
+    [
+        ("148h 30m 35s", "3p-weekly", REFUSAL_RESET),
+        ("6d4h30m35s", "3p-weekly", REFUSAL_RESET),
+        ("12.5s", "3p-5h", "2026-11-29T10:07:01.500000Z"),
+        ("500ms", "3p-5h", "2026-11-29T10:06:49.500000Z"),
+        ("99999999999h", "3p-weekly", None),
+        ("99999999h", "3p-weekly", None),
+        ("9" * 5000 + "s", "3p-weekly", None),
+    ],
+    ids=["spaces", "days", "fraction", "milliseconds", "too-long", "past-the-last-date", "too-many-digits"],
+)
+def test_third_party_refusal_reads_the_time_left(tmp_path, left, tier, reset_at):
+    router, *_ = _setup_agy_probe_fixture(tmp_path, _agy_command_envelope())
+    tiers = router.usage_ingest("agy", f"error: Third-party quota reached. Resets in {left}.", now=NOW)["usage"]["tiers"]
+    assert {name: (win["status"], win["reset_at"]) for name, win in tiers.items()} == {tier: ("rejected", reset_at)}
+
+
+def test_third_party_refusal_with_no_time_left_does_not_keep_models_blocked(tmp_path):
+    router, *_ = _setup_agy_probe_fixture(tmp_path, _agy_command_envelope())
+    router.usage_probe("agy", now=NOW)
+    router.usage_ingest("agy", "error: Third-party quota reached. Resets in 0s.", now="2026-11-29T10:07:00Z")
+    assert _models(router, "2026-11-29T10:08:00Z") == GEMINI | THIRD_PARTY
