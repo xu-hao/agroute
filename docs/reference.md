@@ -1528,8 +1528,8 @@ so a hook stopped by its timeout resumes from there. `state_root` defaults to
 `${AGROUTE_SPOOL_DIR:-${XDG_DATA_HOME:-~/.local/share}/agroute}`, shared by every repository on the
 machine, or to `AGROUTE_STATE_DIR` when only that is set; with `AGROUTE_DISABLE_SPOOL` nothing is
 kept and each call reads from the start. When `scan` creates a state file, it first removes the
-state files of deleted transcripts and the temporary files that a killed save left behind, once
-they are a day old. `scan` consumes complete lines only. `started` events carry
+state files of deleted transcripts, and temporary files more than a day old that a killed save left
+behind. `scan` consumes complete lines only. `started` events carry
 the `meta.json` modified time, so a later scan cannot supersede an earlier `ended`; `owner_gone`
 for a session no process holds carries the scan time because the runtime gives none, and for an
 agent written before the live process started it carries that process's start time. The start time
