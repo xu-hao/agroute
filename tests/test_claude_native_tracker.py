@@ -6,10 +6,11 @@ import io
 import json
 import os
 from pathlib import Path
+import tracemalloc
 
 import pytest
 
-from agroute import Router
+from agroute import Router, native_claude
 from agroute.adapters import get_adapter
 from agroute.cli import main
 from agroute.route_store import read_route_records
@@ -18,6 +19,7 @@ SESSION = "11111111-aaaa-bbbb-cccc-222222222222"
 OTHER_SESSION = "99999999-aaaa-bbbb-cccc-222222222222"
 PROJECT = "-work-project"
 NOTE_TS = "2026-12-09T10:00:00.000Z"
+AFTER_LAUNCH = "2099-01-01T00:00:00.000Z"  # later than any launch a hook records at the real time
 TOKEN = "route-0123456789ab"
 
 
@@ -449,9 +451,10 @@ def test_transcripts_are_read_incrementally_from_a_stored_offset(runtime):
     runtime.notify("other", "completed")
     first = runtime.tracker()
     assert _by_agent(first.scan([SESSION]))["inc"] == [("started", None, "state:subagent-meta")]
-    stored = json.loads((runtime.state / "claude-native-tracker.json").read_text(encoding="utf-8"))
-    transcript = str(runtime.transcript())
-    assert stored["transcripts"][transcript]["offset"] == runtime.transcript().stat().st_size
+    (state_file,) = (runtime.state / "claude-native-tracker").iterdir()
+    stored = json.loads(state_file.read_text(encoding="utf-8"))
+    assert stored["transcript"] == str(runtime.transcript())
+    assert stored["offset"] == runtime.transcript().stat().st_size
 
     # The earlier bytes are never re-read: corrupt them in place (same size) and a new tracker
     # still resumes from the stored offset and sees only the appended notification.
@@ -628,3 +631,159 @@ def test_route_token_lookup_runs_no_tracker_scan(tmp_path, monkeypatch, capsys):
     _hook(monkeypatch, capsys, one, "post-tool", _agent_post("async_launched", "lost1", token="route-ffffffffffff"))
     assert {e["agent_id"] for e in _events(two)} == {"cross1"}
     assert {e["agent_id"] for e in _events(one)} == {"lost1"}
+
+
+# -- #273: bounded reads and offsets kept between calls ---------------------------------------
+
+
+@pytest.fixture
+def default_runtime(tmp_path):
+    """Runtime state in the default projects directory, where `agr` itself looks for it."""
+    runtime = _Runtime(tmp_path)
+    runtime.projects = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects"
+    return runtime
+
+
+def _run_source(repo) -> str | None:
+    snapshot = repo[2].snapshot(all_repos=False, now="2026-12-01T00:02:00Z")
+    return next(row for row in snapshot["routes"] if row["route_id"] == repo[3])["run_source"]
+
+
+def _blank(path: Path) -> None:
+    """Overwrite a transcript in place, so only a reader that kept its offset still knows its content."""
+    path.write_bytes(b"x" * (path.stat().st_size - 1) + b"\n")
+
+
+def test_snapshot_memory_is_bounded_by_one_record_not_the_transcript(repo, default_runtime, monkeypatch, capsys):
+    _hook(monkeypatch, capsys, repo, "post-tool", _agent_post("async_launched", "big", token=repo[3]))
+    default_runtime.meta("big")
+    record = json.dumps({"type": "assistant", "message": {"role": "assistant", "content": "x" * (1 << 20)}}) + "\n"
+    with default_runtime.transcript().open("w", encoding="utf-8") as handle:
+        for _ in range(48):
+            handle.write(record)
+    default_runtime.notify("big", "completed", ts=AFTER_LAUNCH)
+    tracemalloc.start()
+    try:
+        assert _run_source(repo) == "state:task-notification"
+        peak = tracemalloc.get_traced_memory()[1]
+    finally:
+        tracemalloc.stop()
+    assert peak < 12 << 20
+
+
+def test_every_repository_resumes_from_the_offset_an_earlier_call_kept(
+    tmp_path, default_runtime, monkeypatch, capsys
+):
+    one = _make_repo(tmp_path, "one")
+    two = _make_repo(tmp_path, "two", decision="b")
+    for repo, agent in ((one, "first"), (two, "second")):
+        _hook(monkeypatch, capsys, repo, "post-tool", _agent_post("async_launched", agent, token=repo[3]))
+        default_runtime.meta(agent)
+        default_runtime.notify(agent, "completed", ts=AFTER_LAUNCH)
+    assert _run_source(one) == "state:task-notification"
+    _blank(default_runtime.transcript())
+    assert _run_source(one) == "state:task-notification"
+    assert _run_source(two) == "state:task-notification"
+
+
+def test_interleaved_trackers_keep_each_others_offsets(runtime):
+    for agent, session in (("mine", SESSION), ("theirs", OTHER_SESSION)):
+        runtime.meta(agent, session=session)
+        runtime.notify(agent, "killed", session=session)
+    first, second = runtime.tracker(), runtime.tracker()
+    first.scan([SESSION])
+    second.scan([OTHER_SESSION])
+    runtime.notify("later", "completed")
+    first.scan([SESSION])
+    _blank(runtime.transcript())
+    _blank(runtime.transcript(OTHER_SESSION))
+    events = _by_agent(runtime.tracker().scan([SESSION, OTHER_SESSION]))
+    assert events["mine"][-1] == ("ended", "killed", "state:task-notification")
+    assert events["theirs"][-1] == ("ended", "killed", "state:task-notification")
+
+
+def test_a_read_stopped_partway_resumes_from_its_last_checkpoint(runtime, monkeypatch):
+    runtime.meta("early")
+    runtime.meta("late")
+    runtime.notify("early", "failed")
+    kept = runtime.transcript().stat().st_size
+    runtime.notify("late", "completed")
+    monkeypatch.setattr("agroute.native_claude._CHECKPOINT_BYTES", 1)
+    parse = native_claude._runtime_notifications
+
+    def stopped_at_late(record):
+        if "toolu_late" in json.dumps(record):
+            raise KeyboardInterrupt  # the host kills a hook that outlives its timeout
+        return parse(record)
+
+    with monkeypatch.context() as patch:
+        patch.setattr("agroute.native_claude._runtime_notifications", stopped_at_late)
+        with pytest.raises(KeyboardInterrupt):
+            runtime.tracker().scan([SESSION])
+    data = runtime.transcript().read_bytes()
+    runtime.transcript().write_bytes(b"x" * (kept - 1) + b"\n" + data[kept:])
+    events = _by_agent(runtime.tracker().scan([SESSION]))
+    assert events["early"][-1] == ("ended", "failed", "state:task-notification")
+    assert events["late"][-1] == ("ended", "completed", "state:task-notification")
+
+
+def test_transcript_emptied_then_regrown_past_the_old_offset_is_read_again(runtime):
+    runtime.meta("again")
+    runtime.notify("old", "completed")
+    runtime.tracker().scan([SESSION])
+    runtime.transcript().write_text("", encoding="utf-8")
+    runtime.tracker().scan([SESSION])
+    runtime.notify("again", "killed")
+    runtime.notify("padding" * 20, "completed")
+    assert _by_agent(runtime.tracker().scan([SESSION]))["again"][-1][:2] == ("ended", "killed")
+
+
+def test_scan_writes_nothing_when_the_transcript_is_unchanged(runtime):
+    runtime.meta("idle")
+    runtime.notify("idle", "completed")
+    runtime.tracker().scan([SESSION])
+
+    def stored():
+        return {p: (p.stat().st_ino, p.stat().st_mtime_ns) for p in runtime.state.rglob("*") if p.is_file()}
+
+    before = stored()
+    assert before
+    runtime.tracker().scan([SESSION])
+    assert stored() == before
+
+
+@pytest.mark.parametrize(
+    ("env", "expected"),
+    [
+        ({}, "spool"),
+        ({"AGROUTE_SPOOL_DIR": None, "AGROUTE_STATE_DIR": "isolated"}, "isolated"),
+        ({"AGROUTE_DISABLE_SPOOL": "1"}, None),
+    ],
+)
+def test_offsets_default_to_the_machine_wide_data_directory(
+    runtime, tmp_path, monkeypatch, env, expected
+):
+    for name, value in env.items():
+        if value is None:
+            monkeypatch.delenv(name)
+        else:
+            monkeypatch.setenv(name, str(tmp_path / value) if name.endswith("_DIR") else value)
+    runtime.meta("where")
+    runtime.notify("where", "completed")
+    tracker = get_adapter("claude").native_agent_tracker(
+        projects_dir=runtime.projects, tasks_root=runtime.tasks, proc_root=runtime.proc
+    )
+    assert _by_agent(tracker.scan([SESSION]))["where"][-1][:2] == ("ended", "completed")
+    written = {p.parent.parent.name for p in tmp_path.rglob("claude-native-tracker/*.json")}
+    assert written == ({expected} if expected else set())
+
+
+def test_offsets_of_deleted_transcripts_are_dropped(runtime):
+    runtime.meta("gone")
+    runtime.notify("gone", "completed")
+    runtime.tracker().scan([SESSION])
+    runtime.transcript().unlink()
+    runtime.meta("next", session=OTHER_SESSION)
+    runtime.notify("next", "completed", session=OTHER_SESSION)
+    runtime.tracker().scan([OTHER_SESSION])
+    assert len([p for p in runtime.state.rglob("*") if p.is_file()]) == 1
