@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.15.3 — 2026-12-20
+
 - **Read Claude session transcripts one record at a time and resume between calls (#273, #278).**
   Every `agr list`, `agr show`, `agr tui` refresh and hook that covered a Claude session loaded its
   whole transcript into memory twice, so a 6.4 GB transcript cost one call about 13 GB. Memory now
@@ -16,9 +18,9 @@
   was resumed, a new process held it and the dead subagents counted as running again, so `agr tui`
   showed 11 running while **Active agents** listed 5. A subagent last written before the live process
   started now ends with `owner_gone`. One the live process started or resumed keeps running, and so does
-  one whose process start time cannot be read. **Active agents** now lists exactly the agents the header
-  counts, including a running agent whose route is `done`, `switched` or `cancelled`. Route rows carry
-  a new `running_verified` field for this.
+  one whose process start time cannot be read. **Active agents** now lists exactly what the header
+  counts, including a running agent whose route is `done`, `switched` or `cancelled`; a route with
+  several running agents is one row. Route rows carry a new `running_verified` field for this.
 - **Recognize Antigravity's third-party quota refusal in `agr usage ingest` (#270).** `Third-party quota
   reached. … Resets in 148h30m35s.` was refused as unrecognized, and behind an `HTTP 429:` prefix it
   blocked all of Antigravity without a reset time. It now excludes only the Claude and GPT models, until
