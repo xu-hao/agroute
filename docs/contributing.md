@@ -59,7 +59,7 @@ The gate declares only `HOME` in `agcoord.toml` (`[gate] environment`): it is th
 the gate reads whose value is the same for every submitter, so lands from different worktrees
 can batch. `PATH` is not declared; the gate gets the host's gate PATH (`/usr/bin:/bin` today,
 which is why `uv` is also looked for in `$HOME/.local/bin`; the lookup can go once the host
-sets a gate PATH, xu-hao/agcoord#609). Run it without any activated environment, for example
+sets a gate PATH). Run it without any activated environment, for example
 `agc run --label "agroute gate" --resource cpu=4 --resource memory=4294967296 -- bash scripts/check`. Gate and publish through a single `agc land` request using that
 command when a change is ready to land. Never push directly to the target branch or bypass
 the coordinator verdict. Documentation-only changes follow the narrower exemption in the
