@@ -55,7 +55,11 @@ uv's package cache and index, which supply only the files the lock names. `uv` i
 for on `PATH`, then in `$HOME/.local/bin` (where uv's installer puts it); the gate says so if
 neither has it. If the environment cannot be built after three attempts the script exits 75 with an
 infrastructure message; a lock that does not match exits 1 at once with the command to fix it.
-Run it without any activated environment, for example
+The gate declares only `HOME` in `agcoord.toml` (`[gate] environment`): it is the one name
+the gate reads whose value is the same for every submitter, so lands from different worktrees
+can batch. `PATH` is not declared; the gate gets the host's gate PATH (`/usr/bin:/bin` today,
+which is why `uv` is also looked for in `$HOME/.local/bin`; the lookup can go once the host
+sets a gate PATH, xu-hao/agcoord#609). Run it without any activated environment, for example
 `agc run --label "agroute gate" --resource cpu=4 --resource memory=4294967296 -- bash scripts/check`. Gate and publish through a single `agc land` request using that
 command when a change is ready to land. Never push directly to the target branch or bypass
 the coordinator verdict. Documentation-only changes follow the narrower exemption in the

@@ -1,5 +1,6 @@
 [gate]
 command = ["bash", "scripts/check"]
+environment = ["HOME"]
 no_overflow = true
 
 [gate.resources]
