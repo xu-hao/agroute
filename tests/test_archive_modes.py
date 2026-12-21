@@ -31,5 +31,5 @@ def test_private_archive_member(tmp_path, kind, member, mode):
             if info.isfile():
                 info.size = 0
             output.addfile(info)
-    with pytest.raises(AssertionError, match=rf"{member} \({mode:04o}\)"):
+    with pytest.raises(AssertionError, match=rf"{member.rstrip('/')} \({mode:04o}\)"):
         verify.check_modes(archive)
