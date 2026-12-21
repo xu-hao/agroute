@@ -4,6 +4,10 @@ from __future__ import annotations
 
 import io
 import json
+import os
+import shlex
+import subprocess
+import sys
 from pathlib import Path
 import re
 
@@ -619,8 +623,6 @@ def test_claude_adapter_warns_for_a_model_the_agent_tool_cannot_take(env):
 
 @pytest.fixture
 def separate_store(tmp_path, monkeypatch):
-    import subprocess
-
     repo = _repo(tmp_path)
     common = tmp_path / "git-common"
     (repo / ".git").rename(common)
@@ -667,6 +669,8 @@ def test_cli_worker_observation_order(separate_store, tmp_path, monkeypatch, cap
         extra = ["--howhard-state-dir", str(store)] if order == "link-external" else []
         assert main(["close", rid, "--obs", "worker-run", *extra, *flags]) == 0
         capsys.readouterr()
+        if order == "link-external":
+            (store / "pending.jsonl").unlink()
     assert main(["show", rid, *flags, "--json"]) == 0
     row = json.loads(capsys.readouterr().out)
     reminder = _hook(monkeypatch, capsys, cfg, "stop", "claude", {"session_id": SESSION, "cwd": str(repo)})
@@ -676,8 +680,6 @@ def test_cli_worker_observation_order(separate_store, tmp_path, monkeypatch, cap
 @pytest.mark.parametrize("state", ["routed", "review", "done"])
 @pytest.mark.parametrize("action", ["finished", "abandoned or never launched"])
 def test_stop_commands_run_from_other_project(separate_store, tmp_path, monkeypatch, capsys, state, action):
-    import subprocess
-
     repo, _, cfg, router = separate_store
     plan = _cli_plan(router, state == "review")
     rid = plan["route_id"]
@@ -689,5 +691,25 @@ def test_stop_commands_run_from_other_project(separate_store, tmp_path, monkeypa
     line = next(s.strip() for s in response["reason"].splitlines() if s.strip().startswith(action + ":"))
     command = line.split(": ", 1)[1]
     monkeypatch.delenv("AGROUTE_STATE_DIR")
+    # Execute the command against the package under test, even outside an activated venv.
+    bindir = tmp_path / "bin"
+    bindir.mkdir()
+    cli = bindir / "agr"
+    cli.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -m agroute "$@"\n')
+    cli.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bindir) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1] / "src"))
     subprocess.run(command, shell=True, check=True, cwd=tmp_path)
+    final = router.show_route(rid, all_repos=False)
+    assert final["route_status"] == ("done" if action == "finished" else "cancelled")
+    if action == "finished":
+        assert final["outcome"] == "unscored"
     assert _hook(monkeypatch, capsys, cfg, "stop", "claude", {"session_id": SESSION, "cwd": str(repo)}) == {}
+
+def test_explicit_link_rejects_a_different_decision(separate_store, capsys):
+    _, store, cfg, router = separate_store
+    plan = _cli_plan(router)
+    _record(store, {"decision_id": "2" * 64})
+    assert main(["close", plan["route_id"], "--config", str(cfg), "--obs", "worker-run"]) == 1
+    assert "belongs to another decision" in capsys.readouterr().err
+    assert router.show_route(plan["route_id"])["route_status"] == "routed"

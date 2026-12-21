@@ -553,7 +553,7 @@ def _load_howhard_observations(hh_root: Path, read=_read_cached_jsonl) -> list[d
     entries = list(read(hh_root / "outcomes.jsonl"))
     entries.extend(read(hh_root / "pending.jsonl"))
     by_id: dict[str, dict] = {}
-    ordered_ids: list[str] = []
+    ordered_ids: dict[str, None] = {}
     for item in entries:
         obs_id = item.get("id")
         if not isinstance(obs_id, str) or not obs_id:
@@ -579,7 +579,7 @@ def _load_howhard_observations(hh_root: Path, read=_read_cached_jsonl) -> list[d
             by_id[obs_id] = merged
         else:
             by_id[obs_id] = item
-            ordered_ids.append(obs_id)
+            ordered_ids[obs_id] = None
 
     return [by_id[key] for key in ordered_ids]
 
@@ -1699,8 +1699,12 @@ def load_repository_routes(
         observations = _load_howhard_observations(
             hh_root, lambda path: _jsonl_rows(path, _observation_fields, store)
         )
-        obs_by_decision = {row["decision_id"]: row for row in observations if row.get("decision_id")}
-        raw_observations = [row for row in observations if not row.get("decision_id")]
+        for row in observations:
+            decision_id = row.get("decision_id")
+            if isinstance(decision_id, str) and decision_id:
+                obs_by_decision[decision_id] = row
+            else:
+                raw_observations.append(row)
         hh_events = list(_jsonl_rows(hh_root / "decision-events.jsonl", _event_fields, store))
         hh_events.extend(howhard_payload_decisions(hh_root))
     plans = _PLAN_ENTRIES.setdefault(store, {})
