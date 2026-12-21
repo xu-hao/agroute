@@ -5,6 +5,7 @@ import configparser
 import json
 import os
 from pathlib import Path
+import stat
 import subprocess
 import sys
 import tarfile
@@ -12,48 +13,186 @@ import tempfile
 import zipfile
 
 
-def check_modes(archive: Path) -> None:
-    root = Path(__file__).resolve().parents[1]
-    tracked = {}
+def _zip_member_kind(member: zipfile.ZipInfo) -> str:
+    file_type = stat.S_IFMT(member.external_attr >> 16)
+    if file_type == stat.S_IFREG:
+        return "file"
+    if file_type == stat.S_IFDIR:
+        return "dir"
+    if file_type == stat.S_IFLNK:
+        return "symlink"
+    if file_type == stat.S_IFIFO:
+        return "fifo"
+    if file_type == stat.S_IFCHR:
+        return "char device"
+    if file_type == stat.S_IFBLK:
+        return "block device"
+    if file_type == stat.S_IFSOCK:
+        return "socket"
+    if file_type == 0:
+        return "dir" if member.is_dir() else "file"
+    return f"unknown type 0o{file_type:o}"
+
+
+def _tar_member_kind(member: tarfile.TarInfo) -> str:
+    if member.type in (tarfile.REGTYPE, tarfile.AREGTYPE):
+        return "file"
+    if member.isdir():
+        return "dir"
+    if member.issym():
+        return "symlink"
+    if member.islnk():
+        return "hardlink"
+    if member.ischr():
+        return "char device"
+    if member.isblk():
+        return "block device"
+    if member.isfifo():
+        return "fifo"
+    return f"type {member.type!r}"
+
+
+def check_modes(archive: Path, root: Path | None = None) -> None:
+    root = Path(__file__).resolve().parents[1] if root is None else root
+    version = read_checkout_version(root)
+    dist_info_dir = f"agroute-{version}.dist-info"
+    tracked: dict[str, tuple[str, str]] = {}
+    tracked_dirs: set[str] = set()
     for line in subprocess.check_output(["git", "-C", str(root), "ls-files", "-s", "-z"]).split(b"\0"):
         if line:
             details, name = line.split(b"\t", 1)
-            tracked[name.decode()] = details.split()[0].decode()
+            fields = details.split()
+            path = name.decode()
+            tracked[path] = (fields[0].decode(), fields[1].decode())
+            parent = path
+            while "/" in parent:
+                parent = parent.rsplit("/", 1)[0]
+                tracked_dirs.add(parent)
+
+    def read_index_blob(blob_id: str) -> str:
+        return subprocess.check_output(["git", "-C", str(root), "cat-file", "-p", blob_id]).decode("utf-8")
+
     problems = []
-    def inspect(name, mode, kind, target=None):
-        source = name
-        if archive.suffix != ".whl":
-            source = name.split("/", 1)[1] if "/" in name else ""
-        elif source.startswith("agroute/"):
-            source = "src/" + source
-        if not source:
+
+    def inspect(name: str, mode: int, kind: str, target: str | None = None) -> None:
+        trimmed = name.rstrip("/")
+        if not trimmed or name.startswith("/") or ".." in trimmed.split("/"):
+            problems.append(f"{name} ({kind}, {mode:04o}; expected normalized relative path)")
             return
-        generated = source == "PKG-INFO" or ".dist-info/" in source
-        package_file = archive.suffix == ".whl" and source.startswith("src/agroute/")
-        git_mode = tracked.get(source)
+
+        if archive.suffix == ".whl":
+            if trimmed == dist_info_dir:
+                if kind != "dir" or mode != 0o755:
+                    problems.append(f"{name} ({kind}, {mode:04o}; expected dir 0755)")
+                return
+            if trimmed.startswith(dist_info_dir + "/"):
+                if kind == "dir":
+                    if mode != 0o755:
+                        problems.append(f"{name} ({kind}, {mode:04o}; expected dir 0755)")
+                elif kind == "file":
+                    if mode != 0o644:
+                        problems.append(f"{name} ({kind}, {mode:04o}; expected file 0644)")
+                else:
+                    problems.append(f"{name} ({kind}, {mode:04o}; expected file 0644 or dir 0755)")
+                return
+            if trimmed == "agroute" or trimmed.startswith("agroute/"):
+                source = "src/" + trimmed
+            else:
+                problems.append(f"{name} ({kind}, {mode:04o}; expected tracked package member or {dist_info_dir}/)")
+                return
+        else:
+            if "/" not in trimmed:
+                if kind != "dir" or mode != 0o755:
+                    problems.append(f"{name} ({kind}, {mode:04o}; expected dir 0755)")
+                return
+            _, source = trimmed.split("/", 1)
+            if source == "PKG-INFO":
+                if kind != "file" or mode != 0o644:
+                    problems.append(f"{name} ({kind}, {mode:04o}; expected file 0644)")
+                return
+
+        git_entry = tracked.get(source)
+        if kind not in ("file", "dir", "symlink"):
+            if git_entry is not None:
+                expected = (
+                    "symlink"
+                    if git_entry[0] == "120000"
+                    else f"file {0o755 if git_entry[0] == '100755' else 0o644:04o}"
+                )
+            elif source in tracked_dirs:
+                expected = "dir 0755"
+            else:
+                expected = "tracked file"
+            problems.append(f"{name} ({kind}, {mode:04o}; expected {expected})")
+            return
+
+        if kind == "dir":
+            if git_entry is not None:
+                expected = (
+                    "symlink"
+                    if git_entry[0] == "120000"
+                    else f"file {0o755 if git_entry[0] == '100755' else 0o644:04o}"
+                )
+                problems.append(f"{name} (dir, {mode:04o}; expected {expected})")
+                return
+            if mode != 0o755:
+                problems.append(f"{name} (dir, {mode:04o}; expected dir 0755)")
+            if source not in tracked_dirs:
+                problems.append(f"{name} (dir, {mode:04o}; expected tracked dir)")
+            return
+
         if kind == "symlink":
-            expected_target = (subprocess.check_output(["git", "-C", str(root), "show", f"HEAD:{source}"]).decode() if git_mode == "120000" else None)
+            if git_entry is None:
+                expected = "dir 0755" if source in tracked_dirs else "tracked file"
+                problems.append(f"{name} (symlink, {mode:04o}; expected {expected})")
+                return
+            git_mode, blob_id = git_entry
+            if git_mode != "120000":
+                expected_mode = 0o755 if git_mode == "100755" else 0o644
+                problems.append(f"{name} (symlink, {mode:04o}; expected file {expected_mode:04o})")
+                return
+            expected_target = read_index_blob(blob_id)
             if target != expected_target:
-                problems.append(f"{name} ({mode:04o}; expected tracked symlink target {expected_target})")
+                problems.append(
+                    f"{name} (symlink, {mode:04o}; expected symlink target {expected_target!r}, got {target!r})"
+                )
             return
-        expected = 0o755 if kind == "dir" or git_mode == "100755" else 0o644
-        if mode != expected:
-            problems.append(f"{name} ({mode:04o}; expected {expected:04o})")
-        if archive.suffix != ".whl" or package_file:
-            is_tracked = source in tracked or (kind == "dir" and any(path.startswith(source.rstrip("/") + "/") for path in tracked))
-            if not is_tracked and not generated:
-                problems.append(f"{name} ({mode:04o}; expected tracked file)")
+
+        if git_entry is None:
+            if source in tracked_dirs:
+                problems.append(f"{name} (file, {mode:04o}; expected dir 0755)")
+                return
+            if mode != 0o644:
+                problems.append(f"{name} (file, {mode:04o}; expected file 0644)")
+            problems.append(f"{name} (file, {mode:04o}; expected tracked file)")
+            return
+
+        git_mode, blob_id = git_entry
+        if git_mode == "120000":
+            expected_target = read_index_blob(blob_id)
+            problems.append(f"{name} (file, {mode:04o}; expected symlink target {expected_target!r})")
+            return
+        if git_mode in ("100644", "100755"):
+            expected_mode = 0o755 if git_mode == "100755" else 0o644
+            if mode != expected_mode:
+                problems.append(f"{name} (file, {mode:04o}; expected file {expected_mode:04o})")
+            return
+        problems.append(f"{name} (file, {mode:04o}; expected tracked git mode {git_mode})")
+
     if archive.suffix == ".whl":
         with zipfile.ZipFile(archive) as contents:
             for member in contents.infolist():
                 mode = (member.external_attr >> 16) & 0o7777
-                inspect(member.filename, mode, "dir" if member.is_dir() else "file")
+                kind = _zip_member_kind(member)
+                target = contents.read(member).decode("utf-8", errors="replace") if kind == "symlink" else None
+                inspect(member.filename, mode, kind, target)
     else:
         with tarfile.open(archive) as contents:
             for member in contents:
                 mode = member.mode & 0o7777
-                kind = "symlink" if member.issym() else "dir" if member.isdir() else "file"
-                inspect(member.name, mode, kind, member.linkname if member.issym() else None)
+                kind = _tar_member_kind(member)
+                target = member.linkname if member.issym() else None
+                inspect(member.name, mode, kind, target)
     assert not problems, f"Files in {archive.name} with invalid modes or contents: {', '.join(problems)}"
 
 def read_checkout_version(root: Path = Path(".")) -> str:
