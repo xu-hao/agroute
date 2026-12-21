@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Reconcile CLI worker exits with matched outcomes in linked worktrees. Stop reminders address the owning route store. `agr close --obs` can link receipt-matched observations and read an explicitly selected howhard store (#291).
+
 ## 0.15.3 — 2026-12-20
 
 - **Make `agr list` and `agr tui` fast over all repositories (#282).** A refresh over 97 registered

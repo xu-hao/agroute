@@ -1485,8 +1485,8 @@ verified and model-reported counts:
     (`{"decision": "continue", ...}` on Antigravity `NO_TOOL_CALL` with
     `not continuationActive` and `executionNum == 0`, `{"decision": "block", ...}` on
     Claude/Codex) so forgotten observations/closures complete cleanly. The reminder lists the
-    open routes with whether each has a linked launch and the exact `howhard observe` or
-    `agr close` commands (see {ref}`native-route-protocol`); on `USER_CANCELED`,
+    open routes with whether each has a linked launch and the scoped
+    `howhard observe` and `agr close` commands (see {ref}`native-route-protocol`); on `USER_CANCELED`,
     `ERROR`, budget/invocation limits, or repeated Antigravity idle stop, it appends
     `agroute-route-stale-v1` events and releases unspent reservations.
   - `session-end` appends `agroute-route-stale-v1` events and releases unspent reservations
@@ -1680,12 +1680,13 @@ linked launch` until then.
 **Stop reconciliation.** `agr hook stop` (a `block` on Claude Code and Codex when
 `stop_hook_active` is false, a `continue` on Antigravity when idle) lists the coordinator's open
 routes, at most eight with a count of the rest. Each entry says whether its launch is linked
-(`launch linked`, or `no linked launch`), and gives the exact commands: `howhard observe
-<decision_id> <clean|loud|silent|interrupted> --id <EXECUTION_ID> --json` for a matched
-receipt (the host-affinity `--native` form and its `agr close ROUTE_ID --obs <EXECUTION_ID>`
-follow for a raw native route, and `agr close ROUTE_ID --tokens <N> --seconds <SEC> --credit-usd <USD>`
-for a continuation route), and `agr close ROUTE_ID --status cancelled` for a route that was
-abandoned or never launched.
+(`launch linked`, or `no linked launch`), and gives a `finished` command to record the outcome in the owning project.
+For a receipt-matched route, fill in `howhard observe DECISION_ID <clean|loud|silent|interrupted>
+--id <EXECUTION_ID> --json`. Host-affinity overrides and continuations use the actual
+model and effort with `howhard observe <TASK> … --native`, then link the execution
+with `agr close ROUTE --obs <EXECUTION_ID>`. For abandoned or never-launched work,
+use the printed `agr close ROUTE --status cancelled`. Each command changes to the owning
+project, and each close selects the owning route store, so either path works from another checkout.
 
 Failure modes and how they show (`agr list`, `agr tui`, snapshots):
 
@@ -2012,6 +2013,16 @@ fixed-effort continuation with `effort = null`), `--tokens N`,
 `--seconds SEC`, `--credit-usd USD`, `--note TEXT`, and `--json`. Status defaults to `done`,
 or `switched` when `--switched-to` or `--superseded-by` is given.
 
+A worker exit and a matched observation can arrive in either order. In a linked worktree
+the default howhard journal is in the Git common directory. A route shown as done with
+no outcome still accepts an observation or an explicit close.
+
+Use `agr close ROUTE_ID --obs EXECUTION_ID` for an existing matched observation. Its
+decision ID must equal the plan's. Add `--howhard-state-dir DIRECTORY` to read an
+observation from another store. This copies the observation fields into the close event
+so the outcome stays available after the external store goes offline. Local links by
+execution ID continue to reflect amendments.
+
 After raw native feedback (host-affinity override or native launch fallback), use
 `agr close ROUTE_ID --obs EXECUTION_ID` to attach the standalone observation's outcome and
 measurements to the planned route and suppress its duplicate raw row. This leaves the
@@ -2026,8 +2037,11 @@ launch `action = "add"` with `name = continuation_route_id`, and later kill
 `continuation_route_id`), or—when keeping an existing waiting or stopped Antigravity `swarm`
 worker's conversation in place—skip `continuation_invocation`'s `action = "add"`, call `swarm`
 `action = "model"` on the original `ROUTE_ID`, and later kill that original `ROUTE_ID`. In
-either case, close the continuation with `agr close CONTINUATION_ID --tokens N --seconds SEC
---credit-usd USD` after completion, leaving howhard unscored for the post-switch task.
+either case, use the Stop reminder’s finished command in the owning project. Record the
+continuation’s outcome with `howhard observe <TASK> <MODEL> <EFFORT> <OUTCOME> --native
+--id <EXECUTION_ID> --text-file <ORIGINAL_TASK_FILE> --project-context <ORIGINAL_CONTEXT_JSON> --json`
+(omit the effort for a fixed-effort model), then run `agr close CONTINUATION_ID --obs <EXECUTION_ID>`
+against the continuation’s route store.
 Alternatively, link separately planned routes with `--from` and `--superseded-by`, or re-plan
 with `agr plan --replaces ROUTE_ID`. Abandoned plans use `--status cancelled`.
 Closed routes no longer hold calibration as in-flight work; measured close credit may

@@ -291,7 +291,8 @@ def _build_parser():
         default=None,
         help="Terminal route status (defaults to 'switched' with --switched-to/--superseded-by, else 'done')",
     )
-    p_close.add_argument("--obs", default=None, help="Standalone howhard --native execution ID to link")
+    p_close.add_argument("--howhard-state-dir", help="Read --obs from this howhard store")
+    p_close.add_argument("--obs", default=None, help="Howhard execution ID to link")
     p_close.add_argument("--from", dest="switched_from", default=None, help="Prior route ID this route switched from")
     p_close.add_argument("--superseded-by", default=None, help="Replacement route ID that superseded this route")
     p_close.add_argument(
@@ -646,6 +647,7 @@ def main(argv=None):
                 args.route_id,
                 status=args.status,
                 obs=args.obs,
+                howhard_state_dir=args.howhard_state_dir,
                 switched_from=args.switched_from,
                 superseded_by=args.superseded_by,
                 switched_to=args.switched_to,
