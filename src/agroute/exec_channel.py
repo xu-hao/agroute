@@ -1030,6 +1030,23 @@ def _route_lock(state_root: Path, route_id: str):
     return handle
 
 
+def _resume_exec_args(config, exec_args) -> list[str]:
+    args = list(exec_args)
+    has_config = any(a == "--config" or a.startswith("--config=") for a in args)
+    config_path = getattr(config, "config_path", None)
+    capture_root = getattr(config, "capture_root", None)
+    if (
+        not has_config
+        and config_path is not None
+        and capture_root is not None
+        and Path(config_path).parent == Path(capture_root)
+    ):
+        args.extend(["--config", str(config_path)])
+    if not getattr(config, "include_user_config", True) and "--no-user-config" not in args:
+        args.append("--no-user-config")
+    return args
+
+
 def deliver(config, target: dict, op: str, message: str | None, *, exec_command: list[str],
             exec_args: list[str] = (), wait_s: float = 30.0) -> dict:
     """Deliver `send`/`interrupt` to a route's live `agr exec`, resuming a finished worker for `send`."""
@@ -1065,13 +1082,17 @@ def deliver(config, target: dict, op: str, message: str | None, *, exec_command:
             return {"route_id": route_id, "action": op, "mode": "live", **{k: v for k, v in reply.items() if k != "ok"}}
         if not meta.get("session_id"):
             raise AgRouteError(f"send: route '{route_id}' worker reported no session id to resume")
+        # Start the resumed `agr exec` in the owning project so it validates the route's project
+        # identity and store; `exec_plan_route(..., resume=True)` runs the worker in `meta["cwd"]`.
+        project_cwd = str(config.capture_root) if getattr(config, "capture_root", None) else None
+        resume_args = _resume_exec_args(config, exec_args)
         meta_path = Path(meta_path_for(state_root, route_id))
         error_log = meta_path.with_suffix(".resume.stderr.log")
         with open(meta_path.with_suffix(".resume.log"), "ab") as log_handle, open(error_log, "ab") as error_handle:
             child = subprocess.Popen(
-                [*exec_command, "exec", route_id, "--resume", "--state-dir", str(state_root), *exec_args],
+                [*exec_command, "exec", route_id, "--resume", "--state-dir", str(state_root), *resume_args],
                 stdin=subprocess.PIPE, stdout=log_handle, stderr=error_handle,
-                cwd=meta.get("cwd") or None, start_new_session=True,
+                cwd=project_cwd, start_new_session=True,
             )
         child.stdin.write(message.encode("utf-8"))
         child.stdin.close()

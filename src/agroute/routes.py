@@ -58,7 +58,7 @@ from .route_store import (
     writable_store,
 )
 from .source_reads import SourceReads, appended_rows, db_change_stamp
-from .state import claim, git_path, store_write_error
+from .state import check, claim, git_path, store_write_error
 from .usage import _now_utc, _usage_locked, reconcile_reservation_on_close_locked
 from .validation import AgRouteError, effort_id, format_timestamp, number, registered_agents, text
 
@@ -673,6 +673,7 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
     """Run one CLI turn and persist its exact process and exit in the route store."""
     from . import exec_channel as xc
 
+    check(config)
     target = resolve_open_plan_route(config.state_root, identifier, action="exec")
     route_id = target["route_id"]
     prompt = None
@@ -825,6 +826,7 @@ def send_route_message(config, identifier, message, *, exec_args=()) -> dict:
 
     if not isinstance(message, str) or not message.strip():
         raise AgRouteError("send: message must be non-empty text")
+    check(config)
     target = resolve_open_plan_route(config.state_root, identifier, action="send")
     return deliver(config, target, "send", message,
                    exec_command=[sys.executable, "-m", "agroute"], exec_args=list(exec_args))
@@ -834,6 +836,7 @@ def interrupt_route(config, identifier) -> dict:
     """Stop the current turn of a route's live `agr exec` worker."""
     from .exec_channel import deliver
 
+    check(config)
     target = resolve_open_plan_route(config.state_root, identifier, action="interrupt")
     return deliver(config, target, "interrupt", None, exec_command=[])
 

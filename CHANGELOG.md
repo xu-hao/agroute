@@ -18,6 +18,12 @@
   `#282` `snapshot-cache/` directory and module are removed, and Textual loads lazily only when
   `agr tui` runs.
 
+- Resume finished `agr exec` workers from the owning project and route store when the worker's
+  recorded `--cwd` lies outside the project (such as a scratch directory or another repository),
+  while still running the resumed worker process in its recorded `--cwd`. Resolve explicit
+  `--config` paths and preserve `--no-user-config` on resume, and validate store project
+  identity before `agr exec`, `agr send`, and `agr interrupt` act on a route (#290).
+
 - Bound the built-in Claude `/usage` quota probe to 60 seconds (`CLAUDE_PROBE_TIMEOUT_SECONDS`),
   matching the Claude one-turn fallback instead of timing out at 15 seconds when headless
   `claude -p /usage` takes 16–25+ seconds in normal operation. Unrelated probe timeouts (Codex RPC,

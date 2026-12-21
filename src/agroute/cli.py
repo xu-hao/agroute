@@ -418,8 +418,11 @@ def main(argv=None):
 
         if args.command == "send":
             message = sys.stdin.read() if args.message == "-" else args.message
-            exec_args = (["--config", str(args.config)] if args.config else []) + (
-                ["--no-user-config"] if args.no_user_config else [])
+            exec_args = (
+                ["--config", str(router.config.config_path)]
+                if args.config and router.config.config_path is not None
+                else []
+            ) + (["--no-user-config"] if args.no_user_config else [])
             _emit(router.send_route(args.route_id, message, exec_args=exec_args), as_json=True)
             return 0
 
