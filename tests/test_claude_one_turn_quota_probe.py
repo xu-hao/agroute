@@ -1,9 +1,11 @@
-"""Claude subscription quota refresh when headless /usage reports no windows (issue #258).
+"""Built-in Claude /usage and one-turn quota probe behavior (issues #258, #295).
 
-Claude Code 2.1.341 and later answer a zero-turn `/usage` with `rate_limits: null` for every account,
-active or stopped, because the headless process has not seen an API response yet. A real one-turn
-call is the only headless source of the live five-hour and seven-day windows. These tests drive the
-public router and CLI boundary with a fake `claude` binary on PATH.
+Some Claude Code releases (2.1.341+) answer a zero-turn `/usage` with `rate_limits: null` for every
+account, active or stopped, because the headless process has not seen an API response yet, so a real
+one-turn call supplies the live five-hour and seven-day windows. Later releases (2.1.353+) return
+live `rate_limits` directly from `/usage`, taking ~16–25+ seconds in normal operation. Both built-in
+Claude probes share a 60-second bound. These tests drive the public router and CLI boundary with a
+fake `claude` binary on PATH.
 """
 
 from datetime import datetime
@@ -41,6 +43,29 @@ MODELS = ("claude/claude-fable-5-2", "claude/claude-opus-5-5")
 
 def epoch(value):
     return int(datetime.fromisoformat(value.replace("Z", "+00:00")).timestamp())
+
+
+def live_usage_stream(weekly_all=14, weekly_fable=22):
+    """Anonymized from Claude Code 2.1.353 `claude -p /usage --output-format stream-json --verbose`."""
+    return "\n".join(
+        json.dumps(line)
+        for line in (
+            {"type": "system", "subtype": "init", "session_id": SESSION_ID, "apiKeySource": "none",
+             "claude_code_version": "2.1.353"},
+            {"type": "result", "subtype": "success", "is_error": False, "num_turns": 0, "local_command": "usage",
+             "session_id": SESSION_ID,
+             "usage_report": {
+                 "session": {"total_cost_usd": 0},
+                 "rate_limits": {
+                     "limits": [
+                         {"kind": "weekly_all", "percent": weekly_all, "resets_at": RESET_7D},
+                         {"kind": "weekly_scoped", "percent": weekly_fable, "resets_at": RESET_7D,
+                          "scope": {"model": {"display_name": "Fable"}, "surface": None}},
+                     ]
+                 },
+             }},
+        )
+    )
 
 
 def null_usage_stream():
@@ -285,7 +310,100 @@ def test_one_turn_probe_is_bounded_to_sixty_seconds(tmp_path, monkeypatch):
     router = Router(config(tmp_path), project=tmp_path)
     with pytest.raises(AgRouteError, match="one-turn quota probe failed.*timed out after 60 seconds"):
         router.usage_probe("claude", now=T0)
-    assert bounds == [(True, 15), (False, 60)]
+    assert bounds == [(True, 60), (False, 60)]
+
+
+def test_builtin_usage_probe_is_bounded_to_sixty_seconds_and_recovers(tmp_path, monkeypatch):
+    fake = FakeClaude(tmp_path, monkeypatch, usage=live_usage_stream())
+    real_run, bounds, should_timeout = subprocess.run, [], [True]
+
+    def recording_run(argv, *args, **kwargs):
+        if argv[0] == "claude" and "-p" in argv:
+            bounds.append(("/usage" in argv, kwargs.get("timeout")))
+            if should_timeout[0]:
+                raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", recording_run)
+    router = Router(config(tmp_path), project=tmp_path)
+
+    with pytest.raises(AgRouteError) as exc_info:
+        router.candidates("claude", include_agents=["claude"], now=T0)
+    assert bounds == [(True, 60), (True, 60)]
+    assert not fake.one_turn_calls()
+    assert exc_info.value.details["candidates"] == []
+    reason = next(e["reason"] for e in exc_info.value.details["excluded"] if e["agent"] == "claude")
+    assert "incident" in reason and "retry" in reason and "timed out after 60 seconds" in reason
+    failed = router.usage_show("claude", now=T0)["agents"]["claude"]
+    assert failed["probe"]["failed_at"] == T0 and "timed out after 60 seconds" in failed["probe"]["error"]
+    assert failed["updated_at"] is None and not failed["eligible_as_target"]
+
+    should_timeout[0] = False
+    result = router.candidates("claude", include_agents=["claude"], now=T1)
+    assert bounds == [(True, 60), (True, 60), (True, 60)]
+    assert not fake.one_turn_calls()
+    assert candidate_models(result) == set(MODELS)
+    recovered = router.usage_show("claude", now=T1)["agents"]["claude"]
+    assert recovered["weekly_7d"]["used_pct"] == 14.0
+    assert recovered["tiers"]["fable-weekly"]["used_pct"] == 22.0
+    assert recovered["probe"]["succeeded_at"] == T1 and "failed_at" not in recovered["probe"]
+    assert recovered["eligible_as_target"]
+
+
+def test_cli_builtin_usage_probe_timeout_and_recovery(tmp_path, monkeypatch, capsys):
+    fake = FakeClaude(tmp_path, monkeypatch, usage=live_usage_stream())
+    cfg = config(tmp_path)
+    real_run, bounds, should_timeout = subprocess.run, [], [True]
+
+    def recording_run(argv, *args, **kwargs):
+        if argv[0] == "claude" and "-p" in argv:
+            bounds.append(("/usage" in argv, kwargs.get("timeout")))
+            if should_timeout[0]:
+                raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", recording_run)
+    rc = cli_main(["usage", "probe", "--agent", "claude", "--config", str(cfg), "--now", T0, "--json"])
+    assert rc == 1
+    captured = capsys.readouterr()
+    assert "timed out after 60 seconds" in captured.err
+    assert bounds == [(True, 60)] and not fake.one_turn_calls()
+    failed = Router(cfg, project=tmp_path).usage_show("claude", now=T0)["agents"]["claude"]
+    assert failed["probe"]["failed_at"] == T0 and not failed["eligible_as_target"]
+
+    should_timeout[0] = False
+    rc = cli_main(["usage", "probe", "--agent", "claude", "--config", str(cfg), "--now", T1, "--json"])
+    assert rc == 0
+    out = json.loads(capsys.readouterr().out)
+    assert out["probed"]["claude"]["weekly_7d"]["used_pct"] == 14.0
+    assert out["probed"]["claude"]["tiers"]["fable-weekly"]["used_pct"] == 22.0
+    assert "failed_at" not in out["probed"]["claude"]["probe"]
+    assert bounds == [(True, 60), (True, 60)] and not fake.one_turn_calls()
+
+
+def test_custom_claude_usage_probe_cmd_keeps_fifteen_second_bound(tmp_path, monkeypatch):
+    cfg = tmp_path / "agroute.toml"
+    cfg.write_text(
+        '[agents.claude]\n'
+        'usage_probe_cmd = ["fixture-claude-probe"]\n'
+        'native_candidates = [{ model = "claude-opus-5-5", effort = "high", usd_per_mtok = 10.0 }]\n',
+        encoding="utf-8",
+    )
+    router = Router(cfg, project=tmp_path)
+    real_run, calls = subprocess.run, []
+
+    def recording_run(argv, *args, **kwargs):
+        if argv == ["fixture-claude-probe"]:
+            calls.append(kwargs.get("timeout"))
+            raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
+        return real_run(argv, *args, **kwargs)
+
+    monkeypatch.setattr(subprocess, "run", recording_run)
+    with pytest.raises(AgRouteError) as exc_info:
+        router.candidates("claude", include_agents=["claude"], now=T0)
+    assert calls == [15, 15]
+    reason = next(e["reason"] for e in exc_info.value.details["excluded"] if e["agent"] == "claude")
+    assert "timed out after 15 seconds" in reason
 
 
 def test_failed_one_turn_probe_is_a_bounded_incident_then_recovers(tmp_path, monkeypatch):
