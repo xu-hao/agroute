@@ -8,7 +8,8 @@ from types import SimpleNamespace
 
 import pytest
 
-from agroute import AgRouteError, Router
+from agroute import AgRouteError, Router, tui as tui_mod
+from agroute.routes import DETAIL_FIELDS
 from agroute.discovery import (
     discover_claude_candidates,
     discover_codex_candidates,
@@ -26,7 +27,9 @@ from test_decision_trace import (  # noqa: E402
     _receipt,
 )
 from textual.containers import VerticalScroll  # noqa: E402
-from textual.widgets import DataTable, Input, OptionList, Static  # noqa: E402
+from textual.events import Resize  # noqa: E402
+from textual.geometry import Size  # noqa: E402
+from textual.widgets import DataTable, Input, Label, OptionList, Static  # noqa: E402
 
 
 @pytest.mark.asyncio
@@ -1448,3 +1451,185 @@ def test_quota_rows_split_live_reservations_and_include_them_in_effective_percen
     assert (idle["credit_rsv_nom"], idle["credit_rsv_eff"], idle["pct_rsv_eff"]) == ("$5", "$10", "10%")
     assert (idle["pct_left"], idle["credit_left"]) == ("70%", "$70")
     assert "reserves (5h target): nominal 10% / $5.00 -> effective 10% / $10.00" in _quota_detail_text(idle)
+
+
+def _strip_detail_fields(snapshot: dict) -> dict:
+    trimmed = deepcopy(snapshot)
+    for row in trimmed["routes"]:
+        for field in DETAIL_FIELDS:
+            row.pop(field, None)
+    return trimmed
+
+
+@pytest.mark.asyncio
+async def test_detail_timer_callback_succeeds_while_modal_is_open(monkeypatch):
+    """Issue #303: _load_detail firing while a modal is pushed must query the main screen, never the modal."""
+    full_snapshot = _make_snapshot()
+    lazy_snapshot = _strip_detail_fields(full_snapshot)
+    full_by_id = {row["route_id"]: deepcopy(row) for row in full_snapshot["routes"]}
+    loaded: list[str] = []
+
+    def load_detail(row: dict) -> dict:
+        loaded.append(row["route_id"])
+        return deepcopy(full_by_id[row["route_id"]])
+
+    monkeypatch.setattr(tui_mod, "DETAIL_REST_SECONDS", 60.0)
+    app = build_app(
+        lambda: deepcopy(lazy_snapshot),
+        detail_loader=load_detail,
+        refresh_interval=60.0,
+    )
+    async with app.run_test(size=(150, 32)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        main_screen = app.screen_stack[0]
+        assert "invocation: loading …" in str(main_screen.query_one("#route-detail", Static).render())
+        assert app._detail_timer is not None
+
+        # Push FilterPicker modal on top of the main screen and ensure queries resolve against
+        # screen_stack[0] rather than falling back to the top modal screen.
+        await pilot.press("p")
+        await pilot.pause()
+        assert len(app.screen_stack) == 2
+        assert app.screen is not main_screen
+        monkeypatch.setattr(app, "_compose_screen", None)
+
+        app._load_detail("route-alpha000001")
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+
+        assert loaded == ["route-alpha000001"]
+        assert len(app.screen_stack) == 2
+        assert "cli_command claude -p --model claude-opus-5-5" in str(
+            main_screen.query_one("#route-detail", Static).render()
+        )
+
+        # Dismiss FilterPicker and confirm the main screen retains the loaded detail.
+        await pilot.press("escape")
+        await pilot.pause()
+        assert len(app.screen_stack) == 1
+        assert "cli_command claude -p --model claude-opus-5-5" in str(
+            main_screen.query_one("#route-detail", Static).render()
+        )
+
+
+@pytest.mark.asyncio
+async def test_background_snapshot_error_and_resize_update_main_screen_while_modal_is_open(monkeypatch):
+    """Issue #303: _apply_snapshot, _read_failed, and on_resize must update screen_stack[0] cleanly while a modal is open."""
+    snap = _make_snapshot()
+    app = build_app(lambda: deepcopy(snap), refresh_interval=60.0)
+    async with app.run_test(size=(150, 32)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        main_screen = app.screen_stack[0]
+
+        await pilot.press("question_mark")
+        await pilot.pause()
+        assert len(app.screen_stack) == 2
+        assert app.screen is not main_screen
+        monkeypatch.setattr(app, "_compose_screen", None)
+
+        updated = deepcopy(snap)
+        updated["routes"][0]["label"] = "Updated while modal open"
+        app._apply_snapshot(updated)
+        await pilot.pause()
+        routes_table = main_screen.query_one("#routes", DataTable)
+        assert routes_table.get_row("route-alpha000001")[7].plain == "Updated while modal open"
+
+        app.on_resize(Resize(Size(120, 30), Size(120, 30)))
+        await pilot.pause()
+        assert "Updated while modal open" in str(main_screen.query_one("#route-detail", Static).render())
+
+        app._read_failed(AgRouteError("transient store error"))
+        await pilot.pause()
+        assert "unavailable" in str(main_screen.query_one("#route-subject", Static).render())
+        assert "transient store error" in str(main_screen.query_one("#route-status", Static).render())
+
+        # Modal remains open and intact until dismissed.
+        assert len(app.screen_stack) == 2
+        assert str(app.screen.query_one("#show-title", Label).render()) == "Keys"
+        await pilot.press("escape")
+        await pilot.pause()
+        assert len(app.screen_stack) == 1
+
+
+@pytest.mark.asyncio
+async def test_teardown_and_unmounted_main_screen_stop_detail_timer_and_skip_callbacks(monkeypatch):
+    """Issue #303: on_unmount stops _detail_timer, and unmounted/stopping callbacks exit cleanly without NoMatches."""
+    full_snapshot = _make_snapshot()
+    lazy_snapshot = _strip_detail_fields(full_snapshot)
+    loaded: list[str] = []
+
+    def load_detail(row: dict) -> dict:
+        loaded.append(row["route_id"])
+        return deepcopy(row)
+
+    monkeypatch.setattr(tui_mod, "DETAIL_REST_SECONDS", 60.0)
+
+    # 1. Mid-teardown: main-screen widgets removed while app is still running.
+    app = build_app(
+        lambda: deepcopy(lazy_snapshot),
+        detail_loader=load_detail,
+        history_factory=lambda: deepcopy(lazy_snapshot),
+        refresh_interval=60.0,
+    )
+    async with app.run_test(size=(150, 32)) as pilot:
+        await app.workers.wait_for_complete()
+        await pilot.pause()
+        main_screen = app.screen_stack[0]
+        assert app._detail_timer is not None
+
+        await main_screen.query_one("#routes", DataTable).remove()
+        app._load_detail("route-alpha000001")
+        app._apply_snapshot(deepcopy(lazy_snapshot))
+        app.on_resize(Resize(Size(120, 30), Size(120, 30)))
+        app._render_resized_table()
+        await main_screen.query_one("#route-subject", Static).remove()
+        await main_screen.query_one("#route-status", Static).remove()
+        await main_screen.query_one("#route-rule", Static).remove()
+        await main_screen.query_one("#route-detail", Static).remove()
+        app._read_failed(AgRouteError("late error"))
+        app.on_resize(Resize(Size(110, 28), Size(110, 28)))
+        await app.workers.wait_for_complete()
+        assert loaded == []
+
+    # 2. Direct on_unmount stops and clears an active _detail_timer.
+    app_unmount = build_app(
+        lambda: deepcopy(lazy_snapshot),
+        detail_loader=load_detail,
+        refresh_interval=60.0,
+    )
+    async with app_unmount.run_test(size=(150, 32)) as pilot:
+        await app_unmount.workers.wait_for_complete()
+        await pilot.pause()
+        timer = app_unmount._detail_timer
+        assert timer is not None
+        assert timer._task is not None
+        app_unmount.on_unmount()
+        assert app_unmount._detail_timer is None
+        assert timer._task is None
+
+    # 3. Post-shutdown: run_test() teardown clears _detail_timer via on_unmount and late callbacks bail cleanly.
+    app_after = build_app(
+        lambda: deepcopy(lazy_snapshot),
+        detail_loader=load_detail,
+        history_factory=lambda: deepcopy(lazy_snapshot),
+        refresh_interval=60.0,
+    )
+    async with app_after.run_test(size=(150, 32)) as pilot:
+        await app_after.workers.wait_for_complete()
+        await pilot.pause()
+        timer_after = app_after._detail_timer
+        assert timer_after is not None
+        assert timer_after._task is not None
+
+    assert not app_after.is_running
+    assert app_after._detail_timer is None
+    assert timer_after._task is None
+    app_after._load_detail("route-alpha000001")
+    app_after._apply_snapshot(deepcopy(lazy_snapshot))
+    app_after._read_failed(AgRouteError("after exit"))
+    app_after.on_resize(Resize(Size(120, 30), Size(120, 30)))
+    app_after._render_resized_table()
+    await app_after._read_history()
+    assert loaded == []
