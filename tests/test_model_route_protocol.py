@@ -678,7 +678,7 @@ def test_cli_worker_observation_order(separate_store, tmp_path, monkeypatch, cap
     assert (row["execution_id"], row["outcome"], reminder) == ("worker-run", "clean", {})
 
 
-@pytest.mark.parametrize("state", ["routed", "review", "done", "continuation"])
+@pytest.mark.parametrize("state", ["routed", "review", "done", "continuation", "host-affinity"])
 @pytest.mark.parametrize("action", ["finished", "abandoned or never launched"])
 def test_stop_commands_run_from_other_project(separate_store, tmp_path, monkeypatch, capsys, state, action):
     from howhard import decisions, native, payload_store
@@ -695,14 +695,28 @@ def test_stop_commands_run_from_other_project(separate_store, tmp_path, monkeypa
     receipt["project_identity"] = hh.project_identity
     decision_id = decisions.digest(receipt)
     payload_store.put(hh, "decisions", decision_id, decisions.canonical(receipt))
-    plan = _cli_plan(router, state == "review", decision_id)
+    if state == "host-affinity":
+        with cfg.open("a") as config:
+            config.write("\n[routing]\nhost_affinity_epsilon = 0.05\n")
+        router = Router(cfg, include_user_config=False)
+        chosen = {"model": "codex/gpt-6.2-sol", "effort": "high"}
+        plan = router.plan("claude", {
+            "decision_id": decision_id, "chosen": chosen, "cap_met": True,
+            "candidates": [
+                {**chosen, "cap_met": True, "J": 1.0},
+                {"model": "claude/claude-opus-5-5", "effort": "high", "cap_met": True, "J": 1.02},
+            ],
+        }, prompt="test worker", session_id=SESSION)
+        assert plan["host_affinity_applied"]
+    else:
+        plan = _cli_plan(router, state == "review", decision_id)
     rid = plan["route_id"]
     if state == "continuation":
         rid = router.close_route(rid, switched_to="codex/gpt-6.2-sol", effort="high")["continuation_route_id"]
     if state == "done":
         assert main(["exec", rid, "--config", str(cfg), "--no-channel", "--", "true"]) == 0
         capsys.readouterr()
-    assert router.show_route(rid)["route_status"] == ("routed" if state == "continuation" else state)
+    assert router.show_route(rid)["route_status"] == ("routed" if state in ("continuation", "host-affinity") else state)
     response = _hook(monkeypatch, capsys, cfg, "stop", "claude", {"session_id": SESSION, "cwd": str(repo)})
     line = next(s.strip() for s in response["reason"].splitlines() if s.strip().startswith(action + ":"))
     command = line.split(": ", 1)[1]
@@ -735,7 +749,7 @@ def test_stop_commands_run_from_other_project(separate_store, tmp_path, monkeypa
         assert (final["outcome"], final["execution_id"]) == ("clean", "worker-run")
         observation = json.loads((journal / "pending.jsonl").read_text())
         assert observation["id"] == "worker-run"
-        assert observation.get("decision_id") == (None if state == "continuation" else decision_id)
+        assert observation.get("decision_id") == (None if state in ("continuation", "host-affinity") else decision_id)
     assert _hook(monkeypatch, capsys, cfg, "stop", "claude", {"session_id": SESSION, "cwd": str(repo)}) == {}
 
 def test_explicit_link_rejects_a_different_decision(separate_store, capsys):

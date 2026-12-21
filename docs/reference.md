@@ -2037,8 +2037,11 @@ launch `action = "add"` with `name = continuation_route_id`, and later kill
 `continuation_route_id`), or—when keeping an existing waiting or stopped Antigravity `swarm`
 worker's conversation in place—skip `continuation_invocation`'s `action = "add"`, call `swarm`
 `action = "model"` on the original `ROUTE_ID`, and later kill that original `ROUTE_ID`. In
-either case, close the continuation with `agr close CONTINUATION_ID --tokens N --seconds SEC
---credit-usd USD` after completion, leaving howhard unscored for the post-switch task.
+either case, use the Stop reminder’s finished command in the owning project. Record the
+continuation’s outcome with `howhard observe <TASK> <MODEL> <EFFORT> <OUTCOME> --native
+--id <EXECUTION_ID> --text-file <ORIGINAL_TASK_FILE> --project-context <ORIGINAL_CONTEXT_JSON> --json`
+(omit the effort for a fixed-effort model), then run `agr close CONTINUATION_ID --obs <EXECUTION_ID>`
+against the continuation’s route store.
 Alternatively, link separately planned routes with `--from` and `--superseded-by`, or re-plan
 with `agr plan --replaces ROUTE_ID`. Abandoned plans use `--status cancelled`.
 Closed routes no longer hold calibration as in-flight work; measured close credit may
