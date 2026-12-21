@@ -18,6 +18,8 @@
   `#282` `snapshot-cache/` directory and module are removed, and Textual loads lazily only when
   `agr tui` runs.
 
+- Declare `.agcoord/overflow.json` and `.agcoord/Dockerfile` (non-root `runner` uid 1000, locked `test` and `docs` extras, `uv`, `git`, and `/workspace/src` `.pth`/`agr` shim on `PATH`), allow overflow for `[run]` in `agcoord.toml` (keeping `[gate]` local), and document host-bound checks that require `--no-overflow` (#296).
+
 - Resume finished `agr exec` workers from the owning project and route store when the worker's
   recorded `--cwd` lies outside the project (such as a scratch directory or another repository),
   while still running the resumed worker process in its recorded `--cwd`. Resolve explicit
