@@ -615,3 +615,79 @@ def test_claude_adapter_warns_for_a_model_the_agent_tool_cannot_take(env):
         assert warning is not None and model in warning and "opus" in warning
     # The default adapter hook never warns.
     assert get_adapter("codex").native_launch_warning("gpt-6.2-sol") is None
+
+
+@pytest.fixture
+def separate_store(tmp_path, monkeypatch):
+    import subprocess
+
+    repo = _repo(tmp_path)
+    common = tmp_path / "git-common"
+    (repo / ".git").rename(common)
+    subprocess.run(["git", "init", "-q", "--separate-git-dir", str(common), str(repo)], check=True)
+    state = tmp_path / "route store"
+    monkeypatch.setenv("AGROUTE_STATE_DIR", str(state))
+    cfg = repo / "agroute.toml"
+    router = Router(cfg, include_user_config=False)
+    return repo, common / "howhard", cfg, router
+
+
+def _cli_plan(router, review=False):
+    return router.plan("claude", {
+        "decision_id": "1" * 64, "chosen": {"model": "codex/gpt-6.2-sol", "effort": "high"},
+        "needs_review": review, "cap_met": not review,
+    }, prompt="test worker", session_id=SESSION)
+
+
+def _record(store, plan):
+    store.mkdir(exist_ok=True)
+    (store / "pending.jsonl").write_text(json.dumps({
+        "id": "worker-run", "decision_id": plan["decision_id"], "seconds": 3, "outcome": "clean",
+    }) + "\n")
+
+
+@pytest.mark.parametrize("order", ["exit-first", "observe-first", "link-existing", "link-external"])
+def test_cli_worker_observation_order(separate_store, tmp_path, monkeypatch, capsys, order):
+    repo, store, cfg, router = separate_store
+    plan = _cli_plan(router)
+    rid = plan["route_id"]
+    flags = ["--config", str(cfg), "--no-user-config"]
+    if order == "observe-first":
+        _record(store, plan)
+    assert main(["exec", rid, *flags, "--no-channel", "--", "true"]) == 0
+    capsys.readouterr()
+    if order != "observe-first":
+        assert main(["show", rid, *flags, "--json"]) == 0
+        ended = json.loads(capsys.readouterr().out)
+        assert ended["route_status"] == "done" and ended["outcome"] is None
+        if order == "link-external":
+            store = tmp_path / "external"
+        _record(store, plan)
+    if order.startswith("link"):
+        extra = ["--howhard-state-dir", str(store)] if order == "link-external" else []
+        assert main(["close", rid, "--obs", "worker-run", *extra, *flags]) == 0
+        capsys.readouterr()
+    assert main(["show", rid, *flags, "--json"]) == 0
+    row = json.loads(capsys.readouterr().out)
+    reminder = _hook(monkeypatch, capsys, cfg, "stop", "claude", {"session_id": SESSION, "cwd": str(repo)})
+    assert (row["execution_id"], row["outcome"], reminder) == ("worker-run", "clean", {})
+
+
+@pytest.mark.parametrize("state", ["routed", "review", "done"])
+@pytest.mark.parametrize("action", ["finished", "abandoned or never launched"])
+def test_stop_commands_run_from_other_project(separate_store, tmp_path, monkeypatch, capsys, state, action):
+    import subprocess
+
+    repo, _, cfg, router = separate_store
+    plan = _cli_plan(router, state == "review")
+    rid = plan["route_id"]
+    if state == "done":
+        assert main(["exec", rid, "--config", str(cfg), "--no-channel", "--", "true"]) == 0
+        capsys.readouterr()
+    assert router.show_route(rid)["route_status"] == state
+    response = _hook(monkeypatch, capsys, cfg, "stop", "claude", {"session_id": SESSION, "cwd": str(repo)})
+    line = next(s.strip() for s in response["reason"].splitlines() if s.strip().startswith(action + ":"))
+    command = line.split(": ", 1)[1]
+    monkeypatch.delenv("AGROUTE_STATE_DIR")
+    subprocess.run(command, shell=True, check=True, cwd=tmp_path)
+    assert _hook(monkeypatch, capsys, cfg, "stop", "claude", {"session_id": SESSION, "cwd": str(repo)}) == {}
