@@ -497,7 +497,7 @@ def test_stop_reminder_lists_open_routes_flags_unlinked_launches_and_gives_comma
     reason = response["reason"]
     for route in (linked, unlinked):
         assert route["route_id"] in reason
-        assert f"howhard observe {route['decision_id']} <clean|loud|silent|interrupted>" in reason
+        assert f"agr close {route['route_id']} --status done" in reason
         assert f"agr close {route['route_id']} --status cancelled" in reason
     lines = {line for line in reason.splitlines() if linked["route_id"] in line or unlinked["route_id"] in line}
     unlinked_line = next(line for line in lines if unlinked["route_id"] in line and "no linked launch" in line)
@@ -528,7 +528,7 @@ def test_stop_reminder_names_the_close_command_for_a_raw_native_route(env, monke
                      {"session_id": SESSION, "cwd": str(repo), "stop_hook_active": False})
     reason = response["reason"]
     assert cont in reason
-    assert f"agr close {cont} --tokens <N> --seconds <SEC> --credit-usd <USD>" in reason
+    assert f"agr close {cont} --status done" in reason
 
 
 def test_stop_reminder_bounds_a_long_route_list(env, monkeypatch, capsys):

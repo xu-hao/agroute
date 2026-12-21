@@ -8,6 +8,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
 
 from .adapters import get_adapter
 from .config import load_config
@@ -1059,28 +1060,12 @@ def _handle_post_tool(config, host: str, payload: dict, now_dt) -> dict:
     return {}
 
 
-def _observe_command(route: dict) -> str:
-    """The exact command that records a finished route's result, per its plan feedback mode."""
-    rid, decision_id = route["route_id"], route.get("decision_id")
-    if not decision_id:
-        return f"agr close {rid} --tokens <N> --seconds <SEC> --credit-usd <USD>"
-    if route.get("host_affinity_applied"):
-        effort = route.get("effort")
-        cell = f"{route.get('qualified_model')}" + (f" {effort}" if effort else "")
-        return (
-            f"howhard observe <TASK> {cell} <clean|loud|silent|interrupted> --native --id <EXECUTION_ID> "
-            f"--text-file <ORIGINAL_TASK_FILE> --project-context <ORIGINAL_CONTEXT_JSON> --json, "
-            f"then agr close {rid} --obs <EXECUTION_ID> --json"
-        )
-    return f"howhard observe {decision_id} <clean|loud|silent|interrupted> --id <EXECUTION_ID> --json"
-
-
 def _stop_reminder(open_items: list[tuple[Path, Path, dict]], *, closing: str) -> str:
     """Reconcile the coordinator's open routes: what is open, whether a launch is linked, what to run."""
     linked_by_root: dict[Path, set[str]] = {}
     lines = [
         f"{len(open_items)} agroute route(s) from this conversation have no howhard observation or "
-        f"agr close yet. Whether these agents finished rests on what you report, so record each result:"
+        f"agr close yet. Whether these agents finished rests on what you report, so record the howhard outcome, or close without scoring:"
     ]
     for cr, sr, route in open_items[:_REMINDER_MAX_ROUTES]:
         rid = route["route_id"]
@@ -1097,12 +1082,13 @@ def _stop_reminder(open_items: list[tuple[Path, Path, dict]], *, closing: str) -
         else:
             state = "wrapped agr exec worker"
         lines.append(f"- {rid} ({route.get('target_agent')}/{route.get('model')}, {route.get('execution_mode')}): {state}")
-        lines.append(f"    finished: {_observe_command(route)}")
-        lines.append(f"    abandoned or never launched: agr close {rid} --status cancelled")
+        for label, status in (("finished", "done"), ("abandoned or never launched", "cancelled")):
+            command = shlex.join(["agr", "close", rid, "--status", status, "--state-dir", str(sr)])
+            lines.append(f"    {label}: (cd {shlex.quote(str(cr))} && {command})")
     if len(open_items) > _REMINDER_MAX_ROUTES:
         lines.append(
             f"- ...and {len(open_items) - _REMINDER_MAX_ROUTES} more open route(s); "
-            f"agr list --state routed shows them."
+            f"Settle these routes to see the rest."
         )
     lines.append(closing)
     return "\n".join(lines)

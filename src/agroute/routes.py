@@ -41,7 +41,7 @@ from .route_store import (
     read_route_records_kept,
     writable_store,
 )
-from .state import claim, store_write_error
+from .state import claim, git_path, store_write_error
 from .usage import _now_utc, _usage_locked, reconcile_reservation_on_close_locked
 from .adapters import get_adapter
 from . import snapshot_cache, source_reads
@@ -549,11 +549,9 @@ def _summarize_decision(document: dict) -> dict:
     return summary
 
 
-def _load_howhard_observations(hh_root: Path, read=_read_cached_jsonl) -> tuple[dict[str, dict], list[dict]]:
+def _load_howhard_observations(hh_root: Path, read=_read_cached_jsonl) -> list[dict]:
     entries = list(read(hh_root / "outcomes.jsonl"))
     entries.extend(read(hh_root / "pending.jsonl"))
-    if not entries:
-        return {}, []
     by_id: dict[str, dict] = {}
     ordered_ids: list[str] = []
     for item in entries:
@@ -583,23 +581,15 @@ def _load_howhard_observations(hh_root: Path, read=_read_cached_jsonl) -> tuple[
             by_id[obs_id] = item
             ordered_ids.append(obs_id)
 
-    obs_by_decision: dict[str, dict] = {}
-    raw_observations: list[dict] = []
-    seen_final: set[int] = set()
-    for obs_id in ordered_ids:
-        final_obs = by_id[obs_id]
-        if id(final_obs) in seen_final:
-            continue
-        seen_final.add(id(final_obs))
-        dec_id = final_obs.get("decision_id")
-        if isinstance(dec_id, str) and dec_id:
-            obs_by_decision[dec_id] = final_obs
-        else:
-            raw_observations.append(final_obs)
-    return obs_by_decision, raw_observations
+    return [by_id[key] for key in ordered_ids]
 
 
 def _resolve_howhard_root(capture_root: Path, state_root: Path) -> Path | None:
+    git_dir = capture_root / ".git"
+    if git_dir.is_file():
+        common = git_path(capture_root, "--git-common-dir")
+        if common is not None and (common / "howhard").is_dir():
+            return common / "howhard"
     for cand in (state_root.parent / "howhard", capture_root / ".git" / "howhard", capture_root / ".howhard"):
         if cand.is_dir():
             return cand
@@ -920,6 +910,7 @@ def close_plan_route(
     *,
     status: str | None = None,
     obs: str | None = None,
+    howhard_state_dir: str | None = None,
     switched_from: str | None = None,
     superseded_by: str | None = None,
     switched_to: str | None = None,
@@ -975,22 +966,21 @@ def close_plan_route(
     resolved_route_id = target_rec["route_id"]
 
     linked_obs_credit: float | None = None
+    if howhard_state_dir is not None and obs_id is None:
+        raise AgRouteError("close: --howhard-state-dir requires --obs")
     if obs_id is not None:
-        hh_root = _resolve_howhard_root(config.capture_root, config.state_root)
+        hh_root = (Path(howhard_state_dir) if howhard_state_dir is not None
+                   else _resolve_howhard_root(config.capture_root, config.state_root))
         if hh_root is None:
             raise AgRouteError(f"close: howhard store not found while looking up --obs '{obs_id}'")
-        obs_by_dec, raw_list = _load_howhard_observations(hh_root)
-        raw_map = {str(o.get("id")): o for o in raw_list if o.get("id")}
-        if obs_id not in raw_map:
-            if any(str(o.get("id")) == obs_id for o in obs_by_dec.values()):
-                raise AgRouteError(
-                    f"close: observation '{obs_id}' already carries a howhard decision_id and links automatically"
-                )
-            raise AgRouteError(f"close: unknown standalone howhard observation '{obs_id}'")
-        matched_raw = raw_map[obs_id]
+        linked_observation = next((row for row in _load_howhard_observations(hh_root) if row["id"] == obs_id), None)
+        if linked_observation is None:
+            raise AgRouteError(f"close: unknown howhard observation '{obs_id}'")
+        if linked_observation.get("decision_id") not in (None, target_rec.get("decision_id")):
+            raise AgRouteError(f"close: observation '{obs_id}' belongs to another decision")
         for k in ("needed_credit_usd", "credit_usd", "cost_usd"):
-            if type(matched_raw.get(k)) in (int, float):
-                linked_obs_credit = float(matched_raw[k])
+            if type(linked_observation.get(k)) in (int, float):
+                linked_obs_credit = float(linked_observation[k])
                 break
 
     if no_effort and effort is not None:
@@ -1109,6 +1099,8 @@ def close_plan_route(
     }
     if obs_id is not None:
         close_record["linked_execution_id"] = obs_id
+        if howhard_state_dir is not None:
+            close_record["external_observation"] = _observation_fields(linked_observation)
     if from_id is not None:
         close_record["switched_from"] = from_id
     if sup_id is not None:
@@ -1692,6 +1684,7 @@ def load_repository_routes(
 
     hh_root = _resolve_howhard_root(capture_root, state_root)
 
+    observations: list[dict] = []
     obs_by_decision: dict[str, dict] = {}
     raw_observations: list[dict] = []
     hh_events: list[dict] = []
@@ -1703,9 +1696,11 @@ def load_repository_routes(
             CHANGED_STORES.add(store)
     _STORE_JSONL[store] = logs
     if hh_root is not None:
-        obs_by_decision, raw_observations = _load_howhard_observations(
+        observations = _load_howhard_observations(
             hh_root, lambda path: _jsonl_rows(path, _observation_fields, store)
         )
+        obs_by_decision = {row["decision_id"]: row for row in observations if row.get("decision_id")}
+        raw_observations = [row for row in observations if not row.get("decision_id")]
         hh_events = list(_jsonl_rows(hh_root / "decision-events.jsonl", _event_fields, store))
         hh_events.extend(howhard_payload_decisions(hh_root))
     plans = _PLAN_ENTRIES.setdefault(store, {})
@@ -1713,7 +1708,7 @@ def load_repository_routes(
     seen_plans: set[str] = set()
     seen_observed: set[tuple] = set()
 
-    raw_by_id = {str(o.get("id")): o for o in raw_observations if o.get("id")}
+    observations_by_id = {row["id"]: row for row in observations}
     linked_raw_ids: set[str] = set()
 
     routes: list[dict] = []
@@ -1731,12 +1726,15 @@ def load_repository_routes(
 
         obs = obs_by_decision.get(dec_id) if dec_id else None
         outcome_source: str | None = "matched_receipt" if obs is not None else None
-        if obs is None and close_rec is not None:
-            linked_id = close_rec.get("linked_execution_id")
-            if isinstance(linked_id, str) and linked_id in raw_by_id:
-                obs = raw_by_id[linked_id]
-                outcome_source = "linked_raw"
-                linked_raw_ids.add(linked_id)
+        if close_rec is not None and close_rec.get("linked_execution_id"):
+            linked_id = close_rec["linked_execution_id"]
+            external = close_rec.get("external_observation")
+            linked = external if external is not None else observations_by_id.get(linked_id)
+            if linked is not None:
+                obs = linked
+                outcome_source = "matched_receipt" if linked.get("decision_id") else "linked_raw"
+                if external is None and outcome_source == "linked_raw":
+                    linked_raw_ids.add(linked_id)
 
         resolved = rec.get("resolved_target") if isinstance(rec.get("resolved_target"), dict) else {}
         host_agent = str(rec.get("host_agent") or "agy")
