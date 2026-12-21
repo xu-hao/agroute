@@ -13,8 +13,9 @@ import zipfile
 
 
 def check_modes(archive: Path) -> None:
+    root = Path(__file__).resolve().parents[1]
     tracked = {}
-    for line in subprocess.check_output(["git", "ls-files", "-s", "-z"]).split(b"\0"):
+    for line in subprocess.check_output(["git", "-C", str(root), "ls-files", "-s", "-z"]).split(b"\0"):
         if line:
             details, name = line.split(b"\t", 1)
             tracked[name.decode()] = details.split()[0].decode()
@@ -23,13 +24,15 @@ def check_modes(archive: Path) -> None:
         source = name
         if archive.suffix != ".whl":
             source = name.split("/", 1)[1] if "/" in name else ""
+        elif source.startswith("agroute/"):
+            source = "src/" + source
         if not source:
             return
         generated = source == "PKG-INFO" or ".dist-info/" in source
-        package_file = archive.suffix == ".whl" and source.startswith("agroute/")
+        package_file = archive.suffix == ".whl" and source.startswith("src/agroute/")
         git_mode = tracked.get(source)
         if kind == "symlink":
-            expected_target = (subprocess.check_output(["git", "show", f"HEAD:{source}"]).decode() if git_mode == "120000" else None)
+            expected_target = (subprocess.check_output(["git", "-C", str(root), "show", f"HEAD:{source}"]).decode() if git_mode == "120000" else None)
             if target != expected_target:
                 problems.append(f"{name} ({mode:04o}; expected tracked symlink target {expected_target})")
             return
