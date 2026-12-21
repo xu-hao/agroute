@@ -2,7 +2,13 @@
 
 ## Unreleased
 
-- Declare `.agcoord/overflow.json` and `.agcoord/Dockerfile` with the locked `test` and `docs` extras, `uv`, and `git` installed on `PATH`, allow overflow for `[run]` in `agcoord.toml` (keeping `[gate]` local), and document host-bound checks that require `--no-overflow` (#296).
+- Declare `.agcoord/overflow.json` and `.agcoord/Dockerfile` (non-root `runner` uid 1000, locked `test` and `docs` extras, `uv`, `git`, and `/workspace/src` `.pth`/`agr` shim on `PATH`), allow overflow for `[run]` in `agcoord.toml` (keeping `[gate]` local), and document host-bound checks that require `--no-overflow` (#296).
+
+- Bound the built-in Claude `/usage` quota probe to 60 seconds (`CLAUDE_PROBE_TIMEOUT_SECONDS`),
+  matching the Claude one-turn fallback instead of timing out at 15 seconds when headless
+  `claude -p /usage` takes 16–25+ seconds in normal operation. Unrelated probe timeouts (Codex RPC,
+  Antigravity `/usage`, and custom `usage_probe_cmd`) remain bounded to 15 seconds, and timeout
+  failures keep the bounded two-attempt infrastructure-incident and recovery contract (#295).
 
 - Build the sdist and wheel with flit_core. Every file has mode 0644, or 0755 for an executable script, whatever the umask. The release check verifies each archive member's real type and exact 0644/0755 mode against the Git index (including top-level sdist directories), checks symlink targets against indexed blobs, refuses special types and type mismatches, and rejects untracked members outside the sdist's top-level `PKG-INFO` and the wheel's top-level `agroute-<version>.dist-info/` directory. The sdist no longer contains MANIFEST.in, setup.cfg, or egg-info, and the wheel no longer contains top_level.txt.
 
