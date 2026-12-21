@@ -13,24 +13,45 @@ import zipfile
 
 
 def check_modes(archive: Path) -> None:
-    private = []
+    tracked = {}
+    for line in subprocess.check_output(["git", "ls-files", "-s", "-z"]).split(b"\0"):
+        if line:
+            details, name = line.split(b"\t", 1)
+            tracked[name.decode()] = details.split()[0].decode()
+    problems = []
+    def inspect(name, mode, kind, target=None):
+        source = name
+        if archive.suffix != ".whl":
+            source = name.split("/", 1)[1] if "/" in name else ""
+        if not source:
+            return
+        generated = source == "PKG-INFO" or ".dist-info/" in source
+        package_file = archive.suffix == ".whl" and source.startswith("agroute/")
+        git_mode = tracked.get(source)
+        if kind == "symlink":
+            expected_target = (subprocess.check_output(["git", "show", f"HEAD:{source}"]).decode() if git_mode == "120000" else None)
+            if target != expected_target:
+                problems.append(f"{name} ({mode:04o}; expected tracked symlink target {expected_target})")
+            return
+        expected = 0o755 if kind == "dir" or git_mode == "100755" else 0o644
+        if mode != expected:
+            problems.append(f"{name} ({mode:04o}; expected {expected:04o})")
+        if archive.suffix != ".whl" or package_file:
+            is_tracked = source in tracked or (kind == "dir" and any(path.startswith(source.rstrip("/") + "/") for path in tracked))
+            if not is_tracked and not generated:
+                problems.append(f"{name} ({mode:04o}; expected tracked file)")
     if archive.suffix == ".whl":
         with zipfile.ZipFile(archive) as contents:
             for member in contents.infolist():
                 mode = (member.external_attr >> 16) & 0o7777
-                required = 0o5 if member.is_dir() else 0o4
-                if mode & required != required:
-                    private.append(f"{member.filename} ({mode:04o})")
+                inspect(member.filename, mode, "dir" if member.is_dir() else "file")
     else:
         with tarfile.open(archive) as contents:
             for member in contents:
-                if not (member.isfile() or member.isdir()):
-                    continue
                 mode = member.mode & 0o7777
-                required = 0o5 if member.isdir() else 0o4
-                if mode & required != required:
-                    private.append(f"{member.name} ({mode:04o})")
-    assert not private, f"Files in {archive.name} that others cannot read: {', '.join(private)}"
+                kind = "symlink" if member.issym() else "dir" if member.isdir() else "file"
+                inspect(member.name, mode, kind, member.linkname if member.issym() else None)
+    assert not problems, f"Files in {archive.name} with invalid modes or contents: {', '.join(problems)}"
 
 def read_checkout_version(root: Path = Path(".")) -> str:
     """Read ``__version__`` directly from ``src/agroute/__init__.py`` in the checkout."""
