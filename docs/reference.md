@@ -1053,7 +1053,10 @@ to the route's live `agr exec` and prints `{"route_id", "action": "send", "mode"
 (`agr exec <route_id> --resume`, which reruns the recorded worker argv with `--resume
 <session>` for Claude, `--conversation <id>` for Antigravity, or `thread/resume` for Codex,
 appends to the recorded output files, and reads the message from stdin) and prints
-`"mode": "resumed"` with `session_id` and `exec_pid`. Without recorded output files the
+`"mode": "resumed"` with `session_id` and `exec_pid`. The resumed `agr exec` starts in the
+owning project (`capture_root`) against the route's store (`state_root`), while the worker
+process itself still runs in its recorded `--cwd` (including when that working directory is
+outside the project). Without recorded output files the
 resumed turn writes its stream to `<state_root>/exec/<route_id>.resume.log` and its stderr to
 `<state_root>/exec/<route_id>.resume.stderr.log`, so the stream stays collectable by
 `howhard usage collect`.
@@ -1062,9 +1065,10 @@ resumed turn writes its stream to `<state_root>/exec/<route_id>.resume.log` and 
 and prints the same shape with `"action": "interrupt"`. The worker reports the interrupted
 turn as its result; unless a message is queued, the channel then closes and the worker exits.
 
-Both commands are refused (exit 1) for unknown or closed routes, for routes no `agr exec` has
-run, for workers started without an input channel, and, for `agr interrupt`, when no
-`agr exec` is live or no turn is running.
+Both commands (and `agr exec`) enforce store project identity before acting on a route, and
+are refused (exit 1) for unknown or closed routes, for routes no `agr exec` has run, for
+workers started without an input channel, and, for `agr interrupt`, when no `agr exec` is
+live or no turn is running.
 
 An Antigravity native `swarm` worker writes no CLI capture artifact. Its actual token usage is
 recorded in the worker's own conversation transcript,
