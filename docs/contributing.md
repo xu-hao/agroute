@@ -96,5 +96,10 @@ require `.git` history, host virtual environments, or live host CLI state:
 - `bash scripts/check` (runs `scripts/verify-wheel.py` against the Git index and builds
   `.venv-gate` via `uv sync`).
 - `tests/test_archive_modes.py` (clones the checkout with `git clone --local`).
+- Container PID-namespace-bound liveness tests
+  (`tests/test_active_worker_liveness_and_hook_safety.py::test_cli_worker_background_pid_and_sync_exit_update_routed_count_and_support_resume`
+  and `tests/test_e2e_route_tracking.py::test_real_bash_lc_plan_keeps_daemon_owner_and_codex_hook`),
+  because `liveness._namespace_local_processes` intentionally rejects PIDs when running in an
+  isolated PID namespace whose PID 1 is not a host init process.
 - Any live host CLI probe or check that inspects host tool installations outside the
   container.
