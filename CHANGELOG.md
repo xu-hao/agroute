@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.16.0 — 2026-12-21
+
 - **Bound `agr list` and `agr tui` reads to shown routes, load route details on demand, and resolve `agr show` directly (#285).**
   `agr list` (default 50) and `agr tui` (default 200) now load only active routes (`routed`, `review`,
   or routes with a verified running worker) plus the newest finished routes they display, so adding
