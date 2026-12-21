@@ -585,15 +585,20 @@ def _load_howhard_observations(hh_root: Path, read=_read_cached_jsonl) -> list[d
 
 
 def _resolve_howhard_root(capture_root: Path, state_root: Path) -> Path | None:
+    for cand in (state_root.parent / "howhard", capture_root / ".git" / "howhard", capture_root / ".howhard"):
+        if cand.is_dir():
+            return cand
+    return None
+
+
+def _observation_root(capture_root: Path, store_root: Path | None) -> Path | None:
+    """Use the checkout's common howhard journal even with a separate route store."""
     git_dir = capture_root / ".git"
     if git_dir.is_file():
         common = git_path(capture_root, "--git-common-dir")
         if common is not None and (common / "howhard").is_dir():
             return common / "howhard"
-    for cand in (state_root.parent / "howhard", capture_root / ".git" / "howhard", capture_root / ".howhard"):
-        if cand.is_dir():
-            return cand
-    return None
+    return store_root
 
 
 def _index_route_events(
@@ -969,8 +974,10 @@ def close_plan_route(
     if howhard_state_dir is not None and obs_id is None:
         raise AgRouteError("close: --howhard-state-dir requires --obs")
     if obs_id is not None:
-        hh_root = (Path(howhard_state_dir) if howhard_state_dir is not None
-                   else _resolve_howhard_root(config.capture_root, config.state_root))
+        if howhard_state_dir is None:
+            hh_root = _observation_root(config.capture_root, _resolve_howhard_root(config.capture_root, config.state_root))
+        else:
+            hh_root = Path(howhard_state_dir)
         if hh_root is None:
             raise AgRouteError(f"close: howhard store not found while looking up --obs '{obs_id}'")
         linked_observation = next((row for row in _load_howhard_observations(hh_root) if row["id"] == obs_id), None)
@@ -1684,20 +1691,23 @@ def load_repository_routes(
 
     hh_root = _resolve_howhard_root(capture_root, state_root)
 
+    journal = _observation_root(capture_root, hh_root)
     observations: list[dict] = []
     obs_by_decision: dict[str, dict] = {}
     raw_observations: list[dict] = []
     hh_events: list[dict] = []
     store = str(state_root)
-    logs = tuple(str(hh_root / name) for name in ("outcomes.jsonl", "pending.jsonl", "decision-events.jsonl")) if hh_root is not None else ()
+    logs = tuple(str(journal / name) for name in ("outcomes.jsonl", "pending.jsonl")) if journal else ()
+    if hh_root is not None:
+        logs += (str(hh_root / "decision-events.jsonl"),)
     for path in _STORE_JSONL.get(store, ()):
         if path not in logs:  # read under a howhard directory that is gone: not kept, and not saved again
             KEPT.pop(("store-rows", path), None)
             CHANGED_STORES.add(store)
     _STORE_JSONL[store] = logs
-    if hh_root is not None:
+    if journal is not None:
         observations = _load_howhard_observations(
-            hh_root, lambda path: _jsonl_rows(path, _observation_fields, store)
+            journal, lambda path: _jsonl_rows(path, _observation_fields, store)
         )
         for row in observations:
             decision_id = row.get("decision_id")
@@ -1705,6 +1715,7 @@ def load_repository_routes(
                 obs_by_decision[decision_id] = row
             else:
                 raw_observations.append(row)
+    if hh_root is not None:
         hh_events = list(_jsonl_rows(hh_root / "decision-events.jsonl", _event_fields, store))
         hh_events.extend(howhard_payload_decisions(hh_root))
     plans = _PLAN_ENTRIES.setdefault(store, {})
