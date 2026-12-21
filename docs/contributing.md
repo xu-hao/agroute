@@ -82,11 +82,12 @@ agc run --label "agroute tests" -- python -m pytest -q --ignore=tests/test_archi
 
 If a command needs `agroute` distribution metadata (for example, `importlib.metadata` or
 Sphinx `docs/conf.py`), run an offline editable install first (`/opt/agroute-venv` is owned
-by `runner`):
+by `runner`), and write build outputs under `/tmp` because the copied `/workspace` source
+layer is read-only to non-root users:
 
 ```sh
 agc run --label "agroute docs" -- bash -c \
-  'uv pip install --python /opt/agroute-venv/bin/python --offline --no-deps --no-build-isolation -e . && python -m sphinx -W --keep-going -b html docs docs/_build/html'
+  'uv pip install --python /opt/agroute-venv/bin/python --offline --no-deps --no-build-isolation -e . && python -m sphinx -W --keep-going -b html -d /tmp/agroute-docs/doctrees docs /tmp/agroute-docs/html'
 ```
 
 Because the source layer omits `.git`, ignored files, and host state, `[run]` permits
