@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.16.0 — 2026-12-21
+
 - Stop and clear the TUI cursor-rest detail timer on unmount and route `RouterApp`'s main-screen widget queries through the mounted base screen (`screen_stack[0]`), preventing `NoMatches` crashes when deferred timers, background snapshot refreshes, error updates, or resize callbacks fire while a modal screen is open or during teardown (#303).
 
 - **Bound `agr list` and `agr tui` reads to shown routes, load route details on demand, and resolve `agr show` directly (#285).**
