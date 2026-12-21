@@ -2131,6 +2131,8 @@ class _Store:
         self.over: dict[str, set[str]] = {"stale": set(), "ended": set()}
         self.events: dict[str, list[int]] = {}
         self.agents: dict[tuple[str, str], list[int]] = {}
+        self.agent_buckets: dict[tuple[str, str], list] = {}
+        self.running_agents: set[tuple[str, str]] = set()
         self.route_agents: dict[str, set[tuple[str, str]]] = {}
         self.session_agents: dict[tuple[str, str], set[tuple[str, str]]] = {}
         self.sessions: set[tuple[str, str]] = set()
@@ -2173,12 +2175,35 @@ class _Store:
                 if session:
                     self.sessions.add((host, session))
             elif kind == "agent":
-                self.agents.setdefault((host, agent), []).append(sequence)
+                ag_key = (host, agent)
+                self.agents.setdefault(ag_key, []).append(sequence)
                 if route_id:
-                    self.route_agents.setdefault(route_id, set()).add((host, agent))
+                    self.route_agents.setdefault(route_id, set()).add(ag_key)
                 if session:
                     self.sessions.add((host, session))
-                    self.session_agents.setdefault((host, session), set()).add((host, agent))
+                    self.session_agents.setdefault((host, session), set()).add(ag_key)
+                turn_txt, _, ev_name = (extra or "0:ended").partition(":")
+                t_num = int(turn_txt) if turn_txt.isdigit() else 0
+                rank = (_event_time(at), ev_name == "ended")
+                bucket = self.agent_buckets.setdefault(ag_key, [0, None, None])
+                if t_num > 0:
+                    if t_num > bucket[0]:
+                        bucket[0], bucket[1] = t_num, rank
+                    elif t_num == bucket[0] and (bucket[1] is None or rank >= bucket[1]):
+                        bucket[1] = rank
+                elif bucket[2] is None or rank >= bucket[2]:
+                    bucket[2] = rank
+                seq_r, unseq_r = bucket[1], bucket[2]
+                if seq_r is None:
+                    win = unseq_r
+                elif unseq_r is None:
+                    win = seq_r
+                else:
+                    win = seq_r if (seq_r, True) >= (unseq_r, False) else unseq_r
+                if win is not None and not win[1]:
+                    self.running_agents.add(ag_key)
+                else:
+                    self.running_agents.discard(ag_key)
             elif kind != "other":
                 self.events.setdefault(route_id, []).append(sequence)
                 if kind == "close":
@@ -2371,13 +2396,22 @@ class _Repository:
             full.setdefault(host, []).append({"host": host, "session_id": session_id})
         return full, (store.named_sessions() if scan_all_named else {}), has_codex
 
-    def fold(self, events: list[dict], scanned: set[tuple[str, str]], bounded: set[str]) -> set[tuple[str, str]]:
+    def fold(
+        self,
+        events: list[dict],
+        scanned: set[tuple[str, str]],
+        bounded: set[str],
+        *,
+        include_stored_running: bool = True,
+    ) -> set[tuple[str, str]]:
         store = self.store
         named = {
             (e["host"], e["agent_id"]) for e in events
             if isinstance(e.get("host"), str) and isinstance(e.get("agent_id"), str)
         }
         agents = set(named)
+        if include_stored_running:
+            agents.update(store.running_agents)
         for sequence in self.selected:
             agents.update(store.route_agents.get(store.plans[sequence][0], ()))
         for session in scanned:
@@ -2516,7 +2550,12 @@ def _selected_routes(
             events, read, bounded = _bounded_tracker_events(reqs, reads, scan_all_named=scan_all_named)
             again = False
             for n, repository in enumerate(repositories):
-                needed = repository.fold(events[n], read[n], bounded) - more[n]
+                needed = (
+                    repository.fold(
+                        events[n], read[n], bounded, include_stored_running=scan_all_named
+                    )
+                    - more[n]
+                )
                 more[n] |= needed
                 again = again or bool(needed)
             if follow_agents:

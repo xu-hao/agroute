@@ -1191,3 +1191,70 @@ def test_filters_all_flag_label_precedence_and_immutability_match_full_correlati
         assert set(visible_after_repo_filter) == {r["route_id"] for r in repo_a_rows}
     finally:
         codex.close()
+
+
+def test_stored_unrouted_running_agents_surface_without_loading_historical_ended_agents(tmp_path, monkeypatch):
+    codex = CodexState(tmp_path / "codex")
+    monkeypatch.setenv("AGROUTE_CODEX_STATE_DIR", str(codex.root))
+    try:
+        _, router = _make_repo(tmp_path, "unrouted-hook-agents")
+        claim(router.config)
+        ended_events = []
+        for i in range(250):
+            ended_events.append(
+                {
+                    "format": "agroute-agent-event-v1",
+                    "host": "claude",
+                    "agent_id": f"done-agent-{i}",
+                    "owner_session_id": f"dead-sess-{i}",
+                    "event": "started",
+                    "source": "hook:SubagentStart",
+                    "at": "2026-12-19T01:00:00Z",
+                    "route_id": None,
+                    "model": "claude-sonnet-4-6",
+                }
+            )
+            ended_events.append(
+                {
+                    "format": "agroute-agent-event-v1",
+                    "host": "claude",
+                    "agent_id": f"done-agent-{i}",
+                    "owner_session_id": f"dead-sess-{i}",
+                    "event": "ended",
+                    "reason": "completed",
+                    "source": "hook:SubagentStop",
+                    "at": "2026-12-19T01:00:05Z",
+                    "route_id": None,
+                    "model": "claude-sonnet-4-6",
+                }
+            )
+        live_event = {
+            "format": "agroute-agent-event-v1",
+            "host": "claude",
+            "agent_id": "lone-running-1",
+            "owner_session_id": "lone-sess-1",
+            "event": "started",
+            "source": "hook:SubagentStart",
+            "at": "2026-12-20T11:59:00Z",
+            "route_id": None,
+            "model": "claude-sonnet-4-6",
+        }
+        append_route_records(router.config.state_root, [*ended_events, live_event])
+
+        _clear_in_memory_caches()
+        summary_reads = [0]
+        orig_summaries = routes.read_event_summaries
+
+        def count_summaries(db, sequences):
+            seq_list = list(sequences)
+            summary_reads[0] += len(seq_list)
+            return orig_summaries(db, seq_list)
+
+        monkeypatch.setattr(routes, "read_event_summaries", count_summaries)
+        snap = router.snapshot(all_repos=False, now=NOW)
+        assert snap["running_verified_count"] == 1
+        assert [a["agent_id"] for a in snap["unrouted_agents"]] == ["lone-running-1"]
+        assert summary_reads[0] == 1  # Only the 1 running agent summary was read; all 500 ended rows skipped!
+    finally:
+        codex.close()
+

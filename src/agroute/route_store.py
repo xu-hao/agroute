@@ -33,7 +33,7 @@ ROUTE_STALE_FORMAT = "agroute-route-stale-v1"
 AGENT_EVENT_FORMAT = "agroute-agent-event-v1"
 CLOSE_STATUSES = ("done", "switched", "cancelled")
 _HEX64 = frozenset("0123456789abcdef")
-_INDEX_VERSION = 1
+_INDEX_VERSION = 2
 _INDEX_COL_TUPLE = (
     "sequence", "kind", "route_id", "at", "decision_id", "host", "target_agent", "model", "session", "agent", "extra",
 )
@@ -284,7 +284,11 @@ def index_row(sequence: int, record: dict | None) -> tuple:
         host, agent = _text(record.get("host")), _text(record.get("agent_id"))
         if host and agent and record.get("event") in ("started", "ended"):
             kind = "agent"
+            at = _text(record.get("at"))
             session = _text(record.get("owner_session_id"))
+            raw_turn = record.get("turn_seq")
+            turn_seq = raw_turn if type(raw_turn) is int and raw_turn > 0 else 0
+            extra = f"{turn_seq}:{record['event']}"
     else:
         route_id = str(record.get("route_id") or "") or None
         if route_id:

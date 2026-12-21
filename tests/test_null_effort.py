@@ -489,7 +489,8 @@ def test_howhard_direct_and_raw_null_effort_preserved_in_snapshot_calibration_tu
     detail = _detail_text(row)
     assert "(None)" not in detail
     assert "target: agy/gemini-pro-orchestrator-neon (—) ·" in detail
-    modal = _modal_detail(row)
+    full_row = router.show_route(row["route_id"], all_repos=False, now=NOW)
+    modal = _modal_detail(full_row)
     assert "Effort: —" in modal
     assert "Effort: None" not in modal
     assert "(—):" in modal
