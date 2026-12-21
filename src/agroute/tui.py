@@ -30,6 +30,7 @@ def _load_textual() -> bool:
             from textual.app import App as textual_app, ComposeResult
             from textual.binding import Binding
             from textual.containers import Vertical, VerticalScroll
+            from textual.css.query import NoMatches
             from textual.events import Resize
             from textual.screen import ModalScreen
             from textual.widgets import DataTable, Footer, Input, Label, OptionList, Static
@@ -49,6 +50,7 @@ def _load_textual() -> bool:
             Binding=Binding,
             Vertical=Vertical,
             VerticalScroll=VerticalScroll,
+            NoMatches=NoMatches,
             Resize=Resize,
             ModalScreen=ModalScreen,
             DataTable=DataTable,
@@ -1592,6 +1594,7 @@ def build_app(
             self._detail_timer = None
             self._last_probe = float("-inf")
             self._message = "loading …"
+            self._read_error: str | None = None
             self._snapshot: dict | None = None
             self._role_filter: str = "all"
             self._show_history = True
@@ -1625,8 +1628,35 @@ def build_app(
                 )
             yield Footer()
 
+        def _main_widget(
+            self,
+            selector: str,
+            expect_type: type[Any] | None = None,
+        ) -> Any | None:
+            if not self.is_running:
+                return None
+            try:
+                stack = self.screen_stack
+            except KeyError:
+                return None
+            if not stack:
+                return None
+            try:
+                widget = stack[0].query_one(selector, expect_type)
+            except NoMatches:
+                return None
+            return widget if widget.is_mounted else None
+
+        def _stop_detail_timer(self) -> None:
+            if self._detail_timer is not None:
+                self._detail_timer.stop()
+                self._detail_timer = None
+
         def on_mount(self) -> None:
-            table = self.query_one("#routes", RouteTable)
+            table = self._main_widget("#routes", RouteTable)
+            quotas = self._main_widget("#quotas", QuotaTable)
+            if table is None or quotas is None:
+                return
             table.resize_callback = self._render_resized_table
             table.cell_padding = 1
             model_width, label_width = _flexible_widths(table.size.width)
@@ -1642,7 +1672,6 @@ def build_app(
                 ("AGE", 5),
             ):
                 table.add_column(label, width=width)
-            quotas = self.query_one("#quotas", QuotaTable)
             quotas.display = False
             quotas.cell_padding = 1
             quotas.add_columns(
@@ -1668,8 +1697,11 @@ def build_app(
             self._start_probe(False)
             self.set_interval(refresh_interval, self._timed_refresh)
 
+        def on_unmount(self) -> None:
+            self._stop_detail_timer()
+
         def _render_resized_table(self) -> None:
-            if self._snapshot is not None:
+            if self.is_running and self._snapshot is not None:
                 self._render_snapshot(self._snapshot)
 
         def _timed_refresh(self) -> None:
@@ -1678,10 +1710,14 @@ def build_app(
             A read of every repository costs a fixed amount even when nothing changed, so reading again
             the moment one ends would keep a core busy. `r` and a finished probe still read at once.
             """
+            if not self.is_running:
+                return
             if time.monotonic() >= self._next_timed_read:
                 self.action_refresh()
 
         def action_refresh(self) -> None:
+            if not self.is_running:
+                return
             self._start_probe(False)
             if self._reading:
                 return
@@ -1722,6 +1758,8 @@ def build_app(
             try:
                 snapshot = await _off_loop(history_factory)
             except AgRouteError:
+                return
+            if not self.is_running:
                 return
             self._history = True
             self._snapshot = snapshot  # type: ignore[assignment]
@@ -1777,17 +1815,22 @@ def build_app(
             if not self.is_running:
                 return
             self._reading = False
+            self._read_error = str(exc)
             self._message = f"unavailable · {exc}"
-            self.query_one("#route-subject", Static).update("MACHINE │ AGROUTE │ unavailable")
-            self.query_one("#route-status", Static).update(self._message)
+            subject = self._main_widget("#route-subject", Static)
+            if subject is not None:
+                subject.update("MACHINE │ AGROUTE │ unavailable")
+            status = self._main_widget("#route-status", Static)
+            if status is not None:
+                status.update(self._message)
             if not self._rows:
-                self.query_one("#route-detail", Static).update(
-                    "AGRoute unavailable\n" + str(exc)
-                )
+                detail = self._main_widget("#route-detail", Static)
+                if detail is not None:
+                    detail.update("AGRoute unavailable\n" + str(exc))
 
         def _selected_id(self) -> str | None:
-            table = self.query_one("#routes", DataTable)
-            if table.row_count == 0 or table.cursor_row is None:
+            table = self._main_widget("#routes", DataTable)
+            if table is None or table.row_count == 0 or table.cursor_row is None:
                 return None
             key = table.coordinate_to_cell_key(table.cursor_coordinate).row_key
             return str(key.value)
@@ -1797,8 +1840,8 @@ def build_app(
             return self._rows.get(selected) if selected else None
 
         def _selected_quota_id(self) -> str | None:
-            table = self.query_one("#quotas", DataTable)
-            if table.row_count == 0 or table.cursor_row is None:
+            table = self._main_widget("#quotas", DataTable)
+            if table is None or table.row_count == 0 or table.cursor_row is None:
                 return None
             key = table.coordinate_to_cell_key(table.cursor_coordinate).row_key
             return str(key.value)
@@ -1811,6 +1854,7 @@ def build_app(
             if not self.is_running:
                 return
             self._reading = False
+            self._read_error = None
             self._snapshot = snapshot
             self._render_snapshot(snapshot)
             if self._refresh_pending:
@@ -1818,8 +1862,11 @@ def build_app(
                 self.action_refresh()
 
         def _render_snapshot(self, snapshot: dict) -> None:
+            table = self._main_widget("#routes", DataTable)
+            quotas_table = self._main_widget("#quotas", DataTable)
+            if table is None or quotas_table is None:
+                return
             selected = self._selected_id()
-            table = self.query_one("#routes", DataTable)
             viewport = (table.scroll_x, table.scroll_y)
             all_rows = list(snapshot.get("routes") or [])
             ordered = list(all_rows)
@@ -1932,7 +1979,6 @@ def build_app(
 
             # Populate #quotas DataTable incrementally while preserving cursor selection.
             selected_quota = self._selected_quota_id()
-            quotas_table = self.query_one("#quotas", DataTable)
             q_viewport = (quotas_table.scroll_x, quotas_table.scroll_y)
             q_ordered = _build_quota_rows(snapshot, role_filter=self._role_filter, now=now)
             self._quota_rows = {qrow["key"]: qrow for qrow in q_ordered}
@@ -2018,6 +2064,14 @@ def build_app(
             self._update_detail()
 
         def _update_subject_and_status(self, snapshot: dict) -> None:
+            if self._read_error is not None:
+                subject = self._main_widget("#route-subject", Static)
+                if subject is not None:
+                    subject.update("MACHINE │ AGROUTE │ unavailable")
+                status = self._main_widget("#route-status", Static)
+                if status is not None:
+                    status.update(self._message)
+                return
             all_rows = list(snapshot.get("routes") or [])
             routed_count = snapshot.get("routed_count", 0)
             running_verified = snapshot.get("running_verified_count", 0)
@@ -2043,66 +2097,78 @@ def build_app(
             agent = self._agent_filter or "all agents"
             model = self._model_filter or "all models"
             state = "Active agents" if self._state_filter == "active_agents" else (self._state_filter or "all states")
-            if self._view == "quotas":
-                self.query_one("#route-subject", Static).update(
-                    f"MACHINE │ AGROUTE │ routes (u) · [QUOTAS] │ "
-                    f"role filter: {self._role_filter} (H) · {len(self._quota_rows)} quota rows · "
-                    f"P probe · Enter full breakdown"
-                )
-            else:
-                self.query_one("#route-subject", Static).update(
-                    f"MACHINE │ AGROUTE │ [ROUTES] · quotas (u) │ "
-                    f"{routed_count} routed · {running_verified} running · {running_reported} reported · "
-                    f"{need_outcome} need outcome · {observed_count} observed · "
-                    f"{repository} · {agent} · {model} · {state} · observed {history}"
-                )
+            subject = self._main_widget("#route-subject", Static)
+            if subject is not None:
+                if self._view == "quotas":
+                    subject.update(
+                        f"MACHINE │ AGROUTE │ routes (u) · [QUOTAS] │ "
+                        f"role filter: {self._role_filter} (H) · {len(self._quota_rows)} quota rows · "
+                        f"P probe · Enter full breakdown"
+                    )
+                else:
+                    subject.update(
+                        f"MACHINE │ AGROUTE │ [ROUTES] · quotas (u) │ "
+                        f"{routed_count} routed · {running_verified} running · {running_reported} reported · "
+                        f"{need_outcome} need outcome · {observed_count} observed · "
+                        f"{repository} · {agent} · {model} · {state} · observed {history}"
+                    )
             agent_summary = _agent_status_summary(snapshot.get("agents") or {})
             self._message = (
                 f"{agent_summary} · showing {self._visible_route_count}/{self._total_route_count} routes · "
                 f"read {snapshot.get('captured_at', '—')}"
             )
-            self.query_one("#route-status", Static).update(self._message)
+            status = self._main_widget("#route-status", Static)
+            if status is not None:
+                status.update(self._message)
 
         def _update_detail(self) -> None:
+            rule_widget = self._main_widget("#route-rule", Static)
+            detail_widget = self._main_widget("#route-detail", Static)
+            if rule_widget is None or detail_widget is None:
+                return
             width = max(1, self.size.width - 2)
             rule = "─" * width
-            self.query_one("#route-rule", Static).update(rule)
+            rule_widget.update(rule)
             if self._view == "quotas":
+                self._stop_detail_timer()
                 qrow = self._selected_quota()
                 if qrow is None:
-                    self.query_one("#route-detail", Static).update(
+                    detail_widget.update(
                         "no quota pools"
                         if self._snapshot is not None
                         else "loading AGRoute …"
                     )
                     return
-                self.query_one("#route-detail", Static).update(_quota_detail_text(qrow))
+                detail_widget.update(_quota_detail_text(qrow))
                 return
             row = self._selected()
             if row is None:
-                self.query_one("#route-detail", Static).update(
+                self._stop_detail_timer()
+                detail_widget.update(
                     "no matching routes"
                     if self._snapshot is not None
                     else "loading AGRoute …"
                 )
                 return
             if row.get("unrouted_agent"):
-                self.query_one("#route-detail", Static).update(
+                self._stop_detail_timer()
+                detail_widget.update(
                     f"{row['target_agent']} agent {row['agent_id']} · running · g message log"
                 )
                 return
             shown = (row.get("status"), row.get("route_status"), row.get("run_state"), row.get("observed_at"))
             held = self._details.get(row["route_id"])
             full_row = held[1] if (held is not None and held[0] == shown) else row
-            self.query_one("#route-detail", Static).update(_detail_text(full_row))
+            detail_widget.update(_detail_text(full_row))
+            self._stop_detail_timer()
             if not all(field in full_row for field in DETAIL_FIELDS):
-                if self._detail_timer is not None:
-                    self._detail_timer.stop()
                 self._detail_timer = self.set_timer(
                     DETAIL_REST_SECONDS, lambda rid=row["route_id"]: self._load_detail(rid)
                 )
 
         def _load_detail(self, route_id: str) -> None:
+            if not self.is_running:
+                return
             row = self._selected()
             if row is None or row["route_id"] != route_id or self._view != "routes":
                 return
@@ -2115,11 +2181,13 @@ def build_app(
             self.run_worker(work(), group="route-detail", exclusive=True)
 
         def action_toggle_view(self) -> None:
-            if len(self.screen_stack) > 1:
+            if not self.is_running or len(self.screen_stack) > 1:
+                return
+            routes_table = self._main_widget("#routes", DataTable)
+            quotas_table = self._main_widget("#quotas", DataTable)
+            if routes_table is None or quotas_table is None:
                 return
             self._view = "quotas" if self._view == "routes" else "routes"
-            routes_table = self.query_one("#routes", DataTable)
-            quotas_table = self.query_one("#quotas", DataTable)
             if self._view == "quotas":
                 routes_table.display = False
                 quotas_table.display = True
@@ -2172,13 +2240,15 @@ def build_app(
                 if row.get("unrouted_agent"):
                     self.push_screen(Show("Agent details", f"Agent: {row['agent_id']}\nHost: {row['target_agent']}\nState: running\nPress g for message log."))
                     return
-                if self._detail_timer is not None:
-                    self._detail_timer.stop()
+                self._stop_detail_timer()
                 eff_suffix = f" ({row['effort'] if row.get('effort') is not None else '—'})"
+                detail_row = await self._detail(row)
+                if not self.is_running:
+                    return
                 self.push_screen(
                     Show(
                         f"{row['qualified_model']}{eff_suffix} · {row['route_id']}",
-                        _modal_detail(await self._detail(row)),
+                        _modal_detail(detail_row),
                         wide=True,
                     )
                 )
@@ -2203,6 +2273,8 @@ def build_app(
                 document = await _off_loop(lambda: decision_loader(row))
             except (AgRouteError, OSError, ValueError):
                 document = None
+            if not self.is_running:
+                return
             if not isinstance(document, dict):
                 self.push_screen(Show("Decision trace", "No linked decision receipt for this route."))
             else:
@@ -2241,6 +2313,8 @@ def build_app(
 
         async def action_repository(self) -> None:
             await self._read_history()
+            if not self.is_running:
+                return
             seen: dict[str, str] = {}
             for row in self._filter_rows():
                 for entry in _repository_memberships(row):
@@ -2273,6 +2347,8 @@ def build_app(
 
         async def action_agent(self) -> None:
             await self._read_history()
+            if not self.is_running:
+                return
             agents = {str(row["target_agent"]) for row in self._filter_rows()}
             agents.update(registered_agents())
             if self._agent_filter is not None:
@@ -2301,6 +2377,8 @@ def build_app(
 
         async def action_model(self) -> None:
             await self._read_history()
+            if not self.is_running:
+                return
             models = {str(row["model"]) for row in self._filter_rows()}
             if self._model_filter is not None:
                 models.add(self._model_filter)
@@ -2328,6 +2406,8 @@ def build_app(
 
         async def action_state(self) -> None:
             await self._read_history()
+            if not self.is_running:
+                return
             states: set[str] = set()
             for row in self._filter_rows():
                 rs = _row_route_status(row)
