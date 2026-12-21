@@ -257,4 +257,5 @@ def main(host: str) -> int:
     if "--input-format" not in sys.argv and sys.argv[1:2] != ["app-server"]:
         return 0  # model discovery or usage probes made while planning
     log("argv", sys.argv[1:])
+    log("cwd", os.getcwd())
     return {"claude": claude, "agy": agy, "codex": codex}[host]()

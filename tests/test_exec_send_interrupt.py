@@ -928,3 +928,348 @@ def test_harness_stop_leaves_no_live_worker_mid_turn(harness, monkeypatch):
                 os.kill(pid, signal.SIGKILL)
             except (ProcessLookupError, PermissionError):
                 pass
+
+
+def _init_git_repo(path: Path) -> None:
+    path.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "-C", str(path), "init", "-b", "main"], check=True, capture_output=True)
+
+
+def _install_fake_hosts(bin_dir: Path) -> None:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    for host in ("claude", "codex", "agy"):
+        exe = bin_dir / host
+        exe.write_text(
+            f"#!{sys.executable}\nimport sys\nsys.path.insert(0, {str(FIXTURES)!r})\n"
+            f"import fake_host_worker\nraise SystemExit(fake_host_worker.main({host!r}))\n",
+            encoding="utf-8",
+        )
+        exe.chmod(0o755)
+
+
+def _worker_entries(log_path: Path, kind: str) -> list:
+    if not log_path.exists():
+        return []
+    rows = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
+    return [row["value"] for row in rows if row["kind"] == kind]
+
+
+def _ended_codes(state_root: Path, route_id: str) -> list:
+    return [
+        r.get("exit_code")
+        for r in read_route_records(state_root)
+        if r.get("route_id") == route_id and r.get("reason") == "cli_exit"
+    ]
+
+
+def _kill_pgids(pgids: list[int]) -> None:
+    for pgid in pgids:
+        try:
+            os.killpg(pgid, signal.SIGTERM)
+        except (ProcessLookupError, PermissionError):
+            pass
+    deadline = time.monotonic() + 2.0
+    for pgid in pgids:
+        while time.monotonic() < deadline:
+            try:
+                os.waitpid(pgid, os.WNOHANG)
+            except ChildProcessError:
+                pass
+            try:
+                os.killpg(pgid, 0)
+            except (ProcessLookupError, PermissionError):
+                break
+            time.sleep(0.02)
+        try:
+            os.killpg(pgid, signal.SIGKILL)
+        except (ProcessLookupError, PermissionError):
+            pass
+
+
+@pytest.mark.parametrize("external_kind", ["scratch", "other_git_repo"])
+@pytest.mark.parametrize("explicit_state_dir", [False, True])
+def test_send_resumes_worker_with_external_cwd_outside_project(
+    tmp_path, monkeypatch, external_kind, explicit_state_dir
+):
+    project = tmp_path / "project"
+    _init_git_repo(project)
+
+    external_cwd = tmp_path / f"external-{external_kind}"
+    if external_kind == "other_git_repo":
+        _init_git_repo(external_cwd)
+        other_router = Router(project=external_cwd, include_user_config=False)
+        other_router.usage_set(
+            "codex", session_used_pct=5.0, session_reset_at="2026-12-01T05:00:00Z",
+            weekly_used_pct=5.0, weekly_reset_at="2026-12-07T00:00:00Z",
+            now="2026-12-01T00:00:00Z",
+        )
+        # Put an unrelated agroute.toml inside the external repo to ensure resumed agr exec never reads it.
+        (external_cwd / "agroute.toml").write_text("not_valid_key = 1\n", encoding="utf-8")
+    else:
+        external_cwd.mkdir()
+
+    user_cfg = tmp_path / "user-config.toml"
+    user_cfg.write_text(
+        '[agents.codex]\nplan = "plus-20"\n'
+        '[[agents.codex.cli_candidates]]\nmodel = "gpt-6.2-sol"\neffort = "high"\n',
+        encoding="utf-8",
+    )
+    bin_dir = tmp_path / "bin"
+    _install_fake_hosts(bin_dir)
+    worker_log = tmp_path / "worker.jsonl"
+    monkeypatch.setenv("AGROUTE_USER_CONFIG", str(user_cfg))
+    monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(tmp_path / "spool"))
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.setenv("FAKE_LOG", str(worker_log))
+    monkeypatch.setenv("FAKE_STEPS", "1")
+    monkeypatch.setenv("FAKE_STEP_S", "0.05")
+
+    router = Router(project=project)
+    state_root = router.config.state_root
+    assert state_root == (project / ".git" / "agroute").resolve()
+    router.usage_set(
+        "codex", session_used_pct=10.0, session_reset_at="2026-12-01T05:00:00Z",
+        weekly_used_pct=10.0, weekly_reset_at="2026-12-07T00:00:00Z",
+        now="2026-12-01T00:00:00Z",
+    )
+    plan = router.plan(
+        "agy",
+        {"decision_id": "1" * 64, "chosen": {"model": "codex/gpt-6.2-sol", "effort": "high"}},
+        prompt="initial task",
+        now="2026-12-01T00:01:00Z",
+    )
+    rid = plan["route_id"]
+    out = tmp_path / "codex.out"
+    resumed_pgids: list[int] = []
+    try:
+        # Initial run executes from the owning project with --cwd outside it and no --config flag.
+        first = subprocess.run(
+            [
+                sys.executable, "-m", "agroute", "exec",
+                "--cwd", str(external_cwd), "--output-file", str(out), rid,
+            ],
+            cwd=project, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+        )
+        assert first.returncode == 0, first.stderr
+        assert _ended_codes(state_root, rid) == [0]
+        assert _worker_entries(worker_log, "cwd") == [str(external_cwd.resolve())]
+        thread_id = _events(out)[0]["thread_id"]
+        assert load_channel_meta(state_root, rid)["cwd"] == str(external_cwd.resolve())
+
+        send_cmd = [sys.executable, "-m", "agroute", "send"]
+        if explicit_state_dir:
+            send_cmd.extend(["--state-dir", str(state_root)])
+        send_cmd.extend([rid, "follow-up from project"])
+        sent = subprocess.run(
+            send_cmd, cwd=project, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
+        )
+        assert sent.returncode == 0, sent.stderr
+        resumed = json.loads(sent.stdout)
+        assert resumed["mode"] == "resumed"
+        assert resumed["session_id"] == thread_id
+        resumed_pgids.append(resumed["exec_pid"])
+
+        _wait(lambda: len(_ended_codes(state_root, rid)) == 2, timeout=20, what="resumed turn to end")
+        _wait(lambda: not is_process_alive({"pid": resumed["exec_pid"]}), what="resumed agr exec to exit")
+
+        assert _ended_codes(state_root, rid) == [0, 0]
+        assert _worker_entries(worker_log, "cwd") == [str(external_cwd.resolve()), str(external_cwd.resolve())]
+        opened = [
+            e for e in _worker_entries(worker_log, "stdin")
+            if e.get("method") in ("thread/start", "thread/resume")
+        ]
+        assert [e["method"] for e in opened] == ["thread/start", "thread/resume"]
+        assert opened[1]["params"]["threadId"] == thread_id
+        texts = [e["item"]["text"] for e in _events(out) if e.get("type") == "item.completed"]
+        assert texts == ["initial task", "follow-up from project"]
+        assert load_channel_meta(state_root, rid)["cwd"] == str(external_cwd.resolve())
+        if external_kind == "other_git_repo":
+            assert read_route_records(external_cwd / ".git" / "agroute") == []
+    finally:
+        _kill_pgids(resumed_pgids)
+
+
+def test_send_resumes_external_cwd_with_custom_state_dir_relative_config_and_python_api(
+    tmp_path, monkeypatch
+):
+    project = tmp_path / "project"
+    _init_git_repo(project)
+    conf_dir = project / "conf"
+    conf_dir.mkdir()
+    rel_cfg = conf_dir / "custom.toml"
+    rel_cfg.write_text(
+        '[agents.claude]\nplan = "max_20x"\n'
+        '[[agents.claude.cli_candidates]]\nmodel = "claude-opus-5-5"\neffort = "high"\n',
+        encoding="utf-8",
+    )
+    custom_store = tmp_path / "custom-store"
+    external_cwd = tmp_path / "scratch-dir"
+    external_cwd.mkdir()
+
+    # Put a deliberately invalid user config in AGROUTE_USER_CONFIG to verify --no-user-config propagates.
+    bad_user_cfg = tmp_path / "bad-user.toml"
+    bad_user_cfg.write_text("bad_top_level = 1\n", encoding="utf-8")
+
+    bin_dir = tmp_path / "bin"
+    _install_fake_hosts(bin_dir)
+    worker_log = tmp_path / "worker.jsonl"
+    monkeypatch.setenv("AGROUTE_USER_CONFIG", str(bad_user_cfg))
+    monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(tmp_path / "spool"))
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.setenv("FAKE_LOG", str(worker_log))
+    monkeypatch.setenv("FAKE_STEPS", "1")
+    monkeypatch.setenv("FAKE_STEP_S", "0.05")
+
+    router = Router(rel_cfg, project=project, state_directory=custom_store, include_user_config=False)
+    router.usage_set(
+        "claude", session_used_pct=10.0, session_reset_at="2026-12-01T05:00:00Z",
+        weekly_used_pct=10.0, weekly_reset_at="2026-12-07T00:00:00Z",
+        now="2026-12-01T00:00:00Z",
+    )
+    plan = router.plan(
+        "agy",
+        {"decision_id": "2" * 64, "chosen": {"model": "claude/claude-opus-5-5", "effort": "high"}},
+        prompt="first turn",
+        now="2026-12-01T00:01:00Z",
+    )
+    rid = plan["route_id"]
+    out = tmp_path / "claude.out"
+    resumed_pgids: list[int] = []
+    try:
+        first = subprocess.run(
+            [
+                sys.executable, "-m", "agroute", "exec",
+                "--config", "conf/custom.toml",
+                "--state-dir", str(custom_store),
+                "--no-user-config",
+                "--cwd", str(external_cwd),
+                "--output-file", str(out),
+                rid,
+            ],
+            cwd=project, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+        )
+        assert first.returncode == 0, first.stderr
+        assert _ended_codes(custom_store, rid) == [0]
+
+        # 1. CLI `agr send` with a relative --config path and explicit custom --state-dir.
+        sent = subprocess.run(
+            [
+                sys.executable, "-m", "agroute", "send",
+                "--config", "conf/custom.toml",
+                "--state-dir", str(custom_store),
+                "--no-user-config",
+                rid, "second turn via relative config",
+            ],
+            cwd=project, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=30,
+        )
+        assert sent.returncode == 0, sent.stderr
+        resumed1 = json.loads(sent.stdout)
+        assert resumed1["mode"] == "resumed"
+        resumed_pgids.append(resumed1["exec_pid"])
+        _wait(lambda: len(_ended_codes(custom_store, rid)) == 2, timeout=20, what="second turn to end")
+        _wait(lambda: not is_process_alive({"pid": resumed1["exec_pid"]}), what="first resumed exec to exit")
+
+        # 2. Python `Router.send_route` invoked while process cwd is outside the project.
+        monkeypatch.chdir(external_cwd)
+        resumed2 = router.send_route(rid, "third turn via python api")
+        assert resumed2["mode"] == "resumed"
+        resumed_pgids.append(resumed2["exec_pid"])
+        _wait(lambda: len(_ended_codes(custom_store, rid)) == 3, timeout=20, what="third turn to end")
+        _wait(lambda: not is_process_alive({"pid": resumed2["exec_pid"]}), what="second resumed exec to exit")
+
+        assert _ended_codes(custom_store, rid) == [0, 0, 0]
+        assert _worker_entries(worker_log, "cwd") == [str(external_cwd.resolve())] * 3
+        results = [e["result"] for e in _events(out) if e.get("type") == "result"]
+        assert results == ["first turn", "second turn via relative config", "third turn via python api"]
+    finally:
+        _kill_pgids(resumed_pgids)
+
+
+def test_exec_send_interrupt_refuse_foreign_state_dir_before_side_effects(tmp_path, monkeypatch):
+    project_a = tmp_path / "project-a"
+    project_b = tmp_path / "project-b"
+    _init_git_repo(project_a)
+    _init_git_repo(project_b)
+
+    user_cfg = tmp_path / "user-config.toml"
+    user_cfg.write_text(
+        '[agents.claude]\nplan = "max_20x"\n'
+        '[[agents.claude.cli_candidates]]\nmodel = "claude-opus-5-5"\neffort = "high"\n',
+        encoding="utf-8",
+    )
+    bin_dir = tmp_path / "bin"
+    _install_fake_hosts(bin_dir)
+    worker_log = tmp_path / "worker.jsonl"
+    monkeypatch.setenv("AGROUTE_USER_CONFIG", str(user_cfg))
+    monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(tmp_path / "spool"))
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ.get('PATH', '')}")
+    monkeypatch.setenv("FAKE_LOG", str(worker_log))
+    monkeypatch.setenv("FAKE_STEPS", "40")
+    monkeypatch.setenv("FAKE_STEP_S", "0.2")
+
+    router_a = Router(project=project_a)
+    store_a = router_a.config.state_root
+    router_a.usage_set(
+        "claude", session_used_pct=10.0, session_reset_at="2026-12-01T05:00:00Z",
+        weekly_used_pct=10.0, weekly_reset_at="2026-12-07T00:00:00Z",
+        now="2026-12-01T00:00:00Z",
+    )
+    rid = router_a.plan(
+        "agy",
+        {"decision_id": "3" * 64, "chosen": {"model": "claude/claude-opus-5-5", "effort": "high"}},
+        prompt="project a task",
+        now="2026-12-01T00:01:00Z",
+    )["route_id"]
+    out = tmp_path / "project-a.out"
+    live_proc = subprocess.Popen(
+        [sys.executable, "-m", "agroute", "exec", "--output-file", str(out), rid],
+        cwd=project_a, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        start_new_session=True,
+    )
+    try:
+        _wait(lambda: _worker_entries(worker_log, "turn_started") == ["project a task"], what="live turn")
+
+        # Another project pointing --state-dir at project A's store must be refused for live send/interrupt.
+        bad_live_send = subprocess.run(
+            [sys.executable, "-m", "agroute", "send", "--state-dir", str(store_a), rid, "hijack"],
+            cwd=project_b, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+        )
+        assert bad_live_send.returncode == 1
+        assert "belongs to another project" in bad_live_send.stderr
+
+        bad_live_interrupt = subprocess.run(
+            [sys.executable, "-m", "agroute", "interrupt", "--state-dir", str(store_a), rid],
+            cwd=project_b, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+        )
+        assert bad_live_interrupt.returncode == 1
+        assert "belongs to another project" in bad_live_interrupt.stderr
+
+        # Wait for project A's turn to finish cleanly without hijack or interrupt.
+        assert live_proc.wait(timeout=20) == 0
+        assert [e["result"] for e in _events(out) if e.get("type") == "result"] == ["project a task"]
+        meta_before = load_channel_meta(store_a, rid)
+        worker_runs_before = len(_worker_entries(worker_log, "argv"))
+
+        # Another project must also be refused for finished send and direct exec without launching a worker
+        # or overwriting channel metadata.
+        bad_resume_send = subprocess.run(
+            [sys.executable, "-m", "agroute", "send", "--state-dir", str(store_a), rid, "hijack resume"],
+            cwd=project_b, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+        )
+        assert bad_resume_send.returncode == 1
+        assert "belongs to another project" in bad_resume_send.stderr
+
+        bad_exec = subprocess.run(
+            [sys.executable, "-m", "agroute", "exec", "--state-dir", str(store_a), rid],
+            cwd=project_b, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=20,
+        )
+        assert bad_exec.returncode == 1
+        assert "belongs to another project" in bad_exec.stderr
+
+        assert len(_worker_entries(worker_log, "argv")) == worker_runs_before
+        assert load_channel_meta(store_a, rid) == meta_before
+        assert _ended_codes(store_a, rid) == [0]
+    finally:
+        if live_proc.poll() is None:
+            _kill_pgids([live_proc.pid])
+        live_proc.communicate(timeout=10)
