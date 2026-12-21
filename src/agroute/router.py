@@ -30,12 +30,12 @@ from .routes import (
     attach_plan_route,
     build_snapshot,
     close_plan_route,
-    find_route,
     load_repository_routes,
     mint_route_id,
     record_plan_route,
     register_repository,
     resolve_open_plan_route,
+    show_route,
     wrap_cli_exec_argv as _wrap_cli_exec_argv,
 )
 from .usage import (
@@ -1600,8 +1600,9 @@ class Router:
             now=now,
         )
 
-    def snapshot(self, *, all_repos=True, now=None):
-        return build_snapshot(self, all_repos=all_repos, now=now)
+    def snapshot(self, *, all_repos=True, now=None, limit=200):
+        """Usage and routes: every open or running route plus the `limit` newest finished ones (`None`: all)."""
+        return build_snapshot(self, all_repos=all_repos, now=now, limit=limit)
 
     def list_routes(
         self,
@@ -1609,11 +1610,15 @@ class Router:
         all_repos=True,
         repo=None,
         agent=None,
+        model=None,
         state=None,
         limit=None,
         now=None,
     ):
-        snap = self.snapshot(all_repos=all_repos, now=now)
+        if limit is not None and (not isinstance(limit, int) or isinstance(limit, bool) or limit < 1):
+            raise AgRouteError("limit: expected a positive integer")
+        filtered = repo is not None or agent is not None or model is not None or state is not None
+        snap = self.snapshot(all_repos=all_repos, now=now, limit=None if filtered else limit)
         routes = list(snap["routes"])
         if repo is not None:
             needle = text(repo, "repo").strip()
@@ -1625,6 +1630,9 @@ class Router:
         if agent is not None:
             ag = agent_id(agent, "agent")
             routes = [r for r in routes if r["target_agent"] == ag]
+        if model is not None:
+            mod = text(model, "model").strip()
+            routes = [r for r in routes if mod in (r["model"], r["qualified_model"])]
         if state is not None:
             st = text(state, "state", label=True, max_length=32)
             routes = [
@@ -1633,8 +1641,6 @@ class Router:
                 if st in (r.get("status"), r.get("route_status"), r.get("outcome"), r.get("run_state"))
             ]
         if limit is not None:
-            if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
-                raise AgRouteError("limit: expected a positive integer")
             routes = routes[:limit]
         return {
             **snap,
@@ -1642,8 +1648,8 @@ class Router:
         }
 
     def show_route(self, identifier, *, all_repos=True, now=None):
-        snap = self.snapshot(all_repos=all_repos, now=now)
-        return find_route(snap, identifier)
+        """Resolve and load one route with full detail fields directly via the indexes."""
+        return show_route(self, identifier, all_repos=all_repos, now=now)
 
     def models(self, *, refresh=False, now=None):
         now_dt = _now_utc(now)

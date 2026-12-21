@@ -28,88 +28,6 @@ _MISSING = object()
 KEPT: dict[Hashable, tuple[Hashable, Any]] = {}
 _KEPT_LOCK = threading.Lock()
 
-# The kinds of key (a key's first item) whose entries are also saved for the next process. Each is a fact
-# read from one runtime file or database (an id, a state, a time, a model name): never a running, alive
-# or stale verdict, nothing that depends on the clock or on a process, and no prompt or message text.
-SAVED_KINDS = frozenset({
-    "codex-rollout", "codex-threads", "codex-rows", "codex-turns", "codex-turn-rows", "agy-summaries", "claude-live-patch",
-    "agy-head", "agy-tasks", "agy-sub", "agy-members", "claude-meta", "hh-payload-rows", "hh-credit-rows", "hh-credit-tail", "hh-observations",
-})
-# The keys asked for since `track` (so the entries of sources that are gone can be dropped), and whether
-# a saved kind's entry changed since the entries were last loaded or saved.
-_ASKED: set[Hashable] | None = None
-_CHANGED = [False]
-_LOADED: set[str] = set()
-
-
-def touch(key: Hashable, *, changed: bool = False) -> None:
-    """Count `key` as asked for; `changed` when its entry in `KEPT` was set or removed by the caller."""
-    if _ASKED is not None:
-        _ASKED.add(key)
-    if changed:
-        _CHANGED[0] = True
-
-
-def track() -> None:
-    """Start noting which keys a full snapshot asks for."""
-    global _ASKED
-    _ASKED = set()
-
-
-def untrack() -> None:
-    """Forget what was asked for: the snapshot did not finish, so its keys say nothing about the rest."""
-    global _ASKED
-    _ASKED = None
-
-
-def load_saved(path: Path) -> None:
-    """Take over the entries another process saved at `path`, once per process and file.
-
-    An entry never replaces one this process already holds, and is used like any other: only under the
-    stamp it was read with.
-    """
-    from . import snapshot_cache
-
-    if str(path) in _LOADED:
-        return
-    _LOADED.add(str(path))
-    saved = snapshot_cache.load(path)
-    if not isinstance(saved, dict):
-        return
-    with _KEPT_LOCK:
-        for key, entry in saved.items():
-            if (
-                isinstance(key, tuple) and key and key[0] in SAVED_KINDS
-                and isinstance(entry, tuple) and len(entry) == 2
-            ):
-                KEPT.setdefault(key, entry)
-            else:
-                _CHANGED[0] = True  # not an entry of this format: the file is written again without it
-
-
-def save_asked(path: Path) -> bool | None:
-    """Save the saved-kind entries the snapshot since `track` asked for, when any changed or went unused.
-
-    Entries nothing asked for belong to sources that are gone: they are dropped from memory and from the
-    file. `None` when there was nothing to write.
-    """
-    from . import snapshot_cache
-
-    global _ASKED
-    asked, _ASKED = _ASKED, None
-    if asked is None:
-        return None
-    with _KEPT_LOCK:
-        unused = [key for key in KEPT if isinstance(key, tuple) and key and key[0] in SAVED_KINDS and key not in asked]
-        for key in unused:
-            del KEPT[key]
-        if not unused and not _CHANGED[0]:
-            return None
-        saving = {key: KEPT[key] for key in asked if isinstance(key, tuple) and key and key[0] in SAVED_KINDS and key in KEPT}
-        _CHANGED[0] = False
-    return snapshot_cache.save(path, saving)
-
-
 def kept(key: Hashable, stamp: Hashable | None, load: Callable[[], T | None]) -> T | None:
     """`load()`, or the value an earlier call read under the same `stamp`.
 
@@ -117,8 +35,6 @@ def kept(key: Hashable, stamp: Hashable | None, load: Callable[[], T | None]) ->
     next call sees and is read again. No stamp, or a `None` result (the source could not be read), is
     never kept.
     """
-    if _ASKED is not None:
-        _ASKED.add(key)
     if stamp is not None:
         found = KEPT.get(key)
         if found is not None and found[0] == stamp:
@@ -127,11 +43,8 @@ def kept(key: Hashable, stamp: Hashable | None, load: Callable[[], T | None]) ->
     with _KEPT_LOCK:
         if stamp is not None and value is not None:
             KEPT[key] = (stamp, value)
-            changed = True
         else:
-            changed = KEPT.pop(key, None) is not None
-        if changed and type(key) is tuple and key[0] in SAVED_KINDS:
-            _CHANGED[0] = True
+            KEPT.pop(key, None)
     return value
 
 # What `db_change_stamp` reads of each file of a SQLite database: (suffix, head bytes, tail bytes, mtime).
@@ -272,8 +185,6 @@ def appended_rows(key: Hashable, path: Path | str, fields: Callable[[dict], Any]
     or replaced file, is read again in full. An unfinished last line is read again next time.
     """
     held = KEPT.get(key)
-    if _ASKED is not None:
-        _ASKED.add(key)
     try:
         st = os.stat(path)
     except OSError:

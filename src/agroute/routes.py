@@ -1,13 +1,14 @@
-"""Durable model-route log, howhard decision correlation, and TUI/CLI snapshot builder."""
+"""Durable model-route log, howhard decision correlation, and indexed TUI/CLI snapshot builder."""
 
 from __future__ import annotations
 
-import atexit
 from copy import deepcopy
 from contextlib import ExitStack, nullcontext
 from datetime import datetime, timezone
 import fcntl
+from functools import lru_cache
 import hashlib
+import heapq
 import json
 import os
 from pathlib import Path
@@ -19,6 +20,8 @@ import threading
 import time
 from typing import NamedTuple
 
+from .adapters import get_adapter
+from .config import load_config
 from .files import atomic_write
 from .liveness import (
     capture_cli_attach_process,
@@ -27,60 +30,48 @@ from .liveness import (
     discover_owner_session,
     is_process_alive,
 )
+from . import observations
+from .observations import first_line as _first_line, label_hint, resolve_label
 from .price_store import planned_cell_price
 from .route_store import (
-    CHANGED_STORES,
+    AGENT_EVENT_FORMAT,
+    CLOSE_STATUSES,
     DATABASE,
-    _ROUTE_EVENTS,
-    _SUMMARY_MISS,
+    ROUTE_ATTACH_FORMAT,
+    ROUTE_CLOSE_FORMAT,
+    ROUTE_ENDED_FORMAT,
+    ROUTE_STALE_FORMAT,
     append_route_records,
     decision_summary,
-    decision_summary_final,
+    decision_summary_ex,
     howhard_payload_decisions,
+    howhard_payload_task_type,
+    indexed_store,
+    list_summarize_decision,
+    normalize_iso_utc,
+    read_event_summaries,
+    read_events,
+    read_index_rows,
     read_route_records,
-    read_route_records_kept,
+    stored_decision_list_summaries,
+    stored_decision_summaries,
     writable_store,
 )
+from .source_reads import SourceReads, appended_rows, db_change_stamp
 from .state import claim, git_path, store_write_error
 from .usage import _now_utc, _usage_locked, reconcile_reservation_on_close_locked
-from .adapters import get_adapter
-from . import snapshot_cache, source_reads
-from .source_reads import KEPT, SourceReads, db_change_stamp, kept
 from .validation import AgRouteError, effort_id, format_timestamp, number, registered_agents, text
 
 SNAPSHOT_FORMAT = "agroute-snapshot-v1"
 REPOS_FORMAT = "agroute-repositories-v1"
-ROUTE_CLOSE_FORMAT = "agroute-route-close-v1"
-ROUTE_ATTACH_FORMAT = "agroute-route-attach-v1"
-ROUTE_ENDED_FORMAT = "agroute-route-ended-v1"
-ROUTE_STALE_FORMAT = "agroute-route-stale-v1"
-AGENT_EVENT_FORMAT = "agroute-agent-event-v1"
 OBSERVED_STATUSES = frozenset({"clean", "loud", "silent", "interrupted"})
-CLOSE_STATUSES = ("done", "switched", "cancelled")
 TERMINAL_ROUTE_STATUSES = frozenset(CLOSE_STATUSES)
+# Fields loaded only when one route is opened (`agr show`, the detail view of `agr tui`).
+DETAIL_FIELDS = ("invocation", "forecasts", "note", "task_text")
 
 _JSON_CACHE: dict[str, tuple[int, int, object]] = {}
-# Stands for a field an observation does not have. No JSON value is a tuple, so it equals none of them.
-_ABSENT = ("absent",)
-# The observation fields an observed-decision entry reads.
-_OBSERVED_FIELDS = (
-    "id", "outcome", "observed_at", "cause", "tokens", "seconds", "cost_usd", "note", "task_text",
-    "task_type", "risk_class", "model", "effort",
-)
-# `<store>` -> the entries built for its routes and for the decisions no route covers, each with the
-# inputs it was built from. An entry is only reused while every one of those inputs is the same.
-_OBSERVED_ENTRIES: dict[str, dict[tuple, dict]] = {}
-_PLAN_ENTRIES: dict[str, dict[str, tuple[tuple, tuple, dict, bool]]] = {}
-# The fields of a howhard observation, of its measurement corrections and of a decision event that a
-# route entry reads. Only these are kept of a line, which can be many times their size.
-_OBSERVATION_KEYS = (
-    "id", "amends", "decision_id", "outcome", "observed_at", "cause", "tokens", "seconds", "cost_usd",
-    "note", "task_text", "task_type", "risk_class", "model", "effort",
-)
-_CORRECTION_KEYS = ("tokens", "seconds", "cost_usd")
-_EVENT_KEYS = ("decision_id", "at_utc", "task_type")
-# `<store>` -> the files of its howhard directory, whose rows are kept under `("store-rows", <file>)`.
-_STORE_JSONL: dict[str, tuple[str, ...]] = {}
+# `<howhard journal>` -> `((outcomes_rows, pending_rows), (all_obs, obs_by_decision, raw_obs, obs_by_id))`
+_OBSERVATIONS: dict[str, tuple[tuple, tuple]] = {}
 
 
 def _stat_key(path: Path) -> tuple[int, int] | None:
@@ -100,7 +91,7 @@ def _read_cached_json(path: Path) -> dict | None:
         return None
     cached = _JSON_CACHE.get(key)
     if cached is not None and cached[:2] == sig:
-        return cached[2]
+        return cached[2]  # type: ignore[return-value]
     try:
         data = json.loads(path.read_bytes())
     except (OSError, ValueError, UnicodeError):
@@ -139,26 +130,6 @@ def _read_cached_jsonl(path: Path) -> list[dict]:
     return rows
 
 
-def _observation_fields(item: dict) -> dict:
-    row = {key: item[key] for key in _OBSERVATION_KEYS if key in item}
-    corrections = item.get("measurement_corrections")
-    if isinstance(corrections, dict):
-        row["measurement_corrections"] = {key: corrections[key] for key in _CORRECTION_KEYS if key in corrections}
-    return row
-
-
-def _event_fields(item: dict) -> dict:
-    return {key: item[key] for key in _EVENT_KEYS if key in item}
-
-
-def _jsonl_rows(path: Path, fields, store: str | None = None) -> list[dict]:
-    """The `fields` of each line of a howhard JSONL file, read only as far as it grew (see `appended_rows`)."""
-    rows, changed = source_reads.appended_rows(("store-rows", str(path)), path, fields)
-    if changed and store is not None:
-        CHANGED_STORES.add(store)
-    return rows
-
-
 def infer_agent_from_model(raw_model: str) -> tuple[str, str]:
     """Return (agent, bare_model) from either a provider-qualified or native model ID."""
     value = (raw_model or "").strip()
@@ -174,34 +145,14 @@ def infer_agent_from_model(raw_model: str) -> tuple[str, str]:
     return "codex", value
 
 
-def _first_line(text: str | None, fallback: str = "task") -> str:
-    if not text or not isinstance(text, str):
-        return fallback
-    for line in text.splitlines():
-        cleaned = line.strip()
-        while cleaned.startswith(("# ", "## ", "### ", "- ", "* ")):
-            cleaned = cleaned.split(" ", 1)[1].strip()
-        stripped = " ".join(cleaned.split())
-        if stripped:
-            return stripped[:160]
-    return fallback
+@lru_cache(maxsize=65536)
+def _normalized_time(raw: str) -> str:
+    return normalize_iso_utc(raw)
 
 
 def _normalize_iso_utc(raw: str | None) -> str:
-    if not raw or not isinstance(raw, str):
-        return format_timestamp(datetime.now(timezone.utc))
-    candidate = raw.strip()
-    if candidate.endswith("Z"):
-        candidate = candidate[:-1] + "+00:00"
-    try:
-        dt = datetime.fromisoformat(candidate)
-    except ValueError:
-        return raw
-    if dt.tzinfo is None:
-        dt = dt.replace(tzinfo=timezone.utc)
-    else:
-        dt = dt.astimezone(timezone.utc)
-    return format_timestamp(dt)
+    """`raw` as a UTC timestamp; the time now for a record that has none."""
+    return _normalized_time(raw) if raw and isinstance(raw, str) else normalize_iso_utc(raw)
 
 
 def _spool_dir() -> Path | None:
@@ -312,11 +263,7 @@ def build_continuation_invocation(
     role: str,
     supports_effort: bool = True,
 ) -> tuple[dict, dict | None]:
-    """Return the `(invocation, fallback)` that launches a `--switched-to` continuation route.
-
-    The continuation carries no prompt (the original task text is not stored in full), so a
-    native invocation reports the route token for the coordinator to end its prompt with.
-    """
+    """Return the `(invocation, fallback)` that launches a `--switched-to` continuation route."""
     invocation_effort = effort if supports_effort else None
     if target_agent == host_agent:
         adapter = get_adapter(host_agent)
@@ -549,9 +496,25 @@ def _summarize_decision(document: dict) -> dict:
     return summary
 
 
-def _load_howhard_observations(hh_root: Path, read=_read_cached_jsonl) -> list[dict]:
-    entries = list(read(hh_root / "outcomes.jsonl"))
-    entries.extend(read(hh_root / "pending.jsonl"))
+def _load_howhard_observations(
+    hh_root: Path, store_db: Path | None = None
+) -> tuple[list[dict], dict[str, dict], list[dict], dict[str, dict]]:
+    """Folded observations from the typed observation index: `(all, by_decision, standalone_raw, by_id)`.
+
+    Rows carry `[file, offset, length]` pointers instead of `task_text` and `note` strings.
+    """
+    files = tuple(observations.file_rows(hh_root / name, store_db) for name in observations.FILES)
+    held = _OBSERVATIONS.get(str(hh_root))
+    if held is not None and all(was is now for was, now in zip(held[0], files)):
+        return held[1]
+    result = _fold_observations([row for rows in files for row in rows])
+    _OBSERVATIONS[str(hh_root)] = (files, result)
+    return result
+
+
+def _fold_observations(entries: list[dict]) -> tuple[list[dict], dict[str, dict], list[dict], dict[str, dict]]:
+    if not entries:
+        return [], {}, [], {}
     by_id: dict[str, dict] = {}
     ordered_ids: dict[str, None] = {}
     for item in entries:
@@ -565,12 +528,12 @@ def _load_howhard_observations(hh_root: Path, read=_read_cached_jsonl) -> list[d
             for field in ("outcome", "cause", "note", "observed_at"):
                 if field in item:
                     merged[field] = item[field]
-            for field in ("tokens", "seconds", "cost_usd"):
+            for field in ("tokens", "seconds", "cost_usd", "credit_usd", "needed_credit_usd"):
                 if item.get(field) is not None:
                     merged[field] = item[field]
             corr = item.get("measurement_corrections")
             if isinstance(corr, dict):
-                for field in ("tokens", "seconds", "cost_usd"):
+                for field in ("tokens", "seconds", "cost_usd", "credit_usd", "needed_credit_usd"):
                     if field in corr:
                         merged[field] = corr[field]
             if not merged.get("decision_id") and prior.get("decision_id"):
@@ -581,7 +544,17 @@ def _load_howhard_observations(hh_root: Path, read=_read_cached_jsonl) -> list[d
             by_id[obs_id] = item
             ordered_ids[obs_id] = None
 
-    return [by_id[key] for key in ordered_ids]
+    folded = [by_id[key] for key in ordered_ids]
+    obs_by_decision: dict[str, dict] = {}
+    raw_observations: list[dict] = []
+    for row in folded:
+        decision_id = row.get("decision_id")
+        if isinstance(decision_id, str) and decision_id:
+            obs_by_decision[decision_id] = row
+        else:
+            raw_observations.append(row)
+    observations_by_id = {row["id"]: row for row in folded}
+    return folded, obs_by_decision, raw_observations, observations_by_id
 
 
 def _resolve_howhard_root(capture_root: Path, state_root: Path) -> Path | None:
@@ -601,66 +574,88 @@ def _observation_root(capture_root: Path, store_root: Path | None) -> Path | Non
     return store_root
 
 
-def _index_route_events(
-    state_root: Path,
-) -> tuple[dict[str, dict], dict[str, dict], dict[str, dict], dict[str, dict], dict[str, dict]]:
-    plan_by_id: dict[str, dict] = {}
-    close_by_id: dict[str, dict] = {}
-    attach_by_id: dict[str, dict] = {}
-    session_by_id: dict[str, dict] = {}
-    stale_by_id: dict[str, dict] = {}
-    for rec in read_route_records(state_root):
+def _escape_like(prefix: str) -> str:
+    return prefix.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _resolve_plan_route_events(
+    state_root: Path, needle: str, *, action: str
+) -> tuple[dict, dict | None, dict | None, dict | None]:
+    """Locate one planned route by exact ID or unique prefix via `indexed_store` and decode only its events."""
+    routes_path = state_root / DATABASE
+    with indexed_store(state_root) as db:
+        if db is None:
+            raise AgRouteError(f"{action}: unknown planned route '{needle}' in {routes_path}")
+        exact = db.execute(
+            "SELECT DISTINCT route_id FROM indexed WHERE kind='plan' AND route_id=?",
+            (needle,),
+        ).fetchall()
+        if exact:
+            resolved_id = exact[0][0]
+        else:
+            matches = [
+                row[0]
+                for row in db.execute(
+                    "SELECT DISTINCT route_id FROM indexed WHERE kind='plan' AND route_id LIKE ? ESCAPE '\\'",
+                    (_escape_like(needle) + "%",),
+                ).fetchall()
+                if isinstance(row[0], str) and row[0].startswith(needle)
+            ]
+            if len(matches) == 1:
+                resolved_id = matches[0]
+            elif len(matches) > 1:
+                raise AgRouteError(f"{action}: route prefix '{needle}' is ambiguous ({len(matches)} matches)")
+            else:
+                raise AgRouteError(f"{action}: unknown planned route '{needle}' in {routes_path}")
+        seqs = [
+            seq
+            for (seq,) in db.execute(
+                "SELECT sequence FROM indexed WHERE route_id=? ORDER BY sequence",
+                (resolved_id,),
+            ).fetchall()
+        ]
+        events = read_events(db, seqs)
+
+    target_rec: dict | None = None
+    close_rec: dict | None = None
+    owner_proc: dict | None = None
+    owner_sess: dict | None = None
+    for seq in seqs:
+        rec = events.get(seq)
+        if rec is None:
+            continue
         fmt = rec.get("format")
-        rid = rec.get("route_id")
         if fmt == ROUTE_CLOSE_FORMAT:
-            if isinstance(rid, str) and rid and rec.get("close_status") in CLOSE_STATUSES:
-                close_by_id[rid] = rec
-            continue
-        if fmt == ROUTE_ATTACH_FORMAT:
-            if isinstance(rid, str) and rid:
-                op = rec.get("owner_process")
-                if isinstance(op, dict):
-                    attach_by_id[rid] = op
-                osess = rec.get("owner_session")
-                if isinstance(osess, dict):
-                    session_by_id[rid] = osess
-                stale_by_id.pop(rid, None)
-            continue
-        if fmt == ROUTE_STALE_FORMAT:
-            if isinstance(rid, str) and rid:
-                stale_by_id[rid] = rec
-            continue
-        if fmt == "agroute-route-v1" and isinstance(rid, str) and rid:
-            plan_by_id[rid] = rec
-    return plan_by_id, close_by_id, attach_by_id, session_by_id, stale_by_id
+            if rec.get("close_status") in CLOSE_STATUSES:
+                close_rec = rec
+        elif fmt == ROUTE_ATTACH_FORMAT:
+            if isinstance(rec.get("owner_process"), dict):
+                owner_proc = rec["owner_process"]
+            if isinstance(rec.get("owner_session"), dict):
+                owner_sess = rec["owner_session"]
+        elif fmt not in (ROUTE_ENDED_FORMAT, ROUTE_STALE_FORMAT, AGENT_EVENT_FORMAT):
+            target_rec = rec
+    if target_rec is None:
+        raise AgRouteError(f"{action}: unknown planned route '{needle}' in {routes_path}")
+    return target_rec, close_rec, owner_proc, owner_sess
 
 
 def resolve_open_plan_route(state_root: Path, identifier: str, *, action: str) -> dict:
     """Resolve an unclosed planned route with its latest owner process by ID or unique prefix."""
     needle = text(identifier, "route_id", max_length=128).strip()
-    routes_path = state_root / "routes.sqlite3"
-    plan_by_id, close_by_id, attach_by_id, session_by_id, _ = _index_route_events(state_root)
-    if needle in plan_by_id:
-        target_rec = plan_by_id[needle]
-    else:
-        matches = [r for rid, r in plan_by_id.items() if rid.startswith(needle)]
-        if len(matches) == 1:
-            target_rec = matches[0]
-        elif len(matches) > 1:
-            raise AgRouteError(f"{action}: route prefix '{needle}' is ambiguous ({len(matches)} matches)")
-        else:
-            raise AgRouteError(f"{action}: unknown planned route '{needle}' in {routes_path}")
+    target_rec, existing_close, owner_proc, owner_sess = _resolve_plan_route_events(
+        state_root, needle, action=action
+    )
     resolved_id = target_rec["route_id"]
-    existing_close = close_by_id.get(resolved_id)
     if existing_close is not None:
         raise AgRouteError(
             f"{action}: route '{resolved_id}' is already closed ({existing_close['close_status']})"
         )
     resolved = dict(target_rec)
-    if resolved_id in attach_by_id:
-        resolved["owner_process"] = attach_by_id[resolved_id]
-    if resolved_id in session_by_id:
-        resolved["owner_session"] = session_by_id[resolved_id]
+    if owner_proc is not None:
+        resolved["owner_process"] = owner_proc
+    if owner_sess is not None:
+        resolved["owner_session"] = owner_sess
     return resolved
 
 
@@ -675,12 +670,7 @@ def _exec_adapter_host(command: list[str]) -> str | None:
 def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_file=None,
                     stderr_file=None, stdin=None, stdout=None, stderr=None, now=None,
                     no_channel=False, resume=False) -> int:
-    """Run one CLI turn and persist its exact process and exit in the route store.
-
-    Workers whose argv the host adapter recognizes run behind an input channel and a control
-    socket so `agr send` / `agr interrupt` can reach them; `resume` reruns the route's recorded
-    worker on its recorded session with the message read from stdin.
-    """
+    """Run one CLI turn and persist its exact process and exit in the route store."""
     from . import exec_channel as xc
 
     target = resolve_open_plan_route(config.state_root, identifier, action="exec")
@@ -954,33 +944,27 @@ def close_plan_route(
 
     now_dt = _now_utc(now)
     closed_iso = format_timestamp(now_dt)
-    routes_path = config.state_root / "routes.sqlite3"
-    plan_by_id, _, attach_by_id, session_by_id, _ = _index_route_events(config.state_root)
-
-    if needle in plan_by_id:
-        target_rec = plan_by_id[needle]
-    else:
-        matches = [r for rid, r in plan_by_id.items() if rid.startswith(needle)]
-        if len(matches) == 1:
-            target_rec = matches[0]
-        elif len(matches) > 1:
-            raise AgRouteError(f"close: route prefix '{needle}' is ambiguous ({len(matches)} matches)")
-        else:
-            raise AgRouteError(f"close: unknown planned route '{needle}' in {routes_path}")
-
+    target_rec, _, attach_owner, attach_sess = _resolve_plan_route_events(
+        config.state_root, needle, action="close"
+    )
     resolved_route_id = target_rec["route_id"]
 
     linked_obs_credit: float | None = None
+    linked_observation: dict | None = None
+    hh_root: Path | None = None
     if howhard_state_dir is not None and obs_id is None:
         raise AgRouteError("close: --howhard-state-dir requires --obs")
     if obs_id is not None:
         if howhard_state_dir is None:
             hh_root = _observation_root(config.capture_root, _resolve_howhard_root(config.capture_root, config.state_root))
+            store_db = config.state_root / DATABASE if (config.state_root / DATABASE).is_file() else None
         else:
             hh_root = Path(howhard_state_dir)
+            store_db = None
         if hh_root is None:
             raise AgRouteError(f"close: howhard store not found while looking up --obs '{obs_id}'")
-        linked_observation = next((row for row in _load_howhard_observations(hh_root) if row["id"] == obs_id), None)
+        _, _, _, obs_by_id = _load_howhard_observations(hh_root, store_db)
+        linked_observation = obs_by_id.get(obs_id)
         if linked_observation is None:
             raise AgRouteError(f"close: unknown howhard observation '{obs_id}'")
         if linked_observation.get("decision_id") not in (None, target_rec.get("decision_id")):
@@ -1039,9 +1023,6 @@ def close_plan_route(
             ),
             {"model": cont_model, "effort": cont_effort},
         )
-        # Offline by design: closing never probes usage, discovers models, or re-runs --profile
-        # candidate admission, so the unscored continuation route intentionally leaves `profile`
-        # unset (exposed as `null` on read; use `agr plan --profile ... --replaces ...` instead).
         price_fields, price_warning = planned_cell_price(
             config, cont_agent, configured_cell, cont_mode, qualified_cont, now_dt
         )
@@ -1085,7 +1066,7 @@ def close_plan_route(
         }
         if isinstance(target_rec.get("task_text"), str):
             continuation_record["task_text"] = target_rec["task_text"]
-        prior_owner = attach_by_id.get(resolved_route_id, target_rec.get("owner_process"))
+        prior_owner = attach_owner if attach_owner is not None else target_rec.get("owner_process")
         cont_owner = (
             deepcopy(prior_owner)
             if isinstance(prior_owner, dict) and is_process_alive(prior_owner)
@@ -1093,7 +1074,7 @@ def close_plan_route(
         )
         if isinstance(cont_owner, dict):
             continuation_record["owner_process"] = cont_owner
-        prior_sess = session_by_id.get(resolved_route_id, target_rec.get("owner_session"))
+        prior_sess = attach_sess if attach_sess is not None else target_rec.get("owner_session")
         cont_sess = deepcopy(prior_sess) if isinstance(prior_sess, dict) else discover_owner_session(host_agent)
         if isinstance(cont_sess, dict):
             continuation_record["owner_session"] = cont_sess
@@ -1106,8 +1087,10 @@ def close_plan_route(
     }
     if obs_id is not None:
         close_record["linked_execution_id"] = obs_id
-        if howhard_state_dir is not None:
-            close_record["external_observation"] = _observation_fields(linked_observation)
+        if howhard_state_dir is not None and hh_root is not None and linked_observation is not None:
+            close_record["external_observation"] = observations.external_observation_snapshot(
+                hh_root, linked_observation
+            )
     if from_id is not None:
         close_record["switched_from"] = from_id
     if sup_id is not None:
@@ -1188,55 +1171,8 @@ def _combine_timed_and_scan(timed_cand: dict | None, scan_cand: dict | None) -> 
 
 
 def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
-    """Collapse agent events to one state per (host, agent_id).
-
-    Sequenced records (`turn_seq >= 1`, timed or untimed) filter first to the highest `turn_seq`
-    so an older turn can never override a newer turn. Among surviving records (`turn_seq == max_turn`
-    or unsequenced), timed records (`not isinstance(at, ScanTime)` and `at_kind != "scan"`) and
-    untimed scan records (`isinstance(at, ScanTime)` or `at_kind == "scan"`) resolve independently
-    to one timed winner and one scan winner, preserving the timed winner's recorded kill timestamp
-    and source when an untimed kill scan confirms an already-killed timed state and comparing
-    strictly by `(at, ended_wins_ties)` otherwise.
-    """
+    """Collapse agent events to one state per (host, agent_id)."""
     buckets: dict[tuple[str, str], dict] = {}
-    _fold_agent_events(buckets, records)
-    return {key: _agent_state(bucket) for key, bucket in buckets.items()}
-
-
-# `<store>` -> (its stored records, their events folded per agent, the state of each agent from them),
-# and `<store>` -> (those records, the last tracker events, the state of each agent from both).
-_AGENT_FOLDS: dict[str, tuple[list, dict, dict]] = {}
-_TRACKED_STATES: dict[str, tuple[list, list, dict]] = {}
-
-
-def _agent_states(store: str, stored: list[dict], tracker_events: list[dict]) -> dict[tuple[str, str], dict]:
-    """`_agent_events_by_agent(stored + tracker_events)`, folding the stored records once while they stay the same list.
-
-    The stored records are folded again only when the store was read again; each refresh folds just the
-    tracker events onto a copy of the agents they name. The result is not to be modified.
-    """
-    held = _AGENT_FOLDS.get(store)
-    if held is None or held[0] is not stored:
-        buckets: dict[tuple[str, str], dict] = {}
-        _fold_agent_events(buckets, stored)
-        held = _AGENT_FOLDS[store] = (stored, buckets, {key: _agent_state(bucket) for key, bucket in buckets.items()})
-    if not tracker_events:
-        return held[2]
-    last = _TRACKED_STATES.get(store)
-    if last is not None and last[0] is stored and last[1] == tracker_events:
-        return last[2]  # the trackers report what they did last time: mostly agents that ended long ago
-    buckets = dict(held[1])
-    named: dict[tuple[str, str], None] = {}
-    _fold_agent_events(buckets, tracker_events, named)
-    states = dict(held[2])
-    for key in named:
-        states[key] = _agent_state(buckets[key])
-    _TRACKED_STATES[store] = (stored, tracker_events, states)
-    return states
-
-
-def _fold_agent_events(buckets: dict, records: list[dict], named: dict | None = None) -> None:
-    """Fold `records` into `buckets`. With `named`, a bucket is copied before its first change and noted there."""
     for rec in records:
         if rec.get("format") != AGENT_EVENT_FORMAT:
             continue
@@ -1247,10 +1183,6 @@ def _fold_agent_events(buckets: dict, records: list[dict], named: dict | None = 
             continue
         key = (host, agent_id)
         bucket = buckets.get(key)
-        if named is not None and key not in named:
-            named[key] = None
-            if bucket is not None:
-                bucket = buckets[key] = dict(bucket)
         route_id = rec.get("route_id") if isinstance(rec.get("route_id"), str) and rec.get("route_id") else None
         if bucket is None:
             bucket = {
@@ -1318,25 +1250,26 @@ def _fold_agent_events(buckets: dict, records: list[dict], named: dict | None = 
                     "reason": reason,
                 }
 
-
-def _agent_state(bucket: dict) -> dict:
-    timed_winner = _pick_timed_vs_unseq(bucket["seq_timed"], bucket["unseq_timed"])
-    scan_winner = _pick_timed_vs_unseq(bucket["seq_scan"], bucket["unseq_scan"])
-    winner = _combine_timed_and_scan(timed_winner, scan_winner)
-    assert winner is not None
-    state_entry: dict = {
-        "host": bucket["host"],
-        "agent_id": bucket["agent_id"],
-        "route_id": bucket["route_id"],
-        "state": winner["state"],
-        "source": winner["source"],
-        "at": winner["at"],
-        "reason": winner["reason"],
-    }
-    for field in ("owner_session_id", "model"):
-        if bucket[field] is not None:
-            state_entry[field] = bucket[field]
-    return state_entry
+    states: dict[tuple[str, str], dict] = {}
+    for key, bucket in buckets.items():
+        timed_winner = _pick_timed_vs_unseq(bucket["seq_timed"], bucket["unseq_timed"])
+        scan_winner = _pick_timed_vs_unseq(bucket["seq_scan"], bucket["unseq_scan"])
+        winner = _combine_timed_and_scan(timed_winner, scan_winner)
+        assert winner is not None
+        state_entry: dict = {
+            "host": bucket["host"],
+            "agent_id": bucket["agent_id"],
+            "route_id": bucket["route_id"],
+            "state": winner["state"],
+            "source": winner["source"],
+            "at": winner["at"],
+            "reason": winner["reason"],
+        }
+        for field in ("owner_session_id", "model"):
+            if bucket[field] is not None:
+                state_entry[field] = bucket[field]
+        states[key] = state_entry
+    return states
 
 
 def _scan_with(tracker, sessions: list[dict], project_root: Path | None, reads) -> list[dict]:
@@ -1351,12 +1284,7 @@ def _scan_with(tracker, sessions: list[dict], project_root: Path | None, reads) 
 def _batch_tracker_events(
     requests: list[tuple[dict[str, list[dict]], Path | None]], reads=None
 ) -> list[list[dict]]:
-    """Runtime-state events for each `(owner_sessions_by_host, project_root)` request, in request order.
-
-    The requests of one snapshot share `reads`, so a machine-wide source (Codex's thread table,
-    Antigravity's summaries, `/proc/locks`) is read once however many repositories ask. A tracker or
-    request that fails yields no events for itself and hides nothing of the others.
-    """
+    """Runtime-state events for each `(owner_sessions_by_host, project_root)` request, in request order."""
     out: list[list[dict]] = [[] for _ in requests]
     for host in registered_agents():
         try:
@@ -1384,6 +1312,9 @@ def _batch_tracker_events(
                     continue
             out[n].extend(e for e in (scanned or []) if isinstance(e, dict))
     return out
+
+
+_DEFAULT_BATCH_TRACKER_EVENTS = _batch_tracker_events
 
 
 def _tracker_events(
@@ -1438,24 +1369,19 @@ def _route_run_fields(
     return {"run_state": "unknown", "run_evidence": None, "run_source": None}
 
 
-_NON_PLAN_FORMATS = frozenset(
-    {ROUTE_CLOSE_FORMAT, ROUTE_ATTACH_FORMAT, ROUTE_ENDED_FORMAT, ROUTE_STALE_FORMAT, AGENT_EVENT_FORMAT}
-)
-
-
 def store_holds_route(state_root: Path, route_id: str) -> bool:
-    """Whether a plan record (continuations included) in the store has `route_id`.
+    """Whether a plan record (continuations included) in the store has `route_id`."""
+    with indexed_store(state_root) as db:
+        if db is None:
+            return False
+        return (
+            db.execute("SELECT 1 FROM indexed WHERE kind='plan' AND route_id=? LIMIT 1", (route_id,)).fetchone()
+            is not None
+        )
 
-    Reads stored records only: no tracker scan, transcript read or howhard join.
-    """
-    return any(
-        r.get("format") not in _NON_PLAN_FORMATS and r.get("route_id") == route_id
-        for r in read_route_records(state_root)
-    )
 
-
-class _RouteRecords(NamedTuple):
-    """One repository's stored route records, sorted by kind, and the sessions its trackers must scan."""
+class _Records(NamedTuple):
+    """Stored route events sorted by kind; every map is keyed by route id."""
 
     raw: list[dict]
     plans: list[dict]
@@ -1467,25 +1393,9 @@ class _RouteRecords(NamedTuple):
     ended_by_route: dict[str, dict]
     session_by_route: dict[str, dict]
     stale_by_route: dict[str, dict]
-    tracked_sessions: dict[str, list[dict]]
 
 
-def _parse_route_records(state_root: Path) -> _RouteRecords:
-    """The stored records of one repository; kept while its route store is unchanged, so read-only."""
-    store = str(state_root)
-
-    stamp = db_change_stamp(state_root / DATABASE)
-
-    def read() -> _RouteRecords:
-        if stamp is not None:
-            CHANGED_STORES.add(store)  # kept under the new stamp, so saved again
-        return _read_route_records(state_root)
-
-    return kept(("route-records", store), stamp, read)  # type: ignore[return-value]
-
-
-def _read_route_records(state_root: Path) -> _RouteRecords:
-    raw_route_records = read_route_records_kept(state_root)
+def _sort_route_records(raw_route_records: list[dict]) -> _Records:
     plan_records: list[dict] = []
     close_by_route: dict[str, dict] = {}
     attach_by_route: dict[str, dict] = {}
@@ -1536,200 +1446,203 @@ def _read_route_records(state_root: Path) -> _RouteRecords:
             continue
         else:
             plan_records.append(item)
-
-    tracked_sessions: dict[str, list[dict]] = {}
-    for rec in plan_records:
-        rid = str(rec.get("route_id") or "")
-        sess = session_by_route.get(rid, rec.get("owner_session"))
-        if rid and isinstance(sess, dict):
-            tracked_sessions.setdefault(str(rec.get("host_agent") or "agy"), []).append(sess)
-    for rec in raw_route_records:
-        if rec.get("format") == AGENT_EVENT_FORMAT:
-            host = rec.get("host")
-            owner_sid = rec.get("owner_session_id")
-            if isinstance(host, str) and host and isinstance(owner_sid, str) and owner_sid:
-                tracked_sessions.setdefault(host, []).append({"host": host, "session_id": owner_sid})
-    return _RouteRecords(
+    return _Records(
         raw_route_records, plan_records, close_by_route, attach_by_route, worker_by_route,
         worker_name_by_route, subagent_by_route, ended_by_route, session_by_route, stale_by_route,
-        tracked_sessions,
     )
 
 
-def _observed_entry(ev: dict, dec_id: str, dec_doc: dict | None, obs: dict | None, capture_root: Path, repository_id: str) -> dict:
-    """The route entry of a howhard decision no agr route covers, from its summary and its observation."""
-    chosen = (dec_doc or {}).get("chosen") if isinstance(dec_doc, dict) else None
-    raw_model = str(
-        (chosen or {}).get("model")
-        or (obs or {}).get("model")
-        or "unknown"
-    )
-    if isinstance(chosen, dict) and "effort" in chosen:
-        effort = None if chosen["effort"] is None else str(chosen["effort"] or "standard")
-    elif isinstance(obs, dict) and "effort" in obs:
-        effort = None if obs["effort"] is None else str(obs["effort"] or "standard")
-    else:
-        effort = "standard"
-    target_agent, bare_model = infer_agent_from_model(raw_model)
-    outcome = obs.get("outcome") if isinstance(obs, dict) and obs.get("outcome") in OBSERVED_STATUSES else None
-    needs_review = bool(_decision_selection_flag(dec_doc, "needs_review", False))
-    cap_met = _decision_selection_flag(dec_doc, "cap_met")
-    route_status = None
-    status = str(outcome) if outcome else "unrouted"
+def _plan_sessions(records: _Records, plans: list[dict]) -> dict[str, list[dict]]:
+    tracked: dict[str, list[dict]] = {}
+    for rec in plans:
+        rid = str(rec.get("route_id") or "")
+        sess = records.session_by_route.get(rid, rec.get("owner_session"))
+        if rid and isinstance(sess, dict):
+            tracked.setdefault(str(rec.get("host_agent") or "agy"), []).append(sess)
+    return tracked
 
-    task_text = None
-    if isinstance(dec_doc, dict):
-        ctx = dec_doc.get("context")
-        if isinstance(ctx, dict) and isinstance(ctx.get("task_text"), str):
-            task_text = ctx["task_text"]
-    if not task_text and isinstance(obs, dict) and isinstance(obs.get("task_text"), str):
-        task_text = obs["task_text"]
 
-    task_type = str(
-        (dec_doc or {}).get("task_type")
-        or (obs or {}).get("task_type")
-        or ev.get("task_type")
-        or "task"
-    )
-    risk_class = (dec_doc or {}).get("risk_class") or (obs or {}).get("risk_class")
-    fallback_label = str(obs.get("id")) if isinstance(obs, dict) and obs.get("id") else task_type
-    label = _first_line(task_text, fallback=fallback_label)
+# `<store>` -> `(held_list_summaries, held_full_summaries, receipt_misses)`
+_SUMMARIES: dict[str, tuple[dict[str, dict], dict[str, dict], dict[str, tuple]]] = {}
 
-    entry = {
-        "route_id": f"hh-{dec_id[:12]}",
-        "meta": {},
-        "decision_id": dec_id,
-        "status": status,
-        "route_status": route_status,
-        "execution_mode": "direct",
-        "repository": str(capture_root),
-        "repository_id": repository_id,
-        "host_agent": target_agent,
-        "target_agent": target_agent,
-        "model": bare_model,
-        "qualified_model": f"{target_agent}/{bare_model}",
-        "effort": effort,
-        "task_type": task_type,
-        "risk_class": str(risk_class) if risk_class else None,
-        "role": None,
-        "label": label,
-        "cap_met": cap_met if isinstance(cap_met, bool) else None,
-        "needs_review": needs_review,
-        "host_affinity_applied": False,
-        "created_at": _normalize_iso_utc(ev.get("at_utc")),
-        "observed_at": _normalize_iso_utc(obs.get("observed_at")) if isinstance(obs, dict) and obs.get("observed_at") else None,
-        "outcome": outcome,
-        "outcome_source": "matched_receipt" if outcome else None,
-        "cause": str(obs.get("cause")) if isinstance(obs, dict) and obs.get("cause") else None,
-        "execution_id": str(obs.get("id")) if isinstance(obs, dict) and obs.get("id") else None,
-        "switched_from": None,
-        "superseded_by": None,
-        "tokens": obs.get("tokens") if isinstance(obs, dict) and isinstance(obs.get("tokens"), int) else None,
-        "seconds": float(obs["seconds"]) if isinstance(obs, dict) and type(obs.get("seconds")) in (int, float) else None,
-        "cost_usd": float(obs["cost_usd"]) if isinstance(obs, dict) and type(obs.get("cost_usd")) in (int, float) else None,
-        "invocation": None,
-        "forecasts": _extract_forecasts(dec_doc),
-        "note": str(obs.get("note")) if isinstance(obs, dict) and obs.get("note") else None,
-        "task_text": task_text[:4000] if isinstance(task_text, str) else None,
-        "run_state": "unknown",
-        "run_evidence": None,
-        "run_source": None,
-    }
-    chosen_cell = _chosen_selection_cell(dec_doc, chosen)
-    if isinstance(chosen_cell, dict):
-        if isinstance(chosen_cell.get("credit_budget"), dict):
-            entry["credit_budget"] = deepcopy(chosen_cell["credit_budget"])
-        for key in ("session_cost_usd", "needed_credit_usd", "credit_p80_usd", "cost_per_credit"):
-            if type(chosen_cell.get(key)) in (int, float):
-                entry[key] = float(chosen_cell[key])
+
+class _Summaries:
+    """Receipt summaries of one store: list reads load `decision_index` (no forecasts or task_text);
+    detail reads load `decision_summaries`."""
+
+    def __init__(
+        self,
+        state_root: Path,
+        hh_root: Path | None,
+        cache_decisions: bool,
+        decision_ids=(),
+        *,
+        detail: bool,
+    ) -> None:
+        self.state_root, self.hh_root, self.cache_decisions, self.detail = state_root, hh_root, cache_decisions, detail
+        self._held_list, self._held_full, self._misses = _SUMMARIES.setdefault(str(state_root), ({}, {}, {}))
+        target = self._held_full if detail else self._held_list
+        missing = [dec_id for dec_id in decision_ids if dec_id and dec_id not in target]
+        if hh_root is not None and missing:
+            if detail:
+                loaded = stored_decision_summaries(state_root, missing)
+                self._held_full.update(loaded)
+                for dec_id, full in loaded.items():
+                    self._held_list.setdefault(dec_id, list_summarize_decision(full))
+            else:
+                self._held_list.update(stored_decision_list_summaries(state_root, missing, cache=cache_decisions))
+        self._receipts = (
+            (db_change_stamp(state_root / DATABASE), db_change_stamp(hh_root / "payloads.sqlite3"))
+            if hh_root is not None
+            else None
+        )
+
+    def get(self, decision_id: str | None) -> dict | None:
+        if not decision_id or self.hh_root is None:
+            return None
+        target = self._held_full if self.detail else self._held_list
+        found = target.get(decision_id)
+        if found is not None:
+            return found
+        if not self.detail and decision_id in self._held_full:
+            compact = list_summarize_decision(self._held_full[decision_id])
+            self._held_list[decision_id] = compact
+            return compact
+        miss_stamp = self._misses.get(decision_id)
+        if (
+            miss_stamp is not None
+            and self._receipts is not None
+            and self._receipts[1] is not None
+            and miss_stamp == self._receipts
+        ):
+            return None
+        full, is_final = decision_summary_ex(
+            self.state_root, decision_id, self.hh_root, _summarize_decision, cache=self.cache_decisions
+        )
+        if full is None:
+            if self._receipts is not None and self._receipts[1] is not None:
+                self._misses[decision_id] = self._receipts
+            return None
+        self._misses.pop(decision_id, None)
+        compact = list_summarize_decision(full)
+        if is_final:
+            self._held_full[decision_id] = full
+            self._held_list[decision_id] = compact
+        return full if self.detail else compact
+
+
+def _observation_text(journal: Path | None, obs: dict) -> str | None:
+    """Full `task_text` of an observation (loaded from `journal` only when `detail=True`)."""
+    where = obs.get("task_text")
+    if isinstance(where, str):
+        return where
+    if journal is None or not isinstance(where, list):
+        return None
+    text_val = observations.line_text(journal, where, "task_text")
+    return text_val if isinstance(text_val, str) else None
+
+
+def _observation_note(journal: Path | None, obs: dict | None) -> str | None:
+    where = obs.get("note") if isinstance(obs, dict) else None
+    if isinstance(where, str):
+        return where or None
+    if journal is None or not isinstance(where, list):
+        return None
+    note = observations.line_text(journal, where, "note")
+    return str(note) if note else None
+
+
+def _obs_label_hint(obs: dict | None) -> str | None:
+    if not isinstance(obs, dict):
+        return None
+    if "_label_obs" in obs:
+        return obs["_label_obs"]
+    raw = obs.get("task_text")
+    return label_hint(raw) if isinstance(raw, str) else None
+
+
+def _dec_label_hint(dec_doc: dict | None) -> str | None:
+    if not isinstance(dec_doc, dict):
+        return None
+    if "_label_dec" in dec_doc:
+        return dec_doc["_label_dec"]
+    ctx = dec_doc.get("context")
+    if isinstance(ctx, dict) and isinstance(ctx.get("task_text"), str):
+        return label_hint(ctx["task_text"])
+    return None
+
+
+def _rec_label_hints(rec: dict) -> tuple[str | None, str | None]:
+    if "_label_rec" in rec or "_label_inv" in rec:
+        return rec.get("_label_rec"), rec.get("_label_inv")
+    rec_hint = label_hint(rec["task_text"]) if isinstance(rec.get("task_text"), str) else None
+    inv_hint = None
+    inv = rec.get("invocation")
+    if isinstance(inv, dict):
+        inv_p = inv.get("parameters") or {}
+        for pk in ("brief", "Prompt", "message", "prompt"):
+            if isinstance(inv_p.get(pk), str) and inv_p[pk].strip():
+                inv_hint = label_hint(inv_p[pk])
+                break
+    return rec_hint, inv_hint
+
+
+def _event_task_type(hh_root: Path | None, ev: dict):
+    if "task_type" not in ev and ev.get("_receipt"):
+        ev["task_type"] = howhard_payload_task_type(hh_root, ev["decision_id"])
+    return ev.get("task_type")
+
+
+def _row(entry: dict) -> dict:
+    for field in DETAIL_FIELDS:
+        entry.pop(field, None)
     return entry
 
 
-def _clone(value):
-    """A copy of JSON-shaped data, so a route never shares nested values with the records it came from."""
-    if isinstance(value, dict):
-        return {k: _clone(v) for k, v in value.items()}
-    if isinstance(value, list):
-        return [_clone(v) for v in value]
-    return value
+class _Correlation:
+    """Repository inputs for building route rows (`detail=False` omits `DETAIL_FIELDS` and skips reading them)."""
+
+    def __init__(
+        self,
+        capture_root: Path,
+        state_root: Path,
+        repository_id: str,
+        records: _Records,
+        agent_states: dict,
+        hh_root: Path | None,
+        journal: Path | None,
+        obs_by_decision: dict,
+        observations_by_id: dict,
+        summaries: _Summaries,
+        *,
+        alive=None,
+        detail: bool = True,
+    ) -> None:
+        self.capture_root, self.state_root, self.repository_id = capture_root, state_root, repository_id
+        self.records, self.hh_root, self.journal = records, hh_root, journal
+        self.summaries, self.detail = summaries, detail
+        self.alive = is_process_alive if alive is None else alive
+        self.obs_by_decision = obs_by_decision
+        self.observations_by_id = observations_by_id
+        self.agents_by_route: dict[str, list[dict]] = {}
+        for state in agent_states.values():
+            if state["route_id"]:
+                self.agents_by_route.setdefault(state["route_id"], []).append(state)
+        self.covered_decisions: set[str] = set()
+        self.linked_raw_ids: set[str] = set()
 
 
-def load_repository_routes(
-    capture_root: Path, state_root: Path, repository_id: str, *,
-    agents_out: list[dict] | None = None, agents_detail_out: list[dict] | None = None,
-    cache_decisions: bool = True, records: _RouteRecords | None = None,
-    tracker_events: list[dict] | None = None, reads: SourceReads | None = None,
-) -> list[dict]:
-    """Load and correlate agr plan records with agr close events, howhard decisions, and outcomes.
-
-    When `agents_out` is given, it receives the per-agent running states (`host`, `agent_id`,
-    `route_id`, `state`, `source`) derived from `agroute-agent-event-v1` records and tracker scans.
-    `agents_detail_out` additionally carries exact transcript identity and repository scope
-    for dashboard use.
-    """
+def _plan_routes(c: _Correlation, plans: list[dict]) -> list[dict]:
+    capture_root, state_root, repository_id = c.capture_root, c.state_root, c.repository_id
+    journal, summaries, alive, detail = c.journal, c.summaries, c.alive, c.detail
     (
-        raw_route_records, plan_records, close_by_route, attach_by_route, worker_by_route,
-        worker_name_by_route, subagent_by_route, ended_by_route, session_by_route, stale_by_route,
-        tracked_sessions,
-    ) = records if records is not None else _parse_route_records(state_root)
-    if tracker_events is None:
-        tracker_events = _tracker_events(tracked_sessions, project_root=capture_root)
-    shared = reads if reads is not None else SourceReads()
-
-    def _alive(process: dict) -> bool:
-        # A process record is looked at once per snapshot, however many routes name it.
-        key = ("alive", process.get("pid"), process.get("boot_id"), process.get("start_token")) if isinstance(process, dict) else None
-        if key is None:
-            return is_process_alive(process)
-        return shared.once(key, lambda: is_process_alive(process))
-
-    agent_states = _agent_states(str(state_root), raw_route_records, tracker_events)
-    agents_by_route: dict[str, list[dict]] = {}
-    for state in agent_states.values():
-        if state["route_id"]:
-            agents_by_route.setdefault(state["route_id"], []).append(state)
-
-    hh_root = _resolve_howhard_root(capture_root, state_root)
-
-    journal = _observation_root(capture_root, hh_root)
-    observations: list[dict] = []
-    obs_by_decision: dict[str, dict] = {}
-    raw_observations: list[dict] = []
-    hh_events: list[dict] = []
-    store = str(state_root)
-    logs = tuple(str(journal / name) for name in ("outcomes.jsonl", "pending.jsonl")) if journal else ()
-    if hh_root is not None:
-        logs += (str(hh_root / "decision-events.jsonl"),)
-    for path in _STORE_JSONL.get(store, ()):
-        if path not in logs:  # read under a howhard directory that is gone: not kept, and not saved again
-            KEPT.pop(("store-rows", path), None)
-            CHANGED_STORES.add(store)
-    _STORE_JSONL[store] = logs
-    if journal is not None:
-        observations = _load_howhard_observations(
-            journal, lambda path: _jsonl_rows(path, _observation_fields, store)
-        )
-        for row in observations:
-            decision_id = row.get("decision_id")
-            if isinstance(decision_id, str) and decision_id:
-                obs_by_decision[decision_id] = row
-            else:
-                raw_observations.append(row)
-    if hh_root is not None:
-        hh_events = list(_jsonl_rows(hh_root / "decision-events.jsonl", _event_fields, store))
-        hh_events.extend(howhard_payload_decisions(hh_root))
-    plans = _PLAN_ENTRIES.setdefault(store, {})
-    observed = _OBSERVED_ENTRIES.setdefault(store, {})
-    seen_plans: set[str] = set()
-    seen_observed: set[tuple] = set()
-
-    observations_by_id = {row["id"]: row for row in observations}
-    linked_raw_ids: set[str] = set()
-
+        _, _, close_by_route, attach_by_route, worker_by_route, worker_name_by_route,
+        subagent_by_route, ended_by_route, session_by_route, stale_by_route,
+    ) = c.records
+    agents_by_route, obs_by_decision, observations_by_id = c.agents_by_route, c.obs_by_decision, c.observations_by_id
+    covered_decisions, linked_raw_ids = c.covered_decisions, c.linked_raw_ids
     routes: list[dict] = []
-    covered_decisions: set[str] = set()
-
-    for rec in plan_records:
+    for rec in plans:
         route_id = str(rec.get("route_id") or "")
         if not route_id:
             continue
@@ -1737,6 +1650,7 @@ def load_repository_routes(
         if dec_id:
             covered_decisions.add(dec_id)
 
+        dec_doc = summaries.get(dec_id) if dec_id else None
         close_rec = close_by_route.get(route_id)
 
         obs = obs_by_decision.get(dec_id) if dec_id else None
@@ -1744,7 +1658,7 @@ def load_repository_routes(
         if close_rec is not None and close_rec.get("linked_execution_id"):
             linked_id = close_rec["linked_execution_id"]
             external = close_rec.get("external_observation")
-            linked = external if external is not None else observations_by_id.get(linked_id)
+            linked = external if isinstance(external, dict) else observations_by_id.get(linked_id)
             if linked is not None:
                 obs = linked
                 outcome_source = "matched_receipt" if linked.get("decision_id") else "linked_raw"
@@ -1764,49 +1678,19 @@ def load_repository_routes(
         cap_met = rec.get("cap_met")
 
         owner_proc = attach_by_route.get(route_id, rec.get("owner_process"))
-        owner_alive = _alive(owner_proc) if isinstance(owner_proc, dict) else None
+        owner_proc = deepcopy(owner_proc) if isinstance(owner_proc, dict) else None
+        owner_alive = alive(owner_proc) if owner_proc is not None else None
         worker_proc = worker_by_route.get(route_id)
-        worker_alive = _alive(worker_proc) if isinstance(worker_proc, dict) else None
-        route_agents = agents_by_route.get(route_id, [])
-        # A route is a function of its stored records, the observation and receipt it matched, who is
-        # alive and what the trackers saw. When none of those changed since the last refresh, so did
-        # nothing in the route: reuse it. The records are compared by identity (an unchanged store
-        # hands back the same objects) and the cache keeps them alive, so an identity cannot be reused.
-        refs = (
-            rec, close_rec, attach_by_route.get(route_id), worker_by_route.get(route_id),
-            session_by_route.get(route_id), ended_by_route.get(route_id), stale_by_route.get(route_id),
-        )
-        try:
-            values = (
-                str(capture_root), str(state_root), repository_id, cache_decisions, hh_root is not None,
-                worker_name_by_route.get(route_id), subagent_by_route.get(route_id), owner_alive, worker_alive,
-                tuple((a["host"], a["agent_id"], a["state"], a["source"], str(a["at"]), a["reason"]) for a in route_agents),
-                None if obs is None else tuple(obs.get(k, _ABSENT) for k in _OBSERVED_FIELDS + ("tokens",)),
-                outcome_source,
-            )
-            plan_key = route_id
-            held_plan = plans.get(plan_key)
-            hash(values)
-            seen_plans.add(route_id)
-        except TypeError:
-            plan_key, held_plan = None, None
-        if (
-            held_plan is not None
-            and held_plan[1] == values
-            and all(a is b for a, b in zip(held_plan[0], refs))
-        ):
-            routes.append(dict(held_plan[2]))
-            continue
-        dec_doc = decision_summary(state_root, dec_id, hh_root, _summarize_decision, cache=cache_decisions) if (dec_id and hh_root is not None) else None
-        owner_proc = _clone(owner_proc) if isinstance(owner_proc, dict) else None
-        worker_proc = _clone(worker_proc) if isinstance(worker_proc, dict) else None
-        worker_name = worker_name_by_route.get(route_id)
+        worker_proc = deepcopy(worker_proc) if isinstance(worker_proc, dict) else None
+        worker_alive = alive(worker_proc) if worker_proc is not None else None
+        worker_name = worker_name_by_route.get(route_id) or rec.get("_inv_worker_name")
         if not worker_name and isinstance(rec.get("invocation"), dict):
             inv_p = rec["invocation"].get("parameters") or {}
             if isinstance(inv_p.get("name"), str) and inv_p["name"].strip():
                 worker_name = inv_p["name"].strip()
         owner_sess = session_by_route.get(route_id, rec.get("owner_session"))
-        owner_sess = _clone(owner_sess) if isinstance(owner_sess, dict) else None
+        owner_sess = deepcopy(owner_sess) if isinstance(owner_sess, dict) else None
+        route_agents = agents_by_route.get(route_id, [])
         ended_record = ended_by_route.get(route_id)
         if ended_record is not None:
             ended_at = _event_time(ended_record.get("ended_at"))
@@ -1845,24 +1729,31 @@ def load_repository_routes(
         else:
             status = route_status
 
-        task_text = None
-        if isinstance(dec_doc, dict):
-            ctx = dec_doc.get("context")
-            if isinstance(ctx, dict) and isinstance(ctx.get("task_text"), str):
-                task_text = ctx["task_text"]
-        if not task_text and isinstance(rec.get("task_text"), str):
-            task_text = rec["task_text"]
-        if not task_text and isinstance(obs, dict) and isinstance(obs.get("task_text"), str):
-            task_text = obs["task_text"]
-        if not task_text and isinstance(rec.get("invocation"), dict):
-            inv_params = rec["invocation"].get("parameters") or {}
-            for pk in ("brief", "Prompt", "message", "prompt"):
-                if isinstance(inv_params.get(pk), str) and inv_params[pk].strip():
-                    task_text = inv_params[pk]
-                    break
-
         role = str(rec.get("role") or "Task Worker")
-        label = _first_line(task_text, fallback=role if role != "Task Worker" else (obs.get("id") if obs else role))
+        fallback_lbl = role if role != "Task Worker" else (str(obs["id"]) if isinstance(obs, dict) and obs.get("id") else role)
+        task_text = None
+        if detail:
+            if isinstance(dec_doc, dict):
+                ctx = dec_doc.get("context")
+                if isinstance(ctx, dict) and isinstance(ctx.get("task_text"), str):
+                    task_text = ctx["task_text"]
+            if not task_text and isinstance(rec.get("task_text"), str):
+                task_text = rec["task_text"]
+            if not task_text and isinstance(obs, dict) and "task_text" in obs:
+                task_text = _observation_text(journal, obs)
+            if not task_text and isinstance(rec.get("invocation"), dict):
+                inv_params = rec["invocation"].get("parameters") or {}
+                for pk in ("brief", "Prompt", "message", "prompt"):
+                    if isinstance(inv_params.get(pk), str) and inv_params[pk].strip():
+                        task_text = inv_params[pk]
+                        break
+            label = _first_line(task_text, fallback=fallback_lbl)
+        else:
+            rec_hint, inv_hint = _rec_label_hints(rec)
+            label = resolve_label(
+                _dec_label_hint(dec_doc), rec_hint, _obs_label_hint(obs), inv_hint, fallback=fallback_lbl
+            )
+
         task_type = str(
             (dec_doc or {}).get("task_type")
             or (obs or {}).get("task_type")
@@ -1874,13 +1765,15 @@ def load_repository_routes(
         close_tokens = close_rec.get("tokens") if isinstance(close_rec, dict) and isinstance(close_rec.get("tokens"), int) else None
         obs_secs = float(obs["seconds"]) if isinstance(obs, dict) and type(obs.get("seconds")) in (int, float) else None
         close_secs = float(close_rec["seconds"]) if isinstance(close_rec, dict) and type(close_rec.get("seconds")) in (int, float) else None
-        obs_note = str(obs["note"]) if isinstance(obs, dict) and obs.get("note") else None
-        close_note = str(close_rec["note"]) if isinstance(close_rec, dict) and close_rec.get("note") else None
-        combined_note = (
-            f"{obs_note}\nClose note: {close_note}"
-            if (obs_note and close_note and obs_note != close_note)
-            else (close_note or obs_note)
-        )
+        combined_note = None
+        if detail:
+            obs_note = _observation_note(journal, obs)
+            close_note = str(close_rec["note"]) if isinstance(close_rec, dict) and close_rec.get("note") else None
+            combined_note = (
+                f"{obs_note}\nClose note: {close_note}"
+                if (obs_note and close_note and obs_note != close_note)
+                else (close_note or obs_note)
+            )
         observed_at = (
             _normalize_iso_utc(obs.get("observed_at"))
             if isinstance(obs, dict) and obs.get("observed_at")
@@ -1904,11 +1797,11 @@ def load_repository_routes(
             agent_states=route_agents,
         )
 
-        route_entry = {
+        route_entry: dict = {
             "route_id": route_id,
             "decision_id": dec_id,
             "profile": rec.get("profile"),
-            "meta": _clone(rec.get("meta", {})),
+            "meta": deepcopy(rec.get("meta", {})),
             "status": status,
             "route_status": route_status,
             "execution_mode": str(rec.get("execution_mode") or ("native" if host_agent == target_agent else "cli")),
@@ -1938,11 +1831,6 @@ def load_repository_routes(
             "tokens": close_tokens if close_tokens is not None else obs_tokens,
             "seconds": close_secs if close_secs is not None else obs_secs,
             "cost_usd": float(obs["cost_usd"]) if isinstance(obs, dict) and type(obs.get("cost_usd")) in (int, float) else None,
-            # Shared with the stored record, like every nested value of a kept entry: read-only for consumers.
-            "invocation": rec["invocation"] if isinstance(rec.get("invocation"), dict) else None,
-            "forecasts": _extract_forecasts(dec_doc),
-            "note": combined_note,
-            "task_text": task_text[:4000] if isinstance(task_text, str) else None,
             "owner_process": owner_proc,
             "owner_alive": owner_alive,
             "worker_process": worker_proc,
@@ -1956,10 +1844,15 @@ def load_repository_routes(
             "owner_session": owner_sess,
             **run_fields,
         }
+        if detail:
+            route_entry["invocation"] = deepcopy(rec["invocation"]) if isinstance(rec.get("invocation"), dict) else None
+            route_entry["forecasts"] = _extract_forecasts(dec_doc)
+            route_entry["note"] = combined_note
+            route_entry["task_text"] = task_text[:4000] if isinstance(task_text, str) else None
         if isinstance(close_rec, dict) and type(close_rec.get("credit_usd")) in (int, float):
             route_entry["credit_usd"] = float(close_rec["credit_usd"])
         if isinstance(rec.get("credit_budget"), dict):
-            route_entry["credit_budget"] = _clone(rec["credit_budget"])
+            route_entry["credit_budget"] = deepcopy(rec["credit_budget"])
         if type(rec.get("needed_credit_usd")) in (int, float):
             route_entry["needed_credit_usd"] = float(rec["needed_credit_usd"])
         for key in (
@@ -1969,57 +1862,128 @@ def load_repository_routes(
             if type(rec.get(key)) in (int, float):
                 route_entry[key] = float(rec[key])
         if isinstance(rec.get("rate_card"), dict):
-            route_entry["rate_card"] = _clone(rec["rate_card"])
-        if plan_key is not None and not (dec_id and hh_root is not None and not decision_summary_final(state_root, dec_id, _summarize_decision)):
-            # Only the entry of a route that is not running, with no live worker and no running agent, is
-            # also saved for other processes; like every kept entry it is reused only while the owner
-            # and worker are found exactly as alive, and the agents in exactly the states, it was built with.
-            settled = (
-                worker_alive is not True
-                and (owner_alive is not True or route_entry["run_state"] == "ended")
-                and not any(a["state"] == "running" or isinstance(a["at"], ScanTime) for a in route_agents)
-            )
-            plans[plan_key] = (refs, values, dict(route_entry), settled)
-            if settled or (held_plan is not None and held_plan[3]):
-                CHANGED_STORES.add(store)  # what is saved of this store changed
-        routes.append(route_entry)
-    if len(plans) != len(seen_plans):  # also when an entry was not kept: then nothing is gone
-        for gone in [route_id for route_id in plans if route_id not in seen_plans]:
-            if plans.pop(gone)[3]:
-                CHANGED_STORES.add(store)
+            route_entry["rate_card"] = deepcopy(rec["rate_card"])
+        routes.append(route_entry if detail else _row(route_entry))
 
-    for ev in hh_events:
+    return routes
+
+
+def _decision_routes(c: _Correlation, events: list[dict]) -> list[dict]:
+    """Routes for howhard decisions that no plan record covers."""
+    capture_root, repository_id, hh_root, journal = c.capture_root, c.repository_id, c.hh_root, c.journal
+    summaries, detail, obs_by_decision, covered_decisions = c.summaries, c.detail, c.obs_by_decision, c.covered_decisions
+    routes: list[dict] = []
+    for ev in events:
         dec_id = ev.get("decision_id")
         if not isinstance(dec_id, str) or not dec_id or dec_id in covered_decisions:
             continue
         covered_decisions.add(dec_id)
+        dec_doc = summaries.get(dec_id)
         obs = obs_by_decision.get(dec_id)
-        # The entry is a function of the receipt (immutable once its summary is final), the event row and
-        # the observation fields it reads, so an unchanged decision keeps its entry between refreshes.
-        try:
-            key = (
-                str(state_root), str(capture_root), repository_id, dec_id, ev.get("at_utc"), ev.get("task_type"),
-                None if obs is None else tuple(obs.get(k, _ABSENT) for k in _OBSERVED_FIELDS),
-            )
-            held = observed.get(key)
-            seen_observed.add(key)
-        except TypeError:  # an unhashable value in a malformed row: build the entry without keeping it
-            key, held = None, None
-        if held is not None:
-            routes.append(dict(held))
-            continue
-        dec_doc = decision_summary(state_root, dec_id, hh_root, _summarize_decision, cache=cache_decisions) if hh_root is not None else None
-        entry = _observed_entry(ev, dec_id, dec_doc, obs, capture_root, repository_id)
-        if key is not None and hh_root is not None and decision_summary_final(state_root, dec_id, _summarize_decision):
-            observed[key] = dict(entry)
-            CHANGED_STORES.add(store)
-        routes.append(entry)
-    if len(observed) != len(seen_observed):
-        for gone in [key for key in observed if key not in seen_observed]:
-            del observed[gone]
-            CHANGED_STORES.add(store)
+        chosen = (dec_doc or {}).get("chosen") if isinstance(dec_doc, dict) else None
+        raw_model = str(
+            (chosen or {}).get("model")
+            or (obs or {}).get("model")
+            or "unknown"
+        )
+        if isinstance(chosen, dict) and "effort" in chosen:
+            effort = None if chosen["effort"] is None else str(chosen["effort"] or "standard")
+        elif isinstance(obs, dict) and "effort" in obs:
+            effort = None if obs["effort"] is None else str(obs["effort"] or "standard")
+        else:
+            effort = "standard"
+        target_agent, bare_model = infer_agent_from_model(raw_model)
+        outcome = obs.get("outcome") if isinstance(obs, dict) and obs.get("outcome") in OBSERVED_STATUSES else None
+        needs_review = bool(_decision_selection_flag(dec_doc, "needs_review", False))
+        cap_met = _decision_selection_flag(dec_doc, "cap_met")
+        route_status = None
+        status = str(outcome) if outcome else "unrouted"
 
-    for obs in raw_observations:
+        task_type = str(
+            (dec_doc or {}).get("task_type")
+            or (obs or {}).get("task_type")
+            or _event_task_type(hh_root, ev)
+            or "task"
+        )
+        risk_class = (dec_doc or {}).get("risk_class") or (obs or {}).get("risk_class")
+        fallback_label = str(obs.get("id")) if isinstance(obs, dict) and obs.get("id") else task_type
+        task_text = None
+        if detail:
+            if isinstance(dec_doc, dict):
+                ctx = dec_doc.get("context")
+                if isinstance(ctx, dict) and isinstance(ctx.get("task_text"), str):
+                    task_text = ctx["task_text"]
+            if not task_text and isinstance(obs, dict) and "task_text" in obs:
+                task_text = _observation_text(journal, obs)
+            label = _first_line(task_text, fallback=fallback_label)
+        else:
+            label = resolve_label(_dec_label_hint(dec_doc), _obs_label_hint(obs), fallback=fallback_label)
+
+        entry: dict = {
+            "route_id": f"hh-{dec_id[:12]}",
+            "meta": {},
+            "decision_id": dec_id,
+            "status": status,
+            "route_status": route_status,
+            "execution_mode": "direct",
+            "repository": str(capture_root),
+            "repository_id": repository_id,
+            "host_agent": target_agent,
+            "target_agent": target_agent,
+            "model": bare_model,
+            "qualified_model": f"{target_agent}/{bare_model}",
+            "effort": effort,
+            "task_type": task_type,
+            "risk_class": str(risk_class) if risk_class else None,
+            "role": None,
+            "label": label,
+            "cap_met": cap_met if isinstance(cap_met, bool) else None,
+            "needs_review": needs_review,
+            "host_affinity_applied": False,
+            "created_at": _normalize_iso_utc(ev.get("at_utc")),
+            "observed_at": _normalize_iso_utc(obs.get("observed_at")) if isinstance(obs, dict) and obs.get("observed_at") else None,
+            "outcome": outcome,
+            "outcome_source": "matched_receipt" if outcome else None,
+            "cause": str(obs.get("cause")) if isinstance(obs, dict) and obs.get("cause") else None,
+            "execution_id": str(obs.get("id")) if isinstance(obs, dict) and obs.get("id") else None,
+            "switched_from": None,
+            "superseded_by": None,
+            "tokens": obs.get("tokens") if isinstance(obs, dict) and isinstance(obs.get("tokens"), int) else None,
+            "seconds": float(obs["seconds"]) if isinstance(obs, dict) and type(obs.get("seconds")) in (int, float) else None,
+            "cost_usd": float(obs["cost_usd"]) if isinstance(obs, dict) and type(obs.get("cost_usd")) in (int, float) else None,
+            "run_state": "unknown",
+            "run_evidence": None,
+            "run_source": None,
+        }
+        if detail:
+            entry["invocation"] = None
+            entry["forecasts"] = _extract_forecasts(dec_doc)
+            entry["note"] = _observation_note(journal, obs)
+            entry["task_text"] = task_text[:4000] if isinstance(task_text, str) else None
+        chosen_cell = _chosen_selection_cell(dec_doc, chosen)
+        if isinstance(chosen_cell, dict):
+            if isinstance(chosen_cell.get("credit_budget"), dict):
+                entry["credit_budget"] = deepcopy(chosen_cell["credit_budget"])
+            for key in ("session_cost_usd", "needed_credit_usd", "credit_p80_usd", "cost_per_credit"):
+                if type(chosen_cell.get(key)) in (int, float):
+                    entry[key] = float(chosen_cell[key])
+        routes.append(entry if detail else _row(entry))
+
+    return routes
+
+
+@lru_cache(maxsize=65536)
+def _observation_route_id(obs_id: str) -> str:
+    return "obs-" + hashlib.sha256(obs_id.encode("utf-8")).hexdigest()[:12]
+
+
+def _observation_routes(c: _Correlation, observations_: list[dict]) -> list[dict]:
+    """Routes for standalone observations that no close record links to a route."""
+    capture_root, repository_id, journal, detail, linked_raw_ids = (
+        c.capture_root, c.repository_id, c.journal, c.detail, c.linked_raw_ids,
+    )
+    routes: list[dict] = []
+    for obs in observations_:
         obs_id = str(obs.get("id") or "")
         if not obs_id or obs_id in linked_raw_ids:
             continue
@@ -2027,220 +1991,486 @@ def load_repository_routes(
         effort = None if ("effort" in obs and obs["effort"] is None) else str(obs.get("effort") or "standard")
         target_agent, bare_model = infer_agent_from_model(raw_model)
         outcome = str(obs.get("outcome")) if obs.get("outcome") in OBSERVED_STATUSES else "routed"
-        task_text = obs.get("task_text") if isinstance(obs.get("task_text"), str) else None
         task_type = str(obs.get("task_type") or "task")
-        label = _first_line(task_text, fallback=obs_id)
-        short_hash = hashlib.sha256(obs_id.encode("utf-8")).hexdigest()[:12]
-        routes.append(
-            {
-                "route_id": f"obs-{short_hash}",
-                "decision_id": None,
-                "status": outcome,
-                "route_status": None,
-                "meta": {},
-                "execution_mode": "raw",
-                "repository": str(capture_root),
-                "repository_id": repository_id,
-                "host_agent": target_agent,
-                "target_agent": target_agent,
-                "model": bare_model,
-                "qualified_model": f"{target_agent}/{bare_model}",
-                "effort": effort,
-                "task_type": task_type,
-                "risk_class": str(obs["risk_class"]) if obs.get("risk_class") else None,
-                "role": None,
-                "label": label,
-                "cap_met": None,
-                "needs_review": False,
-                "host_affinity_applied": False,
-                "created_at": _normalize_iso_utc(obs.get("observed_at")),
-                "observed_at": _normalize_iso_utc(obs.get("observed_at")),
-                "outcome": outcome if outcome in OBSERVED_STATUSES else None,
-                "outcome_source": "standalone_raw",
-                "cause": str(obs.get("cause")) if obs.get("cause") else None,
-                "execution_id": obs_id,
-                "switched_from": None,
-                "superseded_by": None,
-                "tokens": obs.get("tokens") if isinstance(obs.get("tokens"), int) else None,
-                "seconds": float(obs["seconds"]) if type(obs.get("seconds")) in (int, float) else None,
-                "cost_usd": float(obs["cost_usd"]) if type(obs.get("cost_usd")) in (int, float) else None,
-                "invocation": None,
-                "forecasts": [],
-                "note": str(obs.get("note")) if obs.get("note") else None,
-                "task_text": task_text[:4000] if isinstance(task_text, str) else None,
-                "run_state": "unknown",
-                "run_evidence": None,
-                "run_source": None,
-            }
-        )
+        task_text = None
+        if detail:
+            task_text = _observation_text(journal, obs)
+            label = _first_line(task_text, fallback=obs_id)
+        else:
+            label = resolve_label(_obs_label_hint(obs), fallback=obs_id)
+        entry: dict = {
+            "route_id": _observation_route_id(obs_id),
+            "decision_id": None,
+            "status": outcome,
+            "route_status": None,
+            "meta": {},
+            "execution_mode": "raw",
+            "repository": str(capture_root),
+            "repository_id": repository_id,
+            "host_agent": target_agent,
+            "target_agent": target_agent,
+            "model": bare_model,
+            "qualified_model": f"{target_agent}/{bare_model}",
+            "effort": effort,
+            "task_type": task_type,
+            "risk_class": str(obs["risk_class"]) if obs.get("risk_class") else None,
+            "role": None,
+            "label": label,
+            "cap_met": None,
+            "needs_review": False,
+            "host_affinity_applied": False,
+            "created_at": _normalize_iso_utc(obs.get("observed_at")),
+            "observed_at": _normalize_iso_utc(obs.get("observed_at")),
+            "outcome": outcome if outcome in OBSERVED_STATUSES else None,
+            "outcome_source": "standalone_raw",
+            "cause": str(obs.get("cause")) if obs.get("cause") else None,
+            "execution_id": obs_id,
+            "switched_from": None,
+            "superseded_by": None,
+            "tokens": obs.get("tokens") if isinstance(obs.get("tokens"), int) else None,
+            "seconds": float(obs["seconds"]) if type(obs.get("seconds")) in (int, float) else None,
+            "cost_usd": float(obs["cost_usd"]) if type(obs.get("cost_usd")) in (int, float) else None,
+            "run_state": "unknown",
+            "run_evidence": None,
+            "run_source": None,
+        }
+        if detail:
+            entry["invocation"] = None
+            entry["forecasts"] = []
+            entry["note"] = _observation_note(journal, obs)
+            entry["task_text"] = task_text[:4000] if isinstance(task_text, str) else None
+        routes.append(entry if detail else _row(entry))
 
+    return routes
+
+
+def _event_fields(item: dict) -> dict:
+    return {key: item[key] for key in ("decision_id", "at_utc", "task_type") if key in item}
+
+
+def _decision_events(hh_root: Path) -> list[dict]:
+    """howhard's decisions: its event log in file order, then its receipt rows, newest first."""
+    rows, _ = appended_rows(("decision-events", str(hh_root)), hh_root / "decision-events.jsonl", _event_fields)
+    listed = [{**row, "_receipt": True} for row in howhard_payload_decisions(hh_root)]
+    return rows + listed
+
+
+def load_repository_routes(
+    capture_root: Path, state_root: Path, repository_id: str, *,
+    agents_out: list[dict] | None = None, agents_detail_out: list[dict] | None = None,
+    cache_decisions: bool = True,
+) -> list[dict]:
+    """Load and correlate all agr plan records of one repository in full (`detail=True`)."""
+    records = _sort_route_records(read_route_records(state_root))
+    tracked_sessions = _plan_sessions(records, records.plans)
+    for rec in records.raw:
+        if rec.get("format") == AGENT_EVENT_FORMAT:
+            host = rec.get("host")
+            owner_sid = rec.get("owner_session_id")
+            if isinstance(host, str) and host and isinstance(owner_sid, str) and owner_sid:
+                tracked_sessions.setdefault(host, []).append({"host": host, "session_id": owner_sid})
+    agent_states = _agent_events_by_agent(
+        records.raw + _tracker_events(tracked_sessions, project_root=capture_root)
+    )
+    hh_root = _resolve_howhard_root(capture_root, state_root)
+    journal = _observation_root(capture_root, hh_root)
+    obs_by_decision: dict[str, dict] = {}
+    raw_observations: list[dict] = []
+    observations_by_id: dict[str, dict] = {}
+    hh_events: list[dict] = []
+    if journal is not None:
+        store_db = state_root / DATABASE if (cache_decisions and (state_root / DATABASE).is_file()) else None
+        _, obs_by_decision, raw_observations, observations_by_id = _load_howhard_observations(journal, store_db)
+    if hh_root is not None:
+        hh_events = _decision_events(hh_root)
+    decision_ids = [rec.get("decision_id") for rec in records.plans if isinstance(rec.get("decision_id"), str)]
+    decision_ids.extend(ev.get("decision_id") for ev in hh_events if isinstance(ev.get("decision_id"), str))
+    c = _Correlation(
+        capture_root, state_root, repository_id, records, agent_states, hh_root, journal,
+        obs_by_decision, observations_by_id,
+        _Summaries(state_root, hh_root, cache_decisions, decision_ids, detail=True),
+        detail=True,
+    )
+    routes = _plan_routes(c, records.plans) + _decision_routes(c, hh_events) + _observation_routes(c, raw_observations)
+    _report_agents(agent_states, capture_root, state_root, repository_id, agents_out, agents_detail_out)
+    return routes
+
+
+def _report_agents(agent_states, capture_root, state_root, repository_id, agents_out, agents_detail_out) -> None:
     if agents_out is not None:
-        agents_out.extend({k: v for k, v in a.items()
+        agents_out.extend({k: deepcopy(v) for k, v in a.items()
                            if k not in ("owner_session_id", "model")}
                           for a in agent_states.values())
     if agents_detail_out is not None:
         agents_detail_out.extend({**a, "repository": str(capture_root),
                                   "repository_id": repository_id, "state_root": str(state_root)}
                                  for a in agent_states.values())
-    return routes
 
 
+class _Store:
+    """In-memory view of one repository's `route_index`, synced incrementally from SQLite.
+
+    List reads load compact summaries from `route_summaries` (`load_summaries`), never touching
+    `route_events` payloads; full `route_events` records (`load_events`) load only when one route
+    is opened with `detail=True`.
+    """
+
+    def __init__(self, state_root: Path) -> None:
+        self.state_root = state_root
+        self._reset()
+
+    def _reset(self) -> None:
+        self.stamp: tuple | None = None
+        self.dev_ino: tuple | None = None
+        self.top = 0
+        self.count = 0
+        self.plans: dict[int, tuple[str, str | None, str | None]] = {}
+        self.plan_at: dict[str, list[int]] = {}
+        self.hosts: dict[str, str] = {}
+        self.closed: dict[str, str | None] = {}
+        self.over: dict[str, set[str]] = {"stale": set(), "ended": set()}
+        self.events: dict[str, list[int]] = {}
+        self.agents: dict[tuple[str, str], list[int]] = {}
+        self.route_agents: dict[str, set[tuple[str, str]]] = {}
+        self.session_agents: dict[tuple[str, str], set[tuple[str, str]]] = {}
+        self.sessions: set[tuple[str, str]] = set()
+        self.attached: list[tuple[str, str]] = []
+        self.decisions: set[str] = set()
+        self.summaries: dict[int, dict] = {}
+        self.records: dict[int, dict] = {}
+        self._named: tuple[int, dict[str, list[dict]]] | None = None
+
+    def sync(self) -> None:
+        """Sync index rows appended since the last call, or reset if the store was deleted/replaced/rewritten."""
+        stamp = db_change_stamp(self.state_root / DATABASE)
+        if stamp is None:
+            if self.top or self.plans or self.stamp is not None:
+                self._reset()
+            return
+        if stamp == self.stamp:
+            return
+        dev_ino = stamp[0][:2] if isinstance(stamp[0], tuple) else None
+        if self.dev_ino is not None and dev_ino != self.dev_ino:
+            self._reset()
+        with indexed_store(self.state_root) as db:
+            if db is None:
+                self._reset()
+                return
+            ev_count, ev_top = db.execute("SELECT COUNT(*), COALESCE(MAX(sequence), 0) FROM route_events").fetchone()
+            after_count = db.execute("SELECT COUNT(*) FROM route_events WHERE sequence > ?", (self.top,)).fetchone()[0]
+            if ev_top < self.top or self.count + after_count != ev_count:
+                self._reset()
+            rows = read_index_rows(db, self.top)
+        for sequence, kind, route_id, at, decision_id, host, _target, _model, session, agent, extra in rows:
+            self.top = sequence
+            self.count += 1
+            if kind == "plan":
+                self.plans[sequence] = (route_id, at, decision_id)
+                self.plan_at.setdefault(route_id, []).append(sequence)
+                self.hosts[route_id] = host
+                if decision_id:
+                    self.decisions.add(decision_id)
+                if session:
+                    self.sessions.add((host, session))
+            elif kind == "agent":
+                self.agents.setdefault((host, agent), []).append(sequence)
+                if route_id:
+                    self.route_agents.setdefault(route_id, set()).add((host, agent))
+                if session:
+                    self.sessions.add((host, session))
+                    self.session_agents.setdefault((host, session), set()).add((host, agent))
+            elif kind != "other":
+                self.events.setdefault(route_id, []).append(sequence)
+                if kind == "close":
+                    self.closed[route_id] = extra
+                elif kind == "attach":
+                    self.over["stale"].discard(route_id)
+                    if extra == "process":
+                        self.over["ended"].discard(route_id)
+                    if session:
+                        self.attached.append((route_id, session))
+                else:
+                    self.over[kind].add(route_id)
+        # Re-fetch current stamp in case `indexed_store` repaired/updated `route_index` on disk.
+        self.stamp = db_change_stamp(self.state_root / DATABASE) or stamp
+        self.dev_ino = self.stamp[0][:2] if isinstance(self.stamp[0], tuple) else dev_ino
+
+    def named_sessions(self) -> dict[str, list[dict]]:
+        if self._named is None or self._named[0] != self.top:
+            named = set(self.sessions)
+            named.update((self.hosts[route_id], session) for route_id, session in self.attached if route_id in self.hosts)
+            by_host: dict[str, list[dict]] = {}
+            for host, session in sorted(named):
+                by_host.setdefault(host, []).append({"host": host, "session_id": session})
+            self._named = (self.top, by_host)
+        return self._named[1]
+
+    def load_summaries(self, sequences) -> list[dict]:
+        """Compact list-only records for `sequences` from `route_summaries` (no `route_events` reads)."""
+        wanted = sorted(set(sequences))
+        missing = [seq for seq in wanted if seq not in self.summaries]
+        if missing:
+            with indexed_store(self.state_root) as db:
+                if db is not None:
+                    self.summaries.update(read_event_summaries(db, missing))
+        return [self.summaries[seq] for seq in wanted if seq in self.summaries]
+
+    def load_events(self, sequences) -> list[dict]:
+        """Full records for `sequences` from `route_events` (used only when opening a route in detail)."""
+        wanted = sorted(set(sequences))
+        missing = [seq for seq in wanted if seq not in self.records]
+        if missing:
+            with indexed_store(self.state_root) as db:
+                if db is not None:
+                    self.records.update(read_events(db, missing))
+        return [self.records[seq] for seq in wanted if seq in self.records]
+
+
+_STORES: dict[str, _Store] = {}
 _SNAPSHOT_LOCK = threading.RLock()
-# The cache files this process looked for, and the cache directory, stores and registry scope of its last
-# complete snapshot of all repositories: what `flush_snapshot_cache` saves when the process ends.
-_RESTORED: set[tuple[str, str]] = set()
-_LAST_FULL: list = []
-_FLUSH_AT_EXIT = [False]
 
 
-def _snapshot_cache_dir() -> Path | None:
-    """The machine-local cache directory, beside the Claude tracker's state; `None` when the spool is off."""
-    from .native_claude import default_state_root
+class _Repository:
+    """One repository during one bounded list or single-route read."""
 
-    root = default_state_root()
-    return root / snapshot_cache.CACHE_DIR if root is not None else None
+    def __init__(self, repo: dict, cache_decisions: bool) -> None:
+        self.capture_root, self.state_root = Path(repo["capture_root"]), Path(repo["state_root"])
+        self.repository_id = str(repo["repository_id"])
+        self.cache_decisions = cache_decisions
+        self.store = store = _STORES.setdefault(str(self.state_root), _Store(self.state_root))
+        store.sync()
+        self.hh_root = _resolve_howhard_root(self.capture_root, self.state_root)
+        self.journal = _observation_root(self.capture_root, self.hh_root)
+        self.obs_by_decision: dict[str, dict] = {}
+        self.raw_observations: list[dict] = []
+        self.observations_by_id: dict[str, dict] = {}
+        events: list[dict] = []
+        if self.journal is not None:
+            store_db = self.state_root / DATABASE if (cache_decisions and (self.state_root / DATABASE).is_file()) else None
+            _, self.obs_by_decision, self.raw_observations, self.observations_by_id = _load_howhard_observations(
+                self.journal, store_db
+            )
+        if self.hh_root is not None:
+            events = _decision_events(self.hh_root)
+
+        self.open: list[int] = []
+        self.finished: list[int] = []
+        linked: set[str] = set()
+        stale, ended = store.over["stale"], store.over["ended"]
+        for sequence, (route_id, _, decision_id) in store.plans.items():
+            obs = self.obs_by_decision.get(decision_id) if decision_id else None
+            if route_id in store.closed:
+                close_extra = store.closed[route_id]
+                if isinstance(close_extra, str) and not close_extra.startswith("ext:"):
+                    linked_obs = self.observations_by_id.get(close_extra)
+                    if linked_obs is not None and not linked_obs.get("decision_id"):
+                        linked.add(close_extra)
+                self.finished.append(sequence)
+            elif route_id in stale or route_id in ended or (obs is not None and obs.get("outcome") in OBSERVED_STATUSES):
+                self.finished.append(sequence)
+            else:
+                self.open.append(sequence)
+        seen: set[str] = set()
+        self.decisions: list[dict] = []
+        for ev in events:
+            dec_id = ev.get("decision_id")
+            if isinstance(dec_id, str) and dec_id and dec_id not in store.decisions and dec_id not in seen:
+                seen.add(dec_id)
+                self.decisions.append(ev)
+        self.standalone = [o for o in self.raw_observations if str(o.get("id") or "") and str(o["id"]) not in linked]
+        self.selected: set[int] = set(self.open)
+        self.shown_decisions: list[dict] = []
+        self.shown_standalone: list[dict] = []
+        self.agent_states: dict[tuple[str, str], dict] = {}
+
+    @property
+    def count(self) -> int:
+        return len(self.store.plans) + len(self.decisions) + len(self.standalone)
+
+    def finished_keys(self, now_iso: str) -> list[tuple[str, str, object]]:
+        plans = self.store.plans
+        keys: list[tuple[str, str, object]] = [
+            (plans[sequence][1] or now_iso, plans[sequence][0], sequence) for sequence in self.finished
+        ]
+        keys.extend((_normalize_iso_utc(ev.get("at_utc")), f"hh-{ev['decision_id'][:12]}", ev) for ev in self.decisions)
+        keys.extend(
+            (_normalize_iso_utc(o.get("observed_at")), _observation_route_id(str(o["id"])), o) for o in self.standalone
+        )
+        return keys
+
+    def identifiers(self) -> list[tuple[tuple, object]]:
+        store = self.store
+        found: list[tuple[tuple, object]] = []
+        for sequence, (route_id, _, decision_id) in store.plans.items():
+            obs = self.obs_by_decision.get(decision_id) if decision_id else None
+            execution_id = str(obs["id"]) if obs is not None and obs.get("id") else None
+            if route_id in store.closed:
+                close_extra = store.closed[route_id]
+                if isinstance(close_extra, str):
+                    if close_extra.startswith("ext:"):
+                        execution_id = close_extra[4:] or execution_id
+                    elif close_extra in self.observations_by_id:
+                        execution_id = close_extra
+            found.append(((route_id, decision_id, execution_id), sequence))
+        for ev in self.decisions:
+            obs = self.obs_by_decision.get(ev["decision_id"])
+            execution_id = str(obs["id"]) if obs is not None and obs.get("id") else None
+            found.append(((f"hh-{ev['decision_id'][:12]}", ev["decision_id"], execution_id), ev))
+        found.extend(((_observation_route_id(str(o["id"])), None, str(o["id"])), o) for o in self.standalone)
+        return found
+
+    def only(self, what) -> None:
+        self.selected = set()
+        self.shown_decisions = []
+        self.shown_standalone = []
+        self.select(what)
+
+    def select(self, what) -> None:
+        if isinstance(what, int):
+            self.selected.add(what)
+        elif isinstance(what, dict) and "_line" in what:
+            self.shown_standalone.append(what)
+        else:
+            self.shown_decisions.append(what)
+
+    def records(self, *, detail: bool) -> _Records:
+        store = self.store
+        wanted = set(self.selected)
+        for sequence in self.selected:
+            wanted.update(store.events.get(store.plans[sequence][0], ()))
+        loaded = store.load_events(wanted) if detail else store.load_summaries(wanted)
+        return _sort_route_records(loaded)
+
+    def sessions(
+        self, more: set[tuple[str, str]], *, detail: bool, scan_all_named: bool
+    ) -> tuple[dict[str, list[dict]], dict[str, list[dict]], bool]:
+        """`(sessions to read in full, sessions to read while live, has_codex)`."""
+        store = self.store
+        full_keys: set[tuple[str, str]] = set(more)
+        has_codex = False
+        records = self.records(detail=detail)
+        summary_or_rec = store.records if detail else store.summaries
+        for sequence in self.selected:
+            route_id = store.plans[sequence][0]
+            plan_rec = summary_or_rec.get(sequence) or {}
+            session = records.session_by_route.get(route_id, plan_rec.get("owner_session"))
+            host = store.hosts.get(route_id, "agy")
+            if host == "codex":
+                has_codex = True
+            if isinstance(session, dict) and isinstance(session.get("session_id"), str) and session["session_id"]:
+                full_keys.add((host, session["session_id"]))
+            if not scan_all_named:
+                for ag_key in store.route_agents.get(route_id, ()):
+                    for ag_seq in store.agents.get(ag_key, ()):
+                        for ag_rec in store.load_summaries([ag_seq]):
+                            osid = ag_rec.get("owner_session_id")
+                            if isinstance(osid, str) and osid:
+                                full_keys.add((ag_key[0], osid))
+        full: dict[str, list[dict]] = {}
+        for host, session_id in sorted(full_keys):
+            full.setdefault(host, []).append({"host": host, "session_id": session_id})
+        return full, (store.named_sessions() if scan_all_named else {}), has_codex
+
+    def fold(self, events: list[dict], scanned: set[tuple[str, str]], bounded: set[str]) -> set[tuple[str, str]]:
+        store = self.store
+        named = {
+            (e["host"], e["agent_id"]) for e in events
+            if isinstance(e.get("host"), str) and isinstance(e.get("agent_id"), str)
+        }
+        agents = set(named)
+        for sequence in self.selected:
+            agents.update(store.route_agents.get(store.plans[sequence][0], ()))
+        for session in scanned:
+            agents.update(store.session_agents.get(session, ()))
+        agents.update(agent for agent in store.agents if agent[0] not in bounded)
+        stored = store.load_summaries(sequence for agent in agents for sequence in store.agents.get(agent, ()))
+        self.agent_states = _agent_events_by_agent(stored + events)
+        return {
+            (host, state["owner_session_id"])
+            for (host, agent), state in self.agent_states.items()
+            if state["state"] == "running" and (host, agent) not in named and host in bounded
+            and state.get("owner_session_id") and (host, state["owner_session_id"]) not in scanned
+        }
+
+    def build(self, alive, *, detail: bool) -> list[dict]:
+        records = self.records(detail=detail)
+        decision_ids = [rec.get("decision_id") for rec in records.plans if isinstance(rec.get("decision_id"), str)]
+        decision_ids.extend(ev["decision_id"] for ev in self.shown_decisions)
+        c = _Correlation(
+            self.capture_root, self.state_root, self.repository_id, records, self.agent_states,
+            self.hh_root, self.journal, self.obs_by_decision, self.observations_by_id,
+            _Summaries(self.state_root, self.hh_root, self.cache_decisions, decision_ids, detail=detail),
+            alive=alive, detail=detail,
+        )
+        return (
+            _plan_routes(c, records.plans)
+            + _decision_routes(c, self.shown_decisions)
+            + _observation_routes(c, self.shown_standalone)
+        )
 
 
-def _store_file(cache: Path, store: str) -> Path:
-    name = hashlib.blake2b(os.fsencode(store), digest_size=12).hexdigest()
-    return cache / f"{snapshot_cache.STORE_FILE_PREFIX}{name}.bin"
+def _bounded_tracker_events(
+    requests: list[tuple[dict, dict, Path | None, bool]],
+    reads: SourceReads,
+    *,
+    scan_all_named: bool,
+) -> tuple[list[list[dict]], list[set[tuple[str, str]]], set[str]]:
+    """Runtime-state events for each `(full_sessions, live_sessions, project_root, has_codex)` request."""
+    if _batch_tracker_events is not _DEFAULT_BATCH_TRACKER_EVENTS:
+        merged = [
+            ({h: [*full.get(h, ()), *live.get(h, ())] for h in set(full) | set(live)}, root)
+            for full, live, root, _ in requests
+        ]
+        return _batch_tracker_events(merged, reads), [set() for _ in requests], set()
 
-
-def _restore_store(cache: Path, store: str) -> None:
-    """Take over what another process saved about one repository's store, once, if this one read nothing yet.
-
-    What is restored is used exactly like what this process read itself: the records only under the
-    store's change stamp or after the appended events were read, the observation rows only under their
-    files' stamps, and an entry only while each input it was built from is the same now.
-    """
-    mark = (str(cache), store)
-    if mark in _RESTORED:
-        return
-    _RESTORED.add(mark)
-    if store in _ROUTE_EVENTS or store in _PLAN_ENTRIES or ("route-records", store) in KEPT:
-        return
-    saved = snapshot_cache.load(_store_file(cache, store))
-    if not (isinstance(saved, tuple) and len(saved) == 7 and saved[0] == store):
-        return
-    _, events, records, plans, observed, misses, jsonl = saved
-    if not (
-        (events is None or (isinstance(events, tuple) and len(events) == 3 and isinstance(events[2], list)))
-        and (records is None or (isinstance(records, tuple) and len(records) == 2 and isinstance(records[1], _RouteRecords)))
-        and isinstance(plans, dict) and all(isinstance(v, tuple) and len(v) == 4 for v in plans.values())
-        and isinstance(observed, dict)
-        and (misses is None or (isinstance(misses, tuple) and len(misses) == 2 and isinstance(misses[1], set)))
-        and isinstance(jsonl, dict)
-        and all(isinstance(v, tuple) and len(v) == 2 and isinstance(v[1], tuple) and len(v[1]) == 4 for v in jsonl.values())
-    ):
-        CHANGED_STORES.add(store)  # not this format's shape: written again
-        return
-    if events is not None:
-        _ROUTE_EVENTS[store] = events
-    if records is not None:
-        KEPT[("route-records", store)] = records
-    _PLAN_ENTRIES[store] = plans
-    _OBSERVED_ENTRIES[store] = observed
-    if misses is not None:
-        _SUMMARY_MISS[store] = misses
-    for path, rows in jsonl.items():
-        KEPT.setdefault(("store-rows", path), rows)
-    if jsonl:
-        _STORE_JSONL[store] = tuple(jsonl)
-
-
-def _save_store(cache: Path, store: str) -> bool:
-    """Save one repository's records, observation rows and settled entries in one file.
-
-    One file, so the entries keep pointing at the very records they were built from. It holds the task
-    text and invocations that the repository's own route store and howhard files already hold, and no
-    longer than they do: with its route store and its howhard directory gone, the file is removed.
-    """
-    events = _ROUTE_EVENTS.get(store)
-    records = KEPT.get(("route-records", store))
-    plans = {route_id: held for route_id, held in _PLAN_ENTRIES.get(store, {}).items() if held[3]}
-    observed = _OBSERVED_ENTRIES.get(store, {})
-    jsonl = {path: KEPT[("store-rows", path)] for path in _STORE_JSONL.get(store, ()) if ("store-rows", path) in KEPT}
-    if events is None and records is None and not plans and not observed and not jsonl:
+    events: list[list[dict]] = [[] for _ in requests]
+    read: list[set[tuple[str, str]]] = [set() for _ in requests]
+    bounded: set[str] = set()
+    for host in registered_agents():
+        if not scan_all_named and not any(
+            full.get(host) or live.get(host) or (host == "codex" and has_codex)
+            for full, live, _, has_codex in requests
+        ):
+            bounded.add(host)
+            continue
         try:
-            _store_file(cache, store).unlink()
-        except FileNotFoundError:
-            pass
-        except OSError:
-            return False
-        return True
-    return snapshot_cache.save(
-        _store_file(cache, store), (store, events, records, plans, observed, _SUMMARY_MISS.get(store), jsonl)
-    )
-
-
-def flush_snapshot_cache() -> None:
-    """Save what the last complete snapshot of all repositories found changed, for the next process.
-
-    Runs when the process ends, so no refresh waits for it. Only what changed is written, each file is
-    replaced whole, and the files of repositories that are no longer registered are removed.
-    """
-    if not _SNAPSHOT_LOCK.acquire(timeout=2.0):
-        return  # a snapshot is still being built in another thread: its state is not saved half-done
-    try:
-        if not _LAST_FULL:
-            return
-        cache, stores, whole_registry = _LAST_FULL
-        del _LAST_FULL[:]
-        if not cache.parent.is_dir():
-            return
-        source_reads.save_asked(cache / snapshot_cache.FACTS_FILE)
-        for store in stores:
-            if store in CHANGED_STORES:
-                CHANGED_STORES.discard(store)
-                _save_store(cache, store)
-        try:
-            names = os.listdir(cache)
-        except OSError:
-            return
-        expected = {_store_file(cache, store).name for store in stores}
-        too_old = time.time() - 24 * 3600
-        for name in names:
-            path = cache / name
+            tracker_factory = getattr(get_adapter(host), "native_agent_tracker", None)
+            tracker = tracker_factory() if callable(tracker_factory) else None
+        except Exception:
+            continue
+        if tracker is None:
+            continue
+        asked = [(list(full.get(host, ())), list(live.get(host, ())), root) for full, live, root, _ in requests]
+        scan_live = getattr(tracker, "scan_live", None)
+        found = None
+        if callable(scan_live):
             try:
-                if name.startswith(snapshot_cache.STORE_FILE_PREFIX):
-                    if whole_registry and name not in expected:
-                        path.unlink()
-                elif name.startswith(snapshot_cache.TEMPORARY_PREFIX) and path.stat().st_mtime < too_old:
-                    path.unlink()  # left by a writer that was killed
-            except OSError:
-                continue
-    except Exception:
-        pass  # the cache is only older next time
-    finally:
-        _SNAPSHOT_LOCK.release()
+                found = scan_live(asked, reads=reads)
+            except Exception:
+                found = None
+        if found is not None:
+            bounded.add(host)
+        for n, (full, live, root) in enumerate(asked):
+            if found is not None:
+                scanned, held = found[n]
+                read[n].update((host, s["session_id"]) for s in full if isinstance(s.get("session_id"), str))
+                read[n].update((host, session) for session in held)
+            else:
+                try:
+                    scanned = _scan_with(tracker, full + live, root, reads)
+                except Exception:
+                    continue
+            events[n].extend(e for e in (scanned or []) if isinstance(e, dict))
+    return events, read, bounded
 
 
-def build_snapshot(router, *, all_repos: bool = True, now=None) -> dict:
-    """Build a complete usage + routes snapshot for the TUI and CLI."""
-    with _SNAPSHOT_LOCK:
-        try:
-            return _build_snapshot(router, all_repos=all_repos, now=now)
-        except BaseException:
-            if all_repos:
-                source_reads.untrack()
-                del _LAST_FULL[:]
-            raise
-
-
-def _build_snapshot(router, *, all_repos: bool, now) -> dict:
-    now_dt = _now_utc(now)
+def _repositories(router, all_repos: bool) -> list[_Repository]:
     cache_decisions = os.environ.get("AGROUTE_IN_PRE_PLAN") != "1"
     if cache_decisions and writable_store(router.config.state_root) and _resolve_howhard_root(
         router.config.capture_root, router.config.state_root
     ) is not None:
         with _usage_locked(router.config):
             claim(router.config)
-    cache = _snapshot_cache_dir() if all_repos else None
-    if cache is not None:
-        with snapshot_cache.loading():
-            source_reads.load_saved(cache / snapshot_cache.FACTS_FILE)
-        source_reads.track()
-    usage = router.usage_show(now=now)
     repos = registered_repositories(router.config) if all_repos else [
         {
             "capture_root": str(router.config.capture_root),
@@ -2248,57 +2478,135 @@ def _build_snapshot(router, *, all_repos: bool, now) -> dict:
             "repository_id": router.config.project_identity or router.config.capture_root.name,
         }
     ]
-    all_routes: list[dict] = []
-    agent_states: list[dict] = []
-    if cache is not None:
-        with snapshot_cache.loading():
-            for repo in repos:
-                _restore_store(cache, str(Path(repo["state_root"])))
+    return [_Repository(repo, cache_decisions) for repo in repos]
+
+
+def _selected_routes(
+    repositories: list[_Repository],
+    *,
+    detail: bool,
+    follow_agents: bool,
+    scan_all_named: bool = True,
+) -> tuple[list[dict], list[dict]]:
     reads = SourceReads()
-    parsed = [(repo, Path(repo["capture_root"]), _parse_route_records(Path(repo["state_root"]))) for repo in repos]
-    tracked = _batch_tracker_events([(rec.tracked_sessions, root) for _, root, rec in parsed], reads)
-    for (repo, capture_root, rec), events in zip(parsed, tracked):
-        all_routes.extend(
-            load_repository_routes(
-                capture_root,
-                Path(repo["state_root"]),
-                str(repo["repository_id"]),
-                agents_detail_out=agent_states,
-                cache_decisions=cache_decisions,
-                records=rec,
-                tracker_events=events,
-                reads=reads,
-            )
+
+    def alive(process: dict) -> bool:
+        key = ("alive", process.get("pid"), process.get("boot_id"), process.get("start_token"))
+        return reads.once(key, lambda: is_process_alive(process))
+
+    owners: dict[str, list[_Repository]] = {}
+    for repository in repositories:
+        for route_id in repository.store.plan_at:
+            owners.setdefault(route_id, []).append(repository)
+
+    if any(repository.selected for repository in repositories) or scan_all_named:
+        more: list[set[tuple[str, str]]] = [set() for _ in repositories]
+        for _ in range(4):
+            reqs = []
+            for n, repository in enumerate(repositories):
+                full, live_only, has_codex = repository.sessions(
+                    more[n], detail=detail, scan_all_named=scan_all_named
+                )
+                root = (
+                    repository.capture_root
+                    if (scan_all_named or has_codex or "codex" in full)
+                    else None
+                )
+                reqs.append((full, live_only, root, has_codex))
+            events, read, bounded = _bounded_tracker_events(reqs, reads, scan_all_named=scan_all_named)
+            again = False
+            for n, repository in enumerate(repositories):
+                needed = repository.fold(events[n], read[n], bounded) - more[n]
+                more[n] |= needed
+                again = again or bool(needed)
+            if follow_agents:
+                for running in repositories:
+                    for state in running.agent_states.values():
+                        if state["state"] != "running" or not state["route_id"]:
+                            continue
+                        for repository in owners.get(state["route_id"], ()):
+                            plans = set(repository.store.plan_at[state["route_id"]])
+                            if not plans <= repository.selected:
+                                repository.selected |= plans
+                                again = True
+            if not again:
+                break
+
+    routes: list[dict] = []
+    agent_states: list[dict] = []
+    for repository in repositories:
+        routes.extend(repository.build(alive, detail=detail))
+        _report_agents(
+            repository.agent_states, repository.capture_root, repository.state_root, repository.repository_id,
+            None, agent_states,
         )
-    all_routes.sort(key=lambda r: (r["created_at"], r["route_id"]), reverse=True)
-    routed_count = sum(1 for r in all_routes if r.get("route_status") in ("routed", "review"))
-    observed_count = sum(1 for r in all_routes if r.get("route_status") not in ("routed", "review"))
-    wrapped_live = {
+    routes.sort(key=lambda r: (r["created_at"], r["route_id"]), reverse=True)
+    wrapped_live = _wrapped_live(routes)
+    recorded = {a["route_id"] for a in agent_states if a["state"] == "running" and a.get("route_id") in owners}
+    for route in routes:
+        route["running_verified"] = route["route_id"] in wrapped_live or route["route_id"] in recorded
+    return routes, agent_states
+
+
+def _wrapped_live(routes: list[dict]) -> set[str]:
+    return {
         r["route_id"]
-        for r in all_routes
+        for r in routes
         if r.get("route_status") in ("routed", "review")
         and r.get("worker_process") is not None
         and r.get("worker_alive") is True
         and r.get("run_state") == "running"
         and r.get("run_evidence") == "deterministic"
     }
+
+
+def build_snapshot(
+    router, *, all_repos: bool = True, now=None, limit: int | None = 200, detail: bool = False
+) -> dict:
+    """Build a usage + routes snapshot for the TUI and CLI.
+
+    `routes` holds every route that is open (`routed` or `review`) or has a verified running agent,
+    plus the `limit` newest finished routes (`limit=None` loads all of them). By default (`detail=False`),
+    rows omit `DETAIL_FIELDS` (`invocation`, `forecasts`, `note`, `task_text`) and read only the compact
+    indexes. Counts (`route_count`, `routed_count`, `observed_count`) cover all history.
+    """
+    if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 0):
+        raise AgRouteError("limit: expected a non-negative integer")
+    with _SNAPSHOT_LOCK:
+        now_dt = _now_utc(now)
+        repositories = _repositories(router, all_repos)
+        usage = router.usage_show(now=now)
+        now_iso = format_timestamp(datetime.now(timezone.utc))
+        keys = [(key, repository) for repository in repositories for key in repository.finished_keys(now_iso)]
+        if limit is not None:
+            keys = heapq.nlargest(limit, keys, key=lambda item: item[0][:2])
+        for (_, _, what), repository in keys:
+            repository.select(what)
+        routes, agent_states = _selected_routes(
+            repositories, detail=detail, follow_agents=True, scan_all_named=True
+        )
+
+    route_count = sum(repository.count for repository in repositories)
+    routed_count = sum(1 for r in routes if r.get("route_status") in ("routed", "review"))
+    wrapped_live = _wrapped_live(routes)
     running_agents = {
         (a["host"], a["agent_id"])
         for a in agent_states
         if a["state"] == "running" and a.get("route_id") not in wrapped_live
     }
-    running_verified_count = len(wrapped_live) + len(running_agents)
-    route_ids = {r["route_id"] for r in all_routes}
-    # The routes the count rests on, whatever their status, so no consumer repeats the rule.
-    running_verified_routes = wrapped_live | {
-        a["route_id"] for a in agent_states if a["state"] == "running" and a.get("route_id") in route_ids
-    }
-    for route in all_routes:
-        route["running_verified"] = route["route_id"] in running_verified_routes
-    linked_agents = {
-        (a["host"], a["agent_id"])
-        for a in agent_states if a.get("route_id") in route_ids
-    }
+    running_reported_count = sum(
+        1
+        for r in routes
+        if r.get("route_status") in ("routed", "review")
+        and r.get("run_state") == "running"
+        and r.get("run_evidence") == "model"
+    )
+    if limit is not None:
+        over = [r for r in routes if r.get("route_status") not in ("routed", "review") and not r["running_verified"]]
+        beyond = {id(r) for r in over[limit:]}
+        routes = [r for r in routes if id(r) not in beyond]
+    route_ids = {route_id for repository in repositories for route_id in repository.store.plan_at}
+    linked_agents = {(a["host"], a["agent_id"]) for a in agent_states if a.get("route_id") in route_ids}
     unrouted_by_identity: dict[tuple[str, str], dict] = {}
     for agent in sorted(agent_states, key=lambda a: (a["host"], a["agent_id"], a["repository_id"])):
         identity = (agent["host"], agent["agent_id"])
@@ -2312,38 +2620,91 @@ def _build_snapshot(router, *, all_repos: bool, now) -> dict:
         memberships = entry.setdefault("repositories", [])
         if repository not in memberships:
             memberships.append(repository)
-    unrouted_agents = list(unrouted_by_identity.values())
-    running_reported_count = sum(
-        1
-        for r in all_routes
-        if r.get("route_status") in ("routed", "review")
-        and r.get("run_state") == "running"
-        and r.get("run_evidence") == "model"
-    )
-    if cache is not None:
-        _LAST_FULL[:] = [
-            cache, [str(Path(repo["state_root"])) for repo in repos],
-            not getattr(router.config, "explicit_state", False),
-        ]
-        if not _FLUSH_AT_EXIT[0]:
-            _FLUSH_AT_EXIT[0] = True
-            atexit.register(flush_snapshot_cache)
     return {
         "format": SNAPSHOT_FORMAT,
         "captured_at": format_timestamp(now_dt),
         "default_host": router.config.default_host,
         "agents": usage["agents"],
         "routed_count": routed_count,
-        "observed_count": observed_count,
-        "running_verified_count": running_verified_count,
+        "observed_count": route_count - routed_count,
+        "route_count": route_count,
+        "running_verified_count": len(wrapped_live) + len(running_agents),
         "running_reported_count": running_reported_count,
-        "unrouted_agents": unrouted_agents,
-        "routes": all_routes,
+        "unrouted_agents": list(unrouted_by_identity.values()),
+        "routes": routes,
     }
 
 
+def show_route(router, identifier: str, *, all_repos: bool = True, now=None) -> dict:
+    """Resolve and load one route in full (`detail=True`) directly via the indexes."""
+    needle = (identifier or "").strip()
+    if not needle:
+        raise AgRouteError("show: route identifier must be non-empty")
+    with _SNAPSHOT_LOCK:
+        known = [
+            (repository, ids, what)
+            for repository in _repositories(router, all_repos)
+            for ids, what in repository.identifiers()
+        ]
+        found = [item for item in known if needle in item[1]]
+        if len(found) > 1:
+            raise AgRouteError(f"show: identifier '{needle}' matched multiple routes")
+        if not found:
+            found = [
+                item
+                for item in known
+                if any(isinstance(value, str) and value.startswith(needle) for value in item[1])
+            ]
+            if len(found) > 1:
+                raise AgRouteError(f"show: prefix '{needle}' is ambiguous ({len(found)} matches)")
+            if not found:
+                raise AgRouteError(f"show: unknown route '{needle}'")
+        repository, _, what = found[0]
+        repository.only(what)
+        routes, _ = _selected_routes(
+            [repository], detail=True, follow_agents=False, scan_all_named=False
+        )
+        return routes[0]
+
+
+def load_route_detail(row: dict) -> dict:
+    """Load the full `detail=True` record for a single list `row` from its owning repository."""
+    if not isinstance(row, dict) or row.get("unrouted_agent") or all(k in row for k in DETAIL_FIELDS):
+        return row
+    repo_path = row.get("repository")
+    route_id = row.get("route_id")
+    if not isinstance(repo_path, str) or not repo_path or not isinstance(route_id, str) or not route_id:
+        return row
+    capture_root = Path(repo_path)
+    raw_sr = row.get("state_root")
+    if isinstance(raw_sr, str) and raw_sr:
+        state_root = Path(raw_sr)
+    else:
+        if not capture_root.exists():
+            return row
+        state_root = load_config(None, project=capture_root, include_user_config=False).state_root
+    if not capture_root.exists() and not state_root.exists():
+        return row
+    repo_entry = {
+        "capture_root": str(capture_root),
+        "state_root": str(state_root),
+        "repository_id": str(row.get("repository_id") or capture_root.name),
+    }
+    cache_decisions = os.environ.get("AGROUTE_IN_PRE_PLAN") != "1"
+    with _SNAPSHOT_LOCK:
+        repository = _Repository(repo_entry, cache_decisions)
+        match = next((what for ids, what in repository.identifiers() if ids[0] == route_id), None)
+        if match is None:
+            return row
+        repository.only(match)
+        routes, _ = _selected_routes(
+            [repository], detail=True, follow_agents=False, scan_all_named=False
+        )
+        return routes[0] if routes else row
+
+
 def find_route(snapshot: dict, identifier: str) -> dict:
-    """Resolve one route by exact or prefix match on route_id, decision_id, or execution_id."""
+    """Resolve one route from an in-memory snapshot dict by exact or prefix match."""
     needle = (identifier or "").strip()
     if not needle:
         raise AgRouteError("show: route identifier must be non-empty")

@@ -4,17 +4,23 @@ from __future__ import annotations
 
 from contextlib import closing
 from copy import deepcopy
+from datetime import datetime, timezone
+import json
+import os
 from pathlib import Path
 import sqlite3
 from types import SimpleNamespace
 
 import pytest
 
-from agroute import routes, source_reads, tui
+from agroute import native_codex, routes, source_reads, tui
 from agroute.adapters import get_adapter
+from agroute.native_agy import AgyNativeTracker
 from agroute.native_codex import CodexNativeTracker
-from agroute.route_store import append_route_records, read_route_records, read_route_records_kept
+from agroute.route_store import append_route_records, read_route_records
 
+from test_agy_native_tracker import DEAD_ROOT, ROOT as AGY_ROOT, AgyState, _seed
+from test_claude_native_tracker import BOOT as CLAUDE_BOOT, OTHER_SESSION, SESSION as CLAUDE_SESSION, _Runtime
 from test_codex_native_tracker import STATE_SCHEMA, CodexState, _spawn_source
 from test_tui import _make_snapshot
 
@@ -349,18 +355,259 @@ def test_a_directory_listing_sees_a_file_created_just_after_it_was_read(tmp_path
 def test_route_records_read_incrementally_equal_a_full_read(tmp_path):
     root = tmp_path / "state"
     root.mkdir()
+    store = routes._Store(root)
+
+    def synced_records() -> list[dict]:
+        store.sync()
+        seqs = [seq for seqs in store.events.values() for seq in seqs]
+        return store.load_events(seqs)
+
     append_route_records(root, [{"format": "agroute-route-attach-v1", "route_id": "route-1", "n": 1}])
-    assert read_route_records_kept(root) == read_route_records(root)
+    assert synced_records() == read_route_records(root)
     append_route_records(root, [{"format": "agroute-route-attach-v1", "route_id": "route-1", "n": n} for n in (2, 3)])
-    kept_view = read_route_records_kept(root)
+    kept_view = synced_records()
     assert kept_view == read_route_records(root)
     assert len(kept_view) == 3
-    # A changed history (a row removed, another appended) is read again from the start.
+    # A changed history (a row removed) resets the incremental index view and matches a fresh read.
     with closing(sqlite3.connect(root / "routes.sqlite3")) as con:
         con.execute("DELETE FROM route_events WHERE sequence = (SELECT max(sequence) FROM route_events)")
         con.commit()
-    assert read_route_records_kept(root) == read_route_records(root)
-    assert len(read_route_records_kept(root)) == 2
+    assert synced_records() == read_route_records(root)
+    assert len(synced_records()) == 2
+
+
+def _facts(events: list[dict]) -> list[tuple]:
+    return sorted(
+        (e["agent_id"], e["event"], e["reason"], e["source"], e["route_id"], e["model"], str(e["at"]))
+        for e in events
+    )
+
+
+def _outcome(read):
+    try:
+        return read()
+    except Exception as exc:
+        return type(exc)
+
+
+def test_the_size_limit_of_a_database_copy_is_part_of_what_a_kept_read_stands_for(tmp_path, monkeypatch):
+    state = CodexState(tmp_path / "codex")
+    writer = None
+    try:
+        state.add_thread(OWNER, source="cli", cwd=tmp_path)
+        writer = sqlite3.connect(state.state_db)
+        writer.execute("PRAGMA journal_mode=WAL")
+        writer.execute("PRAGMA wal_autocheckpoint=0")
+        writer.execute(
+            "INSERT INTO threads (id, rollout_path, created_at, updated_at, source, model, reasoning_effort, archived, cwd) "
+            "VALUES (?, ?, 1797120000, 1797120060, ?, 'gpt-5.4', 'high', 0, ?)",
+            (CHILD_A, str(state.write_rollout(CHILD_A, [])), _spawn_source(OWNER), str(tmp_path)),
+        )
+        writer.commit()
+        state.add_turn(CHILD_A, status="completed", started_at=1797120020, completed_at=1797120030)
+        now = datetime(2026, 12, 13, 10, tzinfo=timezone.utc)
+
+        def scan():
+            Path(f"{state.state_db}-shm").unlink(missing_ok=True)
+            return _outcome(
+                lambda: _facts(CodexNativeTracker(state.root).scan([OWNER], now=now, reads=source_reads.SourceReads()))
+            )
+
+        def unkept():
+            source_reads.KEPT.clear()
+            return scan()
+
+        within = unkept()
+        assert within and within == scan()
+        monkeypatch.setattr(native_codex, "_MAX_SQLITE_SNAPSHOT_COPY_BYTES", 1)
+        over = scan()
+        assert over != within
+        assert over == unkept()
+        monkeypatch.undo()
+        assert scan() == within
+    finally:
+        if writer is not None:
+            writer.close()
+        state.close()
+
+
+def test_one_antigravity_pass_gives_each_repository_what_its_own_scan_gives(tmp_path, monkeypatch):
+    state = AgyState(Path(os.environ["AGROUTE_AGY_STATE_DIR"]))
+    try:
+        _seed(state)
+        now = datetime(2026, 12, 13, 10, tzinfo=timezone.utc)
+        requests = [([AGY_ROOT], tmp_path), ([DEAD_ROOT], None), ([AGY_ROOT, DEAD_ROOT], tmp_path), ([], None)]
+
+        grouped = AgyNativeTracker(state.root).scan_many(requests, now=now, reads=source_reads.SourceReads())
+
+        alone = [AgyNativeTracker(state.root).scan(owners, now=now) for owners, _ in requests]
+        assert [_facts(events) for events in grouped] == [_facts(events) for events in alone]
+        assert grouped[0] and grouped[2] and not grouped[3]
+        assert not {id(e) for e in grouped[0]} & {id(e) for e in grouped[2]}
+
+        real = AgyNativeTracker._owner_events
+
+        def fails_for_one(self, owner, *args, **kwargs):
+            if owner == DEAD_ROOT:
+                raise OSError("unreadable")
+            return real(self, owner, *args, **kwargs)
+
+        monkeypatch.setattr(AgyNativeTracker, "_owner_events", fails_for_one)
+        partial = AgyNativeTracker(state.root).scan_many(requests, now=now, reads=source_reads.SourceReads())
+        assert [_facts(events) for events in partial] == [_facts(alone[0]), [], [], []]
+        with pytest.raises(OSError):
+            AgyNativeTracker(state.root).scan([DEAD_ROOT], now=now)
+    finally:
+        state.close()
+
+
+def test_one_claude_pass_gives_each_repository_what_its_own_scan_gives(tmp_path):
+    def machine(name: str) -> _Runtime:
+        runtime = _Runtime(tmp_path / name)
+        runtime.boot()
+        runtime.claude_process(4242, CLAUDE_SESSION, started=CLAUDE_BOOT + 500)
+        runtime.meta("done", finished=True)
+        runtime.meta("open")
+        runtime.meta("other", session=OTHER_SESSION)
+        runtime.notify("open", "completed")
+        return runtime
+
+    requests = [
+        ([CLAUDE_SESSION], tmp_path), ([OTHER_SESSION], None), ([CLAUDE_SESSION, OTHER_SESSION], None), ([], None)
+    ]
+
+    grouped = machine("grouped").tracker().scan_many(requests, reads=source_reads.SourceReads())
+
+    runtime = machine("alone")
+    alone = [runtime.tracker().scan(owners) for owners, _ in requests]
+
+    def facts(events):
+        return sorted((e["agent_id"], e["event"], e["reason"], e["source"]) for e in events)
+
+    assert [facts(events) for events in grouped] == [facts(events) for events in alone]
+    assert grouped[0] and grouped[1] and not grouped[3]
+    assert not {id(e) for e in grouped[0]} & {id(e) for e in grouped[2]}
+
+
+def test_a_file_read_in_the_clock_tick_it_was_written_in_is_read_again(tmp_path, monkeypatch):
+    path = tmp_path / "state.json"
+    path.write_text("one", encoding="utf-8")
+    written = max(path.stat().st_mtime_ns, path.stat().st_ctime_ns)
+    reads: list[str] = []
+
+    def read() -> str:
+        reads.append(path.read_text(encoding="utf-8"))
+        return reads[-1]
+
+    def state() -> str:
+        return source_reads.kept(("test-state", str(path)), source_reads.file_stamp(path), read)
+
+    monkeypatch.setattr(source_reads, "_clock_ns", lambda: written)
+    assert [state(), state()] == ["one", "one"] and len(reads) == 2
+    monkeypatch.setattr(source_reads, "_clock_ns", lambda: written + 5_000_000)
+    assert state() == "one" and len(reads) == 3
+    monkeypatch.setattr(source_reads, "_clock_ns", lambda: written + 1_000_000_000)
+    assert [state(), state(), state()] == ["one"] * 3 and len(reads) == 4
+
+
+def test_an_appended_file_is_read_from_where_the_last_read_ended(tmp_path, monkeypatch):
+    path = tmp_path / "rows.jsonl"
+    parsed: list[dict] = []
+
+    def fields(row: dict) -> dict:
+        parsed.append(row)
+        return {"n": row["n"]}
+
+    def read() -> list[dict]:
+        rows, _ = source_reads.appended_rows(("test-rows", str(path)), path, fields)
+        assert rows == [{"n": json.loads(line)["n"]} for line in path.read_text().splitlines() if line.endswith("}")]
+        return rows
+
+    def write(rows: list[int], mode: str = "a", whole: bool = True) -> None:
+        with path.open(mode, encoding="utf-8") as handle:
+            handle.write("".join(json.dumps({"n": n, "pad": "x" * 10}) + "\n" for n in rows)[: None if whole else -4])
+
+    assert source_reads.appended_rows(("test-rows", str(path)), path, fields) == ([], False)
+    write([1, 2, 3])
+    assert len(read()) == 3 and len(parsed) == 3
+    read()
+    assert len(parsed) == 3
+    write([4, 5])
+    assert len(read()) == 5 and len(parsed) == 5
+    write([6], whole=False)
+    assert len(read()) == 5
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write('x"}\n')
+    assert [row["n"] for row in read()] == [1, 2, 3, 4, 5, 6]
+    del parsed[:]
+    size = path.stat().st_size
+    monkeypatch.setattr(source_reads, "_clock_ns", lambda: path.stat().st_mtime_ns)
+    assert len(read()) == 6
+    del parsed[:]
+    write([7, 8, 9, 1, 2, 3], mode="w")
+    assert path.stat().st_size == size
+    assert [row["n"] for row in read()] == [7, 8, 9, 1, 2, 3] and len(parsed) == 6
+    write([4], mode="w")
+    assert [row["n"] for row in read()] == [4]
+    path.unlink()
+    assert source_reads.appended_rows(("test-rows", str(path)), path, fields)[0] == []
+
+
+def test_an_earlier_line_changed_in_a_log_is_seen_once_the_file_is_replaced(tmp_path):
+    path = tmp_path / "outcomes.jsonl"
+
+    def lines(first: str, count: int) -> str:
+        outcomes = [first] + ["failed"] * (count - 1)
+        return "".join(
+            json.dumps({"id": n, "outcome": outcome, "pad": "x" * 2000}) + "\n" for n, outcome in enumerate(outcomes)
+        )
+
+    def read() -> list[str]:
+        rows, _ = source_reads.appended_rows(("test-rows", str(path)), path, lambda row: row["outcome"])
+        return rows
+
+    path.write_text(lines("failed", 10), encoding="utf-8")
+    assert read() == ["failed"] * 10
+    replacement = tmp_path / "outcomes.jsonl.new"
+    replacement.write_text(lines("passed", 11), encoding="utf-8")
+    replacement.replace(path)
+    assert read() == ["passed"] + ["failed"] * 10
+
+
+def test_a_new_turn_reads_only_the_turns_of_its_own_thread(tmp_path, monkeypatch):
+    state = CodexState(tmp_path / "codex")
+    try:
+        state.add_thread(OWNER, source="cli", cwd=tmp_path)
+        children = [f"01a26cec-077c-7051-a082-0000000000b{n}" for n in range(4)]
+        for child in children:
+            state.add_thread(child, source=_spawn_source(OWNER), cwd=tmp_path)
+            state.add_turn(child, status="completed", started_at=1797120020, completed_at=1797120030)
+        read: list[set[bytes]] = []
+        real = CodexNativeTracker._turns_from_rows
+        monkeypatch.setattr(
+            CodexNativeTracker,
+            "_turns_from_rows",
+            staticmethod(lambda rows: read.append({row[1] for row in rows}) or real(rows)),
+        )
+        now = datetime(2026, 12, 13, 10, tzinfo=timezone.utc)
+
+        def scan():
+            return _facts(CodexNativeTracker(state.root).scan([OWNER], now=now, reads=source_reads.SourceReads()))
+
+        first = scan()
+        assert len(first) == 4 and len(read) == 4
+        del read[:]
+        state.add_turn(
+            children[2], turn_id="turn-2", ordinal=2, status="interrupted",
+            started_at=1797120040, completed_at=1797120050,
+        )
+        second = scan()
+        assert read == [{children[2].encode()}]
+        assert second != first
+        source_reads.KEPT.clear()
+        assert scan() == second
+    finally:
+        state.close()
 
 
 # -- the terminal screen does not read again the moment a read ends --------------------------------------

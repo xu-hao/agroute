@@ -334,7 +334,7 @@ required application dependency.
 | `usage.json` | Native usage, reset and availability evidence |
 | `prices.json` | Validated local price resolutions and expiry |
 | `credit_calibration.json` | Pool snapshots and calibration statistics (in the user spool unless state is explicitly selected) |
-| `routes.sqlite3` | Authoritative route, worker attachment, completion, and closure history plus lightweight decision-summary cache |
+| `routes.sqlite3` | Authoritative route, worker attachment, completion, and closure history plus compact route, decision, and observation indexes |
 | howhard's own store | Decisions, execution outcomes, accounting and semantic memory |
 
 `agr list`, `agr show` and `agr tui` combine route and howhard evidence

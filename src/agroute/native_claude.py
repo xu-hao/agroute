@@ -357,6 +357,28 @@ class ClaudeNativeTracker:
 
     # -- scan ------------------------------------------------------------------------------
 
+    def scan_live(
+        self, requests: Iterable[tuple], *, reads: SourceReads | None = None
+    ) -> list[tuple[list[dict], set[str]]] | None:
+        """`scan` for `(sessions, live_only, project_root)` requests, skipping dead `live_only` sessions.
+
+        A subagent runs only while a live `claude` process holds its session. Each request gets
+        `(events, live)`: the events of `sessions` and of those of `live_only` held by a live process.
+        `None` when live processes cannot be read.
+        """
+        reads = reads if reads is not None else SourceReads()
+        held = reads.once(("claude-live", str(self.tasks_root), str(self.proc_root)), self._live_sessions)
+        if held is None:
+            return None
+        batch: list[tuple[list[str], Path | None]] = []
+        live_sets: list[set[str]] = []
+        for sessions, live_only, root_dir in requests:
+            live = {session for session in _session_ids(live_only) if session in held}
+            live_sets.append(live)
+            batch.append(([*_session_ids(sessions), *sorted(live)], root_dir))
+        scanned = self.scan_many(batch, reads=reads)
+        return list(zip(scanned, live_sets))
+
     def scan(self, owner_sessions: Iterable[object] | None, *, reads: SourceReads | None = None) -> list[dict]:
         """Return agent events for the subagents of `owner_sessions` found in runtime state."""
         return self._scan_requests([(owner_sessions, None)], reads, strict=True)[0]

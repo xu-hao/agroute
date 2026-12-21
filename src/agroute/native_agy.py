@@ -484,6 +484,56 @@ class AgyNativeTracker:
         db_path = self.state_dir / "conversation_summaries.db"
         return reads.fresh(("agy-summaries", str(db_path)), db_change_stamp(db_path), self._summaries)
 
+    @staticmethod
+    def _owners(owner_sessions: Iterable[str | dict] | None) -> dict[str, None]:
+        owners: dict[str, None] = {}
+        for session in owner_sessions or ():
+            if isinstance(session, dict):
+                if session.get("host") not in (None, "agy"):
+                    continue
+                session = session.get("session_id")
+            if valid_conversation_id(session):
+                owners[session] = None
+        return owners
+
+    def scan_live(
+        self,
+        requests: Iterable[tuple[Iterable[str | dict], Iterable[str | dict], Path | None]],
+        *,
+        now: datetime | None = None,
+        reads: SourceReads | None = None,
+    ) -> list[tuple[list[dict], set[str]]] | None:
+        """`scan` for `(sessions, live_only, project_root)` requests, skipping dead `live_only` conversations.
+
+        A child runs only while the process owning its root conversation holds the presence lock.
+        Each request gets `(events, live)`: the events of `sessions` and of those of `live_only`
+        whose root's lock is held or cannot be told (`live`). `None` when `/proc/locks` cannot be read.
+        """
+        reads = reads if reads is not None else SourceReads()
+        locks = reads.once(("proc-locks", str(self.proc_root)), lambda: read_proc_locks(self.proc_root))
+        if locks is None:
+            return None
+        summaries = self._shared_summaries(reads)
+        batch: list[tuple[list[str], Path | None]] = []
+        live_sets: list[set[str]] = []
+        for sessions, live_only, root_dir in requests:
+            live: set[str] = set()
+            for owner in self._owners(live_only) if summaries is not None else ():
+                root = self._root_of(owner, summaries)
+                if (
+                    root is None
+                    or reads.once(
+                        ("agy-alive", str(self.state_dir), root),
+                        lambda root=root: self._owner_alive(root, locks),
+                    )
+                    is not False
+                ):
+                    live.add(owner)
+            live_sets.append(live)
+            batch.append(([*self._owners(sessions), *sorted(live)], root_dir))
+        scanned = self.scan_many(batch, now=now, reads=reads)
+        return list(zip(scanned, live_sets))
+
     def scan(
         self,
         owner_sessions: Iterable[str | dict],
