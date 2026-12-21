@@ -59,7 +59,7 @@ name = "agroute"
 
 [tool.flit.sdist]
 include = ["AGENTS.md", "CHANGELOG.md", "LICENSE", "AGENTS.snippet.md", ".readthedocs.yaml", "plugin.json", "hooks.json", "hooks/", ".agents/", ".claude-plugin/", ".antigravity-plugin/", "docs/", "scripts/", "skills/", "tests/"]
-exclude = ["docs/_build/"]
+exclude = ["docs/_build/", "docs/assets/route.svg", "tests/fixtures/howhard-receipts/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
