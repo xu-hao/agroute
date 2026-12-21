@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-- Build the sdist and wheel with flit_core. Every file has mode 0644, or 0755 for an executable script, whatever the umask. The release check refuses files others cannot read. The sdist no longer contains MANIFEST.in, setup.cfg, or egg-info, and the wheel no longer contains top_level.txt.
+- Build the sdist and wheel with flit_core. Every file has mode 0644, or 0755 for an executable script, whatever the umask. The release check requires exact 0644 or 0755 modes matching tracked Git file modes, checks symlink targets, and refuses untracked archive members. The sdist no longer contains MANIFEST.in, setup.cfg, or egg-info, and the wheel no longer contains top_level.txt.
 
 - Reconcile CLI worker exits with matched outcomes in linked worktrees. Stop reminders address the owning route store. `agr close --obs` can link receipt-matched observations and read an explicitly selected howhard store (#291).
 
