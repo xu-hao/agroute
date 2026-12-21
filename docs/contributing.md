@@ -61,7 +61,37 @@ the gate reads whose value is the same for every submitter, so lands from differ
 can batch. `PATH` is not declared; the gate gets the host's gate PATH (`/usr/bin:/bin` today,
 which is why `uv` is also looked for in `$HOME/.local/bin`; the lookup can go once the host
 sets a gate PATH). Run it without any activated environment, for example
-`agc run --label "agroute gate" --resource cpu=4 --resource memory=4294967296 -- bash scripts/check`. Gate and publish through a single `agc land` request using that
+`agc run --label "agroute gate" --no-overflow --resource cpu=4 --resource memory=4294967296 -- bash scripts/check`. Gate and publish through a single `agc land` request using that
 command when a change is ready to land. Never push directly to the target branch or bypass
 the coordinator verdict. Documentation-only changes follow the narrower exemption in the
 root guardrails. End changed work with the [session handoff](session_handoff_format.md).
+
+### Overflow runs and host-bound checks
+
+This repository declares `.agcoord/overflow.json` and `.agcoord/Dockerfile` so portable
+`agc run` checks can overflow to remote pools without a host virtual environment or
+workstation paths. The Dockerfile uses `"context": "."`, copies only `pyproject.toml` and
+`uv.lock`, and installs `git`, `uv`, and the locked `test` and `docs` extras into
+`/opt/agroute-venv` on `PATH` (with `/workspace` as the working directory). Because the
+source layer omits `.git`, ignored files, and host state, `[run]` permits overflow while
+`[gate]` keeps `no_overflow = true`.
+
+Install the checked-out package offline into `/opt/agroute-venv` before running portable
+`agc run` commands so subprocess tests and the `agr` console script resolve `/workspace`:
+
+```sh
+agc run --label "agroute tests" -- bash -c \
+  'uv pip install --python /opt/agroute-venv/bin/python --offline --no-deps --no-build-isolation -e . && python -m pytest'
+```
+
+Pass `--no-overflow` for checks that require `.git` history, host virtual environments,
+non-root filesystem permission enforcement, or live host CLI state:
+
+- `bash scripts/check` (runs `scripts/verify-wheel.py` against the Git index and builds
+  `.venv-gate` via `uv sync`).
+- `tests/test_archive_modes.py` (clones the checkout with `git clone --local`).
+- Permission-denial tests (`tests/test_config_and_state.py::test_plan_explains_unwritable_sqlite_journal`
+  and `tests/test_codex_native_tracker.py::test_oversized_db_and_unrecovered_wal_or_rollback_journal_never_copy_to_tmp`),
+  since the default container image runs as `root` where `chmod 0o555` remains writable.
+- Any live host CLI probe or check that inspects host tool installations outside the
+  container.
