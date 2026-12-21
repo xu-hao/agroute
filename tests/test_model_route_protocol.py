@@ -501,7 +501,7 @@ def test_stop_reminder_lists_open_routes_flags_unlinked_launches_and_gives_comma
     reason = response["reason"]
     for route in (linked, unlinked):
         assert route["route_id"] in reason
-        assert f"agr close {route['route_id']} --status done" in reason
+        assert f"howhard observe {route['decision_id']} <clean|loud|silent|interrupted>" in reason
         assert f"agr close {route['route_id']} --status cancelled" in reason
     lines = {line for line in reason.splitlines() if linked["route_id"] in line or unlinked["route_id"] in line}
     unlinked_line = next(line for line in lines if unlinked["route_id"] in line and "no linked launch" in line)
@@ -532,7 +532,8 @@ def test_stop_reminder_names_the_close_command_for_a_raw_native_route(env, monke
                      {"session_id": SESSION, "cwd": str(repo), "stop_hook_active": False})
     reason = response["reason"]
     assert cont in reason
-    assert f"agr close {cont} --status done" in reason
+    assert "howhard observe <TASK> claude/claude-sonnet-5-5 high" in reason
+    assert f"agr close {cont} --obs <EXECUTION_ID>" in reason
 
 
 def test_stop_reminder_bounds_a_long_route_list(env, monkeypatch, capsys):
@@ -634,9 +635,9 @@ def separate_store(tmp_path, monkeypatch):
     return repo, common / "howhard", cfg, router
 
 
-def _cli_plan(router, review=False):
+def _cli_plan(router, review=False, decision_id="1" * 64):
     return router.plan("claude", {
-        "decision_id": "1" * 64, "chosen": {"model": "codex/gpt-6.2-sol", "effort": "high"},
+        "decision_id": decision_id, "chosen": {"model": "codex/gpt-6.2-sol", "effort": "high"},
         "needs_review": review, "cap_met": not review,
     }, prompt="test worker", session_id=SESSION)
 
@@ -677,16 +678,31 @@ def test_cli_worker_observation_order(separate_store, tmp_path, monkeypatch, cap
     assert (row["execution_id"], row["outcome"], reminder) == ("worker-run", "clean", {})
 
 
-@pytest.mark.parametrize("state", ["routed", "review", "done"])
+@pytest.mark.parametrize("state", ["routed", "review", "done", "continuation"])
 @pytest.mark.parametrize("action", ["finished", "abandoned or never launched"])
 def test_stop_commands_run_from_other_project(separate_store, tmp_path, monkeypatch, capsys, state, action):
-    repo, _, cfg, router = separate_store
-    plan = _cli_plan(router, state == "review")
+    from howhard import decisions, native, payload_store
+    from howhard.config import load_config
+    from howhard.state import claim
+
+    repo, journal, cfg, router = separate_store
+    monkeypatch.setenv("HOME", str(tmp_path))
+    monkeypatch.chdir(repo)
+    hh = load_config()
+    claim(hh)
+    receipt = json.loads((Path(__file__).parent / "fixtures/howhard-receipts/decision-v11-capability-v6.json").read_text())
+    native.register(hh, receipt["native_candidates"])
+    receipt["project_identity"] = hh.project_identity
+    decision_id = decisions.digest(receipt)
+    payload_store.put(hh, "decisions", decision_id, decisions.canonical(receipt))
+    plan = _cli_plan(router, state == "review", decision_id)
     rid = plan["route_id"]
+    if state == "continuation":
+        rid = router.close_route(rid, switched_to="codex/gpt-6.2-sol", effort="high")["continuation_route_id"]
     if state == "done":
         assert main(["exec", rid, "--config", str(cfg), "--no-channel", "--", "true"]) == 0
         capsys.readouterr()
-    assert router.show_route(rid)["route_status"] == state
+    assert router.show_route(rid)["route_status"] == ("routed" if state == "continuation" else state)
     response = _hook(monkeypatch, capsys, cfg, "stop", "claude", {"session_id": SESSION, "cwd": str(repo)})
     line = next(s.strip() for s in response["reason"].splitlines() if s.strip().startswith(action + ":"))
     command = line.split(": ", 1)[1]
@@ -697,13 +713,29 @@ def test_stop_commands_run_from_other_project(separate_store, tmp_path, monkeypa
     cli = bindir / "agr"
     cli.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -m agroute "$@"\n')
     cli.chmod(0o755)
-    monkeypatch.setenv("PATH", str(bindir) + os.pathsep + os.environ["PATH"])
     monkeypatch.setenv("PYTHONPATH", str(Path(__file__).resolve().parents[1] / "src"))
-    subprocess.run(command, shell=True, check=True, cwd=tmp_path)
+    other = tmp_path / "other checkout"
+    subprocess.run(["git", "init", "-q", str(other)], check=True)
+    monkeypatch.setenv("PATH", str(bindir) + os.pathsep + str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"])
+    if action == "finished":
+        assert "howhard observe " in command
+        task = tmp_path / "task"
+        task.write_text(receipt["context"]["task_text"])
+        context = tmp_path / "context.json"
+        context.write_text(json.dumps(receipt["context"]["project_context"]))
+        for token, value in {
+            "<clean|loud|silent|interrupted>": "clean", "<EXECUTION_ID>": "worker-run",
+            "<TASK>": "task", "<ORIGINAL_TASK_FILE>": str(task), "<ORIGINAL_CONTEXT_JSON>": str(context),
+        }.items():
+            command = command.replace(token, shlex.quote(value))
+    subprocess.run(command, shell=True, check=True, cwd=other)
     final = router.show_route(rid, all_repos=False)
     assert final["route_status"] == ("done" if action == "finished" else "cancelled")
     if action == "finished":
-        assert final["outcome"] == "unscored"
+        assert (final["outcome"], final["execution_id"]) == ("clean", "worker-run")
+        observation = json.loads((journal / "pending.jsonl").read_text())
+        assert observation["id"] == "worker-run"
+        assert observation.get("decision_id") == (None if state == "continuation" else decision_id)
     assert _hook(monkeypatch, capsys, cfg, "stop", "claude", {"session_id": SESSION, "cwd": str(repo)}) == {}
 
 def test_explicit_link_rejects_a_different_decision(separate_store, capsys):
@@ -713,3 +745,13 @@ def test_explicit_link_rejects_a_different_decision(separate_store, capsys):
     assert main(["close", plan["route_id"], "--config", str(cfg), "--obs", "worker-run"]) == 1
     assert "belongs to another decision" in capsys.readouterr().err
     assert router.show_route(plan["route_id"])["route_status"] == "routed"
+
+
+def test_stop_omits_worker_closed_with_note(separate_store, monkeypatch, capsys):
+    repo, _, cfg, router = separate_store
+    rid = _cli_plan(router)["route_id"]
+    flags = ["--config", str(cfg), "--no-user-config"]
+    assert main(["exec", rid, *flags, "--no-channel", "--", "true"]) == 0
+    assert main(["close", rid, *flags, "--status", "done", "--note", "Measured separately"]) == 0
+    capsys.readouterr()
+    assert _hook(monkeypatch, capsys, cfg, "stop", "claude", {"session_id": SESSION, "cwd": str(repo)}) == {}

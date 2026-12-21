@@ -24,6 +24,8 @@ from .routes import (
     ROUTE_ENDED_FORMAT,
     ROUTE_STALE_FORMAT,
     _agent_events_by_agent,
+    _observation_root,
+    _resolve_howhard_root,
     load_repository_routes,
     registered_repositories,
     store_holds_route,
@@ -1060,12 +1062,31 @@ def _handle_post_tool(config, host: str, payload: dict, now_dt) -> dict:
     return {}
 
 
+def _finished_command(route: dict, project: Path, state_root: Path) -> str:
+    journal = _observation_root(project, _resolve_howhard_root(project, state_root))
+    store = " --state-dir " + shlex.quote(str(journal)) if journal is not None else ""
+    outcome = "<clean|loud|silent|interrupted>"
+    decision = route.get("decision_id")
+    if decision and not route.get("host_affinity_applied"):
+        return f"howhard observe {shlex.quote(decision)} {outcome} --id <EXECUTION_ID> --json{store}"
+
+    cell = shlex.quote(route["qualified_model"])
+    if route.get("effort") is not None:
+        cell += " " + shlex.quote(route["effort"])
+    close = shlex.join(["agr", "close", route["route_id"]])
+    return (
+        f"howhard observe <TASK> {cell} {outcome} --native --id <EXECUTION_ID> "
+        f"--text-file <ORIGINAL_TASK_FILE> --project-context <ORIGINAL_CONTEXT_JSON> --json{store} "
+        f"&& {close} --obs <EXECUTION_ID> --state-dir {shlex.quote(str(state_root))} --json"
+    )
+
+
 def _stop_reminder(open_items: list[tuple[Path, Path, dict]], *, closing: str) -> str:
     """Reconcile the coordinator's open routes: what is open, whether a launch is linked, what to run."""
     linked_by_root: dict[Path, set[str]] = {}
     lines = [
         f"{len(open_items)} agroute route(s) from this conversation have no howhard observation or "
-        f"agr close yet. Whether these agents finished rests on what you report, so record the howhard outcome, or close without scoring:"
+        f"agr close yet. Whether these agents finished rests on what you report, so record the howhard outcome for finished work or cancel an abandoned route:"
     ]
     for cr, sr, route in open_items[:_REMINDER_MAX_ROUTES]:
         rid = route["route_id"]
@@ -1082,9 +1103,10 @@ def _stop_reminder(open_items: list[tuple[Path, Path, dict]], *, closing: str) -
         else:
             state = "wrapped agr exec worker"
         lines.append(f"- {rid} ({route.get('target_agent')}/{route.get('model')}, {route.get('execution_mode')}): {state}")
-        for label, status in (("finished", "done"), ("abandoned or never launched", "cancelled")):
-            command = shlex.join(["agr", "close", rid, "--status", status, "--state-dir", str(sr)])
-            lines.append(f"    {label}: (cd {shlex.quote(str(cr))} && {command})")
+        owner = shlex.quote(str(cr))
+        cancel = shlex.join(["agr", "close", rid, "--status", "cancelled", "--state-dir", str(sr)])
+        lines.append(f"    finished: (cd {owner} && {_finished_command(route, cr, sr)})")
+        lines.append(f"    abandoned or never launched: (cd {owner} && {cancel})")
     if len(open_items) > _REMINDER_MAX_ROUTES:
         lines.append(
             f"- ...and {len(open_items) - _REMINDER_MAX_ROUTES} more open route(s); "

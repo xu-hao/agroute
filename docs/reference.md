@@ -1486,7 +1486,7 @@ verified and model-reported counts:
     `not continuationActive` and `executionNum == 0`, `{"decision": "block", ...}` on
     Claude/Codex) so forgotten observations/closures complete cleanly. The reminder lists the
     open routes with whether each has a linked launch and the scoped
-    `agr close` commands (see {ref}`native-route-protocol`); on `USER_CANCELED`,
+    `howhard observe` and `agr close` commands (see {ref}`native-route-protocol`); on `USER_CANCELED`,
     `ERROR`, budget/invocation limits, or repeated Antigravity idle stop, it appends
     `agroute-route-stale-v1` events and releases unspent reservations.
   - `session-end` appends `agroute-route-stale-v1` events and releases unspent reservations
@@ -1680,9 +1680,13 @@ linked launch` until then.
 **Stop reconciliation.** `agr hook stop` (a `block` on Claude Code and Codex when
 `stop_hook_active` is false, a `continue` on Antigravity when idle) lists the coordinator's open
 routes, at most eight with a count of the rest. Each entry says whether its launch is linked
-(`launch linked`, or `no linked launch`), and gives commands to close the route as done without scoring or as cancelled.
-Each command selects the owning project and route store so it works from another checkout.
-To score a completed worker, use the feedback instructions from its plan.
+(`launch linked`, or `no linked launch`), and gives a `finished` command to record the outcome in the owning project.
+For a receipt-matched route, fill in `howhard observe DECISION_ID <clean|loud|silent|interrupted>
+--id <EXECUTION_ID> --json`. Host-affinity overrides and continuations use the actual
+model and effort with `howhard observe <TASK> … --native`, then link the execution
+with `agr close ROUTE --obs <EXECUTION_ID>`. For abandoned or never-launched work,
+use the printed `agr close ROUTE --status cancelled`. Each command changes to the owning
+project, and each close selects the owning route store, so either path works from another checkout.
 
 Failure modes and how they show (`agr list`, `agr tui`, snapshots):
 
