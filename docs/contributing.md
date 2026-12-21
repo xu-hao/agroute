@@ -61,7 +61,46 @@ the gate reads whose value is the same for every submitter, so lands from differ
 can batch. `PATH` is not declared; the gate gets the host's gate PATH (`/usr/bin:/bin` today,
 which is why `uv` is also looked for in `$HOME/.local/bin`; the lookup can go once the host
 sets a gate PATH). Run it without any activated environment, for example
-`agc run --label "agroute gate" --resource cpu=4 --resource memory=4294967296 -- bash scripts/check`. Gate and publish through a single `agc land` request using that
+`agc run --label "agroute gate" --no-overflow --resource cpu=4 --resource memory=4294967296 -- bash scripts/check`. Gate and publish through a single `agc land` request using that
 command when a change is ready to land. Never push directly to the target branch or bypass
 the coordinator verdict. Documentation-only changes follow the narrower exemption in the
 root guardrails. End changed work with the [session handoff](session_handoff_format.md).
+
+### Overflow runs and host-bound checks
+
+This repository declares `.agcoord/overflow.json` and `.agcoord/Dockerfile` so portable
+`agc run` checks can overflow to remote pools without a host virtual environment or
+workstation paths. The Dockerfile uses `"context": "."`, copies only `pyproject.toml` and
+`uv.lock`, runs as non-root `runner` (`uid 1000`), and installs `git`, `uv`, and the locked
+`test` and `docs` extras into `/opt/agroute-venv` on `PATH` (with `/workspace` as the
+working directory). A `.pth` file and `/opt/agroute-venv/bin/agr` shim resolve
+`/workspace/src` out of the box, so plain portable pytest commands work without setup:
+
+```sh
+agc run --label "agroute tests" -- python -m pytest -q --ignore=tests/test_archive_modes.py
+```
+
+If a command needs `agroute` distribution metadata (for example, `importlib.metadata` or
+Sphinx `docs/conf.py`), run an offline editable install first (`/opt/agroute-venv` is owned
+by `runner`), and write build outputs under `/tmp` because the copied `/workspace` source
+layer is read-only to non-root users:
+
+```sh
+agc run --label "agroute docs" -- bash -c \
+  'uv pip install --python /opt/agroute-venv/bin/python --offline --no-deps --no-build-isolation -e . && python -m sphinx -W --keep-going -b html -d /tmp/agroute-docs/doctrees docs /tmp/agroute-docs/html'
+```
+
+Because the source layer omits `.git`, ignored files, and host state, `[run]` permits
+overflow while `[gate]` keeps `no_overflow = true`. Pass `--no-overflow` for checks that
+require `.git` history, host virtual environments, or live host CLI state:
+
+- `bash scripts/check` (runs `scripts/verify-wheel.py` against the Git index and builds
+  `.venv-gate` via `uv sync`).
+- `tests/test_archive_modes.py` (clones the checkout with `git clone --local`).
+- Container PID-namespace-bound liveness tests
+  (`tests/test_active_worker_liveness_and_hook_safety.py::test_cli_worker_background_pid_and_sync_exit_update_routed_count_and_support_resume`
+  and `tests/test_e2e_route_tracking.py::test_real_bash_lc_plan_keeps_daemon_owner_and_codex_hook`),
+  because `liveness._namespace_local_processes` intentionally rejects PIDs when running in an
+  isolated PID namespace whose PID 1 is not a host init process.
+- Any live host CLI probe or check that inspects host tool installations outside the
+  container.

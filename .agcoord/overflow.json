@@ -1,0 +1,4 @@
+{
+  "dockerfile": ".agcoord/Dockerfile",
+  "context": "."
+}
