@@ -1862,9 +1862,11 @@ def active_reserved_credit_by_pool(
     hh_candidates = [config.state_root.parent / "howhard", config.capture_root / ".howhard"]
     if not getattr(config, "explicit_state", False):
         hh_candidates.insert(1, config.capture_root / ".git" / "howhard")
+    store_db = config.state_root / "routes.sqlite3"
+    obs_store_db = store_db if store_db.is_file() else None
     for cand in hh_candidates:
         if cand.is_dir():
-            dec_map, _ = _load_hh_observations(cand)
+            dec_map, _ = _load_hh_observations(cand, obs_store_db)
             obs_by_decision.update(dec_map)
     totals: dict[tuple[str, str], float] = {}
     for entry in entries:

@@ -1,36 +1,82 @@
-"""Lossless SQLite route events and cross-process howhard 4.0 decision-summary caching.
+"""Lossless SQLite route events, their typed index, and cross-process howhard decision-summary caching.
 
 SQLite's immediate transactions serialize writes and cache misses. The default
 rollback journal also permits read-only access without writable WAL sidecars.
+
+`route_events` is the authoritative append-only log and is never shortened or rewritten.
+`route_index` and `route_summaries` store the typed index columns and compact list-row fields
+(without `invocation`, `fallback`, `feedback`, `task_text`, `note`, or `forecasts`), verified
+against `route_index_meta` and `route_events`. Missing, behind, stale, or corrupted indexes are
+rebuilt from `route_events` (persisted when writable, or in memory when read-only).
 """
 
+from __future__ import annotations
+
 from contextlib import contextmanager
+from datetime import datetime, timezone
 import json
 import os
 from pathlib import Path
 import sqlite3
-import stat
+import zlib
 
-from .source_reads import KEPT, db_change_stamp, touch
-from .validation import AgRouteError
+from .observations import label_hint
+from .source_reads import KEPT, db_change_stamp, kept
+from .validation import AgRouteError, format_timestamp
 
 DATABASE = "routes.sqlite3"
 HOWHARD_PAYLOADS_DB = "payloads.sqlite3"
+ROUTE_CLOSE_FORMAT = "agroute-route-close-v1"
+ROUTE_ATTACH_FORMAT = "agroute-route-attach-v1"
+ROUTE_ENDED_FORMAT = "agroute-route-ended-v1"
+ROUTE_STALE_FORMAT = "agroute-route-stale-v1"
+AGENT_EVENT_FORMAT = "agroute-agent-event-v1"
+CLOSE_STATUSES = ("done", "switched", "cancelled")
 _HEX64 = frozenset("0123456789abcdef")
-# A decision's summary never changes once it was read from the receipt's own row (the id is the receipt's
-# hash), so the process keeps its JSON text and decodes a fresh copy for each caller. A summary taken from a
-# store while the receipt database was unreadable is not kept.
-_SUMMARY_TEXT: dict[tuple, str] = {}
-# `<store>` -> (the stamps of the store and the receipt database, the decisions found without a receipt
-# row under those stamps).
-_SUMMARY_MISS: dict[str, tuple[tuple, set[tuple]]] = {}
-# `<store>` -> (highest event sequence, event count, decoded records), for `read_route_records_kept`.
-_ROUTE_EVENTS: dict[str, tuple[int, int, list[dict]]] = {}
-# The stores whose kept records, entries or misses changed since they were last saved for other processes.
-CHANGED_STORES: set[str] = set()
+_INDEX_VERSION = 2
+_INDEX_COL_TUPLE = (
+    "sequence", "kind", "route_id", "at", "decision_id", "host", "target_agent", "model", "session", "agent", "extra",
+)
+_INDEX_COLUMNS = ", ".join(_INDEX_COL_TUPLE)
+_SUMMARY_COL_TUPLE = ("sequence", "summary")
+_META_COL_TUPLE = ("singleton", "version", "top_sequence", "event_count", "checksum")
+_DECISION_INDEX_COL_TUPLE = ("decision_id", "size", "summary")
+_VALID_KINDS = frozenset({"plan", "close", "attach", "ended", "stale", "agent", "other"})
+_INDEX_TABLE = """CREATE TABLE IF NOT EXISTS {name} (
+    sequence INTEGER PRIMARY KEY,
+    kind TEXT NOT NULL,
+    route_id TEXT,
+    at TEXT,
+    decision_id TEXT,
+    host TEXT,
+    target_agent TEXT,
+    model TEXT,
+    session TEXT,
+    agent TEXT,
+    extra TEXT
+)"""
+_SUMMARY_TABLE = """CREATE TABLE IF NOT EXISTS {name} (
+    sequence INTEGER PRIMARY KEY,
+    summary TEXT NOT NULL
+)"""
+_META_TABLE = """CREATE TABLE IF NOT EXISTS route_index_meta (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    version INTEGER NOT NULL,
+    top_sequence INTEGER NOT NULL,
+    event_count INTEGER NOT NULL,
+    checksum INTEGER NOT NULL
+)"""
+_DECISION_INDEX_TABLE = """CREATE TABLE IF NOT EXISTS decision_index (
+    decision_id TEXT PRIMARY KEY,
+    size INTEGER NOT NULL,
+    summary TEXT NOT NULL
+)"""
 # Earlier releases stored Claude `SubagentStart`/`SubagentStop` records with host "agy" (#264).
 # Antigravity never emits these sources, so the pair identifies those records exactly.
 _CLAUDE_SUBAGENT_HOOK_SOURCES = frozenset({"hook:SubagentStart", "hook:SubagentStop"})
+_OMITTED_PLAN_FIELDS = frozenset({"invocation", "fallback", "feedback", "task_text", "host_affinity_detail"})
+# `<store>` -> `(db_change_stamp, top_sequence)` once CRC-verified in this process.
+_VERIFIED_STORES: dict[str, tuple[tuple, int]] = {}
 
 
 def writable_store(root: Path) -> bool:
@@ -41,6 +87,15 @@ def writable_store(root: Path) -> bool:
         return False
     db = root / DATABASE
     return not db.exists() or os.access(db, os.W_OK)
+
+
+def _opportunistically_writable(root: Path) -> bool:
+    """Only write opportunistic caches/indexes when `routes.sqlite3` or `store.json` already exists."""
+    return writable_store(root) and ((root / DATABASE).is_file() or (root / "store.json").is_file())
+
+
+def _table_columns(db: sqlite3.Connection, table: str, schema: str = "main") -> tuple[str, ...]:
+    return tuple(row[1] for row in db.execute(f"PRAGMA {schema}.table_info({table})"))
 
 
 @contextmanager
@@ -87,6 +142,10 @@ def _connect(root: Path, *, writable: bool):
                         payload BLOB NOT NULL
                     )"""
                     )
+                    if _table_columns(connection, "decision_index") not in ((), _DECISION_INDEX_COL_TUPLE):
+                        connection.execute("DROP TABLE IF EXISTS decision_index")
+                    connection.execute(_DECISION_INDEX_TABLE)
+                    _ensure_valid_main_index(connection)
                     connection.commit()
                 except BaseException:
                     connection.rollback()
@@ -102,15 +161,16 @@ def _connect(root: Path, *, writable: bool):
 def _decode(payload):
     try:
         record = json.loads(payload)
-    except (ValueError, UnicodeError):
+    except (ValueError, UnicodeError, TypeError):
         return None
     return record if isinstance(record, dict) else None
 
 
 def _event_record(payload) -> dict | None:
+    """One stored event as a record. Every event a reader decodes goes through here."""
     record = _decode(payload)
     if record is not None and (
-        record.get("format") == "agroute-agent-event-v1"
+        record.get("format") == AGENT_EVENT_FORMAT
         and record.get("host") == "agy"
         and record.get("source") in _CLAUDE_SUBAGENT_HOOK_SOURCES
     ):
@@ -126,68 +186,370 @@ def read_route_records(root: Path) -> list[dict]:
     with _connect(root, writable=False) as db:
         if db is None:
             return []
-        rows: list[dict] = []
-        for (payload,) in db.execute("SELECT payload FROM route_events ORDER BY sequence"):
+        rows = (_event_record(payload) for (payload,) in db.execute("SELECT payload FROM route_events ORDER BY sequence"))
+        return [record for record in rows if record is not None]
+
+
+def normalize_iso_utc(raw: str | None) -> str:
+    if not raw or not isinstance(raw, str):
+        return format_timestamp(datetime.now(timezone.utc))
+    candidate = raw.strip()
+    if candidate.endswith("Z"):
+        candidate = candidate[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(candidate)
+    except ValueError:
+        return raw
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    else:
+        dt = dt.astimezone(timezone.utc)
+    return format_timestamp(dt)
+
+
+def _text(value) -> str | None:
+    return value if isinstance(value, str) and value else None
+
+
+def _compact_json(value: dict) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _event_summary_text(kind: str, record: dict | None) -> str | None:
+    """Compact JSON holding only the list-row fields of `record` (`None` for `kind == 'other'`)."""
+    if kind == "other" or record is None:
+        return None
+    if kind == "plan":
+        summary = {k: v for k, v in record.items() if k not in _OMITTED_PLAN_FIELDS}
+        if isinstance(record.get("task_text"), str):
+            hint = label_hint(record["task_text"])
+            if hint is not None:
+                summary["_label_rec"] = hint
+        inv = record.get("invocation")
+        if isinstance(inv, dict):
+            inv_p = inv.get("parameters")
+            if isinstance(inv_p, dict):
+                if isinstance(inv_p.get("name"), str) and inv_p["name"].strip():
+                    summary["_inv_worker_name"] = inv_p["name"].strip()
+                for pk in ("brief", "Prompt", "message", "prompt"):
+                    if isinstance(inv_p.get(pk), str) and inv_p[pk].strip():
+                        inv_hint = label_hint(inv_p[pk])
+                        if inv_hint is not None:
+                            summary["_label_inv"] = inv_hint
+                        break
+        return _compact_json(summary)
+    if kind == "close":
+        summary = {k: v for k, v in record.items() if k != "note"}
+        ext = record.get("external_observation")
+        if isinstance(ext, dict):
+            ext_summary = {k: v for k, v in ext.items() if k not in ("note", "task_text")}
+            if isinstance(ext.get("task_text"), str):
+                ext_hint = label_hint(ext["task_text"])
+                if ext_hint is not None:
+                    ext_summary["_label_obs"] = ext_hint
+            summary["external_observation"] = ext_summary
+        return _compact_json(summary)
+    return _compact_json(record)
+
+
+def index_row(sequence: int, record: dict | None) -> tuple:
+    """`(sequence, kind, route_id, at, decision_id, host, target_agent, model, session, agent, extra)`."""
+    kind = "other"
+    route_id = at = decision_id = host = target_agent = model = session = agent = extra = None
+    if record is None:
+        return sequence, kind, route_id, at, decision_id, host, target_agent, model, session, agent, extra
+    fmt = record.get("format")
+    route_id = _text(record.get("route_id"))
+    owner = record.get("owner_session")
+    if fmt == ROUTE_CLOSE_FORMAT:
+        if route_id and record.get("close_status") in CLOSE_STATUSES:
+            kind = "close"
+            ext = record.get("external_observation")
+            linked = _text(record.get("linked_execution_id"))
+            if isinstance(ext, dict):
+                ext_id = _text(ext.get("id")) or linked
+                extra = f"ext:{ext_id}" if ext_id else None
+            else:
+                extra = linked
+    elif fmt == ROUTE_ATTACH_FORMAT:
+        if route_id:
+            kind = "attach"
+            session = _text(owner.get("session_id")) if isinstance(owner, dict) else None
+            if isinstance(record.get("owner_process"), dict) or isinstance(record.get("worker_process"), dict):
+                extra = "process"
+    elif fmt in (ROUTE_ENDED_FORMAT, ROUTE_STALE_FORMAT):
+        if route_id:
+            kind = "ended" if fmt == ROUTE_ENDED_FORMAT else "stale"
+    elif fmt == AGENT_EVENT_FORMAT:
+        host, agent = _text(record.get("host")), _text(record.get("agent_id"))
+        if host and agent and record.get("event") in ("started", "ended"):
+            kind = "agent"
+            at = _text(record.get("at"))
+            session = _text(record.get("owner_session_id"))
+            raw_turn = record.get("turn_seq")
+            turn_seq = raw_turn if type(raw_turn) is int and raw_turn > 0 else 0
+            extra = f"{turn_seq}:{record['event']}"
+    else:
+        route_id = str(record.get("route_id") or "") or None
+        if route_id:
+            kind = "plan"
+            at = normalize_iso_utc(record["created_at"]) if _text(record.get("created_at")) else None
+            decision_id = _text(record.get("decision_id"))
+            host = str(record.get("host_agent") or "agy")
+            resolved = record.get("resolved_target") if isinstance(record.get("resolved_target"), dict) else {}
+            target_agent = str(record.get("target_agent") or resolved.get("agent") or host)
+            model = str(resolved.get("model") or "unknown")
+            session = _text(owner.get("session_id")) if isinstance(owner, dict) else None
+    return sequence, kind, route_id, at, decision_id, host, target_agent, model, session, agent, extra
+
+
+def _entry_crc(row: tuple, summary_text: str | None) -> int:
+    encoded = "\x1f".join("" if v is None else f"{type(v).__name__}:{v}" for v in (*row, summary_text)).encode(
+        "utf-8", "surrogatepass"
+    )
+    return zlib.crc32(encoded) & 0xFFFFFFFF
+
+
+def _valid_index_schema(db: sqlite3.Connection) -> bool:
+    return (
+        _table_columns(db, "route_index") == _INDEX_COL_TUPLE
+        and _table_columns(db, "route_summaries") == _SUMMARY_COL_TUPLE
+        and _table_columns(db, "route_index_meta") == _META_COL_TUPLE
+    )
+
+
+def _inspect_main_index(db: sqlite3.Connection, *, verify_crc: bool) -> tuple[str, int, int, int]:
+    """Classify `main.route_index`: returns `(state, top_sequence, event_count, checksum)`.
+
+    `state` is `'valid'`, `'behind'`, or `'invalid'`.
+    """
+    try:
+        if not _valid_index_schema(db):
+            return "invalid", 0, 0, 0
+        ev_count, ev_top = db.execute("SELECT COUNT(*), COALESCE(MAX(sequence), 0) FROM route_events").fetchone()
+        meta = db.execute(
+            "SELECT version, top_sequence, event_count, checksum FROM route_index_meta WHERE singleton = 1"
+        ).fetchone()
+        if meta is None:
+            return ("valid", 0, 0, 0) if ev_count == 0 and db.execute("SELECT COUNT(*) FROM route_index").fetchone()[0] == 0 else ("invalid", 0, 0, 0)
+        version, top_seq, meta_count, meta_crc = meta
+        if (
+            version != _INDEX_VERSION
+            or type(top_seq) is not int or top_seq < 0
+            or type(meta_count) is not int or meta_count < 0
+            or type(meta_crc) is not int
+            or top_seq > ev_top
+        ):
+            return "invalid", 0, 0, 0
+        ix_count, ix_top = db.execute("SELECT COUNT(*), COALESCE(MAX(sequence), 0) FROM route_index").fetchone()
+        if ix_count != meta_count or ix_top != top_seq:
+            return "invalid", 0, 0, 0
+        sum_count, sum_top = db.execute("SELECT COUNT(*), COALESCE(MAX(sequence), 0) FROM route_summaries").fetchone()
+        non_other = db.execute("SELECT COUNT(*) FROM route_index WHERE kind != 'other'").fetchone()[0]
+        if sum_count != non_other or sum_top > top_seq:
+            return "invalid", 0, 0, 0
+        after_count = db.execute("SELECT COUNT(*) FROM route_events WHERE sequence > ?", (top_seq,)).fetchone()[0]
+        if meta_count + after_count != ev_count:
+            return "invalid", 0, 0, 0
+        if verify_crc:
+            acc = 0
+            for joined in db.execute(
+                f"SELECT {', '.join('i.' + c for c in _INDEX_COL_TUPLE)}, s.summary "
+                "FROM route_index i LEFT JOIN route_summaries s ON s.sequence = i.sequence "
+                "ORDER BY i.sequence"
+            ):
+                ix_row, sum_txt = joined[:11], joined[11]
+                if ix_row[1] not in _VALID_KINDS:
+                    return "invalid", 0, 0, 0
+                if (ix_row[1] == "other") != (sum_txt is None):
+                    return "invalid", 0, 0, 0
+                acc = (acc + _entry_crc(ix_row, sum_txt)) & 0xFFFFFFFF
+            if acc != (meta_crc & 0xFFFFFFFF):
+                return "invalid", 0, 0, 0
+        return ("behind" if after_count > 0 else "valid"), top_seq, meta_count, meta_crc & 0xFFFFFFFF
+    except sqlite3.Error:
+        return "invalid", 0, 0, 0
+
+
+def _build_index_entries(db: sqlite3.Connection, after: int) -> tuple[list[tuple], list[tuple[int, str]], int, int]:
+    """Build `(index_rows, summary_rows, top_seq, crc_delta)` for `route_events` after `after`."""
+    ix_rows: list[tuple] = []
+    sum_rows: list[tuple[int, str]] = []
+    top_seq = after
+    crc_delta = 0
+    for sequence, payload in db.execute(
+        "SELECT sequence, payload FROM route_events WHERE sequence > ? ORDER BY sequence",
+        (after,),
+    ):
+        record = _event_record(payload)
+        row = index_row(sequence, record)
+        sum_txt = _event_summary_text(row[1], record)
+        ix_rows.append(row)
+        if sum_txt is not None:
+            sum_rows.append((sequence, sum_txt))
+        top_seq = sequence
+        crc_delta = (crc_delta + _entry_crc(row, sum_txt)) & 0xFFFFFFFF
+    return ix_rows, sum_rows, top_seq, crc_delta
+
+
+def _ensure_valid_main_index(db: sqlite3.Connection, *, verify_crc: bool = False) -> tuple[int, int, int]:
+    """Ensure `main.route_index`, `route_summaries`, and `route_index_meta` are current (caller in write tx)."""
+    state, top_seq, count, crc = _inspect_main_index(db, verify_crc=verify_crc)
+    if state == "invalid":
+        db.execute("DROP TABLE IF EXISTS route_index")
+        db.execute("DROP TABLE IF EXISTS route_summaries")
+        db.execute("DROP TABLE IF EXISTS route_index_meta")
+        db.execute(_INDEX_TABLE.format(name="route_index"))
+        db.execute("CREATE INDEX IF NOT EXISTS route_index_route_id ON route_index(route_id)")
+        db.execute(_SUMMARY_TABLE.format(name="route_summaries"))
+        db.execute(_META_TABLE)
+        top_seq, count, crc = 0, 0, 0
+        state = "behind"
+    else:
+        db.execute("CREATE INDEX IF NOT EXISTS route_index_route_id ON route_index(route_id)")
+    if state == "behind":
+        ix_rows, sum_rows, new_top, crc_delta = _build_index_entries(db, top_seq)
+        if ix_rows:
+            marks = ",".join("?" for _ in _INDEX_COL_TUPLE)
+            db.executemany(f"INSERT INTO route_index({_INDEX_COLUMNS}) VALUES ({marks})", ix_rows)
+            if sum_rows:
+                db.executemany("INSERT INTO route_summaries(sequence, summary) VALUES (?,?)", sum_rows)
+            top_seq = new_top
+            count += len(ix_rows)
+            crc = (crc + crc_delta) & 0xFFFFFFFF
+        db.execute(
+            """INSERT INTO route_index_meta(singleton, version, top_sequence, event_count, checksum)
+            VALUES (1, ?, ?, ?, ?)
+            ON CONFLICT(singleton) DO UPDATE SET
+                version=excluded.version,
+                top_sequence=excluded.top_sequence,
+                event_count=excluded.event_count,
+                checksum=excluded.checksum""",
+            (_INDEX_VERSION, top_seq, count, crc),
+        )
+    return top_seq, count, crc
+
+
+@contextmanager
+def indexed_store(root: Path):
+    """Yield a read-only connection with verified `indexed` and `indexed_summaries` views, or `None`."""
+    db_path = root / DATABASE
+    if db_path.is_symlink() or not db_path.is_file():
+        _VERIFIED_STORES.pop(str(root), None)
+        yield None
+        return
+    store_key = str(root)
+    for may_write in (True, False):
+        stamp = db_change_stamp(db_path)
+        verified = _VERIFIED_STORES.get(store_key)
+        need_crc = stamp is None or verified is None or verified[0] != stamp
+        with _connect(root, writable=False) as db:
+            if db is None:
+                yield None
+                return
+            state, top_seq, _, _ = _inspect_main_index(db, verify_crc=need_crc)
+            if state != "valid" and may_write and _opportunistically_writable(root):
+                try:
+                    rebuilt_top = top_seq
+                    with _connect(root, writable=True) as wdb:
+                        if wdb is not None:
+                            wdb.execute("BEGIN IMMEDIATE")
+                            try:
+                                rebuilt_top, _, _ = _ensure_valid_main_index(wdb, verify_crc=True)
+                                wdb.commit()
+                            except BaseException:
+                                wdb.rollback()
+                                raise
+                except AgRouteError:
+                    pass
+                else:
+                    new_stamp = db_change_stamp(db_path)
+                    if new_stamp is not None:
+                        _VERIFIED_STORES[store_key] = (new_stamp, rebuilt_top)
+                    continue
+            if state == "valid" and stamp is not None:
+                _VERIFIED_STORES[store_key] = (stamp, top_seq)
+            db.execute("PRAGMA temp_store = MEMORY")
+            db.execute(_INDEX_TABLE.format(name="temp.unstored_index"))
+            db.execute(_SUMMARY_TABLE.format(name="temp.unstored_summaries"))
+            after = top_seq if state in ("valid", "behind") else 0
+            if state != "valid":
+                ix_rows, sum_rows, _, _ = _build_index_entries(db, after)
+                if ix_rows:
+                    marks = ",".join("?" for _ in _INDEX_COL_TUPLE)
+                    db.executemany(f"INSERT INTO temp.unstored_index({_INDEX_COLUMNS}) VALUES ({marks})", ix_rows)
+                if sum_rows:
+                    db.executemany("INSERT INTO temp.unstored_summaries(sequence, summary) VALUES (?,?)", sum_rows)
+            if state in ("valid", "behind"):
+                ix_src = (
+                    f"SELECT {_INDEX_COLUMNS} FROM main.route_index "
+                    f"UNION ALL SELECT {_INDEX_COLUMNS} FROM temp.unstored_index"
+                )
+                sum_src = (
+                    "SELECT sequence, summary FROM main.route_summaries "
+                    "UNION ALL SELECT sequence, summary FROM temp.unstored_summaries"
+                )
+            else:
+                ix_src = f"SELECT {_INDEX_COLUMNS} FROM temp.unstored_index"
+                sum_src = "SELECT sequence, summary FROM temp.unstored_summaries"
+            db.execute(f"CREATE TEMP VIEW indexed AS {ix_src}")
+            db.execute(f"CREATE TEMP VIEW indexed_summaries AS {sum_src}")
+            yield db
+            return
+
+
+def read_index_rows(db: sqlite3.Connection, after: int) -> list[tuple]:
+    """The index rows of the events after sequence `after`, in sequence order."""
+    return db.execute(f"SELECT {_INDEX_COLUMNS} FROM indexed WHERE sequence > ? ORDER BY sequence", (after,)).fetchall()
+
+
+def read_event_summaries(db: sqlite3.Connection, sequences) -> dict[int, dict]:
+    """`{sequence: compact_record}` from `indexed_summaries`, falling back to `route_events` on decode error."""
+    found: dict[int, dict] = {}
+    wanted = sorted(set(sequences))
+    fallback: list[int] = []
+    for start in range(0, len(wanted), 500):
+        batch = wanted[start : start + 500]
+        marks = ",".join("?" for _ in batch)
+        seen_in_batch: set[int] = set()
+        for sequence, raw_summary in db.execute(
+            f"SELECT sequence, summary FROM indexed_summaries WHERE sequence IN ({marks})",
+            batch,
+        ):
+            seen_in_batch.add(sequence)
+            record = _decode(raw_summary)
+            if record is not None:
+                found[sequence] = record
+            else:
+                fallback.append(sequence)
+        for sequence in batch:
+            if sequence not in seen_in_batch:
+                fallback.append(sequence)
+    if fallback:
+        for sequence, full_rec in read_events(db, fallback).items():
+            row = index_row(sequence, full_rec)
+            sum_txt = _event_summary_text(row[1], full_rec)
+            parsed = _decode(sum_txt) if sum_txt is not None else None
+            if parsed is not None:
+                found[sequence] = parsed
+    return found
+
+
+def read_events(db: sqlite3.Connection, sequences) -> dict[int, dict]:
+    """`{sequence: full_record}` for the events at `sequences`; unusable events are omitted."""
+    found: dict[int, dict] = {}
+    wanted = sorted(set(sequences))
+    for start in range(0, len(wanted), 500):
+        batch = wanted[start : start + 500]
+        marks = ",".join("?" for _ in batch)
+        for sequence, payload in db.execute(
+            f"SELECT sequence, payload FROM route_events WHERE sequence IN ({marks})",
+            batch,
+        ):
             record = _event_record(payload)
             if record is not None:
-                rows.append(record)
-        return rows
-
-
-# What a plan record carries for `agr exec` and `agr close` alone. The snapshot does not read these
-# fields, so the records it keeps go without them.
-_UNREAD_BY_SNAPSHOT = ("fallback", "feedback")
-
-
-def _kept_record(payload) -> dict | None:
-    record = _event_record(payload)
-    if record is not None:
-        for field in _UNREAD_BY_SNAPSHOT:
-            record.pop(field, None)
-    return record
-
-
-def read_route_records_kept(root: Path) -> list[dict]:
-    """`read_route_records` without `_UNREAD_BY_SNAPSHOT`, for a reader that does not modify the records.
-
-    Events are only ever appended, so a later call reads just the events after the last one it saw, and
-    the records it saw before come back as the same objects. It checks the row count too: a store that
-    lost or rewrote events is read again in full. A store that is gone takes the records read from it
-    along; one that cannot be looked at raises, and what was read from it stays.
-    """
-    key = str(root)
-    try:
-        there = stat.S_ISREG(os.lstat(root / DATABASE).st_mode)
-    except (FileNotFoundError, NotADirectoryError):
-        there = False
-    if not there:
-        if _ROUTE_EVENTS.pop(key, None) is not None:
-            CHANGED_STORES.add(key)
-        return []
-    with _connect(root, writable=False) as db:
-        if db is None:
-            return []
-        db.execute("BEGIN")  # one view of the store for the count and the new rows
-        try:
-            count, top = db.execute("SELECT COUNT(*), COALESCE(MAX(sequence), 0) FROM route_events").fetchone()
-            held = _ROUTE_EVENTS.get(key)
-            if held is not None and held[0] <= top:
-                new = db.execute(
-                    "SELECT payload FROM route_events WHERE sequence > ? ORDER BY sequence", (held[0],)
-                ).fetchall()
-                if held[1] + len(new) == count:
-                    if new:
-                        rows = held[2] + [r for r in (_kept_record(p) for (p,) in new) if r is not None]
-                        _ROUTE_EVENTS[key] = (top, count, rows)
-                        CHANGED_STORES.add(key)
-                    return list(_ROUTE_EVENTS[key][2])
-            rows = [r for r in (_kept_record(p) for (p,) in db.execute(
-                "SELECT payload FROM route_events ORDER BY sequence")) if r is not None]
-            _ROUTE_EVENTS[key] = (top, count, rows)
-            CHANGED_STORES.add(key)
-            return list(rows)
-        finally:
-            db.execute("COMMIT")
+                found[sequence] = record
+    return found
 
 
 def read_reservation_snapshot(root: Path) -> bytes | None:
@@ -217,13 +579,35 @@ def append_route_records(
         raise AgRouteError(f"route store: refusing symlink at {root / DATABASE}")
     if not writable_store(root):
         raise AgRouteError(f"route store is read-only: {root}")
+    store_key = str(root)
     with _connect(root, writable=True) as db:
         db.execute("BEGIN IMMEDIATE")
         try:
-            db.executemany(
-                "INSERT INTO route_events(payload) VALUES (?)",
-                [(json.dumps(record, ensure_ascii=False).encode("utf-8"),) for record in records],
-            )
+            top_seq, count, crc = _ensure_valid_main_index(db)
+            marks = ",".join("?" for _ in _INDEX_COL_TUPLE)
+            for record in records:
+                payload = json.dumps(record, ensure_ascii=False).encode("utf-8")
+                sequence = db.execute("INSERT INTO route_events(payload) VALUES (?)", (payload,)).lastrowid
+                decoded = _event_record(payload)
+                row = index_row(sequence, decoded)
+                sum_txt = _event_summary_text(row[1], decoded)
+                db.execute(f"INSERT INTO route_index({_INDEX_COLUMNS}) VALUES ({marks})", row)
+                if sum_txt is not None:
+                    db.execute("INSERT INTO route_summaries(sequence, summary) VALUES (?,?)", (sequence, sum_txt))
+                top_seq = sequence
+                count += 1
+                crc = (crc + _entry_crc(row, sum_txt)) & 0xFFFFFFFF
+            if records:
+                db.execute(
+                    """INSERT INTO route_index_meta(singleton, version, top_sequence, event_count, checksum)
+                    VALUES (1, ?, ?, ?, ?)
+                    ON CONFLICT(singleton) DO UPDATE SET
+                        version=excluded.version,
+                        top_sequence=excluded.top_sequence,
+                        event_count=excluded.event_count,
+                        checksum=excluded.checksum""",
+                    (_INDEX_VERSION, top_seq, count, crc),
+                )
             if reservation_snapshot is not None:
                 db.execute(
                     """INSERT INTO reservation_state(singleton, payload) VALUES (1, ?)
@@ -234,6 +618,9 @@ def append_route_records(
         except BaseException:
             db.rollback()
             raise
+    new_stamp = db_change_stamp(root / DATABASE)
+    if new_stamp is not None:
+        _VERIFIED_STORES[store_key] = (new_stamp, top_seq)
 
 
 def _decompress_zstd(blob: bytes) -> bytes | None:
@@ -307,13 +694,31 @@ def _summary_from_howhard_columns(
     }
 
 
-def howhard_payload_decisions(hh_root: Path | None) -> list[dict]:
-    """List indexed decision rows from `<hh_root>/payloads.sqlite3` without inflating blobs.
+def list_summarize_decision(summary: dict) -> dict:
+    """Compact list-only decision metadata without `forecasts` or `context.task_text`."""
+    out: dict = {
+        "task_type": summary.get("task_type"),
+        "risk_class": summary.get("risk_class"),
+        "cap_met": summary.get("cap_met"),
+        "needs_review": summary.get("needs_review", False),
+        "chosen": summary.get("chosen") if isinstance(summary.get("chosen"), dict) else {},
+        "cells": summary.get("cells") if isinstance(summary.get("cells"), list) else [],
+    }
+    if isinstance(summary.get("host"), str):
+        out["host"] = summary["host"]
+    if "_label_dec" in summary:
+        out["_label_dec"] = summary["_label_dec"]
+    else:
+        ctx = summary.get("context")
+        if isinstance(ctx, dict) and isinstance(ctx.get("task_text"), str):
+            hint = label_hint(ctx["task_text"])
+            if hint is not None:
+                out["_label_dec"] = hint
+    return out
 
-    A decision's row never changes (its id is the hash of its receipt), and reading a row's columns
-    walks the receipt blob stored before them. A database that changed since the last call is
-    therefore listed by id alone, and only the ids not seen before are read in full.
-    """
+
+def howhard_payload_decisions(hh_root: Path | None) -> list[dict]:
+    """List decisions in `<hh_root>/payloads.sqlite3`, newest first, without inflating blobs."""
     if hh_root is None:
         return []
     path = hh_root / HOWHARD_PAYLOADS_DB
@@ -321,52 +726,141 @@ def howhard_payload_decisions(hh_root: Path | None) -> list[dict]:
     stamp = db_change_stamp(path)
     held = KEPT.get(key)
     if stamp is not None and held is not None and held[0] == stamp:
-        touch(key)
-        rows = held[1]
-    else:
-        rows = _read_payload_rows(hh_root, held[1] if held is not None else {})
-        if rows is None:
-            touch(key, changed=KEPT.pop(key, None) is not None)
-            return []
-        if stamp is not None:
-            KEPT[key] = (stamp, rows)
-        touch(key, changed=True)
-    ordered = sorted(rows.items(), key=lambda item: (item[1][0] or "", item[0]), reverse=True)
-    return [
-        {
-            "decision_id": dec_id,
-            "at_utc": created_at,
-            "task_type": task_type,
-        }
-        for dec_id, (created_at, task_type) in ordered
-    ]
+        return held[1]
+    rows = kept(key, stamp, lambda: _read_payload_decisions(hh_root))
+    return rows if rows is not None else []
 
 
-def _read_payload_rows(hh_root: Path | None, known: dict[str, tuple]) -> dict[str, tuple] | None:
-    """`{decision_id: (created_at, task_type)}`, reading in full only the ids missing from `known`."""
+def _read_payload_decisions(hh_root: Path | None) -> list[dict] | None:
     db = _connect_howhard_payloads_ro(hh_root)
     if db is None:
         return None
     try:
-        ids = [row[0] for row in db.execute("SELECT decision_id FROM decisions")]
-        rows = {dec_id: known[dec_id] for dec_id in ids if isinstance(dec_id, str) and dec_id in known}
-        new = [dec_id for dec_id in ids if isinstance(dec_id, str) and dec_id and dec_id not in known]
-        for start in range(0, len(new), 500):
-            batch = new[start : start + 500]
-            for dec_id, created_at, task_type in db.execute(
-                "SELECT decision_id, created_at, task_type FROM decisions WHERE decision_id IN "
-                f"({','.join('?' for _ in batch)})",
-                batch,
-            ):
-                rows[str(dec_id)] = (
-                    str(created_at) if created_at is not None else None,
-                    str(task_type) if isinstance(task_type, str) else None,
-                )
-        return rows
+        ids = dict(db.execute("SELECT rowid, decision_id FROM decisions"))
+        try:
+            times = db.execute("SELECT rowid, created_at FROM decisions INDEXED BY decisions_created_at").fetchall()
+        except sqlite3.Error:
+            times = db.execute("SELECT rowid, created_at FROM decisions").fetchall()
     except sqlite3.Error:
         return None
     finally:
         db.close()
+    pairs = [
+        (created_at, ids[rowid])
+        for rowid, created_at in times
+        if isinstance(ids.get(rowid), str) and ids[rowid]
+    ]
+    pairs.sort(key=lambda item: (str(item[0]) if item[0] is not None else "", item[1]), reverse=True)
+    return [
+        {"decision_id": dec_id, "at_utc": str(created_at) if created_at is not None else None}
+        for created_at, dec_id in pairs
+    ]
+
+
+def howhard_payload_task_type(hh_root: Path | None, decision_id: str) -> str | None:
+    """The `task_type` column of one decision row, or `None`."""
+    db = _connect_howhard_payloads_ro(hh_root)
+    if db is None:
+        return None
+    try:
+        row = db.execute("SELECT task_type FROM decisions WHERE decision_id=?", (decision_id,)).fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        db.close()
+    return row[0] if row is not None and isinstance(row[0], str) else None
+
+
+def stored_decision_summaries(root: Path, decision_ids) -> dict[str, dict]:
+    """Full stored summaries (with `forecasts` and `task_text`) for `decision_ids`, in one read."""
+    wanted = sorted({dec_id for dec_id in decision_ids if dec_id})
+    found: dict[str, dict] = {}
+    db_path = root / DATABASE
+    if not wanted or db_path.is_symlink() or not db_path.is_file():
+        return found
+    with _connect(root, writable=False) as db:
+        if db is None or not _table_columns(db, "decision_summaries"):
+            return found
+        for start in range(0, len(wanted), 500):
+            batch = wanted[start : start + 500]
+            marks = ",".join("?" for _ in batch)
+            try:
+                for dec_id, summary in db.execute(
+                    f"SELECT decision_id, summary FROM decision_summaries "
+                    f"WHERE mtime_ns=-1 AND size>0 AND decision_id IN ({marks})",
+                    batch,
+                ):
+                    parsed = _decode(summary)
+                    if parsed is not None:
+                        found[dec_id] = parsed
+            except sqlite3.Error:
+                return found
+    return found
+
+
+def stored_decision_list_summaries(root: Path, decision_ids, *, cache: bool = True) -> dict[str, dict]:
+    """Compact list summaries (without `forecasts` or `task_text`) for `decision_ids`."""
+    wanted = sorted({dec_id for dec_id in decision_ids if dec_id})
+    found: dict[str, dict] = {}
+    db_path = root / DATABASE
+    if not wanted or db_path.is_symlink() or not db_path.is_file():
+        return found
+    missing: list[str] = []
+    with _connect(root, writable=False) as db:
+        if db is None:
+            return found
+        has_list_ix = _table_columns(db, "decision_index") == _DECISION_INDEX_COL_TUPLE
+        if has_list_ix:
+            for start in range(0, len(wanted), 500):
+                batch = wanted[start : start + 500]
+                marks = ",".join("?" for _ in batch)
+                try:
+                    for dec_id, raw in db.execute(
+                        f"SELECT decision_id, summary FROM decision_index WHERE size>0 AND decision_id IN ({marks})",
+                        batch,
+                    ):
+                        parsed = _decode(raw)
+                        if parsed is not None and "forecasts" not in parsed and "context" not in parsed:
+                            found[dec_id] = parsed
+                except sqlite3.Error:
+                    found.clear()
+                    break
+        missing = [dec_id for dec_id in wanted if dec_id not in found]
+        backfill: list[tuple[str, int, str]] = []
+        if missing and _table_columns(db, "decision_summaries"):
+            for start in range(0, len(missing), 500):
+                batch = missing[start : start + 500]
+                marks = ",".join("?" for _ in batch)
+                try:
+                    for dec_id, size, raw in db.execute(
+                        f"SELECT decision_id, size, summary FROM decision_summaries "
+                        f"WHERE mtime_ns=-1 AND size>0 AND decision_id IN ({marks})",
+                        batch,
+                    ):
+                        full = _decode(raw)
+                        if full is not None:
+                            compact = list_summarize_decision(full)
+                            found[dec_id] = compact
+                            backfill.append((dec_id, int(size), _compact_json(compact)))
+                except sqlite3.Error:
+                    break
+    if backfill and cache and _opportunistically_writable(root):
+        try:
+            with _connect(root, writable=True) as wdb:
+                if wdb is not None:
+                    wdb.execute("BEGIN IMMEDIATE")
+                    try:
+                        wdb.executemany(
+                            "INSERT OR REPLACE INTO decision_index(decision_id, size, summary) VALUES (?,?,?)",
+                            backfill,
+                        )
+                        wdb.commit()
+                    except BaseException:
+                        wdb.rollback()
+                        raise
+        except AgRouteError:
+            pass
+    return found
 
 
 def load_howhard_decision_document(hh_root: Path | None, decision_id: str) -> dict | None:
@@ -395,40 +889,16 @@ def load_howhard_decision_document(hh_root: Path | None, decision_id: str) -> di
 
 def decision_summary(root: Path, decision_id: str, hh_root: Path | None, extract, *, cache=True) -> dict | None:
     """Decompress a `howhard` 4.0 receipt at most once across writable-store processes."""
+    return decision_summary_ex(root, decision_id, hh_root, extract, cache=cache)[0]
+
+
+def decision_summary_ex(
+    root: Path, decision_id: str, hh_root: Path | None, extract, *, cache=True
+) -> tuple[dict | None, bool]:
+    """Return `(summary, is_final)` where `is_final` is `True` when derived from an inflated receipt."""
     if not decision_id:
-        return None
-    memo_key = ("decision-summary", str(root), decision_id, getattr(extract, "__qualname__", ""))
-    memo = _SUMMARY_TEXT.get(memo_key)
-    if memo is not None:
-        return json.loads(memo)
-    # No receipt row, and nothing changed in either store since that was found: still none.
-    stamp = (db_change_stamp(root / DATABASE), db_change_stamp(hh_root / HOWHARD_PAYLOADS_DB)) if hh_root is not None else None
-    if stamp is not None and None in stamp:
-        stamp = None
-    store = str(root)
-    held = _SUMMARY_MISS.get(store)
-    if held is not None and held[0] != stamp:
-        del _SUMMARY_MISS[store]  # either store changed: every decision is looked up again
-        CHANGED_STORES.add(store)
-        held = None
-    if held is not None and memo_key in held[1]:
-        return None
-    summary = _decision_summary(root, decision_id, hh_root, extract, memo_key, cache=cache)
-    if summary is None and stamp is not None:
-        if held is None:
-            held = _SUMMARY_MISS[store] = (stamp, set())
-        held[1].add(memo_key)
-        CHANGED_STORES.add(store)
-    return summary
-
-
-def decision_summary_final(root: Path, decision_id: str, extract) -> bool:
-    """Whether the summary of `decision_id` was read from its inflated receipt, so it cannot change."""
-    return ("decision-summary", str(root), decision_id, getattr(extract, "__qualname__", "")) in _SUMMARY_TEXT
-
-
-def _decision_summary(root: Path, decision_id: str, hh_root: Path | None, extract, memo_key, *, cache=True) -> dict | None:
-    writable = cache and writable_store(root)
+        return None, False
+    writable = cache and _opportunistically_writable(root)
     with _connect(root, writable=writable) as db:
         if db is not None and writable:
             db.execute("BEGIN IMMEDIATE")
@@ -438,16 +908,23 @@ def _decision_summary(root: Path, decision_id: str, hh_root: Path | None, extrac
                     "SELECT summary, size FROM decision_summaries WHERE decision_id=? AND mtime_ns=-1 ORDER BY size DESC LIMIT 1",
                     (decision_id,),
                 ).fetchone()
-                if db is not None
+                if db is not None and _table_columns(db, "decision_summaries")
                 else None
             )
             if cached is not None and cached[1] > 0:
-                _SUMMARY_TEXT[memo_key] = cached[0]
-                return json.loads(cached[0])
+                parsed = _decode(cached[0])
+                if parsed is not None:
+                    if db is not None and writable:
+                        db.execute(
+                            "INSERT OR REPLACE INTO decision_index(decision_id, size, summary) VALUES (?,?,?)",
+                            (decision_id, int(cached[1]), _compact_json(list_summarize_decision(parsed))),
+                        )
+                    return parsed, True
 
             hh_db = _connect_howhard_payloads_ro(hh_root)
             if hh_db is None:
-                return json.loads(cached[0]) if cached is not None else None
+                parsed = _decode(cached[0]) if cached is not None else None
+                return parsed, False
             try:
                 row = hh_db.execute(
                     "SELECT payload, chosen, context_summary, task_type, risk_class, cap_met, needs_review "
@@ -460,7 +937,8 @@ def _decision_summary(root: Path, decision_id: str, hh_root: Path | None, extrac
                 hh_db.close()
 
             if row is None:
-                return json.loads(cached[0]) if cached is not None else None
+                parsed = _decode(cached[0]) if cached is not None else None
+                return parsed, False
 
             blob = bytes(row[0]) if isinstance(row[0], (bytes, bytearray, memoryview)) else b""
             raw = _decompress_zstd(blob) if blob else None
@@ -468,7 +946,6 @@ def _decision_summary(root: Path, decision_id: str, hh_root: Path | None, extrac
             if document is not None:
                 summary = extract(document)
                 del document, raw
-                _SUMMARY_TEXT[memo_key] = json.dumps(summary)
                 size_marker = max(1, len(blob))
                 if db is not None and writable:
                     db.execute("DELETE FROM decision_summaries WHERE decision_id=? AND mtime_ns=-1", (decision_id,))
@@ -476,11 +953,16 @@ def _decision_summary(root: Path, decision_id: str, hh_root: Path | None, extrac
                         "INSERT OR REPLACE INTO decision_summaries VALUES (?, -1, ?, ?)",
                         (decision_id, size_marker, json.dumps(summary)),
                     )
-                return summary
+                    db.execute(
+                        "INSERT OR REPLACE INTO decision_index(decision_id, size, summary) VALUES (?,?,?)",
+                        (decision_id, size_marker, _compact_json(list_summarize_decision(summary))),
+                    )
+                return summary, True
 
-            # A summary rebuilt from the columns stands in for the receipt, so it is not kept as final.
             if cached is not None:
-                return json.loads(cached[0])
+                parsed = _decode(cached[0])
+                if parsed is not None:
+                    return parsed, False
 
             summary = _summary_from_howhard_columns(*row[1:])
             if db is not None and writable:
@@ -488,7 +970,7 @@ def _decision_summary(root: Path, decision_id: str, hh_root: Path | None, extrac
                     "INSERT OR REPLACE INTO decision_summaries VALUES (?, -1, 0, ?)",
                     (decision_id, json.dumps(summary)),
                 )
-            return summary
+            return summary, False
         finally:
             if db is not None and writable:
                 db.commit()

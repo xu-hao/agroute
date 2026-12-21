@@ -38,7 +38,7 @@ from typing import BinaryIO, TypeVar
 
 from .proc_locks import ProcLocksSnapshot, lock_held, read_proc_locks
 from .routes import AGENT_EVENT_FORMAT, ScanTime
-from .source_reads import KEPT, SourceReads, _KEPT_LOCK, db_change_stamp, file_stamp, kept, touch
+from .source_reads import KEPT, SourceReads, _KEPT_LOCK, db_change_stamp, file_stamp, kept, listing
 from .validation import format_timestamp
 
 T = TypeVar("T")
@@ -819,7 +819,6 @@ class CodexNativeTracker:
                 threads[tid] = thread
         with _KEPT_LOCK:
             KEPT[memo_key] = (None, current)
-        touch(memo_key, changed=parsed_new or len(current) != len(prior))
         return threads, cwd_by_tid
 
     def _read_threads(self) -> dict[str, dict] | None:
@@ -1277,7 +1276,6 @@ class CodexNativeTracker:
                 return None
             stamp = db_change_stamp(db_path)
             key = ("codex-threads", str(self.state_dir))
-            touch(("codex-rows", str(db_path)))  # read below only when the table changed, but still in use
 
             def build() -> _ThreadIndex | None:
                 loaded = self._read_threads_table()
@@ -1297,7 +1295,6 @@ class CodexNativeTracker:
         stamp = db_change_stamp(history) if history is not None else None
         asked = hashlib.blake2b("\n".join(wanted).encode("utf-8", "backslashreplace"), digest_size=16).digest()
         key = ("codex-turn-rows", str(self.state_dir))
-        touch(key)  # read below only when the history changed, but still in use
 
         def rows_unchanged_or_parsed(rows: list[tuple]) -> tuple[bool, dict[str, list[dict]]]:
             # The database changes with every turn of any thread, the rows of one thread far less: the
@@ -1309,20 +1306,18 @@ class CodexNativeTracker:
             prior = held[1] if held is not None and held[0] == "by-thread" else {}
             current: dict[tuple, tuple[list[tuple], dict[str, list[dict]]]] = {}
             by_thread: dict[str, list[dict]] = {}
-            changed = len(prior) != len(groups)
             for ident, group in groups.items():
                 was = prior.get(ident)
                 if was is not None and was[0] == group:  # ids, statuses and times: no text to keep out
                     parsed = was[1]
                 else:
-                    parsed, changed = self._turns_from_rows(group)[1], True
+                    parsed = self._turns_from_rows(group)[1]
                 if any(tid in by_thread for tid in parsed):
                     return self._turns_from_rows(rows)  # two spellings of one thread id: read them together
                 by_thread.update(parsed)
                 current[ident] = (group, parsed)
             with _KEPT_LOCK:
                 KEPT[key] = ("by-thread", current)
-            touch(key, changed=changed)
             return True, by_thread
 
         return reads.fresh(
@@ -1551,3 +1546,174 @@ class CodexNativeTracker:
         for n, tids in chosen.items():
             results[n] = [dict(event_by_thread[t]) for t in tids if event_by_thread.get(t) is not None]
         return results
+
+    @staticmethod
+    def _owners_set(owner_sessions: Iterable[str | dict] | None) -> dict[str, None]:
+        owners: dict[str, None] = {}
+        for session in owner_sessions or ():
+            if isinstance(session, dict):
+                if session.get("host") not in (None, "codex"):
+                    continue
+                session = session.get("session_id")
+            if valid_thread_id(session) and session not in owners:
+                owners[session] = None
+        return owners
+
+    def _live_threads(self, locks: ProcLocksSnapshot) -> set[str] | None:
+        """The threads whose writer lock is held or cannot be told; `None` when the lock directory is unreadable."""
+        locks_dir = self.state_dir / "thread-writer-locks"
+        names = None if locks_dir.is_symlink() else listing(locks_dir)
+        if names is None:
+            return None if os.path.lexists(locks_dir) else set()
+        threads = {name[: -len(".lock")] for name in names if name.endswith(".lock")}
+        return {tid for tid in threads if valid_thread_id(tid) and self._writer_lock_held(tid, locks) is not False}
+
+    def _read_live_threads(self, live: set[str], owners: list[str]) -> tuple[dict[str, dict], dict[str, str]] | None:
+        """`(spawned threads, cwd by thread)` of `live` threads, descendants of `owners`, and ancestors of both."""
+        if self.state_dir.is_symlink() or not self.state_dir.is_dir():
+            return None
+        db_path = _highest_numbered_sqlite(self.state_dir, _STATE_DB_RE)
+        if db_path is None:
+            return None
+
+        def fetch(db: sqlite3.Connection) -> tuple[dict[str, dict], dict[str, str]] | None:
+            columns = {row[1] for row in db.execute("PRAGMA table_info(threads)")}
+            if not _REQUIRED_THREAD_COLUMNS <= columns:
+                return None
+            agent_path_expr = "typeof(agent_path), agent_path" if "agent_path" in columns else "'null', NULL"
+            cwd_expr = "typeof(cwd), cwd" if "cwd" in columns else "'null', NULL"
+            created_ms_expr = "created_at_ms" if "created_at_ms" in columns else "NULL"
+            updated_ms_expr = "updated_at_ms" if "updated_at_ms" in columns else "NULL"
+            archived_at_expr = "archived_at" if "archived_at" in columns else "NULL"
+            db.text_factory = bytes
+            select = (
+                "SELECT typeof(id), id, typeof(rollout_path), rollout_path, "
+                "created_at, updated_at, typeof(source), source, typeof(model), model, "
+                f"archived, {agent_path_expr}, {cwd_expr}, {created_ms_expr}, {updated_ms_expr}, {archived_at_expr} "
+                "FROM threads "
+            )
+            wanted = set(live) | set(owners)
+            if owners:
+                children: dict[str, list[str]] = {}
+                for id_type, raw_id, source_type, raw_source in db.execute(
+                    "SELECT typeof(id), id, typeof(source), source FROM threads "
+                    "WHERE (source >= '{' AND source < '|') OR source < '!'"
+                ):
+                    try:
+                        tid = _decode_db_text(id_type, raw_id)
+                        spawn = _parse_spawn_source(_decode_db_text(source_type, raw_source))
+                    except UnicodeDecodeError:
+                        continue
+                    if spawn is not None and valid_thread_id(tid) and spawn[0] != tid:
+                        children.setdefault(spawn[0], []).append(tid)
+                level = set(owners)
+                for _ in range(_MAX_SPAWN_DEPTH):
+                    level = {child for parent in level for child in children.get(parent, ())} - wanted
+                    if not level:
+                        break
+                    wanted |= level
+            threads: dict[str, dict] = {}
+            cwd_by_tid: dict[str, str] = {}
+            asked: set[str] = set()
+            for _ in range(_MAX_SPAWN_DEPTH + 1):
+                missing = sorted(wanted - asked)
+                if not missing:
+                    break
+                asked |= wanted
+                for start in range(0, len(missing), _SQLITE_TURN_QUERY_BATCH_SIZE):
+                    batch = missing[start : start + _SQLITE_TURN_QUERY_BATCH_SIZE]
+                    marks = ",".join("?" for _ in batch)
+                    for row in db.execute(f"{select}WHERE id IN ({marks})", batch).fetchall():
+                        parsed = _parse_thread_row(row)
+                        if parsed is None:
+                            continue
+                        tid, cwd_val, thread = parsed
+                        if cwd_val is not None:
+                            cwd_by_tid[tid] = cwd_val
+                        if thread is not None:
+                            threads[tid] = thread
+                            wanted.add(thread["parent"])
+            return threads, cwd_by_tid
+
+        return _query_sqlite_zero_write(db_path, fetch)
+
+    def scan_live(
+        self,
+        requests: Iterable[tuple[Iterable[str | dict], Iterable[str | dict], Path | None]],
+        *,
+        now: datetime | None = None,
+        reads: SourceReads | None = None,
+    ) -> list[tuple[list[dict], set[str]]] | None:
+        """`scan` for `(sessions, live_only, project_root)` requests, reading only threads that can matter.
+
+        Reads the descendants of `sessions` and any thread with a held writer lock among descendants
+        of `live_only` or inside `project_root`. Returns `None` when `/proc/locks` or
+        `thread-writer-locks` cannot be read.
+        """
+        reads = reads if reads is not None else SourceReads()
+        asked = [(self._owners_set(full), self._owners_set(live_only), root) for full, live_only, root in requests]
+        locks = reads.once(("proc-locks", str(self.proc_root)), lambda: read_proc_locks(self.proc_root))
+        if locks is None:
+            return None
+        live = reads.once(("codex-live", str(self.state_dir)), lambda: self._live_threads(locks))
+        if live is None:
+            return None
+        nothing: list[tuple[list[dict], set[str]]] = [([], set()) for _ in asked]
+        owners = sorted({owner for full, _, _ in asked for owner in full})
+        if not live and not owners:
+            return nothing
+
+        db_path = _highest_numbered_sqlite(self.state_dir, _STATE_DB_RE) if self.state_dir.is_dir() else None
+        stamp = db_change_stamp(db_path) if db_path is not None else None
+        part = reads.fresh(
+            ("codex-live-rows", str(self.state_dir)),
+            (str(db_path), stamp, tuple(owners), tuple(sorted(live)), _MAX_SQLITE_SNAPSHOT_COPY_BYTES)
+            if stamp is not None
+            else None,
+            lambda: self._read_live_threads(live, owners),
+        )
+        index = None if part is None else self._index_threads(*part)
+        if index is None:
+            return nothing
+
+        def ancestors(tid: str) -> list[str]:
+            found = []
+            for _ in range(_MAX_SPAWN_DEPTH):
+                thread = index.threads.get(tid)
+                if thread is None or thread["parent"] in found:
+                    break
+                tid = thread["parent"]
+                found.append(tid)
+            return found
+
+        holders = set(live).union(*(ancestors(tid) for tid in live))
+        real = reads.once(("codex-real-paths", str(self.state_dir)), _RealPaths)
+        chosen: dict[int, list[str]] = {}
+        for n, (full, live_only, root) in enumerate(asked):
+            combined = [*full, *live_only]
+            if not combined and root is None:
+                continue
+            try:
+                tids = self._select_threads(index, combined, root, real)
+            except Exception:
+                tids = []
+            chosen[n] = [tid for tid in tids if tid in live or any(owner in full for owner in ancestors(tid))]
+
+        results: list[list[dict]] = [[] for _ in asked]
+        wanted = sorted({tid for tids in chosen.values() for tid in tids})
+        if wanted:
+            turns_result = self._shared_turns(reads, wanted)
+            if turns_result is not None:
+                _, turns_by_thread = turns_result
+                scan_at = ScanTime(format_timestamp(now if now is not None else datetime.now(timezone.utc)))
+                event_by_thread: dict[str, dict | None] = {}
+                for child_id in wanted:
+                    try:
+                        event_by_thread[child_id] = self._thread_event(
+                            child_id, index.threads[child_id], turns_by_thread.get(child_id), reads, scan_at
+                        )
+                    except Exception:
+                        event_by_thread[child_id] = None
+                for n, tids in chosen.items():
+                    results[n] = [dict(event_by_thread[t]) for t in tids if event_by_thread.get(t) is not None]
+        return [(found, {owner for owner in live_only if owner in holders}) for found, (_, live_only, _) in zip(results, asked)]

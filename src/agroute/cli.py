@@ -264,12 +264,15 @@ def _build_parser():
     p_list = subparsers.add_parser("list", help="Show active and observed model routes")
     p_list.add_argument("--repo", default=None, help="Filter by repository name or path")
     p_list.add_argument("--agent", default=None, help="Filter by target agent (codex|claude|agy)")
+    p_list.add_argument("--model", default=None, help="Filter by bare or provider-qualified model ID")
     p_list.add_argument(
         "--state",
         default=None,
         help="Filter by route lifecycle (routed|review|stale|done|switched|cancelled) or howhard outcome (clean|loud|silent|interrupted|unscored) or running state (running|ended|planned|unknown)",
     )
-    p_list.add_argument("--limit", type=int, default=50, help="Maximum routes to display (default: 50)")
+    shown = p_list.add_mutually_exclusive_group()
+    shown.add_argument("--limit", type=int, default=50, help="Maximum routes to display (default: 50)")
+    shown.add_argument("--all", dest="limit", action="store_const", const=None, help="Display every recorded route")
     p_list.add_argument("--current-repo", action="store_true", help="Inspect only the current repository")
     _add_common_flags(p_list)
 
@@ -606,6 +609,7 @@ def main(argv=None):
                 all_repos=not args.current_repo,
                 repo=args.repo,
                 agent=args.agent,
+                model=args.model,
                 state=args.state,
                 limit=args.limit,
                 now=args.now,
@@ -714,17 +718,21 @@ def main(argv=None):
                         return document
                 return None
 
-            return tui.run(
-                lambda: Router(
+            def router_now():
+                return Router(
                     args.config,
                     state_directory=args.state_dir,
                     include_user_config=not args.no_user_config,
-                ).snapshot(all_repos=not args.current_repo, now=args.now),
+                )
+
+            return tui.run(
+                lambda: router_now().snapshot(all_repos=not args.current_repo, now=args.now, limit=args.limit),
+                history_factory=lambda: router_now().snapshot(all_repos=not args.current_repo, now=args.now, limit=None),
+                detail_loader=lambda row: router_now().show_route(
+                    row["route_id"], all_repos=not args.current_repo, now=args.now
+                ),
                 refresh_interval=args.refresh_interval,
-                probe_factory=None if args.no_probe else lambda manual: Router(
-                    args.config, state_directory=args.state_dir,
-                    include_user_config=not args.no_user_config,
-                ).tui_probe(manual, now=args.now),
+                probe_factory=None if args.no_probe else lambda manual: router_now().tui_probe(manual, now=args.now),
                 limit=args.limit,
                 initial_repository_filter=args.repo,
                 initial_agent_filter=args.agent,

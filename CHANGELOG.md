@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **Bound `agr list` and `agr tui` reads to shown routes, load route details on demand, and resolve `agr show` directly (#285).**
+  `agr list` (default 50) and `agr tui` (default 200) now load only active routes (`routed`, `review`,
+  or routes with a verified running worker) plus the newest finished routes they display, so adding
+  thousands of older finished routes adds zero extra route-event, receipt, observation-text, or
+  dead-session reads. Per-route detail fields — `forecasts`, `invocation`, `note`, and `task_text` —
+  leave the rows of `agr list --json` (and `Router.list_routes()` / `Router.snapshot()` list reads)
+  and load only when a route is opened via `agr show <id>` or in `agr tui`'s detail pane and `Enter`
+  modal; `agroute-snapshot-v1` adds top-level `route_count` covering all history. `agr show <id>`
+  now locates and loads its target route directly through compact SQLite indexes (`route_index`,
+  `route_summaries`, `route_index_meta`, `decision_index`, and `observation_files`/`observation_rows`
+  beside untouched `route_events` in `<state_root>/routes.sqlite3`, rebuilt automatically or in
+  `TEMP` tables on read-only stores) without building a multi-repository snapshot or scanning
+  unrelated transcripts and Codex threads. Live running-agent status is always checked live, the
+  `#282` `snapshot-cache/` directory and module are removed, and Textual loads lazily only when
+  `agr tui` runs.
+
 - Declare `.agcoord/overflow.json` and `.agcoord/Dockerfile` (non-root `runner` uid 1000, locked `test` and `docs` extras, `uv`, `git`, and `/workspace/src` `.pth`/`agr` shim on `PATH`), allow overflow for `[run]` in `agcoord.toml` (keeping `[gate]` local), and document host-bound checks that require `--no-overflow` (#296).
 
 - Resume finished `agr exec` workers from the owning project and route store when the worker's

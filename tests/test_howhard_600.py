@@ -318,11 +318,14 @@ def test_real_howhard_v11_receipt_loads_from_payloads_sqlite(tmp_path, capsys):
         output = json.loads(capsys.readouterr().out)
         [shown] = output["routes"] if command == ["list"] else [output]
         assert shown["credit_p80_usd"] == pytest.approx(row["credit_p80_usd"])
-        [forecast] = [f for f in shown["forecasts"]
-                      if (f["model"], f["effort"]) == (chosen["model"], chosen["effort"])]
-        assert forecast["credit_p80_usd"] == pytest.approx(row["credit_p80_usd"])
-        assert forecast["tier"] == row["tier"]
-        assert forecast["pi"] == pytest.approx(row["pi"])
+        if command == ["list"]:
+            assert "forecasts" not in shown
+        else:
+            [forecast] = [f for f in shown["forecasts"]
+                          if (f["model"], f["effort"]) == (chosen["model"], chosen["effort"])]
+            assert forecast["credit_p80_usd"] == pytest.approx(row["credit_p80_usd"])
+            assert forecast["tier"] == row["tier"]
+            assert forecast["pi"] == pytest.approx(row["pi"])
 
 
 def test_direct_howhard_receipt_surfaces_p80_and_summary_keeps_host_and_agent(tmp_path):

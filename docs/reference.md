@@ -1326,53 +1326,33 @@ not create a howhard capability observation. JSON exposes `route_status`, `outco
     the point where that read ended. A line changed in place before those 4 KiB is therefore not seen
     while the file stays the same file. To have such an edit seen, replace the file (write the new
     content to a new file and rename it over the old one) or make it shorter than it was: either is
-    read from its first line. Failing that, delete `snapshot-cache/` and start `agr` again; a
-    running `agr tui` keeps what it read until it is restarted. A source that cannot be read is
+    read from its first line; a running `agr tui` keeps what it read in memory until the file is
+    replaced or shortened or `agr tui` is restarted. A source that cannot be read is
     read again by the next refresh, and a source or repository that fails hides nothing of the others. The nested values of a snapshot can be shared
     between refreshes, so a consumer must not modify them. The periodic refresh of `agr tui` waits four
     times as long as the previous read took, at most five seconds (so a read that takes 0.4 s leaves the
     read thread idle four fifths of the time), and `r` reads at once.
-  - **Snapshot cache (#282).** What a refresh over every registered repository derived from files
-    that have not changed is saved for the next `agr` process, so `agr list`, `agr show` and the first
-    read of `agr tui` start from it instead of reading every rollout, receipt and task file again. It
-    is kept in `snapshot-cache/` below the directory that holds the Claude transcript offsets:
-    `${AGROUTE_SPOOL_DIR:-${XDG_DATA_HOME:-~/.local/share}/agroute}`, or `AGROUTE_STATE_DIR` when only
-    that is set. With `AGROUTE_DISABLE_SPOOL` there is no cache and nothing is written.
-    - It works like git's index. Every entry carries the change stamp of the source it was read from
-      and is used only while that stamp is identical, so a changed source, also one rewritten to the
-      same size, is read again.
-    - It holds what was read from files, never who is alive. Owner and worker processes, held locks
-      and the live `claude` processes are looked at by every process on every refresh. An entry built
-      for a route is saved only once the route is over, and is used only while the route's records,
-      observation, owner and worker liveness and agent states are exactly those it was built from. A
-      route that may still be running is built again from its records by every process.
-    - `facts.bin` holds what the trackers read from runtime files (thread and turn rows, the route
-      token of a rollout, conversation summaries, subagent and roster states, open background tasks,
-      the fields read from a Claude subagent's meta file, usage evidence and the credit fields of
-      howhard observations). It holds no prompt or message text. One `routes-<hash>.bin` per repository
-      holds that repository's stored route records, the observation fields a snapshot shows, and the
-      finished entries. These repeat task text and invocations that the repository's own route store
-      and howhard directory already hold, and for no longer than they hold them: when the route store
-      or the howhard directory of a registered repository is deleted, the next refresh over every
-      repository leaves out what was read from it when it saves the cache, and removes the file once
-      neither is left. A route store or howhard directory that cannot be looked at is not taken for a
-      deleted one, and its file stays as it is. The directory has mode `0700` and its files `0600`.
-      A cache file is read only when the file and its directory belong to the user running `agr`
-      and neither is writable by its group or by others; any other file counts as missing, and
-      nothing is saved into such a directory.
-    - It is disposable. A file that is missing, truncated, damaged (each file carries its length and a
-      checksum), written by other agroute code or another Python version, or not of the expected
-      shape is ignored and written again: the result is the same and only that read is slower. The
-      first line of each file carries a digest of agroute's own source files, so another release, and
-      also a development build with the same version number, reads none of what other code saved.
-      A process takes the digest once, when it first uses the cache (about 2 ms). A cache file can name only a fixed list of agroute data classes, so decoding one
-      runs no code. Deleting the directory is always safe.
-    - Writing never delays a refresh or another process. A process writes when it ends, only the
-      files whose content changed, each as a complete temporary file renamed over the old one, so a
-      reader never waits and never sees part of a file, and of two processes writing at once one
-      complete file remains. Entries of sources that are gone and files of repositories that are no
-      longer registered are removed, and a temporary file left by a killed writer is removed after a
-      day. Hooks neither read nor write the cache.
+  - **Bounded list reads and lazy route details (#285).** `agr list` and `agr tui` load only active
+    routes (`routed`, `review`, or any route with a verified running native or wrapped worker) plus
+    the newest finished routes they display (`50` for `agr list`, `200` for `agr tui`; `--all` loads
+    all finished routes, and active repository, agent, model, or state filters search all history).
+    Adding historical finished routes adds no extra route-event, receipt, observation-text, or
+    dead-session reads. Top-level `agroute-snapshot-v1` payloads carry `route_count` alongside
+    `routed_count` and `observed_count` so header totals cover all history without loading every
+    record.
+    - Each repository's `<state_root>/routes.sqlite3` keeps compact derived indexes beside the
+      untouched `route_events` table (`route_index`, `route_summaries`, `route_index_meta`,
+      `decision_index`, and `observation_files`/`observation_rows`). No separate machine-local
+      `snapshot-cache/` copy of route records or task text is written.
+    - Live running-agent status (`running_verified`, `run_state`, `owner_alive`, `worker_alive`)
+      never comes from an index or cache and is checked live on every read. Historical sessions of
+      unshown finished routes are checked only for live locks or live `claude` processes, while
+      active and shown sessions are scanned in full; if a live native worker belongs to an older
+      finished route, that route is pulled into the snapshot automatically.
+    - Per-route detail fields load only when one route is opened (`agr show <id>`, or the selected
+      row's detail pane and `Enter` modal in `agr tui`). Specifically, `forecasts`, `invocation`,
+      `note`, and `task_text` are omitted from the rows of `agr list --json` and loaded on demand
+      when inspecting a single route.
   - **`QUOTAS` view (`u` / `Tab`)**: full-height, cursor-navigable `#quotas` Textual `DataTable`
     with 16 columns (`POOL`, `PLAN`, `ROLE`, `STATUS`, `WIN`, `%USED`, `%RSV(nom)`, `%RSV(eff)`,
     `%LEFT`, `$CAP`, `$USED`, `$RSV(nom)`, `$LIVE`, `$RSV(eff)`, `$LEFT`, and `RESETS`) across multi-pool
@@ -1404,11 +1384,16 @@ not create a howhard capability observation. JSON exposes `route_status`, `outco
   enabled providers immediately outside that cooldown; `p` remains the repository filter.
   The display refreshes after a probe finishes. `--no-probe` disables these probes.
 - `agr list [--all] [--repo NAME] [--agent AGENT] [--model MODEL] [--state STATE] [--limit N] [--json]`:
-  scriptable tabular or JSON view of the same route records. `--state` accepts route
-  lifecycle (`routed`, `review`, `stale`, `done`, `switched`, `cancelled`), outcome values
-  (including `unscored`), or running state (`running`, `ended`, `planned`, `unknown`).
-- `agr show <id> [--json]`: full route record, invocation details, owner session and PID state, and decision metadata
-  for a route ID, decision ID, or execution ID.
+  scriptable tabular or JSON view of the same route records (default `--limit 50`; `--all` removes
+  the row bound). `--state` accepts route lifecycle (`routed`, `review`, `stale`, `done`,
+  `switched`, `cancelled`), outcome values (including `unscored`), or running state (`running`,
+  `ended`, `planned`, `unknown`). `agr list --json` emits the `agroute-snapshot-v1` envelope
+  (including `route_count`) and omits per-route detail fields (`forecasts`, `invocation`, `note`,
+  and `task_text`) from `routes` rows; use `agr show <id> --json` for those fields.
+- `agr show <id> [--json]`: full route record (including `forecasts`, `invocation`, `note`, and
+  `task_text`), owner session and PID state, and decision metadata for a route ID, decision ID,
+  execution ID, or unique prefix, resolved directly via the repository indexes without building a
+  multi-repository snapshot or scanning unrelated sessions and threads.
 
 ### Running state: verified and model-reported counts
 
@@ -2002,13 +1987,25 @@ the receipt's rows have them, and the summary keeps the receipt's `host` when it
 are released immediately and never retained in memory. Read-only cache misses are extracted
 in memory without requiring a write.
 
-The TUI defaults to all active `routed` / `review` rows plus the newest 200 completed or
-closed rows. `--limit N` changes the completed-history allowance (`0` shows only active
-rows); `--all` removes the display bound. Repository, agent, model, and state filters apply
-before that allowance. Total routed/observed counts and the displayed/total row count
-remain visible. This is a display-only limit: no route, observation, calibration input,
-or lookup is deleted or omitted from storage. `agr list` retains its separate default
-limit of 50, and `agr show` always searches all history.
+Beside `route_events` and `decision_summaries`, `<state_root>/routes.sqlite3` maintains small
+derived indexes for bounded list reads and direct single-route lookups: `route_index` and
+`route_summaries` (protected by `route_index_meta` sequence, row-count, and CRC-32 checks),
+`decision_index` (list-only decision metadata without `forecasts` or `task_text`), and
+`observation_files` / `observation_rows` (compact observation metadata with `[file, offset,
+length]` pointers into `outcomes.jsonl` and `pending.jsonl` instead of copied `task_text` or
+`note` strings). Recorded `route_events` rows are never rewritten, shortened, or deleted, so
+older releases read and append the store cleanly; missing, behind, or corrupted index tables
+rebuild automatically from the authoritative records (or in SQLite `TEMP` tables when the store
+is read-only).
+
+The TUI defaults to loading and displaying all active `routed` / `review` rows (plus any
+finished route with a verified running worker) and the newest 200 completed or closed rows.
+`--limit N` changes the completed-history allowance (`0` loads and shows only active rows);
+`--all` removes the bound. Repository, agent, model, and state filters search all history
+before applying the display limit. Total `route_count`, `routed_count`, and `observed_count`
+and the displayed/total row count remain visible across all history, while storage retains
+every route, observation, and calibration input. `agr list` retains its separate default
+limit of 50, and `agr show` searches all history directly through the indexes.
 
 ### Explicit route closure
 

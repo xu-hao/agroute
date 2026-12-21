@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import asyncio
 from datetime import datetime, timezone
 import json
 import shlex
@@ -14,21 +13,53 @@ from . import frame
 from .adapters import get_adapter
 from .decision_trace import build_decision_trace, render_decision_inputs, render_decision_trace
 from .message_log import read_agent_messages
-from .routes import OBSERVED_STATUSES
+from .routes import DETAIL_FIELDS, OBSERVED_STATUSES, load_route_detail
 from .validation import AgRouteError, registered_agents
 
-try:
-    from rich.text import Text
-    from textual.app import App, ComposeResult
-    from textual.binding import Binding
-    from textual.containers import Vertical, VerticalScroll
-    from textual.events import Resize
-    from textual.screen import ModalScreen
-    from textual.widgets import DataTable, Footer, Input, Label, OptionList, Static
-    from textual.widgets.option_list import Option
-except ImportError:  # pragma: no cover - the package declares Textual; CLI guard is tested
-    App = None
-    Text = None  # type: ignore[assignment,misc]
+App = None
+Text = None  # type: ignore[assignment,misc]
+_KeyedText = None  # type: ignore[assignment,misc]
+
+
+def _load_textual() -> bool:
+    """Import Textual lazily when the TUI is built so `agr list` and `agr show` stay fast."""
+    if App is None:
+        try:
+            import asyncio
+            from rich.text import Text as rich_text
+            from textual.app import App as textual_app, ComposeResult
+            from textual.binding import Binding
+            from textual.containers import Vertical, VerticalScroll
+            from textual.events import Resize
+            from textual.screen import ModalScreen
+            from textual.widgets import DataTable, Footer, Input, Label, OptionList, Static
+            from textual.widgets.option_list import Option
+        except ImportError:  # pragma: no cover - the package declares Textual; CLI guard is tested
+            return False
+
+        class KeyedText(rich_text):
+            route_id: str = ""
+
+        globals().update(
+            asyncio=asyncio,
+            Text=rich_text,
+            _KeyedText=KeyedText,
+            App=textual_app,
+            ComposeResult=ComposeResult,
+            Binding=Binding,
+            Vertical=Vertical,
+            VerticalScroll=VerticalScroll,
+            Resize=Resize,
+            ModalScreen=ModalScreen,
+            DataTable=DataTable,
+            Footer=Footer,
+            Input=Input,
+            Label=Label,
+            OptionList=OptionList,
+            Static=Static,
+            Option=Option,
+        )
+    return True
 
 
 _MISSING = (
@@ -242,15 +273,6 @@ def _row_matches_state(row: dict, needle: str) -> bool:
     )
 
 
-if Text is not None:
-
-    class _KeyedText(Text):
-        route_id: str = ""
-
-else:  # pragma: no cover - used only when Textual/Rich are absent
-    _KeyedText = None  # type: ignore[assignment,misc]
-
-
 def _compact_cell(value: object, style: str | None = None, *, route_id: str = "") -> Text:
     """Render one fixed-width table value with an explicit overflow marker."""
     cell = _KeyedText(str(value), style=style, no_wrap=True, overflow="ellipsis")
@@ -305,8 +327,10 @@ def _effort_label(effort: object) -> str:
     return "std" if val == "standard" else val
 
 
-def _invocation_summary(invocation: dict | None) -> str:
+def _invocation_summary(invocation: dict | None, *, mode: str | None = None, loaded: bool = True) -> str:
     if not isinstance(invocation, dict):
+        if not loaded and mode in ("native", "cli"):
+            return "loading …"
         return "howhard direct decision"
     kind = invocation.get("kind")
     if kind == "native_tool":
@@ -389,7 +413,7 @@ def _detail_text(row: dict) -> str:
         f"({row['host_agent']} → {row['target_agent']}) · {_repository_label(row['repository'])}\n"
         f"target: {row['qualified_model']}{eff_suffix} · type: {row['task_type']} · "
         f"risk: {risk} · cap_met: {cap}{review}{affinity}\n"
-        f"invocation: {_invocation_summary(row.get('invocation'))}\n"
+        f"invocation: {_invocation_summary(row.get('invocation'), mode=row.get('execution_mode'), loaded='invocation' in row)}\n"
         f"selection: session_cost_usd={session_cost} · needed_credit_usd={needed_credit} · available_credit_usd={available_credit}\n"
         f"outcome: {outcome_text} · exec_id: {exec_id} · tokens: {tokens} · duration: {dur} · observed cost: {cost}\n"
         f"label: {row['label']}\n"
@@ -1236,6 +1260,8 @@ def _usage_modal_body(snapshot: dict) -> str:
     return "\n".join(lines).rstrip()
 
 
+DETAIL_REST_SECONDS = 0.15  # how long the cursor rests on a row before its full record is loaded
+
 # The periodic refresh waits this many times as long as the last read took (at most READ_REST_MAX_SECONDS), so
 # the read thread is busy for about 1/(1 + factor) of the time, and a slow first read does not leave the
 # screen unrefreshed for long.
@@ -1253,12 +1279,15 @@ def build_app(
     limit: int | None = 200,
     initial_repository_filter: str | None = None,
     initial_agent_filter: str | None = None,
+    history_factory: Callable[[], dict] | None = None,
+    detail_loader: Callable[[dict], dict | None] | None = None,
 ):
     """Build the standalone TUI app without opening network connections or credentials."""
-    if App is None:  # pragma: no cover
+    if not _load_textual():  # pragma: no cover
         raise RuntimeError(_MISSING)
     if refresh_interval <= 0:
         raise ValueError("refresh_interval must be positive")
+    effective_detail_loader = detail_loader or load_route_detail
 
     class Show(ModalScreen[None]):
         BINDINGS = [Binding("escape,enter,q", "close", "close")]
@@ -1558,6 +1587,9 @@ def build_app(
             self._probing = False
             self._refresh_pending = False
             self._next_timed_read = 0.0
+            self._history = False
+            self._details: dict[str, tuple[tuple, dict]] = {}
+            self._detail_timer = None
             self._last_probe = float("-inf")
             self._message = "loading …"
             self._snapshot: dict | None = None
@@ -1658,17 +1690,61 @@ def build_app(
 
             async def work() -> None:
                 try:
+                    history = self._needs_history()
                     try:
-                        result = await _off_loop(self._snapshot_factory)
+                        result = await _off_loop(history_factory if history else self._snapshot_factory)
                     except AgRouteError as exc:
                         self._read_failed(exc)
                         return
                 finally:
                     now = time.monotonic()
                     self._next_timed_read = now + min(READ_REST_FACTOR * (now - started), READ_REST_MAX_SECONDS)
+                self._history = history
                 self._apply_snapshot(result)  # type: ignore[arg-type]
 
             self.run_worker(work(), group="route-snapshot")
+
+        def _needs_history(self) -> bool:
+            """Whether active filters can match completed routes older than the bounded list read."""
+            return history_factory is not None and self._show_history and any(
+                (
+                    self._repository_filter,
+                    self._agent_filter,
+                    self._model_filter,
+                    self._state_filter if self._state_filter != "active_agents" else None,
+                )
+            )
+
+        async def _read_history(self) -> None:
+            """Load all history before opening a filter picker so every value across history is offered."""
+            if history_factory is None or self._history or not self._show_history or self._snapshot is None:
+                return
+            try:
+                snapshot = await _off_loop(history_factory)
+            except AgRouteError:
+                return
+            self._history = True
+            self._snapshot = snapshot  # type: ignore[assignment]
+            self._render_snapshot(snapshot)  # type: ignore[arg-type]
+
+        async def _detail(self, row: dict) -> dict:
+            """Load the full detail record of `row` once while the row displays the same state."""
+            if row.get("unrouted_agent") or all(field in row for field in DETAIL_FIELDS):
+                return row
+            shown = (row.get("status"), row.get("route_status"), row.get("run_state"), row.get("observed_at"))
+            held = self._details.get(row["route_id"])
+            if held is not None and held[0] == shown:
+                return held[1]
+            try:
+                full = await _off_loop(lambda: effective_detail_loader(row))
+            except (AgRouteError, OSError, ValueError):
+                full = None
+            if not isinstance(full, dict):
+                return row
+            if len(self._details) >= 256:
+                self._details.clear()
+            self._details[row["route_id"]] = (shown, full)
+            return full
 
         def action_probe(self) -> None:
             self._start_probe(True)
@@ -1776,7 +1852,7 @@ def build_app(
                 ordered = visible
 
             self._visible_route_count = len(ordered)
-            self._total_route_count = len(all_rows) + (
+            self._total_route_count = snapshot.get("route_count", len(all_rows)) + (
                 len(snapshot.get("unrouted_agents") or []) if self._state_filter == "active_agents" else 0
             )
             self._rows = {row["route_id"]: row for row in ordered}
@@ -2015,7 +2091,28 @@ def build_app(
                     f"{row['target_agent']} agent {row['agent_id']} · running · g message log"
                 )
                 return
-            self.query_one("#route-detail", Static).update(_detail_text(row))
+            shown = (row.get("status"), row.get("route_status"), row.get("run_state"), row.get("observed_at"))
+            held = self._details.get(row["route_id"])
+            full_row = held[1] if (held is not None and held[0] == shown) else row
+            self.query_one("#route-detail", Static).update(_detail_text(full_row))
+            if not all(field in full_row for field in DETAIL_FIELDS):
+                if self._detail_timer is not None:
+                    self._detail_timer.stop()
+                self._detail_timer = self.set_timer(
+                    DETAIL_REST_SECONDS, lambda rid=row["route_id"]: self._load_detail(rid)
+                )
+
+        def _load_detail(self, route_id: str) -> None:
+            row = self._selected()
+            if row is None or row["route_id"] != route_id or self._view != "routes":
+                return
+
+            async def work() -> None:
+                await self._detail(row)
+                if self.is_running and self._selected_id() == route_id and route_id in self._details:
+                    self._update_detail()
+
+            self.run_worker(work(), group="route-detail", exclusive=True)
 
         def action_toggle_view(self) -> None:
             if len(self.screen_stack) > 1:
@@ -2057,7 +2154,7 @@ def build_app(
             elif event.data_table.id == "routes" and self._view == "routes":
                 self._update_detail()
 
-        def on_data_table_row_selected(
+        async def on_data_table_row_selected(
             self, event: DataTable.RowSelected
         ) -> None:
             if event.data_table.id == "quotas":
@@ -2075,11 +2172,13 @@ def build_app(
                 if row.get("unrouted_agent"):
                     self.push_screen(Show("Agent details", f"Agent: {row['agent_id']}\nHost: {row['target_agent']}\nState: running\nPress g for message log."))
                     return
+                if self._detail_timer is not None:
+                    self._detail_timer.stop()
                 eff_suffix = f" ({row['effort'] if row.get('effort') is not None else '—'})"
                 self.push_screen(
                     Show(
                         f"{row['qualified_model']}{eff_suffix} · {row['route_id']}",
-                        _modal_detail(row),
+                        _modal_detail(await self._detail(row)),
                         wide=True,
                     )
                 )
@@ -2088,6 +2187,8 @@ def build_app(
             self._show_history = not self._show_history
             if self._snapshot is not None:
                 self._render_snapshot(self._snapshot)
+            if self._needs_history() != self._history:
+                self.action_refresh()
 
         async def action_decision_trace(self) -> None:
             if self._view != "routes":
@@ -2138,7 +2239,8 @@ def build_app(
                 "created_at": a.get("at"), "run_state": "running", "running_verified": True,
             } for a in snapshot.get("unrouted_agents") or []]
 
-        def action_repository(self) -> None:
+        async def action_repository(self) -> None:
+            await self._read_history()
             seen: dict[str, str] = {}
             for row in self._filter_rows():
                 for entry in _repository_memberships(row):
@@ -2166,8 +2268,11 @@ def build_app(
             self._repository_filter = result[1]
             if self._snapshot is not None:
                 self._render_snapshot(self._snapshot)
+            if self._needs_history() != self._history:
+                self.action_refresh()
 
-        def action_agent(self) -> None:
+        async def action_agent(self) -> None:
+            await self._read_history()
             agents = {str(row["target_agent"]) for row in self._filter_rows()}
             agents.update(registered_agents())
             if self._agent_filter is not None:
@@ -2191,8 +2296,11 @@ def build_app(
             self._agent_filter = result[1]
             if self._snapshot is not None:
                 self._render_snapshot(self._snapshot)
+            if self._needs_history() != self._history:
+                self.action_refresh()
 
-        def action_model(self) -> None:
+        async def action_model(self) -> None:
+            await self._read_history()
             models = {str(row["model"]) for row in self._filter_rows()}
             if self._model_filter is not None:
                 models.add(self._model_filter)
@@ -2215,8 +2323,11 @@ def build_app(
             self._model_filter = result[1]
             if self._snapshot is not None:
                 self._render_snapshot(self._snapshot)
+            if self._needs_history() != self._history:
+                self.action_refresh()
 
-        def action_state(self) -> None:
+        async def action_state(self) -> None:
+            await self._read_history()
             states: set[str] = set()
             for row in self._filter_rows():
                 rs = _row_route_status(row)
@@ -2262,6 +2373,8 @@ def build_app(
             self._state_filter = result[1]
             if self._snapshot is not None:
                 self._render_snapshot(self._snapshot)
+            if self._needs_history() != self._history:
+                self.action_refresh()
 
         def action_keys(self) -> None:
             lines = [
@@ -2313,8 +2426,10 @@ def run(
     limit: int | None = 200,
     initial_repository_filter: str | None = None,
     initial_agent_filter: str | None = None,
+    history_factory: Callable[[], dict] | None = None,
+    detail_loader: Callable[[dict], dict | None] | None = None,
 ) -> int:
-    if App is None:  # pragma: no cover
+    if not _load_textual():  # pragma: no cover
         print(_MISSING)
         return 2
     build_app(
@@ -2325,5 +2440,7 @@ def run(
         limit=limit,
         initial_repository_filter=initial_repository_filter,
         initial_agent_filter=initial_agent_filter,
+        history_factory=history_factory,
+        detail_loader=detail_loader,
     ).run()
     return 0

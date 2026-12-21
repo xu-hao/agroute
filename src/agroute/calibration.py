@@ -27,7 +27,8 @@ import threading
 from .adapters import get_adapter
 from .config import resolve_plan_credit_sources, resolve_plan_monthly_cost
 from .files import atomic_write
-from .source_reads import appended_rows, file_stamp, kept, touch
+from . import observations
+from .source_reads import appended_rows, file_stamp, kept
 from .state import check, claim
 from .validation import (
     AgRouteError,
@@ -422,10 +423,11 @@ def _credit_fields(item: dict) -> dict:
     return row
 
 
-def _credit_rows(path: Path, *, max_bytes: int | None = None) -> list[dict]:
+def _credit_rows(path: Path, *, max_bytes: int | None = None, store_db: Path | None = None) -> list[dict]:
     """The credit fields of each observation in `path`, or in its last `max_bytes` when it is longer.
 
-    A file read whole is read only as far as it grew since the last read (see `appended_rows`).
+    A file read whole uses the typed observation index (or `appended_rows` without a store), so only
+    appended lines are parsed.
     """
     if not path.is_file():
         return []
@@ -440,13 +442,13 @@ def _credit_rows(path: Path, *, max_bytes: int | None = None) -> list[dict]:
                 ))
         except OSError:
             return []
-    key = ("hh-credit-rows", str(path))
-    rows, changed = appended_rows(key, path, _credit_fields)
-    touch(key, changed=changed)
+    if store_db is not None:
+        return list(observations.file_rows(path, store_db))
+    rows, _ = appended_rows(("hh-credit-rows", str(path)), path, _credit_fields)
     return list(rows)
 
 
-def _load_hh_observations(hh_root: Path) -> tuple[dict[str, dict], list[dict]]:
+def _load_hh_observations(hh_root: Path, store_db: Path | None = None) -> tuple[dict[str, dict], list[dict]]:
     outcomes_path = hh_root / "outcomes.jsonl"
     pending_path = hh_root / "pending.jsonl"
     sig_out = _stat_sig(outcomes_path)
@@ -456,23 +458,21 @@ def _load_hh_observations(hh_root: Path) -> tuple[dict[str, dict], list[dict]]:
     if cached is not None and cached[0] == sig_out and cached[1] == sig_pend:
         return cached[2]
 
-    # What the two files read to is kept while both are unchanged, also for the next process; the rows
-    # it was built from stay in use, so that a file that grew is read only from where it ended.
-    for kind, path in (("hh-credit-tail", outcomes_path), ("hh-credit-rows", outcomes_path), ("hh-credit-rows", pending_path)):
-        touch((kind, str(path)))
     stamps = tuple(file_stamp(path) if os.path.lexists(path) else ("absent",) for path in (outcomes_path, pending_path))
     result = kept(
         ("hh-observations", cache_key),
         (stamps, _MAX_OUTCOMES_TAIL_BYTES) if None not in stamps else None,
-        lambda: _read_hh_observations(outcomes_path, pending_path),
+        lambda: _read_hh_observations(outcomes_path, pending_path, store_db=store_db),
     )
     _OBS_CACHE[cache_key] = (sig_out, sig_pend, result)
     return result
 
 
-def _read_hh_observations(outcomes_path: Path, pending_path: Path) -> tuple[dict[str, dict], list[dict]]:
-    raw_rows = _credit_rows(outcomes_path, max_bytes=_MAX_OUTCOMES_TAIL_BYTES)
-    raw_rows.extend(_credit_rows(pending_path))
+def _read_hh_observations(
+    outcomes_path: Path, pending_path: Path, *, store_db: Path | None = None
+) -> tuple[dict[str, dict], list[dict]]:
+    raw_rows = _credit_rows(outcomes_path, max_bytes=_MAX_OUTCOMES_TAIL_BYTES, store_db=store_db)
+    raw_rows.extend(_credit_rows(pending_path, store_db=store_db))
     if not raw_rows:
         return {}, []
 
