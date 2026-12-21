@@ -18,8 +18,9 @@ _CODEX_EXEC_RE = re.compile(r"(?:^|[\s/\"'])codex\s+exec\b")
 _CLAUDE_PRINT_RE = re.compile(r"(?:^|[\s/\"'])claude\b[^\n;|&]*(?:\s(?:-p|--print)\b)")
 _AGY_PRINT_RE = re.compile(r"(?:^|[\s/\"'])agy\b[^\n;|&]*(?:\s(?:-p|--prompt)\b)")
 
-# The zero-token headless report. Claude Code 2.1.341+ answers it with `rate_limits: null` until the process
-# has seen an API response, so it cannot supply subscription windows on its own.
+# The zero-token headless report. Some Claude Code releases (2.1.341+) answer it with `rate_limits: null`
+# until the process has seen an API response, while later releases (2.1.353+) return live `rate_limits`
+# directly.
 CLAUDE_USAGE_ARGV = ["claude", "-p", "/usage", "--output-format", "stream-json", "--verbose", "--no-session-persistence"]
 # The smallest real exchange: one turn, no built-in or MCP tools, no skills, no persisted session, the
 # cheapest model. Its response carries `rate_limit_event` windows (or the billing refusal) for the account.
@@ -29,8 +30,9 @@ CLAUDE_ONE_TURN_ARGV = [
     "--disable-slash-commands", "--strict-mcp-config", "--max-turns", "1",
     "--output-format", "stream-json", "--verbose", "--no-session-persistence",
 ]
-# A model response also starts the user's session hooks and plugins, which can take longer than a local report.
-CLAUDE_ONE_TURN_TIMEOUT_SECONDS = 60
+# Headless `claude -p` probes (both `/usage` and the one-turn fallback) start the user's session hooks
+# and plugins and wait on remote quota or API responses, routinely taking 16–25+ seconds in normal operation.
+CLAUDE_PROBE_TIMEOUT_SECONDS = 60
 
 
 class AgentAdapter(abc.ABC):
@@ -1104,7 +1106,7 @@ class ClaudeAdapter(AgentAdapter):
     def probe_usage(self, cwd: Path, *, now=None) -> dict | None:
         if not shutil.which("claude"):
             raise AgRouteError("usage probe: Claude CLI is not installed")
-        from .usage import _CLAUDE_NO_RATE_LIMITS, PROBE_TIMEOUT_SECONDS, _now_utc
+        from .usage import _CLAUDE_NO_RATE_LIMITS, _now_utc
 
         now_dt = _now_utc(now) if now is not None else None
         auth_info = self._probe_auth_status(cwd, now_dt=now_dt)
@@ -1115,7 +1117,9 @@ class ClaudeAdapter(AgentAdapter):
                 auth_reason=auth_info["error"],
             )
         try:
-            patch = self._run_quota_command(CLAUDE_USAGE_ARGV, cwd, PROBE_TIMEOUT_SECONDS, now, auth_info)
+            patch = self._run_quota_command(
+                CLAUDE_USAGE_ARGV, cwd, CLAUDE_PROBE_TIMEOUT_SECONDS, now, auth_info
+            )
         except AgRouteNoQuotaWindowsError as no_windows:
             # A zero-turn headless /usage reports null windows for every account, so null cannot tell an
             # active subscription from a stopped one. Only a real response can: it carries the live windows
@@ -1125,7 +1129,7 @@ class ClaudeAdapter(AgentAdapter):
                 raise
             try:
                 patch = self._run_quota_command(
-                    CLAUDE_ONE_TURN_ARGV, cwd, CLAUDE_ONE_TURN_TIMEOUT_SECONDS, now, auth_info
+                    CLAUDE_ONE_TURN_ARGV, cwd, CLAUDE_PROBE_TIMEOUT_SECONDS, now, auth_info
                 )
             except AgRouteAuthError:
                 raise
