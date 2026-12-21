@@ -1,6 +1,7 @@
 """Check built artifacts at their packaging boundary, including the version source."""
 
 import ast
+import configparser
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,27 @@ import sys
 import tarfile
 import tempfile
 import zipfile
+
+
+def check_modes(archive: Path) -> None:
+    private = []
+    if archive.suffix == ".whl":
+        with zipfile.ZipFile(archive) as contents:
+            for member in contents.infolist():
+                mode = (member.external_attr >> 16) & 0o7777
+                required = 0o5 if member.is_dir() else 0o4
+                if mode & required != required:
+                    private.append(f"{member.filename} ({mode:04o})")
+    else:
+        with tarfile.open(archive) as contents:
+            for member in contents:
+                if not (member.isfile() or member.isdir()):
+                    continue
+                mode = member.mode & 0o7777
+                required = 0o5 if member.isdir() else 0o4
+                if mode & required != required:
+                    private.append(f"{member.name} ({mode:04o})")
+    assert not private, f"Files in {archive.name} that others cannot read: {', '.join(private)}"
 
 def read_checkout_version(root: Path = Path(".")) -> str:
     """Read ``__version__`` directly from ``src/agroute/__init__.py`` in the checkout."""
@@ -28,6 +50,7 @@ def read_checkout_version(root: Path = Path(".")) -> str:
 def main() -> None:
     expected = read_checkout_version()
     wheel = Path("dist") / f"agroute-{expected}-py3-none-any.whl"
+    check_modes(wheel)
     with zipfile.ZipFile(wheel) as archive:
         names = archive.namelist()
         assert "agroute/data/default_config.toml" in names
@@ -36,11 +59,13 @@ def main() -> None:
         assert not any("migrate" in name for name in names)
         metadata = archive.read(f"agroute-{expected}.dist-info/METADATA").decode()
         assert f"Version: {expected}\n" in metadata
-        entrypoints = archive.read(f"agroute-{expected}.dist-info/entry_points.txt").decode()
-        assert "agr = agroute.cli:main" in entrypoints
-        assert "agroute = agroute.cli:main" not in entrypoints
+        entrypoints = configparser.ConfigParser(delimiters=("=",), interpolation=None)
+        entrypoints.optionxform = str
+        entrypoints.read_string(archive.read(f"agroute-{expected}.dist-info/entry_points.txt").decode())
+        assert {group: dict(entrypoints[group]) for group in entrypoints.sections()} == {"console_scripts": {"agr": "agroute.cli:main"}}
 
     sdist = Path("dist") / f"agroute-{expected}.tar.gz"
+    check_modes(sdist)
     with tarfile.open(sdist) as archive:
         sdist_names = archive.getnames()
         assert f"agroute-{expected}/tests/conftest.py" in sdist_names

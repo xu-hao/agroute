@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Build the sdist and wheel with flit_core. Every file has mode 0644, or 0755 for an executable script, whatever the umask. The release check refuses files others cannot read. The sdist no longer contains MANIFEST.in, setup.cfg, or egg-info, and the wheel no longer contains top_level.txt.
+
 - Reconcile CLI worker exits with matched outcomes in linked worktrees. Stop reminders address the owning route store. `agr close --obs` can link receipt-matched observations and read an explicitly selected howhard store (#291).
 
 ## 0.15.3 — 2026-12-20

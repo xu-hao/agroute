@@ -2,7 +2,7 @@
 
 The distribution and Python package/module are `agroute`; the installed console command
 is `agr`, and `python -m agroute` remains available. The version's single source is
-`src/agroute/__init__.py`; setuptools reads it dynamically, `agr --version` and
+`src/agroute/__init__.py`; flit_core reads it dynamically, `agr --version` and
 `python -m agroute --version` print it, and Sphinx uses the same value. Keep the version
 fields in `plugin.json`,
 `.claude-plugin/plugin.json`, and `.antigravity-plugin/plugin.json` in sync with that Python
