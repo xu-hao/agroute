@@ -628,8 +628,9 @@ partial or failed report keeps existing valid tiers. `agr usage clear` (with `--
 or across all agents) also removes the cleared agent entries from the shared live usage cache
 (`$XDG_DATA_HOME/agroute/live_usage_cache.json`).
 
-A refresh has at most two attempts, each bounded to 15 seconds for a command or RPC; the
-Claude one-turn quota probe described below is bounded to 60 seconds.
+A refresh has at most two attempts, each bounded to 15 seconds for a custom `usage_probe_cmd`,
+Codex RPC, or Antigravity `/usage` probe; the built-in Claude `/usage` probe and the Claude
+one-turn quota probe described below are each bounded to 60 seconds.
 Bucket-scoped failures do not disable an entire multi-pool provider: when at least one quota
 group on the agent has valid, fresh evidence (and no agent-wide failure is active), a sibling
 tier or bucket that failed to parse (`status = "invalid"`), remained stale, or reported an
@@ -810,22 +811,24 @@ quota limits still apply after recovery, and touching a superseded transcript ca
 (claude-one-turn-quota-probe)=
 ### One-turn quota probe for Claude subscriptions
 
-Claude Code 2.1.341 and later answer a headless `claude -p /usage` with `rate_limits: null` for every
-account, active or stopped, until the process has seen an API response, so a null report cannot
-distinguish an active subscription from a stopped one. Only a real exchange carries either answer: a
-`rate_limit_event` with the live windows, or the billing refusal. The built-in probe therefore runs the
-zero-token `/usage` first and, when it reports only the null windows for an account that
-`claude auth status` reports as signed in with `authMethod` `claude.ai`, makes one minimal call
-(`claude -p` on the cheapest model alias, limited to one turn, with no built-in or MCP tools, no skills, a
-one-line system prompt, and `--no-session-persistence`) and applies the rules above to its stream. `unifiedWindows.five_hour` and
-`seven_day` supply `session_5h` and `weekly_7d`, a stopped or past-due subscription yields its
-billing refusal, and a call that answers without windows, exits unsuccessfully, or exceeds 60 seconds
-fails the probe, naming both the null report and the call's reason; the usual two-attempt budget and
-infrastructure incident apply. An API-key login, which would be billed for the call and has no
-subscription windows, and any other authentication method keep failing on the null report without
-the call. `usageScopes` entries carry opaque identifiers and are not mapped to models, so per-model
-windows come only from a `/usage` report that lists them and otherwise follow the scoped-window rules
-above.
+Some Claude Code releases (starting with 2.1.341) answer a headless `claude -p /usage` with
+`rate_limits: null` for every account, active or stopped, until the process has seen an API
+response, so a null report cannot distinguish an active subscription from a stopped one. Only a
+real exchange carries either answer: a `rate_limit_event` with the live windows, or the billing
+refusal. The built-in probe therefore runs the zero-token `/usage` first (bounded to 60 seconds)
+and, when it reports only the null windows for an account that `claude auth status` reports as
+signed in with `authMethod` `claude.ai`, makes one minimal call (`claude -p` on the cheapest model
+alias, limited to one turn, with no built-in or MCP tools, no skills, a one-line system prompt, and
+`--no-session-persistence`, also bounded to 60 seconds) and applies the rules above to its stream.
+A `/usage` command that times out or fails without a null report fails the probe directly without
+making the one-turn call. `unifiedWindows.five_hour` and `seven_day` supply `session_5h` and
+`weekly_7d`, a stopped or past-due subscription yields its billing refusal, and a call that answers
+without windows, exits unsuccessfully, or exceeds 60 seconds fails the probe, naming both the null
+report and the call's reason; the usual two-attempt budget and infrastructure incident apply. An
+API-key login, which would be billed for the call and has no subscription windows, and any other
+authentication method keep failing on the null report without the call. `usageScopes` entries carry
+opaque identifiers and are not mapped to models, so per-model windows come only from a `/usage`
+report that lists them and otherwise follow the scoped-window rules above.
 
 
 (pre-plan-contract)=
