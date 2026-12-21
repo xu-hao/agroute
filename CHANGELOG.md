@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Build the sdist and wheel with flit_core. Every file has mode 0644, or 0755 for an executable script, whatever the umask. The release check verifies each archive member's real type and exact 0644/0755 mode against the Git index (including top-level sdist directories), checks symlink targets against indexed blobs, refuses special types and type mismatches, and rejects untracked members outside the sdist's top-level `PKG-INFO` and the wheel's top-level `agroute-<version>.dist-info/` directory. The sdist no longer contains MANIFEST.in, setup.cfg, or egg-info, and the wheel no longer contains top_level.txt.
+
 - Reconcile CLI worker exits with matched outcomes in linked worktrees. Stop reminders address the owning route store. `agr close --obs` can link receipt-matched observations and read an explicitly selected howhard store (#291).
 
 ## 0.15.3 — 2026-12-20

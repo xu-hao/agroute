@@ -1,6 +1,6 @@
 [build-system]
-requires = ["setuptools>=77"]
-build-backend = "setuptools.build_meta"
+requires = ["flit_core>=3.12,<4"]
+build-backend = "flit_core.buildapi"
 
 [project]
 name = "agroute"
@@ -39,7 +39,7 @@ test = [
     "pytest>=8",
     "pytest-asyncio>=0.24",
     "build>=1.2",
-    "setuptools>=77",
+    "flit_core>=3.12,<4",
     "twine>=5",
     "howhard>=7.3.2",
 ]
@@ -54,17 +54,12 @@ Repository = "https://github.com/xu-hao/agroute"
 Issues = "https://github.com/xu-hao/agroute/issues"
 Changelog = "https://github.com/xu-hao/agroute/blob/main/CHANGELOG.md"
 
-[tool.setuptools]
-package-dir = {"" = "src"}
+[tool.flit.module]
+name = "agroute"
 
-[tool.setuptools.dynamic]
-version = {attr = "agroute.__version__"}
-
-[tool.setuptools.packages.find]
-where = ["src"]
-
-[tool.setuptools.package-data]
-agroute = ["py.typed", "data/*.toml"]
+[tool.flit.sdist]
+include = ["AGENTS.md", "CHANGELOG.md", "LICENSE", "AGENTS.snippet.md", ".readthedocs.yaml", "plugin.json", "hooks.json", "hooks/", ".agents/", ".claude-plugin/", ".antigravity-plugin/", "docs/", "scripts/", "skills/", "tests/"]
+exclude = ["docs/_build/", "docs/assets/route.svg", "tests/fixtures/howhard-receipts/*.json"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

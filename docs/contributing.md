@@ -47,7 +47,8 @@ user-facing changes in `CHANGELOG.md`. `AGENTS.md` is the canonical instruction 
 The complete validation command is `scripts/check`. It first builds its own environment
 (`.venv-gate`, ignored by git, in neither distribution) from `uv.lock` with `uv sync --locked`,
 then runs every step from it: tests, both distributions (built without isolation, so the
-locked `setuptools` and `build` are used), wheel and sdist verification in a clean environment,
+locked `flit_core` and `build` are used), wheel and sdist verification against the Git
+index (member types, exact modes, symlink targets, and no stray members) in a clean environment,
 and Sphinx with warnings treated as errors. Nothing exported by the submitter (`VIRTUAL_ENV`,
 virtual-environment `PATH` entries, `PYTHON*`, `PIP_*`, `UV_*`) changes what is tested. Still
 read from outside the tree: the Python interpreter (never downloaded by the gate), `uv`, and

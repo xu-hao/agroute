@@ -2,11 +2,16 @@
 
 The distribution and Python package/module are `agroute`; the installed console command
 is `agr`, and `python -m agroute` remains available. The version's single source is
-`src/agroute/__init__.py`; setuptools reads it dynamically, `agr --version` and
+`src/agroute/__init__.py`; flit_core reads it dynamically, `agr --version` and
 `python -m agroute --version` print it, and Sphinx uses the same value. Keep the version
 fields in `plugin.json`,
 `.claude-plugin/plugin.json`, and `.antigravity-plugin/plugin.json` in sync with that Python
-version; `scripts/verify-wheel.py` checks them in the source archive.
+version; `scripts/verify-wheel.py` checks them in the source archive. It also checks both
+distributions against the Git index: every member must have the expected real type (refusing
+hardlinks, devices, FIFOs, and file/symlink mismatches), exact `0644`/`0755` modes (including
+top-level sdist directory entries), and matching indexed symlink targets, with only the
+sdist's top-level `PKG-INFO` and the wheel's top-level `agroute-<version>.dist-info/`
+directory exempted as generated files.
 
 Before release:
 
