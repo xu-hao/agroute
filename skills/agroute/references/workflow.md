@@ -147,11 +147,10 @@ The returned `agroute-execution-plan-v1` object includes:
   choice in favor of an admissible native host cell within `epsilon` of the chosen cell's
   objective `J`.
 - `feedback`: exact `howhard observe` template (`mode: "matched_receipt"` when the chosen cell
-  is preserved, or `mode: "raw_native"` when `host_affinity_applied` is `true`). After a native
-  Claude launch, `agr show ROUTE_ID --json` is the current source: when the launch reported
-  another model version than planned (`model_mismatch = true`, with the launched
-  `actual_model` beside the planned `model`), its `feedback` is `raw_native` for the launched
-  model and replaces the plan's.
+  is preserved, or `mode: "raw_native"` when `host_affinity_applied` is `true`). When a native
+  Claude launch reported another model version than planned, `agr show ROUTE_ID --json` has
+  `model_mismatch = true`, the launched `actual_model` beside the planned `model`, and a
+  `raw_native` `feedback` for the launched model that replaces the plan's.
 
 ## 4. Execute and record outcome in `howhard`
 

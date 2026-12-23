@@ -263,15 +263,16 @@ def test_a_launch_that_reports_another_version_is_recorded_and_redirects_feedbac
     assert [(row["model"], row["actual_model"], row["model_mismatch"]) for row in listed] == [
         ("claude-opus-5-5", "claude-opus-5-6", True)
     ]
+    assert listed[0]["feedback"] == feedback
 
 
 def test_a_launch_that_reports_the_planned_version_behaves_as_before(planned, monkeypatch, capsys):
     assert _launch(monkeypatch, capsys, planned, "claude-opus-5-5") == {}
     route = json.loads(_show(capsys, planned, "--json"))
     assert route["actual_model"] == "claude-opus-5-5" and route["model_mismatch"] is False
-    assert route["feedback"]["mode"] == "matched_receipt" and route["feedback"]["decision_id"] == DECISION
+    assert "feedback" not in route
     text = _show(capsys, planned)
-    assert "Launched model: claude-opus-5-5" in text and "Warning:" not in text
+    assert "Launched model: claude-opus-5-5" in text and "Warning:" not in text and "Feedback" not in text
     reminder = _stop_text(monkeypatch, capsys, planned)
     assert f"howhard observe {DECISION}" in reminder and "--native" not in reminder
 
@@ -281,7 +282,7 @@ def test_a_launch_that_reports_no_recognized_version_behaves_as_before(planned, 
     assert _launch(monkeypatch, capsys, planned, reported) == {}
     route = json.loads(_show(capsys, planned, "--json"))
     assert route["actual_model"] == reported and route["model_mismatch"] is False
-    assert route["feedback"]["mode"] == "matched_receipt"
+    assert "feedback" not in route
     assert "Warning:" not in _show(capsys, planned)
     reminder = _stop_text(monkeypatch, capsys, planned)
     assert f"howhard observe {DECISION}" in reminder and "--native" not in reminder
@@ -291,5 +292,5 @@ def test_a_route_stored_before_any_launch_report_still_loads(planned, capsys):
     route = json.loads(_show(capsys, planned, "--json"))
     assert route["model"] == "claude-opus-5-5"
     assert route["actual_model"] is None and route["model_mismatch"] is False
-    assert route["feedback"]["mode"] == "matched_receipt"
+    assert "feedback" not in route
     assert "Launched model: —" in _show(capsys, planned)

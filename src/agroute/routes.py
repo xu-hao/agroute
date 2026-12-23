@@ -1943,12 +1943,11 @@ def _plan_routes(c: _Correlation, plans: list[dict]) -> list[dict]:
             "owner_session": owner_sess,
             **run_fields,
         }
+        if model_mismatch:
+            # Replaces the plan's feedback: the matched receipt describes a model that did not run.
+            route_entry["feedback"] = launched_model_feedback(route_entry)
         if detail:
             route_entry["invocation"] = deepcopy(rec["invocation"]) if isinstance(rec.get("invocation"), dict) else None
-            if model_mismatch:
-                route_entry["feedback"] = launched_model_feedback(route_entry)
-            else:
-                route_entry["feedback"] = deepcopy(rec["feedback"]) if isinstance(rec.get("feedback"), dict) else None
             route_entry["forecasts"] = _extract_forecasts(dec_doc)
             route_entry["note"] = combined_note
             route_entry["task_text"] = task_text[:4000] if isinstance(task_text, str) else None

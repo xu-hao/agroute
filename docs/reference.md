@@ -1514,11 +1514,10 @@ not create a howhard capability observation. JSON exposes `route_status`, `outco
   the row bound). `--state` accepts route lifecycle (`routed`, `review`, `stale`, `done`,
   `switched`, `cancelled`), outcome values (including `unscored`), or running state (`running`,
   `waiting`, `ended`, `planned`, `unknown`). `agr list --json` emits the `agroute-snapshot-v1` envelope
-  (including `route_count`) and omits per-route detail fields (`feedback`, `forecasts`,
-  `invocation`, `note`, and `task_text`) from `routes` rows; use `agr show <id> --json` for those fields.
-- `agr show <id> [--json]`: full route record (including `feedback`, `forecasts`, `invocation`,
-  `note`, and `task_text`; `feedback` is the plan's, or the raw native form when the
-  {ref}`launch reported another model version <claude-native-subagents>`), owner session and PID state, and decision metadata for a route ID, decision ID,
+  (including `route_count`) and omits per-route detail fields (`forecasts`, `invocation`, `note`,
+  and `task_text`) from `routes` rows; use `agr show <id> --json` for those fields.
+- `agr show <id> [--json]`: full route record (including `forecasts`, `invocation`, `note`, and
+  `task_text`), owner session and PID state, and decision metadata for a route ID, decision ID,
   execution ID, or unique prefix, resolved directly via the repository indexes without building a
   multi-repository snapshot or scanning unrelated sessions and threads.
 
@@ -1739,10 +1738,12 @@ for every route stored by an earlier release. Both fields are derived when the r
 
 - the `PostToolUse` hook answers with a `hookSpecificOutput.additionalContext` warning naming
   the route, the planned and the launched model;
-- `agr show` prints `Launched model`, a `Warning:` line and the feedback commands, and
-  `agr show --json` carries `feedback` with `mode = "raw_native"`, `decision_id = null`,
-  `unexecuted_decision_id`, the launched `<agent>/<model>` and the `howhard observe ... --native`
-  and `agr close ROUTE_ID --obs` templates (for any other route `feedback` is the plan's own);
+- the route gains a `feedback` object (`agr show --json`, `agr list --json`, the snapshot) that
+  replaces the plan's: `mode = "raw_native"`, `decision_id = null`, `unexecuted_decision_id`,
+  the launched `<agent>/<model>` and the `howhard observe ... --native` and
+  `agr close ROUTE_ID --obs` templates. Other routes have no `feedback` field, as before, and
+  follow the plan's;
+- `agr show` prints `Launched model` (for every route), a `Warning:` line and those commands;
 - the Stop reminder marks the route `launched as <model>, not the planned model` and gives the
   raw native command for the launched model instead of the matched-receipt one.
 

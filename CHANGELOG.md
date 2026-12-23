@@ -15,7 +15,7 @@
   reports another version than planned, the route keeps the planned `model`, shows the launched
   one as `actual_model` with `model_mismatch = true` (`agr list --json`, `agr show`), the launch
   hook warns, and `agr show` and the `Stop` reminder give raw native feedback commands for the
-  launched model instead of the matched receipt. `agr show --json` now carries `feedback`.
+  launched model instead of the matched receipt (also as a `feedback` object on that route).
   Versions compare as numbers, and ids without a recognized version are left alone. Routes stored
   earlier load unchanged with `actual_model = null`.
 
