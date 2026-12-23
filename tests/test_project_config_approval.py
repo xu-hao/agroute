@@ -677,3 +677,57 @@ def test_an_approval_file_of_another_user_approves_nothing(tmp_path, capsys, mon
     assert code == 1 and "belongs to another user" in err and not (repo / "probe-ran").exists()
     monkeypatch.setattr(os, "geteuid", lambda: owner)
     assert run(capsys, "usage", "probe", "--agent", "codex", "--no-user-config")[0] == 0
+
+
+def test_a_config_path_with_dots_after_a_symlink_prints_a_command_for_the_file_that_was_read(
+    tmp_path, capsys, monkeypatch, run_printed
+):
+    repo = probe_project(tmp_path / "repo")  # a decoy with the same settings at the shortened path
+    other = probe_project(tmp_path / "other")
+    (other / "d").mkdir()
+    (repo / "ln").symlink_to(other / "d")
+    user_config = Path(os.environ["XDG_CONFIG_HOME"]) / "agroute" / "config.toml"
+    user_config.parent.mkdir(parents=True)
+    user_config.write_text('state_dir = "my-state"\n')
+    monkeypatch.chdir(repo)
+    argv = ["usage", "probe", "--agent", "codex", "--config", "ln/../agroute.toml"]
+
+    code, out, _ = run(capsys, "paths", "--config", "ln/../agroute.toml")
+    paths = json.loads(out)
+    assert (paths["config_path"], paths["state_root"]) == (str(other / "agroute.toml"), str(other / "my-state"))
+    code, _, err = run(capsys, *argv)
+    assert code == 1 and err.strip().splitlines()[-1] == f"agr config trust --config {other / 'agroute.toml'}"
+    assert run_printed(err).returncode == 0
+    assert run(capsys, *argv)[0] == 0
+    assert (other / "probe-ran").exists() and not (repo / "probe-ran").exists()
+
+
+def test_a_project_directory_with_dots_after_a_symlink_prints_a_command_that_approves_it(tmp_path, run_printed):
+    conf = tmp_path / "conf"
+    conf.mkdir()
+    (conf / "agr.toml").write_text(PROBE_CONFIG)
+    here = tmp_path / "here"
+    here.mkdir()
+    (tmp_path / "decoy").mkdir()
+    (tmp_path / "real" / "d").mkdir(parents=True)
+    (tmp_path / "real" / "probe.py").write_text(PROBE)
+    (here / "ln").symlink_to(tmp_path / "real" / "d")
+    project = here / "ln" / ".."  # the directory `real`, not `here`
+    with pytest.raises(ConfigApprovalError) as raised:
+        Router(conf / "agr.toml", project=project, include_user_config=False).usage_probe("codex")
+    assert run_printed(str(raised.value)).returncode == 0
+    Router(conf / "agr.toml", project=project, include_user_config=False).usage_probe("codex")
+    assert (tmp_path / "real" / "probe-ran").exists()
+
+
+def test_a_relative_state_dir_of_a_project_file_starts_at_the_directory_of_that_file(tmp_path, capsys, monkeypatch):
+    project = tmp_path / "project"
+    (project / "conf").mkdir(parents=True)
+    (project / "conf" / "real.toml").write_text('state_dir = "st"\n')
+    (project / "agroute.toml").symlink_to(project / "conf" / "real.toml")
+    monkeypatch.chdir(project)
+    for argv in (["paths"], ["paths", "--config", "agroute.toml"]):
+        code, out, _ = run(capsys, *argv, "--no-user-config")
+        assert code == 0 and json.loads(out)["state_root"] == str(project / "conf" / "st"), argv
+    separate = Router(project / "conf" / "real.toml", project=tmp_path, include_user_config=False)
+    assert separate.paths()["state_root"] == str(project / "conf" / "st")

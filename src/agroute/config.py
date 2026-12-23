@@ -697,7 +697,13 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
     explicit = path is not None
     base_dir = Path(project).resolve() if project is not None else Path.cwd().resolve()
     # The directory this run selected, before a symbolic link of the project file is followed.
-    selected = Path(os.path.abspath(Path(path).expanduser())) if explicit else None
+    selected = None
+    if explicit:
+        selected = Path(os.path.abspath(Path(path).expanduser()))
+        # Shortening `link/../file` drops the link and can name another file than the one that is
+        # read. Keep the resolved path then.
+        if selected.resolve() != Path(path).expanduser().resolve():
+            selected = Path(path).expanduser().resolve()
     selected_dir = selected.parent if explicit and project is None else base_dir
     config_path = None
     override = {}
@@ -782,7 +788,7 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
             ConfigApproval(
                 config_path, capture_root, covered_settings(override),
                 selection=(
-                    base_dir, selected, Path(os.path.abspath(project)) if project is not None else None,
+                    base_dir, selected, base_dir if project is not None else None,
                 ),
             )
             if config_path is not None

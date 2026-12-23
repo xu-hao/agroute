@@ -25,7 +25,8 @@
   that value won over the variable. When your user configuration sets one, nothing changes: the
   variable is not used, and a project value replaces yours, now only after approval. A relative
   `state_dir` in your user configuration is resolved from the directory you selected, no longer
-  from the target of a symbolic link named `agroute.toml`. The approval is a
+  from the target of a symbolic link named `agroute.toml`, and for `Router(config, project=P)`
+  from `P`, no longer from the directory of the configuration file. The approval is a
   record of consent, not a protection against a program that already runs as you. It covers a
   `state_dir` setting, not a state directory that a copied directory ships in the default place
   (#317).
