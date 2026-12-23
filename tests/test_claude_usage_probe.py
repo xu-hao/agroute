@@ -8,6 +8,8 @@ import sys
 
 import pytest
 
+from conftest import trusted_router
+
 from agroute import AgRouteAuthError, AgRouteError, Router
 from agroute.cli import main
 
@@ -29,7 +31,7 @@ def setup(tmp_path, report=None):
 {model="claude-opus-5-5",effort="high",tier="opus"}]
 """
     )
-    return Router(config, project=tmp_path), script
+    return trusted_router(config, project=tmp_path), script
 
 
 def usage(limits):

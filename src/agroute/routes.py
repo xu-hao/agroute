@@ -59,6 +59,7 @@ from .route_store import (
 )
 from .source_reads import SourceReads, appended_rows, db_change_stamp
 from .state import check, claim, git_path, store_write_error
+from .trust import ConfigApprovalError
 from .usage import _now_utc, _usage_locked, reconcile_reservation_on_close_locked
 from .validation import AgRouteError, effort_id, format_timestamp, number, registered_agents, text
 
@@ -2836,7 +2837,10 @@ def load_route_detail(row: dict) -> dict:
     else:
         if not capture_root.exists():
             return row
-        state_root = load_config(None, project=capture_root, include_user_config=False).state_root
+        try:
+            state_root = load_config(None, project=capture_root, include_user_config=False).state_root
+        except ConfigApprovalError:
+            return row
     if not capture_root.exists() and not state_root.exists():
         return row
     repo_entry = {

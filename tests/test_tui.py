@@ -9,6 +9,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from conftest import trusted_router
+
 from agroute import AgRouteError, Router, tui as tui_mod
 from agroute.routes import DETAIL_FIELDS
 from agroute.discovery import (
@@ -823,6 +825,7 @@ def test_cli_tui_wires_probe_factory(monkeypatch):
 
     calls = []
     class FakeRouter:
+        config = SimpleNamespace(state_root=None, agents={})
         def __init__(self, *args, **kwargs):
             pass
         def tui_probe(self, manual, *, now):
@@ -1216,7 +1219,7 @@ async def test_tui_manual_probe_updates_codex_plus_to_pro_100(tmp_path):
         }
         report.write_text(json.dumps(response), encoding="utf-8")
 
-    router = Router(config, state_directory=tmp_path / "state", include_user_config=False)
+    router = trusted_router(config, state_directory=tmp_path / "state", include_user_config=False)
     write_report("plus")
     router.usage_probe("codex", now="2026-11-23T17:00:00Z")
 

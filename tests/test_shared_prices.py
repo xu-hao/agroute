@@ -14,6 +14,8 @@ import threading
 
 import pytest
 
+from conftest import trusted_router
+
 from agroute import AgRouteError, Router
 from agroute.cli import main
 from agroute.pricing import GUESS_VERSION
@@ -48,7 +50,7 @@ def _repo(tmp_path, name, config_text=None, **router_options) -> Router:
     if config_text is not None:
         config = root / "agroute.toml"
         config.write_text(config_text, encoding="utf-8")
-    return Router(config, project=root, include_user_config=False, **router_options)
+    return trusted_router(config, project=root, include_user_config=False, **router_options)
 
 
 def _priced(base, **times):

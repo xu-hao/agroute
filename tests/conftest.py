@@ -8,8 +8,17 @@ import time
 import pytest
 
 
+def trusted_router(*args, **kwargs):
+    """A Router whose project file the test's user approved the public way, as `agr config trust` does (#312)."""
+    from agroute import Router
+
+    router = Router(*args, **kwargs)
+    router.config_trust()
+    return router
+
+
 @pytest.fixture(autouse=True)
-def isolated_env(monkeypatch, tmp_path, request):
+def isolated_env(monkeypatch, tmp_path, tmp_path_factory, request):
     """Prevent ambient user configuration, state, or live host model caches from leaking into tests."""
     from agroute.adapters import get_adapter
 
@@ -42,7 +51,9 @@ def isolated_env(monkeypatch, tmp_path, request):
     for var in ("AGROUTE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID",
                 "CLAUDE_SESSION_ID"):
         monkeypatch.delenv(var, raising=False)
-    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "xdg-config"))
+    # Outside `tmp_path`, which many tests use as the project: an approval file inside the project
+    # it approves is refused (#312).
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path_factory.mktemp("xdg-config")))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
     # `agr exec` control sockets fall back here when the state-root path is too long for AF_UNIX.

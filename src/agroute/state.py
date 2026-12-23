@@ -109,7 +109,7 @@ def require_writable_store(config):
         )
 
 
-def roots(project, *, explicit=False, state_directory=None):
+def roots(project, *, explicit=False, state_directory=None, validate=True):
     project = Path(project).resolve()
     common = git_path(project, "--git-common-dir")
     if not explicit:
@@ -124,11 +124,16 @@ def roots(project, *, explicit=False, state_directory=None):
     else:
         store = common / "agroute" if common else project / ".agroute"
     store = store.resolve()
+    if validate:
+        validate_selected_store(project, store)
+    return project, store, identity_path, read_identity(identity_path)
+
+
+def validate_selected_store(project, store):
     if project.is_relative_to(store):
         raise AgRouteError("state: directory must not equal or contain the project capture root")
     if store.exists():
         validate_store(store)
-    return project, store, identity_path, read_identity(identity_path)
 
 
 def check(config):

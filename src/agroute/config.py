@@ -11,7 +11,8 @@ import tomllib
 from .adapters import CLAUDE_PERMISSION_MODES, get_adapter
 from .files import atomic_write
 from .pricing import RATE_CATEGORIES
-from .state import roots
+from .state import roots, validate_selected_store
+from .trust import ConfigApproval, covered_settings
 from .validation import (
     AgRouteError,
     agent_id,
@@ -121,6 +122,40 @@ class Config:
     include_user_config: bool = True
     profiles: dict = field(default_factory=dict)
     hooks: dict = field(default_factory=lambda: {"pre_plan": [], "pre_plan_timeout_seconds": 10.0})
+    # Covered settings of the project or `--config` file, or None when no such file was loaded.
+    approval: ConfigApproval | None = None
+    state_needs_approval = False  # not a field: True where `state_root` comes from the project file
+
+    def selected_state_root(self) -> Path:
+        """The state directory for display. It does not need the approval that using it needs."""
+        return self.state_root
+
+
+class _ProjectStateConfig(Config):
+    """A configuration whose state directory comes from the `state_dir` of the project file.
+
+    Every use of `state_root` first needs the user's approval of that file. Until then no command
+    looks into that directory or falls back to another store. This does not cover a store that a
+    directory ships in the default location.
+    """
+
+    state_needs_approval = True
+
+    @property
+    def state_root(self):
+        self.approval.require("state_dir")
+        if not self._state_checked:
+            validate_selected_store(self.capture_root, self._state_root)
+            self._state_checked = True
+        return self._state_root
+
+    @state_root.setter
+    def state_root(self, value):
+        self._state_root = value
+        self._state_checked = False
+
+    def selected_state_root(self) -> Path:
+        return self._state_root
 
 
 def _validate_rate_card(card, where, *, expected_model=None):
@@ -657,10 +692,21 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
                 user_cfg_path = candidate
         if user_cfg_path is not None:
             merged = _merge_config(merged, _read_toml(user_cfg_path, "user config"), "user config")
+    user_state = "state_dir" in merged
 
     explicit = path is not None
     base_dir = Path(project).resolve() if project is not None else Path.cwd().resolve()
+    # The directory this run selected, before a symbolic link of the project file is followed.
+    selected = None
+    if explicit:
+        selected = Path(os.path.abspath(Path(path).expanduser()))
+        # Shortening `link/../file` drops the link and can name another file than the one that is
+        # read. Keep the resolved path then.
+        if selected.resolve() != Path(path).expanduser().resolve():
+            selected = Path(path).expanduser().resolve()
+    selected_dir = selected.parent if explicit and project is None else base_dir
     config_path = None
+    override = {}
     if explicit:
         config_path = Path(path).expanduser().resolve()
         if not config_path.is_file():
@@ -700,18 +746,30 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
 
     default_host, epsilon, separator, agents = _validate_merged(merged)
 
+    # `--state-dir` first. A `state_dir` from the project or `--config` file comes next, and is
+    # used only after approval. It never moves the user to another store without one: it yields
+    # to `AGROUTE_STATE_DIR` only when the user configuration sets no `state_dir`, because with one
+    # the variable is not used at all. Then the user configuration, then the variable.
     cfg_state_dir = state_directory
-    if cfg_state_dir is None and "state_dir" in merged:
+    project_state = (
+        cfg_state_dir is None
+        and "state_dir" in override
+        and (user_state or not os.environ.get("AGROUTE_STATE_DIR"))
+    )
+    if cfg_state_dir is None and (project_state or (user_state and "state_dir" not in override)):
         raw_state = Path(merged["state_dir"]).expanduser()
-        anchor = config_path.parent if config_path is not None else base_dir
+        # The user's relative value starts at the directory this run selected, the project's at
+        # the directory of its file. A project file must not choose where the user's value points.
+        anchor = config_path.parent if project_state else selected_dir
         cfg_state_dir = (anchor / raw_state).resolve() if not raw_state.is_absolute() else raw_state.resolve()
 
     capture_root, state_root, identity_path, project_identity = roots(
         base_dir,
         explicit=explicit and project is None,
         state_directory=cfg_state_dir,
+        validate=not project_state,  # checked on first use, after the approval
     )
-    return Config(
+    return (_ProjectStateConfig if project_state else Config)(
         capture_root=capture_root,
         state_root=state_root,
         identity_path=identity_path,
@@ -726,6 +784,16 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
         profiles=_validate_profiles(merged.get("profiles", {})),
         explicit_state=bool(cfg_state_dir is not None or os.environ.get("AGROUTE_STATE_DIR")),
         include_user_config=include_user_config,
+        approval=(
+            ConfigApproval(
+                config_path, capture_root, covered_settings(override),
+                selection=(
+                    base_dir, selected, base_dir if project is not None else None,
+                ),
+            )
+            if config_path is not None
+            else None
+        ),
     )
 
 
