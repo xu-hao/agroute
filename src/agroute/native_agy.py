@@ -101,9 +101,14 @@ def agent_event(
     reason: str | None = None,
     route_id: str | None = None,
     model: str | None = None,
+    resumable: bool = False,
 ) -> dict:
-    """One `agroute-agent-event-v1` record for an Antigravity agent."""
-    return {
+    """One `agroute-agent-event-v1` record for an Antigravity agent.
+
+    `resumable` marks a worker that stopped but that a message can still wake. It holds only while
+    the owning process lives, so only a scan sets it and it is never stored.
+    """
+    record = {
         "format": AGENT_EVENT_FORMAT,
         "host": "agy",
         "agent_id": agent_id,
@@ -115,6 +120,9 @@ def agent_event(
         "route_id": route_id,
         "model": model,
     }
+    if resumable:
+        record["resumable"] = True
+    return record
 
 
 def _iso_from_db(value: object) -> str | None:
@@ -548,7 +556,9 @@ class AgyNativeTracker:
         timestamp for that state, so a swarm worker woken after idling reports a later `started`;
         a row without a real timestamp (Antigravity's zero time) normally reports the scan time
         (`now`). A zero-time `IDLE` completion with `SUBAGENT_STATE_KILLED` yields no scan event,
-        because that fabricated time could replace an explicit kill hook. Children whose state
+        because that fabricated time could replace an explicit kill hook. A `completed` child carries
+        `resumable: true` when its subagent file does not say killed and the process owning its root
+        conversation is known to be alive: a message can wake it. Children whose state
         cannot be read or is not recognized yield nothing unless the roster or DB says killed.
         """
         return self._scan_requests([(owner_sessions, None)], now, reads, strict=True)[0]
@@ -621,8 +631,8 @@ class AgyNativeTracker:
         owner_alive: list[bool | None] = []
 
         def alive_now(root=root, owner_alive=owner_alive) -> bool | None:
-            # The owner's presence lock matters only to a child that is still active, so it is
-            # looked at (once per owner) when the first such child is met.
+            # The owner's presence lock does not matter to a killed child, so it is looked at
+            # (once per owner) when the first active or finished child is met.
             if not owner_alive:
                 owner_alive.append(self._owner_alive(root, locks()) if root is not None else None)
             return owner_alive[0]
@@ -639,7 +649,7 @@ class AgyNativeTracker:
             model = (member or {}).get("model") or transcript_model
             at = (row["at"] if row else None) or scan_at
 
-            def emit(event: str, source: str, reason: str | None = None) -> None:
+            def emit(event: str, source: str, reason: str | None = None, resumable: bool = False) -> None:
                 events.append(
                     agent_event(
                         agent_id=child,
@@ -650,6 +660,7 @@ class AgyNativeTracker:
                         at=at,
                         route_id=route_id,
                         model=model,
+                        resumable=resumable,
                     )
                 )
 
@@ -670,9 +681,11 @@ class AgyNativeTracker:
                 elif not active:
                     # A non-killed IDLE row normally stays completed when kill_all also marks its
                     # subagent file. Without a usable DB timestamp, scan time could outrank a kill hook.
-                    if row["at"] is None and subagents.get(child) == _SUBAGENT_KILLED:
+                    killed = subagents.get(child) == _SUBAGENT_KILLED
+                    if row["at"] is None and killed:
                         continue
-                    emit("ended", "state:conversation_summaries", "completed")
+                    emit("ended", "state:conversation_summaries", "completed",
+                         resumable=not killed and alive_now() is True)
                 elif (alive := alive_now()) is None:
                     continue
                 elif not alive:

@@ -220,8 +220,8 @@ def test_antigravity_stop_hook_isolates_conversations_inside_one_long_running_ho
     assert r_b["route_id"] not in resp["reason"]
     assert router.snapshot(all_repos=False)["routed_count"] == 3
 
-    # 3. User cancellation (`USER_CANCELED`, `fullyIdle == True`): immediately marks Conv A's routes
-    # `stale` AND releases Conv A's unspent 4.0 USD credit reservation, while Conv B stays `routed`!
+    # 3. User cancellation (`USER_CANCELED`, `fullyIdle == True`) ends a turn, not the conversation:
+    # Conv A's routes stay open and keep their 4.0 USD credit reservation.
     rc, resp = _run_hook(
         monkeypatch,
         capsys,
@@ -234,6 +234,23 @@ def test_antigravity_stop_hook_isolates_conversations_inside_one_long_running_ho
             "fullyIdle": True,
             "continuationActive": False,
         },
+    )
+    assert rc == 0 and resp == {}
+    assert router.snapshot(all_repos=False, now="2026-11-30T10:02:02Z")["routed_count"] == 3
+    assert (
+        router.candidates("agy", include_agents=["codex"], now="2026-11-30T10:02:02Z")["candidates"][0][
+            "credit_budget"
+        ]["available_credit_usd"]
+        == pytest.approx(1.0)
+    )
+
+    # Ending the conversation marks Conv A's routes `stale` AND releases the unspent reservation,
+    # while Conv B stays `routed`!
+    rc, resp = _run_hook(
+        monkeypatch,
+        capsys,
+        ["session-end", "--host", "agy", "--config", str(cfg), "--no-user-config", "--now", "2026-11-30T10:02:03Z"],
+        {"conversationId": "conv-A", "workspacePaths": [str(repo)], "cwd": str(repo)},
     )
     assert rc == 0 and resp == {}
 

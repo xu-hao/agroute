@@ -184,7 +184,7 @@ def test_tui_status_line_separates_counts(setup):
             return str(app.query_one("#route-subject", Static).render())
 
     text = asyncio.run(run())
-    assert "2 routed · 1 running · 1 reported · 0 need outcome" in text
+    assert "2 routed · 1 running · 1 reported · 0 waiting · 0 need outcome" in text
 
 
 def test_list_text_names_unrouted_agents_without_routes(setup, capsys):
@@ -290,8 +290,8 @@ def test_route_detail_shows_run_state_evidence_and_source(setup):
         {"format": ROUTE_ATTACH_FORMAT, "route_id": rid2, "attached_at": NOW, "subagent_id": "m1"},
     ])
     snap = router.snapshot(all_repos=False)
-    assert "running: running · verified · via hook:SubagentStart" in _detail_text(_route(snap, rid))
-    assert "running: running · model-reported · via agr attach" in _detail_text(_route(snap, rid2))
+    assert "run state: running · verified · via hook:SubagentStart" in _detail_text(_route(snap, rid))
+    assert "run state: running · model-reported · via agr attach" in _detail_text(_route(snap, rid2))
 
 
 def test_unrouted_agents_are_deduplicated_across_repositories(setup, tmp_path):
@@ -368,7 +368,7 @@ def test_mounted_tui_route_detail_shows_running_line_unclipped(setup):
             return content, detail.region.height
 
     content, height = asyncio.run(run())
-    assert "running: running · verified · via hook:SubagentStart" in content
+    assert "run state: running · verified · via hook:SubagentStart" in content
     assert height >= len(content.splitlines())
 
 
@@ -424,7 +424,7 @@ def test_mounted_tui_painted_detail_shows_running_line_in_short_terminals(setup,
             return painted
 
     painted = asyncio.run(run())
-    assert any("running: running · verified" in line for line in painted), painted
+    assert any("run state: running · verified" in line for line in painted), painted
 
 
 def test_missing_or_unparseable_at_sorts_oldest(setup):

@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **Keep routes open when a coordinator goes idle, and show resumable workers as `waiting` (#305).**
+  The `stop` hook still reminds once, but no longer marks routes `stale` or releases their
+  reservations, whatever ended the turn (repeated idle stop, cancellation, error or limit). Only
+  `session-end` or an exited owner process makes a route `stale`. The new `run_state` value `waiting`
+  marks an open route whose Antigravity worker finished its turn while its owning process is alive:
+  it is stopped but resumable, and needs a message or an outcome. Such a worker was shown as
+  `ended`, like a killed one. `agr list` shows it in the `RUN` column, with `--state waiting` and in a
+  `waiting: N` line; `agroute-snapshot-v1` adds `waiting_count`; `agr tui` adds `N waiting` to the
+  headline, a `waiting` filter and help for the run states. `need outcome` now counts the open routes
+  that are neither running nor waiting. Codex and Claude Code workers that finished their turn stay
+  `ended`, because their runtime state does not show that they can be resumed. `stale` markers
+  already stored are unchanged; `agr attach` clears one.
+
 ## 0.16.0 — 2026-12-21
 
 - Stop and clear the TUI cursor-rest detail timer on unmount and route `RouterApp`'s main-screen widget queries through the mounted base screen (`screen_stack[0]`), preventing `NoMatches` crashes when deferred timers, background snapshot refreshes, error updates, or resize callbacks fire while a modal screen is open or during teardown (#303).
