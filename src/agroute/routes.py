@@ -1399,6 +1399,61 @@ def _route_run_fields(
     return {"run_state": "unknown", "run_evidence": None, "run_source": None}
 
 
+def _launched_model(host_agent: str, execution_mode: str, planned: str, agents: list[dict]) -> tuple[str | None, bool]:
+    """The model the linked native launch reported, and whether it is another version than planned.
+
+    Only a host whose adapter compares launch reports has one (`launch_model_mismatch`); the
+    running agent's report is read first, as for `agent_id`.
+    """
+    if execution_mode != "native":
+        return None, False
+    try:
+        adapter = get_adapter(host_agent)
+    except AgRouteError:
+        return None, False
+    for agent in sorted(agents, key=lambda a: a["state"] != "running"):
+        reported = agent.get("model")
+        if isinstance(reported, str) and reported:
+            mismatch = adapter.launch_model_mismatch(planned, reported)
+            return (None, False) if mismatch is None else (reported, mismatch)
+    return None, False
+
+
+def launched_qualified_model(route: dict) -> str:
+    """The howhard cell model of the version the launch reported (`<agent>/<actual_model>`)."""
+    qualified, planned, actual = str(route["qualified_model"]), str(route["model"]), str(route["actual_model"])
+    if planned and qualified.endswith(planned):
+        return qualified[: len(qualified) - len(planned)] + actual
+    return f"{route['target_agent']}/{actual}"
+
+
+def launched_model_feedback(route: dict) -> dict:
+    """Raw native feedback for a route whose launch reported another version than planned.
+
+    The matched receipt describes the planned model, so it stays unexecuted and the observation
+    names the launched one.
+    """
+    cell = launched_qualified_model(route)
+    effort_argv = [] if route.get("effort") is None else [route["effort"]]
+    return {
+        "mode": "raw_native",
+        "decision_id": None,
+        "unexecuted_decision_id": route.get("decision_id"),
+        "model": cell,
+        "effort": route.get("effort"),
+        "note": f"Native launch reported {route['actual_model']} instead of the planned {route['model']}",
+        "command_template": [
+            "howhard", "observe", "<TASK>", cell, *effort_argv,
+            "<clean|loud|silent|interrupted>", "--native", "--id", "<EXECUTION_ID>",
+            "--text-file", "<ORIGINAL_TASK_FILE>",
+            "--project-context", "<ORIGINAL_CONTEXT_JSON>", "--json",
+        ],
+        "close_command_template": [
+            "agr", "close", route["route_id"], "--obs", "<EXECUTION_ID>", "--json",
+        ],
+    }
+
+
 def store_holds_route(state_root: Path, route_id: str) -> bool:
     """Whether a plan record (continuations included) in the store has `route_id`."""
     with indexed_store(state_root) as db:
@@ -1721,6 +1776,8 @@ def _plan_routes(c: _Correlation, plans: list[dict]) -> list[dict]:
         owner_sess = session_by_route.get(route_id, rec.get("owner_session"))
         owner_sess = deepcopy(owner_sess) if isinstance(owner_sess, dict) else None
         route_agents = agents_by_route.get(route_id, [])
+        execution_mode = str(rec.get("execution_mode") or ("native" if host_agent == target_agent else "cli"))
+        actual_model, model_mismatch = _launched_model(host_agent, execution_mode, model, route_agents)
         ended_record = ended_by_route.get(route_id)
         waiting_agents = [a for a in route_agents if a.get("resumable")]
         if ended_record is not None:
@@ -1844,7 +1901,7 @@ def _plan_routes(c: _Correlation, plans: list[dict]) -> list[dict]:
             "meta": deepcopy(rec.get("meta", {})),
             "status": status,
             "route_status": route_status,
-            "execution_mode": str(rec.get("execution_mode") or ("native" if host_agent == target_agent else "cli")),
+            "execution_mode": execution_mode,
             "repository": str(rec.get("repository") or capture_root),
             "repository_id": str(rec.get("repository_id") or repository_id),
             "state_root": str(state_root),
@@ -1852,6 +1909,8 @@ def _plan_routes(c: _Correlation, plans: list[dict]) -> list[dict]:
             "target_agent": target_agent,
             "model": model,
             "qualified_model": qualified,
+            "actual_model": actual_model,
+            "model_mismatch": model_mismatch,
             "effort": effort,
             "task_type": task_type,
             "risk_class": str(risk_class) if risk_class else None,
@@ -1886,6 +1945,10 @@ def _plan_routes(c: _Correlation, plans: list[dict]) -> list[dict]:
         }
         if detail:
             route_entry["invocation"] = deepcopy(rec["invocation"]) if isinstance(rec.get("invocation"), dict) else None
+            if model_mismatch:
+                route_entry["feedback"] = launched_model_feedback(route_entry)
+            else:
+                route_entry["feedback"] = deepcopy(rec["feedback"]) if isinstance(rec.get("feedback"), dict) else None
             route_entry["forecasts"] = _extract_forecasts(dec_doc)
             route_entry["note"] = combined_note
             route_entry["task_text"] = task_text[:4000] if isinstance(task_text, str) else None

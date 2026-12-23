@@ -417,17 +417,25 @@ def _detail_text(row: dict) -> str:
     worker_txt = _worker_pid_summary(row)
     worker_suffix = f" · worker_pid: {worker_txt}" if worker_txt else ""
     eff_suffix = f" ({row['effort'] if row.get('effort') is not None else '—'})"
+    launched = f" · launched as {row['actual_model']} (not as planned)" if row.get("model_mismatch") else ""
     return (
         f"run state: {_run_detail(row)}\n"
         f"{row['route_id']} · route={route_lbl} · {row['execution_mode']} "
         f"({row['host_agent']} → {row['target_agent']}) · {_repository_label(row['repository'])}\n"
-        f"target: {row['qualified_model']}{eff_suffix} · type: {row['task_type']} · "
+        f"target: {row['qualified_model']}{eff_suffix}{launched} · type: {row['task_type']} · "
         f"risk: {risk} · cap_met: {cap}{review}{affinity}\n"
         f"invocation: {_invocation_summary(row.get('invocation'), mode=row.get('execution_mode'), loaded='invocation' in row)}\n"
         f"selection: session_cost_usd={session_cost} · needed_credit_usd={needed_credit} · available_credit_usd={available_credit}\n"
         f"outcome: {outcome_text} · exec_id: {exec_id} · tokens: {tokens} · duration: {dur} · observed cost: {cost}\n"
         f"label: {row['label']}\n"
         f"routed: {row['created_at']} · observed: {row.get('observed_at') or '—'}{sess_suffix}{pid_suffix}{worker_suffix}"
+    )
+
+
+def _command_text(argv: list) -> str:
+    """A command template as one line; `<PLACEHOLDER>` parts stay unquoted."""
+    return " ".join(
+        part if part.startswith("<") and part.endswith(">") else shlex.quote(part) for part in map(str, argv)
     )
 
 
@@ -446,6 +454,7 @@ def _modal_detail(row: dict) -> str:
         f"Target agent: {row['target_agent']}",
         f"Qualified model: {row['qualified_model']}",
         f"Bare model: {row['model']}",
+        f"Launched model: {row.get('actual_model') or '—'}",
         f"Effort: {row['effort'] if row.get('effort') is not None else '—'}",
         f"Task type: {row['task_type']}",
         f"Risk class: {row.get('risk_class') or '—'}",
@@ -480,6 +489,15 @@ def _modal_detail(row: dict) -> str:
         f"Weekly subscription cost USD: {row.get('weekly_cost_usd', '—')}",
         f"Invocation: {json.dumps(row['invocation'], sort_keys=True) if row.get('invocation') else '—'}",
     ]
+    if row.get("model_mismatch"):
+        lines.append(
+            f"Warning: the launch reported {row['actual_model']}, not the planned {row['model']}; "
+            f"record raw native feedback for the launched model, not the plan's matched receipt"
+        )
+    feedback = row.get("feedback") or {}
+    for label, key in (("Feedback", "command_template"), ("Feedback close", "close_command_template")):
+        if feedback.get(key):
+            lines.append(f"{label} ({feedback.get('mode')}): {_command_text(feedback[key])}")
     if row.get("meta"):
         lines.append("Meta: " + ", ".join(f"{k}={v}" for k, v in sorted(row["meta"].items())))
     forecasts = row.get("forecasts") or []

@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **Prefer the newest Claude model version, and record the version a native launch runs (#307).**
+  The Claude Code `Agent` tool takes a family alias (`opus`, `sonnet`, `haiku`, `fable`), not a
+  version, so a route planned for `claude-opus-5-5` could run as `claude-opus-5-6` and still be
+  recorded and scored as 5.5. Three changes, for discovered Claude models only (an explicitly
+  configured candidate list is offered as written, and Codex and Antigravity are unchanged):
+  a version is no longer offered when a newer version of the same family is eligible, on either
+  surface, and stays when the newer one is unavailable, unpriced or out of quota; a native cell is
+  offered only for the version its alias launches, read from the documented
+  `ANTHROPIC_DEFAULT_<FAMILY>_MODEL` variables or the model catalog's alias targets, and a
+  `warnings` entry says when that cannot be established instead of assuming it; and when a launch
+  reports another version than planned, the route keeps the planned `model`, shows the launched
+  one as `actual_model` with `model_mismatch = true` (`agr list --json`, `agr show`), the launch
+  hook warns, and `agr show` and the `Stop` reminder give raw native feedback commands for the
+  launched model instead of the matched receipt. `agr show --json` now carries `feedback`.
+  Versions compare as numbers, and ids without a recognized version are left alone. Routes stored
+  earlier load unchanged with `actual_model = null`.
+
 - **Keep routes open when a coordinator goes idle, and show resumable workers as `waiting` (#305).**
   The `stop` hook still reminds once, but no longer marks routes `stale` or releases their
   reservations, whatever ended the turn (repeated idle stop, cancellation, error or limit). Only

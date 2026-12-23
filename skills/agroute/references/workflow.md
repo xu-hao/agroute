@@ -21,6 +21,12 @@ missing, stale, or expired known quota evidence; a provider whose refresh fails 
 bounded attempts is excluded with a retry reason. Inspect or retry the provider before
 using it; independently fresh providers remain available.
 
+For Claude models with a recognized version (`claude-<family>-<major>[-<minor>]`), discovery
+offers only the newest eligible version of a family, and on the native surface only the version
+the `Agent` alias launches; `excluded` gives the reason for each version left out, and
+`warnings` says when the launched version cannot be established. An explicitly configured
+candidate list is offered as written.
+
 Emitted cells carry a per-token `rate_card` when agroute can price their model. `agroute` is
 100% offline for pricing and never fetches rates over the network: prices come from user/project
 configuration, `<state_root>/prices.json` written via `agr prices resolve --file <path>`, or
@@ -141,7 +147,11 @@ The returned `agroute-execution-plan-v1` object includes:
   choice in favor of an admissible native host cell within `epsilon` of the chosen cell's
   objective `J`.
 - `feedback`: exact `howhard observe` template (`mode: "matched_receipt"` when the chosen cell
-  is preserved, or `mode: "raw_native"` when `host_affinity_applied` is `true`).
+  is preserved, or `mode: "raw_native"` when `host_affinity_applied` is `true`). After a native
+  Claude launch, `agr show ROUTE_ID --json` is the current source: when the launch reported
+  another model version than planned (`model_mismatch = true`, with the launched
+  `actual_model` beside the planned `model`), its `feedback` is `raw_native` for the launched
+  model and replaces the plan's.
 
 ## 4. Execute and record outcome in `howhard`
 

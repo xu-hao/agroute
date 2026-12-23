@@ -47,6 +47,43 @@ Inspect discovered or configured models per agent and surface with `agr models [
 Explicit `[[agents.<name>.native_candidates]]` or `[[agents.<name>.cli_candidates]]` entries in
 `agroute.toml` or `~/.config/agroute/config.toml` override runtime discovery for that surface.
 
+(claude-model-versions)=
+### Claude model versions: the newest eligible one, and the one the alias launches
+
+Discovered Claude models are narrowed by version when `agr candidates` and `agr plan` evaluate
+them. An explicitly configured candidate list is never narrowed: every cell in it is offered as
+written. `agr models` still lists every discovered model.
+
+- **Which ids have a version.** Only `claude-<family>-<major>[-<minor>][-<yyyymmdd>]` with family
+  `opus`, `sonnet`, `haiku` or `fable`, optionally followed by a context suffix such as `[1m]`.
+  Versions compare as numbers (`claude-opus-5-10` is newer than `claude-opus-5-9`; a missing
+  minor is `0`; the date is ignored). Any other id is left alone: it is never dropped for a
+  newer one and never compared with what a launch reports.
+- **Newest eligible version.** On both surfaces, a version is left out when a newer version of
+  the same family is eligible, that is, when at least one cell of the newer version passed the
+  profile, quota, freshness and price checks. Its `excluded` reason is `a newer version of the
+  same model family is eligible: <model>`, and it raises no price request. When the newer
+  version is unavailable, unpriced under a credit budget or out of quota, the older one stays.
+- **Native cells follow the alias.** The `Agent` tool takes a family alias, not a version, so a
+  native cell is offered only for the version its alias launches. agroute reads that version
+  from the documented `ANTHROPIC_DEFAULT_OPUS_MODEL`, `ANTHROPIC_DEFAULT_SONNET_MODEL`,
+  `ANTHROPIC_DEFAULT_HAIKU_MODEL` or `ANTHROPIC_DEFAULT_FABLE_MODEL` variable in its own
+  environment when set, else from `provider_alias_targets` in the model catalog it already
+  reads (`default`, or the `bedrock`, `vertex` or `foundry` entry when
+  `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX` or `CLAUDE_CODE_USE_FOUNDRY` is set).
+  Other discovered versions of that family are excluded from the native surface with `the
+  native launch alias '<family>' launches <model>, not <model>`, even when the launched version
+  is itself ineligible: an older version cannot be launched natively. The `claude -p` CLI takes
+  a full model id, so the CLI surface can still offer an older version.
+- **When the launched version cannot be established.** Nothing is excluded on that ground and a
+  `warnings` entry says so. This happens when neither source names the alias (with several
+  discovered versions the newest eligible one is then offered), and when the named target is not
+  a discovered version (the discovered cells stay, and the warning names the target). A single
+  discovered version with no alias evidence is offered as before, without a warning. The catalog
+  field is not documented by Claude Code, other provider selections (such as a gateway) are not
+  detected, and a variable set only inside the Claude Code session and not exported to the
+  process running `agr` is not seen. The launch report below catches what this misses.
+
 `agr candidates --host HOST` evaluates enabled agents, selects `native_candidates` for
 `agent == HOST` and `cli_candidates` for `agent != HOST`, filters out quota-blocked agents
 and model tiers, and prefixes every bare model ID with `<agent>/` (or `<agent>:` when
@@ -909,7 +946,8 @@ eligible candidate pool and emits an `agroute-execution-plan-v1` object:
     optional `Prompt`.
   - `claude`: `tool_name = "Agent"` with `subagent_type`, `description`, `model`, `effort`,
     and optional `prompt`. The `Agent` tool accepts only `opus`, `sonnet`, `haiku` or `fable`
-    for `model`, so `model` is that alias (`claude-opus-5-5` becomes `opus`). The route keeps
+    for `model`, so `model` is that alias (`claude-opus-5-5` becomes `opus`; see
+    {ref}`claude-model-versions` for which version the alias launches). The route keeps
     the resolved model: `resolved_target.model`, `howhard_cell.model` and the route's `model`
     stay `claude-opus-5-5`, and `fallback.worker_argv` keeps the full id because `claude -p
     --model` accepts it. A model that names none of the four aliases is emitted unchanged
@@ -1476,10 +1514,11 @@ not create a howhard capability observation. JSON exposes `route_status`, `outco
   the row bound). `--state` accepts route lifecycle (`routed`, `review`, `stale`, `done`,
   `switched`, `cancelled`), outcome values (including `unscored`), or running state (`running`,
   `waiting`, `ended`, `planned`, `unknown`). `agr list --json` emits the `agroute-snapshot-v1` envelope
-  (including `route_count`) and omits per-route detail fields (`forecasts`, `invocation`, `note`,
-  and `task_text`) from `routes` rows; use `agr show <id> --json` for those fields.
-- `agr show <id> [--json]`: full route record (including `forecasts`, `invocation`, `note`, and
-  `task_text`), owner session and PID state, and decision metadata for a route ID, decision ID,
+  (including `route_count`) and omits per-route detail fields (`feedback`, `forecasts`,
+  `invocation`, `note`, and `task_text`) from `routes` rows; use `agr show <id> --json` for those fields.
+- `agr show <id> [--json]`: full route record (including `feedback`, `forecasts`, `invocation`,
+  `note`, and `task_text`; `feedback` is the plan's, or the raw native form when the
+  {ref}`launch reported another model version <claude-native-subagents>`), owner session and PID state, and decision metadata for a route ID, decision ID,
   execution ID, or unique prefix, resolved directly via the repository indexes without building a
   multi-repository snapshot or scanning unrelated sessions and threads.
 
@@ -1688,6 +1727,30 @@ counting never requires).
 | The runtime's task-notification record in the parent transcript `<session>.jsonl`, written either as a `user` record (dequeued between turns) with string content, or as an `attachment` record (`attachment.type = "queued_command"`, `commandMode = "task-notification"`, text in `prompt`, absorbed mid-turn), both with `origin = {kind: "task-notification", producer: "session-task"}`; the text holds `<task-id>`, `<tool-use-id>` and `<status>` | No (same) | Read by `scan`: `completed`, `killed` or `failed` ends the agent at the record `timestamp` (`state:task-notification`). Only the envelope header before `<summary>` or `<result>` is parsed, because `<result>` is the subagent's own output. The same text in assistant messages, tool results, queue echoes or other records is ignored. |
 | Open handle on `<tasks_root>/<project>/<session>/tasks` (default `$TMPDIR/claude-<uid>`) per live `claude` process, read through `/proc/<pid>/fd` | No (same) | Read by `scan`: a session no live `claude` process holds ends its agents with `ended`/`owner_gone` (`process`). When a live process holds the session, an agent whose newest runtime file (`agent-<id>.meta.json` or `agent-<id>.jsonl` in the same `subagents` directory) was written before that process started also ends with `owner_gone`. A subagent cannot outlive the process that started it, and a killed process records no end. A subagent the live process started or resumed has a newer file and stays running. With several holders, the earliest start counts. |
 
+**The model a launch reports.** A Claude route planned for one version can be launched as
+another, because the alias decides. When the agent linked to a native Claude route reports a
+model (`resolvedModel`, stored on its agent event), the route shows it as `actual_model` next
+to the planned `model`, which never changes; `model_mismatch` is `true` when both ids have a
+{ref}`recognized version <claude-model-versions>` and the family or version differs. A launch that
+reports the planned version, an alias, an unrecognized id or nothing leaves `model_mismatch`
+`false` and everything else as before; `actual_model` is `null` when nothing was reported, as
+for every route stored by an earlier release. Both fields are derived when the route is read, in
+`agr list --json`, `agr show --json` and the snapshot. On a mismatch:
+
+- the `PostToolUse` hook answers with a `hookSpecificOutput.additionalContext` warning naming
+  the route, the planned and the launched model;
+- `agr show` prints `Launched model`, a `Warning:` line and the feedback commands, and
+  `agr show --json` carries `feedback` with `mode = "raw_native"`, `decision_id = null`,
+  `unexecuted_decision_id`, the launched `<agent>/<model>` and the `howhard observe ... --native`
+  and `agr close ROUTE_ID --obs` templates (for any other route `feedback` is the plan's own);
+- the Stop reminder marks the route `launched as <model>, not the planned model` and gives the
+  raw native command for the launched model instead of the matched-receipt one.
+
+The plan's receipt describes the planned model, so it stays unscored. The route learns the model
+when the `PostToolUse` `Agent` hook runs: at launch for a background agent, and only when the
+agent returns for a foreground one. Without that hook the report is not linked to the route.
+Codex and Antigravity routes are not compared and keep `actual_model = null`.
+
 `SubagentStop` and `TaskStop` carry no route token, so `ended` goes to each candidate repository whose store recorded `started` for that agent id. A `started` with no route token (for example `SubagentStart`) goes to the hook's configured repository and to the one resolved from `cwd`, which can be two stores when they differ. Hooks ignore `SubagentStop` and `TaskStop` for agent ids never seen launched in the store and
 ignore `SubagentStop` with an empty `agent_type`. A Claude subagent seen by several of these
 signals counts once. Earlier releases stored `hook:SubagentStart` and `hook:SubagentStop` records
@@ -1805,7 +1868,8 @@ linked launch` until then.
 routes, at most eight with a count of the rest. Each entry says whether its launch is linked
 (`launch linked`, or `no linked launch`), and gives a `finished` command to record the outcome in the owning project.
 For a receipt-matched route, fill in `howhard observe DECISION_ID <clean|loud|silent|interrupted>
---id <EXECUTION_ID> --json`. Host-affinity overrides and continuations use the actual
+--id <EXECUTION_ID> --json`. Host-affinity overrides, continuations and a Claude route whose
+{ref}`launch reported another version <claude-native-subagents>` use the actual
 model and effort with `howhard observe <TASK> … --native`, then link the execution
 with `agr close ROUTE --obs <EXECUTION_ID>`. For abandoned or never-launched work,
 use the printed `agr close ROUTE --status cancelled`. Each command changes to the owning
