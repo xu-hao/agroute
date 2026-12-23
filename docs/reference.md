@@ -1011,6 +1011,10 @@ cli_allowed_tools = ["Bash(git diff *)", "Bash(npm test)"]
 - `cli_allowed_tools` (default `[]`) is passed as one comma-joined `--allowedTools` value. Each
   entry is one Claude tool rule: a tool name, optionally followed by a specifier in parentheses.
   Empty entries, entries that start with `-`, and several rules in one entry are refused.
+  A specifier may contain parentheses, but `claude` ends a rule in this flag at the first space or
+  comma after a `)` (checked with Claude Code 2.1.357). So `Edit(./Finance (2024)/**)` works, and
+  `Edit(./Finance (2024) old/**)` is refused because `claude` would read it as two rules. Put such a
+  rule under `permissions.allow` in Claude's own settings instead.
 
 With both unset, `agroute` passes neither flag and the worker command is unchanged. It never picks
 a mode itself, and it neither reads nor writes Claude's own settings, which Claude Code still
@@ -1037,7 +1041,8 @@ configuration (`${XDG_CONFIG_HOME:-~/.config}/agroute/config.toml`, or the file
 project `agroute.toml` that sets `bypassPermissions`, or that contains `cli_allowed_tools` at all,
 even as an empty list. It does so even when your user configuration has the same value, and the
 error names the file. A file passed with `--config` takes the place of the project file, so the
-same rule applies to it.
+same rule applies to it, even if it is your user configuration file. With `--no-user-config`,
+neither `bypassPermissions` nor `cli_allowed_tools` can be used.
 
 A project file can set `cli_permission_mode` to any other mode, or to `""` to pass none. Its value
 replaces yours, even when it permits more. Your allowlist applies in every checkout, whatever mode

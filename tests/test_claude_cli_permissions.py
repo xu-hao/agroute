@@ -6,7 +6,9 @@ import pytest
 
 from agroute import Router
 from agroute.cli import main
+from agroute.config import load_config
 from agroute.route_store import read_route_records
+from agroute.validation import AgRouteError
 
 NOW = "2026-12-01T00:00:00Z"
 MODEL = "claude-opus-5-5"
@@ -74,11 +76,11 @@ def test_user_configuration_may_bypass_permissions(tmp_path, monkeypatch, host):
 
 
 @pytest.mark.parametrize("project, refused", [
-    ('cli_permission_mode = "bypassPermissions"\n', "cli_permission_mode: 'bypassPermissions'"),
-    ('cli_allowed_tools = ["Bash"]\n', "cli_allowed_tools: "),
-    ('cli_permission_mode = "manual"\ncli_allowed_tools = ["Read"]\n', "cli_allowed_tools: "),
+    ('cli_permission_mode = "bypassPermissions"\n', "cli_permission_mode 'bypassPermissions'"),
+    ('cli_allowed_tools = ["Bash"]\n', "cli_allowed_tools"),
+    ('cli_permission_mode = "manual"\ncli_allowed_tools = ["Read"]\n', "cli_allowed_tools"),
     # An empty list would replace the user's list.
-    ("cli_allowed_tools = []\n", "cli_allowed_tools: "),
+    ("cli_allowed_tools = []\n", "cli_allowed_tools"),
 ], ids=["bypass", "allowlist", "mode-and-allowlist", "empty-allowlist"])
 @pytest.mark.parametrize("same_in_user_file", [False, True])
 @pytest.mark.parametrize("explicit", [False, True], ids=["project-file", "config-flag"])
@@ -96,8 +98,72 @@ def test_project_configuration_may_not_set_user_only_permissions(
         assert main([*command, *flags]) == 1
         captured = capsys.readouterr()
         assert captured.out == ""
-        assert f"{cfg}: agents.claude.{refused}" in captured.err
-        assert f"allowed only in your user configuration ({user})" in captured.err
+        layer = "a file passed with --config, which follows the project rule" if explicit else "a project file"
+        assert f"{cfg}: agents.claude.{refused} is not allowed in {layer}. " in captured.err
+        assert captured.err.endswith(f"It is allowed only in your user configuration ({user})\n")
+
+
+USER_ONLY = ['cli_permission_mode = "bypassPermissions"', "cli_allowed_tools = []"]
+
+
+@pytest.mark.parametrize("setting", USER_ONLY)
+def test_user_file_passed_with_config_is_refused_with_a_way_out(tmp_path, monkeypatch, capsys, setting):
+    user = _user_config(tmp_path, monkeypatch, setting + "\n")
+    assert main(["config", "show", "--json"]) == 0
+    capsys.readouterr()
+    assert main(["config", "show", "--json", "--config", str(user)]) == 1
+    err = capsys.readouterr().err
+    assert "is not allowed in a file passed with --config, which follows the project rule. " in err
+    assert "This is your user configuration file: run agr without --config to use the setting" in err
+    assert "allowed only in" not in err
+
+    # The same file can also be found as the project file.
+    cfg = _config(tmp_path, setting + "\n")
+    monkeypatch.setenv("AGROUTE_USER_CONFIG", str(cfg))
+    monkeypatch.chdir(tmp_path)
+    assert main(["config", "show", "--json"]) == 1
+    assert capsys.readouterr().err.endswith(
+        "is not allowed in a project file. This is your user configuration file: "
+        "keep it apart from the project file to use the setting\n"
+    )
+
+
+@pytest.mark.parametrize("setting", USER_ONLY)
+@pytest.mark.parametrize("explicit", [False, True], ids=["project-file", "config-flag"])
+def test_refusal_without_user_configuration_says_it_is_ignored(tmp_path, monkeypatch, capsys, explicit, setting):
+    user = _user_config(tmp_path, monkeypatch, "")
+    cfg = _config(tmp_path, setting + "\n")
+    monkeypatch.chdir(tmp_path)
+    flags = ["--config", str(cfg)] if explicit else []
+    assert main(["config", "show", "--json", "--no-user-config", *flags]) == 1
+    captured = capsys.readouterr()
+    assert captured.out == ""
+    assert f"{cfg}: agents.claude.cli_" in captured.err
+    assert f"only in your user configuration ({user}), which --no-user-config ignores" in captured.err
+
+
+@pytest.mark.parametrize("text", [
+    '[agents.claude]\ncli_permission_mode = "bypassPermissions"\n',
+    'agents = {claude = {cli_permission_mode = "bypassPermissions"}}\n',
+    "agents.claude.cli_permission_mode = 'bypassPermissions'\n",
+    '["agents".\'claude\']\n"cli_permission_mode" = """bypassPermissions"""\n',
+    'agents = {claude = {cli_allowed_tools = ["Bash"]}}\n',
+    "agents.claude.cli_allowed_tools = []\n",
+    '[agents]\n"claude".\'cli_allowed_tools\' = ["Bash"]\n',
+])
+@pytest.mark.parametrize("include_user_config", [False, True])
+def test_load_config_refuses_every_toml_spelling_and_a_symlinked_project_file(
+    tmp_path, monkeypatch, include_user_config, text
+):
+    _user_config(tmp_path, monkeypatch, "")
+    target = tmp_path / "elsewhere.toml"
+    target.write_text(text, encoding="utf-8")
+    (tmp_path / "agroute.toml").symlink_to(target)
+    for path in (None, tmp_path / "agroute.toml"):
+        with pytest.raises(AgRouteError) as refused:
+            load_config(path, project=tmp_path, include_user_config=include_user_config)
+        assert str(refused.value).startswith(f"{target}: agents.claude.cli_")
+        assert " is not allowed in a " in str(refused.value)
 
 
 @pytest.mark.parametrize("host", ["agy", "claude"])
@@ -160,6 +226,12 @@ def test_project_file_replaces_or_clears_the_user_mode_and_keeps_the_user_allowl
     ('cli_allowed_tools = ["Edit --model"]', "cli_allowed_tools[0]"),
     ('cli_allowed_tools = ["Bash(git *"]', "cli_allowed_tools[0]"),
     ('cli_allowed_tools = ["Bash(git\\nstatus)"]', "cli_allowed_tools[0]"),
+    ('cli_allowed_tools = ["Bash(a),Bash(b)"]', "cli_allowed_tools[0]"),
+    ('cli_allowed_tools = ["Read(x) Bash(y)"]', "cli_allowed_tools[0]"),
+    ('cli_allowed_tools = ["Edit(a) --some-flag (b)"]', "cli_allowed_tools[0]"),
+    ('cli_allowed_tools = ["Edit(a)b"]', "cli_allowed_tools[0]"),
+    # Claude reads this as `Edit(./Finance (2024)` and `old/**)`.
+    ('cli_allowed_tools = ["Edit(./Finance (2024) old/**)"]', "cli_allowed_tools[0]"),
 ])
 def test_invalid_permissions_are_refused(tmp_path, monkeypatch, capsys, setting, where):
     _user_config(tmp_path, monkeypatch, setting + "\n")
@@ -167,6 +239,17 @@ def test_invalid_permissions_are_refused(tmp_path, monkeypatch, capsys, setting,
     captured = capsys.readouterr()
     assert captured.out == ""
     assert f"agents.claude.{where}: " in captured.err
+
+
+@pytest.mark.parametrize("rule", [
+    "Edit(./Finance (2024)/**)",
+    "Edit(./(app)/(sign in, up)/**)",
+    'Bash(grep "(" *)',
+    'Bash(echo ")")',
+])
+def test_one_rule_may_contain_parentheses(tmp_path, monkeypatch, rule):
+    argv = _worker_argv(tmp_path, monkeypatch, "agy", user=f"cli_allowed_tools = ['{rule}', 'Read']\n")
+    assert argv == [*HEAD, "--allowedTools", f"{rule},Read", *TAIL]
 
 
 @pytest.mark.parametrize("agent", ["agy", "codex"])
