@@ -147,12 +147,12 @@ def _infer_claude_tier(model_entry: dict) -> str | None:
     return parts[0] if parts else None
 
 
-def discover_claude_candidates(*, claude_home: Path | None = None) -> list[dict]:
-    """Discover available Claude Code models and effort levels from ~/.claude/cache/model-catalog/."""
+def _claude_catalog(claude_home: Path | None = None) -> tuple[list[dict], dict]:
+    """The models and the whole `config` of the newest Claude Code model catalog that lists models."""
     home = claude_home or _claude_home()
     catalog_dir = home / "cache" / "model-catalog"
     if not catalog_dir.is_dir():
-        return []
+        return [], {}
     try:
         files = sorted(
             catalog_dir.glob("*.json"),
@@ -160,23 +160,46 @@ def discover_claude_candidates(*, claude_home: Path | None = None) -> list[dict]
             reverse=True,
         )
     except OSError:
-        return []
+        return [], {}
 
-    raw_models: list[dict] = []
     for path in files:
         try:
             data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
         except (OSError, ValueError):
             continue
-        models = (
-            ((data.get("catalog") or {}).get("config") or {}).get("models")
-            if isinstance(data, dict)
-            else None
-        )
+        config = ((data.get("catalog") or {}).get("config") or {}) if isinstance(data, dict) else None
+        models = config.get("models") if isinstance(config, dict) else None
         if isinstance(models, list) and models:
             raw_models = [m for m in models if isinstance(m, dict) and isinstance(m.get("id"), str)]
             if raw_models:
-                break
+                return raw_models, config
+    return [], {}
+
+
+def claude_alias_targets(*, claude_home: Path | None = None, provider: str | None = None) -> dict[str, str]:
+    """The model id each Claude Code alias launches, as the model catalog states it.
+
+    Read from `provider_alias_targets` (`{alias: {"default": id, "per_provider": {provider: id}}}`):
+    the entry for `provider` when given and listed, else `default`. An alias the catalog does not
+    state, or states in another shape, is absent.
+    """
+    targets = _claude_catalog(claude_home)[1].get("provider_alias_targets")
+    out: dict[str, str] = {}
+    for alias, entry in (targets.items() if isinstance(targets, dict) else ()):
+        if not isinstance(alias, str) or not isinstance(entry, dict):
+            continue
+        per_provider = entry.get("per_provider")
+        target = per_provider.get(provider) if provider and isinstance(per_provider, dict) else None
+        if not isinstance(target, str) or not target.strip():
+            target = entry.get("default")
+        if isinstance(target, str) and target.strip():
+            out[alias.strip().lower()] = target.strip()
+    return out
+
+
+def discover_claude_candidates(*, claude_home: Path | None = None) -> list[dict]:
+    """Discover available Claude Code models and effort levels from ~/.claude/cache/model-catalog/."""
+    raw_models = _claude_catalog(claude_home)[0]
     if not raw_models:
         return []
 

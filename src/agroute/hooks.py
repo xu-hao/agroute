@@ -26,6 +26,7 @@ from .routes import (
     _agent_events_by_agent,
     _observation_root,
     _resolve_howhard_root,
+    launched_qualified_model,
     load_repository_routes,
     registered_repositories,
     store_holds_route,
@@ -473,8 +474,28 @@ def _record_claude_agent_events(
     _append_records_by_state_root(config, by_sr)
 
 
-def _handle_claude_agent_tool(config, payload: dict, tool_name: str, tool_args: dict, sid: str, now_iso: str) -> None:
-    """Translate `PostToolUse` `Agent` and `TaskStop` into agent events (never from model text)."""
+def _launch_model_warning(config, payload: dict, route_id: str) -> str | None:
+    """What to tell the coordinator when the launch linked to `route_id` reported another version."""
+    for repo in _owning_repositories(config, payload, route_id):
+        cr, sr = Path(repo["capture_root"]), Path(repo["state_root"])
+        for route in load_repository_routes(cr, sr, str(repo["repository_id"])):
+            if route.get("route_id") == route_id and route.get("model_mismatch"):
+                return (
+                    f"agroute: route {route_id} was planned for {route['model']}, but the launch reported "
+                    f"{route['actual_model']}. The route keeps the planned model and records the launched one. "
+                    f"Do not use the plan's matched receipt: record raw native feedback for "
+                    f"{launched_qualified_model(route)} (agr show {route_id} prints the commands)."
+                )
+    return None
+
+
+def _handle_claude_agent_tool(
+    config, payload: dict, tool_name: str, tool_args: dict, sid: str, now_iso: str
+) -> str | None:
+    """Translate `PostToolUse` `Agent` and `TaskStop` into agent events (never from model text).
+
+    Returns a warning when the launch reported another model version than its route planned.
+    """
     resp = payload.get("tool_response")
     if isinstance(resp, str):
         try:
@@ -484,7 +505,7 @@ def _handle_claude_agent_tool(config, payload: dict, tool_name: str, tool_args: 
     if not isinstance(resp, dict):
         resp = {}
     if resp.get("is_error"):
-        return
+        return None
     if tool_name == "TaskStop":
         task_id = tool_args.get("task_id") or tool_args.get("taskId") or resp.get("task_id")
         if isinstance(task_id, str) and task_id.strip():
@@ -497,11 +518,11 @@ def _handle_claude_agent_tool(config, payload: dict, tool_name: str, tool_args: 
                 )],
                 require_launched=True,
             )
-        return
+        return None
     agent_id = resp.get("agentId")
     status = resp.get("status")
     if not isinstance(agent_id, str) or not agent_id.strip() or status not in ("async_launched", "completed"):
-        return
+        return None
     agent_id = agent_id.strip()
     model = resp.get("resolvedModel") if isinstance(resp.get("resolvedModel"), str) else None
     token = claude_route_token(tool_args.get("prompt"), resp.get("prompt"))
@@ -516,6 +537,7 @@ def _handle_claude_agent_tool(config, payload: dict, tool_name: str, tool_args: 
         return out
 
     _record_claude_agent_events(config, payload, agent_id, build, require_launched=False, route_id=token)
+    return _launch_model_warning(config, payload, token) if token and model else None
 
 
 def _handle_subagent(config, payload: dict, event: str, now_dt) -> dict:
@@ -796,6 +818,15 @@ def _record_agy_post_tool_agent_events(
 
 
 def _handle_post_tool(config, host: str, payload: dict, now_dt) -> dict:
+    """Record what a tool call shows, then add any warning for the coordinator to an empty answer."""
+    warnings: list[str] = []
+    out = _record_post_tool(config, host, payload, now_dt, warnings)
+    if warnings and not out:
+        return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "\n".join(warnings)}}
+    return out
+
+
+def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[str]) -> dict:
     sid = _extract_session_id(payload)
     if not sid:
         return {}
@@ -806,7 +837,10 @@ def _handle_post_tool(config, host: str, payload: dict, now_dt) -> dict:
     now_iso = format_timestamp(now_dt)
 
     if host == "claude" and tool_name in ("Agent", "TaskStop"):
-        _handle_claude_agent_tool(config, payload, tool_name, tool_args, sid, now_iso)
+        warning = _handle_claude_agent_tool(config, payload, tool_name, tool_args, sid, now_iso)
+        if warning:
+            # Not returned here: a foreground launch still has its route end to record below.
+            warnings.append(warning)
         if tool_name == "TaskStop":
             return {}
 
@@ -1067,10 +1101,12 @@ def _finished_command(route: dict, project: Path, state_root: Path) -> str:
     store = " --state-dir " + shlex.quote(str(journal)) if journal is not None else ""
     outcome = "<clean|loud|silent|interrupted>"
     decision = route.get("decision_id")
-    if decision and not route.get("host_affinity_applied"):
+    mismatch = bool(route.get("model_mismatch"))
+    if decision and not route.get("host_affinity_applied") and not mismatch:
         return f"howhard observe {shlex.quote(decision)} {outcome} --id <EXECUTION_ID> --json{store}"
 
-    cell = shlex.quote(route["qualified_model"])
+    # A launch that reported another version is scored as that version, never with the planned receipt.
+    cell = shlex.quote(launched_qualified_model(route) if mismatch else route["qualified_model"])
     if route.get("effort") is not None:
         cell += " " + shlex.quote(route["effort"])
     close = shlex.join(["agr", "close", route["route_id"]])
@@ -1102,6 +1138,8 @@ def _stop_reminder(open_items: list[tuple[Path, Path, dict]], *, closing: str) -
                 )
         else:
             state = "wrapped agr exec worker"
+        if route.get("model_mismatch"):
+            state += f"; launched as {route['actual_model']}, not the planned model, so record raw native feedback"
         lines.append(f"- {rid} ({route.get('target_agent')}/{route.get('model')}, {route.get('execution_mode')}): {state}")
         owner = shlex.quote(str(cr))
         cancel = shlex.join(["agr", "close", rid, "--status", "cancelled", "--state-dir", str(sr)])

@@ -465,3 +465,69 @@ def test_execution_id_reused_by_another_howhard_store_keeps_the_receipt_observat
 
     assert window["matched_intervals"] == 1
     assert window["calibrated_credit_usd"] == pytest.approx(_expected_ceiling(counted))
+
+
+def _corrected_run(tmp_path, capsys, rows, *close_args):
+    """Close the planned route with a link to the raw observation `raw-run` among `rows`."""
+    router, cfg, state_dir, hh_dir, plan = _calibration_interval(tmp_path)
+    for row in rows:
+        _append_jsonl(hh_dir / "pending.jsonl", row)
+    _cli_json(
+        capsys, cfg, state_dir,
+        "close", plan["route_id"], "--obs", "raw-run", *close_args, "--now", "2026-11-21T12:07:00Z",
+    )
+    return router
+
+
+@pytest.mark.parametrize("raw_first", [False, True], ids=["receipt-first", "raw-first"])
+def test_a_receipt_corrected_by_linked_raw_feedback_counts_one_execution(tmp_path, capsys, raw_first):
+    rows = [
+        _observation("receipt-run", "e" * 64, credit_usd=1.0),
+        _observation("raw-run", None, credit_usd=1.0),
+    ]
+    router = _corrected_run(tmp_path, capsys, rows[::-1] if raw_first else rows)
+
+    _, observations, _ = _collect_telemetry_sources(router.config)
+    window = _finish_interval(router)
+
+    assert [(o["id"], o["credit_usd"]) for o in observations] == [("raw-run", 1.0)]
+    assert window["matched_intervals"] == 1
+    assert window["calibrated_credit_usd"] == pytest.approx(_expected_ceiling(1.0))
+
+
+@pytest.mark.parametrize("unpriced", [{}, {"credit_usd": 0.0}])
+@pytest.mark.parametrize("close_credit", [(), ("--credit-usd", "3.0")], ids=["no-close-credit", "close-credit"])
+def test_an_unpriced_linked_raw_observation_keeps_the_receipt_measured_credit(
+    tmp_path, capsys, unpriced, close_credit
+):
+    rows = [
+        _observation("receipt-run", "e" * 64, credit_usd=1.0),
+        _observation("raw-run", None, **unpriced),
+    ]
+    router = _corrected_run(tmp_path, capsys, rows, *close_credit)
+
+    _, observations, _ = _collect_telemetry_sources(router.config)
+    window = _finish_interval(router)
+
+    assert [(o["id"], o["credit_usd"]) for o in observations] == [("raw-run", 1.0)]
+    assert window["matched_intervals"] == 1
+    assert window["calibrated_credit_usd"] == pytest.approx(_expected_ceiling(1.0))
+
+
+def test_two_real_runs_of_one_decision_are_both_counted(tmp_path):
+    router, _, _, hh_dir, first = _calibration_interval(tmp_path)
+    second = router.plan(
+        "codex", _decision("e" * 64, "codex/gpt-6.1-sol"), now="2026-11-21T12:03:00Z"
+    )
+    assert second["route_id"] != first["route_id"]
+    # The first route ran as planned and has the receipt; only the second is linked to a raw run.
+    _append_jsonl(hh_dir / "pending.jsonl", _observation("receipt-run", "e" * 64, credit_usd=1.0))
+    _append_jsonl(hh_dir / "pending.jsonl", _observation("raw-run", None, credit_usd=0.5))
+
+    router.close_route(second["route_id"], obs="raw-run", now="2026-11-21T12:07:00Z")
+    _, observations, _ = _collect_telemetry_sources(router.config)
+    window = _finish_interval(router)
+
+    assert sorted((o["id"], o["credit_usd"]) for o in observations) == [("raw-run", 0.5), ("receipt-run", 1.0)]
+    assert window["matched_intervals"] == 1
+    assert window["calibrated_credit_usd"] == pytest.approx(_expected_ceiling(1.5))

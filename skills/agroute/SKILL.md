@@ -77,7 +77,9 @@ while `howhard` owns model/effort selection, execution accounting, and writable 
      `invocation.tool_name`; `Agent` in Claude Code; or `spawn_agent` in Codex) using the exact
      `invocation.parameters`. Launch exactly one agent per route, and do not retype or
      rewrite the call: its `model` is already the alias the tool accepts (Claude `Agent`:
-     `opus`, `sonnet`, `haiku` or `fable`) and its prompt (or, for `swarm`, its `name`) carries
+     `opus`, `sonnet`, `haiku` or `fable`; the alias, not the plan, decides the version, so
+     `agroute` offers a native Claude cell only for the version its alias launches and a
+     candidates `warnings` entry says when it cannot establish that) and its prompt (or, for `swarm`, its `name`) carries
      the route token `agroute-route: ROUTE_ID` that links the launch to its route (a copied token
      is model-reported: one copied from another route links to that route). When
      `invocation.route_token_embedded` is `false` (no brief was supplied), end the prompt you
@@ -135,6 +137,11 @@ while `howhard` owns model/effort selection, execution accounting, and writable 
      (or `provider_error`, `host_error`, `cancelled`, `unrecorded`), never as `loud` model failures.
    - When `feedback.mode == "raw_native"` (for example, when `host_affinity_epsilon` selected a
      native host route over `howhard`'s cross-agent choice) or if a different known route ran,
+     including a Claude launch that reported another model version than planned (the launch
+     hook warns, `agr show ROUTE_ID --json` then has `model_mismatch = true`, the launched
+     `actual_model` and a `raw_native` `feedback` for it, and the `Stop` hook prints the same
+     command; never use the plan's matched receipt for that route: an outcome recorded with it
+     shows as `outcome_source = "mismatched_receipt"` until the raw observation is linked),
      record raw native feedback with `howhard observe ... --native` without attaching the
      unexecuted receipt. Then run `agr close ROUTE_ID --obs EXECUTION_ID` to link the raw
      observation and remove the duplicate dashboard row, preserving a human-readable execution ID.

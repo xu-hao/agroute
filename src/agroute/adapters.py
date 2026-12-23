@@ -5,6 +5,7 @@ from __future__ import annotations
 import abc
 from copy import deepcopy
 from datetime import datetime, timezone
+import os
 from pathlib import Path
 import re
 import shutil
@@ -228,6 +229,32 @@ class AgentAdapter(abc.ABC):
         """
         return str(model).strip().lower()
 
+    def model_version(self, model: str) -> tuple[str, tuple[int, ...]] | None:
+        """`(family, version)` of a model id whose version can be ordered within its family.
+
+        `None` (the default) for an id the host does not recognize: such a model is never
+        dropped for a newer one and never compared with what a launch reports.
+        """
+        return None
+
+    def model_variant(self, model: str) -> str:
+        """What sets a model apart from others of its version, such as a context suffix; `""` for none.
+
+        A newer version replaces an older one only within the same variant.
+        """
+        return ""
+
+    def native_launch_target(self, family: str) -> str | None:
+        """A model id with a recognized version that the native launch tool starts for `family`.
+
+        `None` when that is not established.
+        """
+        return None
+
+    def launch_model_mismatch(self, planned: str, reported: str) -> bool | None:
+        """Whether a native launch reported another version than planned; `None` when not compared."""
+        return None
+
     def native_launch_model(self, model: str) -> str:
         """The model value this host's native launch tool accepts for the resolved `model`."""
         return model
@@ -294,6 +321,18 @@ class AgentAdapter(abc.ABC):
 
 # Claude Code `Agent` tool `model` enum: the only values the tool accepts.
 CLAUDE_AGENT_MODELS = ("opus", "sonnet", "haiku", "fable")
+# `claude-<family>-<major>[-<minor>][-<yyyymmdd>]`, with an optional context suffix such as `[1m]`:
+# the only ids whose version is compared.
+_CLAUDE_VERSION_RE = re.compile(
+    rf"^claude-({'|'.join(CLAUDE_AGENT_MODELS)})-(\d{{1,2}})(?:-(\d{{1,2}}))?(?:-\d{{8}})?(?:\[[a-z0-9]+\])?$"
+)
+# Variables that select a third-party provider, and its name in the catalog's alias targets.
+_CLAUDE_VARIANT_RE = re.compile(r"\[([a-z0-9]+)\]$")
+_CLAUDE_PROVIDER_ENV = (
+    ("CLAUDE_CODE_USE_BEDROCK", "bedrock"),
+    ("CLAUDE_CODE_USE_VERTEX", "vertex"),
+    ("CLAUDE_CODE_USE_FOUNDRY", "foundry"),
+)
 # `claude --permission-mode` choices, as listed by `claude --help` (Claude Code 2.1.357).
 CLAUDE_PERMISSION_MODES = ("acceptEdits", "auto", "bypassPermissions", "dontAsk", "manual", "plan")
 # Antigravity `invoke_subagent` model enum: abstract tiers that name no concrete model.
@@ -873,6 +912,39 @@ class ClaudeAdapter(AgentAdapter):
 
     def native_launch_model(self, model: str) -> str:
         return self._agent_alias(model) or model
+
+    def model_version(self, model: str) -> tuple[str, tuple[int, ...]] | None:
+        match = _CLAUDE_VERSION_RE.match(str(model).strip().lower())
+        if match is None:
+            return None
+        return match.group(1), (int(match.group(2)), int(match.group(3) or 0))
+
+    def model_variant(self, model: str) -> str:
+        match = _CLAUDE_VARIANT_RE.search(str(model).strip().lower())
+        return match.group(1) if match else ""
+
+    def native_launch_target(self, family: str) -> str | None:
+        # Claude Code documents both: the variable pins the alias, the provider changes its target.
+        # A value with no recognized version (an alias word, a provider id) is no evidence.
+        pinned = os.environ.get(f"ANTHROPIC_DEFAULT_{family.upper()}_MODEL", "").strip()
+        if pinned and self.model_version(pinned) is not None:
+            return pinned
+        provider = next(
+            (
+                key
+                for var, key in _CLAUDE_PROVIDER_ENV
+                if os.environ.get(var, "").strip().lower() not in ("", "0", "false", "no", "off")
+            ),
+            None,
+        )
+        from .discovery import claude_alias_targets
+
+        target = claude_alias_targets(provider=provider).get(family)
+        return target if target and self.model_version(target) is not None else None
+
+    def launch_model_mismatch(self, planned: str, reported: str) -> bool | None:
+        planned_version, reported_version = self.model_version(planned), self.model_version(reported)
+        return planned_version is not None and reported_version is not None and planned_version != reported_version
 
     def native_launch_warning(self, model: str) -> str | None:
         if self._agent_alias(model) is not None:

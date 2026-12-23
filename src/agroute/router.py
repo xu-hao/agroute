@@ -296,6 +296,64 @@ def _pre_plan_warnings(config, plan, *, role, subagent_type, workspace, prompt, 
     return []
 
 
+def _version_families(adapter, source_list):
+    """`{family: {model: version}}` for the models whose version the adapter can order."""
+    families = {}
+    for cand in source_list:
+        parsed = adapter.model_version(cand["model"])
+        if parsed is not None:
+            families.setdefault(parsed[0], {})[cand["model"]] = parsed[1]
+    return families
+
+
+def _alias_launch_exclusions(name, adapter, families, warnings):
+    """`{model: reason}` for the native cells the launch alias does not start.
+
+    When the alias is known to launch a version, every other version is left out, also when the
+    launched one is not discovered. Only when the launched version is unknown is nothing
+    assumed: a warning says so.
+    """
+    blocked = {}
+    for family, versions in families.items():
+        target = adapter.native_launch_target(family)
+        launched = adapter.model_version(target) if target else None
+        if launched is not None:
+            discovered = any(launched == (family, version) for version in versions.values())
+            for model, version in versions.items():
+                if launched == (family, version):
+                    continue
+                blocked[model] = (
+                    f"the native launch alias '{family}' launches {target}, not {model}"
+                    if discovered
+                    else f"the native launch alias '{family}' launches {target}, which is not a discovered model, "
+                    f"not {model}; refresh the discovered model list (check it with agr models) or list "
+                    f"{target} in an explicit [[agents.{name}.native_candidates]] entry"
+                )
+        elif len(set(versions.values())) > 1:
+            message = (
+                f"{name}: which of {', '.join(versions)} the native launch alias '{family}' launches cannot be "
+                f"established; the newest eligible one is offered (agr show reports the launched model)"
+            )
+            if message not in warnings:
+                warnings.append(message)
+    return blocked
+
+
+def _superseded_versions(adapter, families, live_models):
+    """`{model: newer model}` for `live_models` that have a newer live version of the same family and variant."""
+    superseded = {}
+    for versions in families.values():
+        by_variant = {}
+        for model, version in versions.items():
+            if model in live_models:
+                by_variant.setdefault(adapter.model_variant(model), {})[model] = version
+        for live in by_variant.values():
+            newest = max(live.values())
+            newest_model = next(model for model, version in live.items() if version == newest)
+            superseded.update({model: newest_model for model, version in live.items() if version < newest})
+    return superseded
+
+
 class Router:
     """Plan-only local agent router integrating native quota state with howhard."""
 
@@ -733,7 +791,20 @@ class Router:
                     if message not in warnings:
                         warnings.append(message)
 
+            # An explicitly configured list is offered as written; only a discovered one is narrowed.
+            families = _version_families(adapter, source_list) if is_discovered else {}
+            alias_blocked = _alias_launch_exclusions(name, adapter, families, warnings) if is_host else {}
+
             for cand in source_list:
+                if cand["model"] in alias_blocked:
+                    excluded.append({
+                        "agent": name,
+                        "surface": surface_name,
+                        "model": cand["model"],
+                        "effort": cand["effort"],
+                        "reason": alias_blocked[cand["model"]],
+                    })
+                    continue
                 profile_reason = self._profile_cell_reason(profile, filters, name, cand)
                 if profile_reason is not None:
                     excluded.append({
@@ -829,6 +900,24 @@ class Router:
                 for message in mq["credit_reserve_warnings"]:
                     if message not in warnings:
                         warnings.append(message)
+
+            admitted_models = {key[1] for key in admitted_meta if key[0] == name}
+            for model, newer in _superseded_versions(adapter, families, admitted_models).items():
+                qualified = f"{name}{sep}{model}"
+                admitted[:] = [cell for cell in admitted if cell["model"] != qualified]
+                for key in [key for key in admitted_meta if key[:2] == (name, model)]:
+                    del admitted_meta[key]
+                    excluded.append({
+                        "agent": name,
+                        "surface": surface_name,
+                        "model": model,
+                        "effort": key[2],
+                        "reason": f"a newer version of the same model family is eligible: {newer}",
+                    })
+                for rc_key in [k for k, slot in pending_prices.items() if qualified in slot["sample_models"]]:
+                    pending_prices[rc_key]["sample_models"].discard(qualified)
+                    if not pending_prices[rc_key]["sample_models"]:
+                        del pending_prices[rc_key]
 
         price_request = build_price_request(self.config, now_dt, pending_prices) if priced else None
         if not admitted:
@@ -932,7 +1021,17 @@ class Router:
             if configured_list:
                 continue
             adapter = get_adapter(name)
-            for cand in discover_agent_candidates(name, surface_name):
+            source_list = discover_agent_candidates(name, surface_name)
+            # No quota is evaluated here, so the narrowing of `agr candidates` is applied to the
+            # discovered list itself: the alias's version natively, and the newest of each family.
+            families = _version_families(adapter, source_list)
+            skipped = set(_alias_launch_exclusions(name, adapter, families, []) if is_host else ())
+            skipped |= set(_superseded_versions(
+                adapter, families, {cand["model"] for cand in source_list} - skipped
+            ))
+            for cand in source_list:
+                if cand["model"] in skipped:
+                    continue
                 qualified = f"{name}{sep}{cand['model']}"
                 self._record_pending_price(
                     name,

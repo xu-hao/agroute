@@ -210,15 +210,16 @@ def cli_candidates(tmp_path, capsys, host, agents, *extra, now=NOW):
 
 
 def test_discovered_claude_cells_carry_builtin_cards_on_cli_and_api(tmp_path, capsys):
-    write_claude_catalog(ANTHROPIC_ROWS)
-    cells, payload = cli_candidates(tmp_path, capsys, "claude", "claude")
-    assert len(payload["candidates"]) == 2 * len(ANTHROPIC_ROWS)
-    for cell in payload["candidates"]:
-        model = cell["model"].removeprefix("claude/")
-        assert_card(cell, ANTHROPIC, anthropic_rates(model))
-    # Same capture root (the working directory) and state as the CLI run.
-    api = Router(state_directory=tmp_path / "state", include_user_config=False)
-    assert api.candidates("claude", include_agents=["claude"], now=NOW)["candidates"] == payload["candidates"]
+    # One model per catalog: of several versions of a family only the newest eligible one is offered (#307).
+    for model in ANTHROPIC_ROWS:
+        write_claude_catalog([model])
+        cells, payload = cli_candidates(tmp_path, capsys, "claude", "claude")
+        assert [cell["model"] for cell in payload["candidates"]] == [f"claude/{model}"] * 2
+        for cell in payload["candidates"]:
+            assert_card(cell, ANTHROPIC, anthropic_rates(model))
+        # Same capture root (the working directory) and state as the CLI run.
+        api = Router(state_directory=tmp_path / "state", include_user_config=False)
+        assert api.candidates("claude", include_agents=["claude"], now=NOW)["candidates"] == payload["candidates"]
 
 
 def test_claude_cli_surface_cells_carry_the_same_cards(tmp_path, capsys):
