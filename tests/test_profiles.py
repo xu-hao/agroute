@@ -304,7 +304,7 @@ def test_all_filtered_candidates_fail_closed_with_json_details(tmp_path, monkeyp
     if "agents" in filters:
         import agroute.router as router_module
         monkeypatch.setattr(router_module, "ensure_fresh_usage", lambda *a, **kw: pytest.fail("zero agents refreshed"))
-        monkeypatch.setattr(router_module, "read_snapshot", lambda *a: pytest.fail("zero agents read prices"))
+        monkeypatch.setattr(router_module, "read_effective_snapshot", lambda *a: pytest.fail("zero agents read prices"))
         monkeypatch.setattr(router_module, "read_calibration_store", lambda *a: pytest.fail("zero agents read calibration"))
     with pytest.raises(AgRouteError, match="no eligible candidate routes") as caught:
         router.candidates("agy", include_agents=include.split(",") if include else None, profile="focus", now=NOW)

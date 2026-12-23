@@ -31,6 +31,23 @@
   project file can still set the other modes for everyone who runs `agr` in that checkout. Read
   "Permissions of Claude CLI workers" in the reference before you use these settings.
 
+- Price `claude-opus-5-6` and `claude-sonnet-5-6` in the built-in catalog
+  (`anthropic-list-2026-12-23`, effective `2026-12-23T00:00:00Z`), so both are emitted as priced
+  candidates under an active credit budget without a `price_request`. `agr prices resolve` now
+  also saves its resolutions in a per-user shared file
+  (`${AGROUTE_SPOOL_DIR:-${XDG_DATA_HOME:-~/.local/share}/agroute}/prices.json`, same format,
+  validation and expiry), which every repository of the user reads: one lookup serves them all.
+  Configured prices still win, a repository's own entry in force wins over the shared one, and
+  expired entries are requested again. Writers merge under `<spool_dir>/prices.lock`: the shared
+  file keeps the newest resolution of each model (later `resolved_at`, then later `expires_at`),
+  drops expired entries, and treats every entry on its own. A missing, unreadable, damaged or
+  unwritable shared file never blocks routing or the repository's own save and is reported in
+  `warnings`; the next resolve replaces damaged content, and leaves alone a file it cannot read
+  or one in another version's format. An explicit state directory (`--state-dir`,
+  `AGROUTE_STATE_DIR`, configured `state_dir`) or `AGROUTE_DISABLE_SPOOL` neither reads nor
+  writes it. The resolve report gains `shared_path` and `warnings`, the pending and show reports
+  `warnings`, and `agr prices show` a `shared` section (#306).
+
 ## 0.16.0 — 2026-12-21
 
 - Stop and clear the TUI cursor-rest detail timer on unmount and route `RouterApp`'s main-screen widget queries through the mounted base screen (`screen_stack[0]`), preventing `NoMatches` crashes when deferred timers, background snapshot refreshes, error updates, or resize callbacks fire while a modal screen is open or during teardown (#303).
