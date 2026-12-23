@@ -2515,6 +2515,19 @@ python scripts/migrate-routes.py --directory /path/to/repo --json
 python scripts/migrate-routes.py --all-registered --json
 ```
 
+With `--all-registered`, the script leaves out two kinds of state directory, migrates all others, and
+then exits 3. For each kind it prints one line on standard error with the number and the paths, also
+with `--json`:
+
+- One that waits for {ref}`your approval <default-store-approval>`. Run `agr config trust` in the
+  directory that holds it.
+- One whose last used checkout is gone, or has another project in its place, for example a moved
+  checkout with a separate Git directory. Run `agr list` where the checkout is now, or in another
+  worktree of it.
+
+Then run the script again. The other exit statuses are 0 when nothing was left out, 2 for an error,
+which stops the script, and 130 when it was interrupted.
+
 `scripts/migrate-routes.py` verifies claimed store identity (`store.json`), refuses symlinks
 and unclaimed directories without unlinking, imports every JSONL line byte-for-byte into
 `route_events` inside an immediate SQLite transaction (deduplicated by source name, line

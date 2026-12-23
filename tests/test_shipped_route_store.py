@@ -623,11 +623,51 @@ def test_the_migration_of_all_repositories_leaves_a_waiting_store_alone_and_says
         [sys.executable, str(MIGRATE_SCRIPT), "--all-registered", "--no-user-config", "--json"],
         capture_output=True, text=True, timeout=120,
     )
-    assert done.returncode == 0, done.stderr
+    assert done.returncode == 3, done.stderr
     assert [entry["store"] for entry in json.loads(done.stdout)["stores"]] == [str(own / ".agroute")]
     assert "1 state directory not migrated" in done.stderr and str(store) in done.stderr
     assert (store / "plans.jsonl").read_text() == line and (store / "routes.sqlite3").read_bytes() == before
     assert not (own / ".agroute" / "plans.jsonl").exists()
+
+
+@pytest.mark.parametrize("old_place", ["empty", "another-project"])
+def test_the_migration_of_all_repositories_goes_on_after_a_checkout_that_was_moved(tmp_path, monkeypatch, old_place):
+    line = '{"event":"plan","route_id":"route-1"}\n'
+    source = tmp_path / "source"
+    git(tmp_path, "init", "-b", "main", str(source))
+    git(source, "commit", "--allow-empty", "-m", "init")
+    checkout, store = tmp_path / "checkout", tmp_path / "git-files" / "agroute"
+    git(tmp_path, "clone", "--separate-git-dir", str(store.parent), str(source), str(checkout))
+    plan_route(checkout)
+    Router(project=checkout, include_user_config=False).list_routes()  # names it in the list of repositories
+    plan_route(source)
+    other = source / ".git" / "agroute"
+    for place in (store, other):
+        (place / "plans.jsonl").write_text(line)
+    checkout.rename(tmp_path / "moved")
+    if old_place == "another-project":
+        git(tmp_path, "init", str(checkout))
+    register(source, other)
+    monkeypatch.chdir(source)
+
+    def migrate():
+        return subprocess.run(
+            [sys.executable, str(MIGRATE_SCRIPT), "--all-registered", "--no-user-config", "--json"],
+            capture_output=True, text=True, timeout=120,
+        )
+
+    done = migrate()
+    assert done.returncode == 3, done.stderr
+    assert [entry["store"] for entry in json.loads(done.stdout)["stores"]] == [str(other)]
+    [note] = done.stderr.splitlines()
+    assert "1 state directory not migrated" in note and str(store) in note and "agr list" in note
+    assert (store / "plans.jsonl").read_text() == line and not (other / "plans.jsonl").exists()
+
+    # What the note says to do.
+    Router(project=tmp_path / "moved", include_user_config=False).list_routes()
+    done = migrate()
+    assert done.returncode == 0 and done.stderr == "", done.stderr
+    assert not (store / "plans.jsonl").exists()
 
 
 def test_calibration_uses_no_numbers_from_a_waiting_store(tmp_path, monkeypatch):

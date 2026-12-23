@@ -45,7 +45,9 @@
   `agr config trust --check` lists the stored worker commands of a state directory that waits.
   `--store-only` approves or withdraws only the state directory. Lists and
   `scripts/migrate-routes.py --all-registered` print one line on standard error that names the state
-  directories they leave out. `agr config trust` and `untrust` print a clear error, not a traceback,
+  directories they leave out; the script then exits 3. The script also no longer stops at a registered
+  checkout that was moved or removed: it names that state directory, exits 3 and migrates the others.
+  `agr config trust` and `untrust` print a clear error, not a traceback,
   when the approval file cannot be written, and no longer wait without limit for its lock.
   **After upgrading**, a state directory that an earlier version created outside Git, or inside a
   bare repository, needs `agr config trust` once, because nothing proves who created it. A copied

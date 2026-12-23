@@ -16,6 +16,7 @@ from agroute.trust import registered_store_usable, waiting_stores_note
 from agroute.usage import _usage_locked
 from agroute.validation import AgRouteError
 
+SKIPPED = 3  # exit status: every other registered store was migrated, but at least one was left out
 DATABASE = "routes.sqlite3"
 LEGACY_FILES = ("plans.jsonl", "routes.jsonl")
 
@@ -24,6 +25,8 @@ def parser():
     root = argparse.ArgumentParser(
         prog="migrate-routes.py",
         description="Migrate pre-0.6 loose plans.jsonl and routes.jsonl into routes.sqlite3.",
+        epilog="Exit status: 0 done, 2 error, 3 done but --all-registered left out a state directory "
+        "(standard error names it), 130 interrupted.",
     )
     root.add_argument("--config", metavar="PATH", help="optional agroute.toml configuration file")
     root.add_argument(
@@ -170,8 +173,26 @@ def migrate_store(config) -> dict:
     }
 
 
+def _is_of_another_project(config) -> bool:
+    try:
+        claimed = json.loads((config.state_root / "store.json").read_bytes())["project"]
+    except (OSError, ValueError, KeyError, TypeError):
+        return False  # damaged: the migration stops with that error
+    return claimed != config.project_identity
+
+
+def _lost_checkouts_note(paths) -> str:
+    many = len(paths) != 1
+    return (
+        f"agroute: {len(paths)} state director{'ies' if many else 'y'} not migrated, because the checkout last used with "
+        f"{'them' if many else 'it'} is gone or is another project now: {', '.join(json.dumps(path) for path in paths)}. "
+        "Run `agr list` where the checkout is now, or in another worktree of it, and migrate again."
+    )
+
+
 def main(argv=None) -> int:
     args = parser().parse_args(argv)
+    waiting, lost = set(), set()
     try:
         targets: list[tuple[Path, Path | None]] = [(args.directory, Path(args.state_dir) if args.state_dir else None)]
         if args.all_registered and not args.state_dir:
@@ -180,24 +201,24 @@ def main(argv=None) -> int:
                 reg = _read_cached_json(spool / "repositories.json")
                 if reg and isinstance(reg.get("repositories"), list):
                     seen = set()
-                    waiting = set()
                     targets = []
                     for item in reg["repositories"]:
                         if not isinstance(item, dict):
                             continue
                         cr, sr = item.get("capture_root"), item.get("state_root")
                         if isinstance(cr, str) and isinstance(sr, str) and sr not in seen and Path(sr).is_dir():
-                            if not registered_store_usable(cr, sr):
-                                waiting.add(sr)
-                                continue
                             seen.add(sr)
-                            targets.append((Path(cr), Path(sr)))
-                    if waiting:
-                        print(waiting_stores_note(sorted(waiting), "not migrated"), file=sys.stderr)
-                    if not targets:
+                            if not Path(cr).is_dir():
+                                if (Path(sr) / "store.json").is_file():
+                                    lost.add(sr)
+                            elif not registered_store_usable(cr, sr):
+                                waiting.add(sr)
+                            else:
+                                targets.append((Path(cr), Path(sr)))
+                    if not (targets or waiting or lost):
                         targets = [(args.directory, None)]
 
-        summaries = []
+        configs = []
         for proj_dir, st_dir in targets:
             cfg = load_config(
                 args.config,
@@ -207,7 +228,16 @@ def main(argv=None) -> int:
             )
             if not (cfg.state_root / "store.json").is_file() and args.all_registered:
                 continue
-            summaries.append(migrate_store(cfg))
+            if args.all_registered and st_dir is not None and _is_of_another_project(cfg):
+                lost.add(str(st_dir))
+                continue
+            configs.append(cfg)
+        # Before the migration, which can stop with an error of its own.
+        if waiting:
+            print(waiting_stores_note(sorted(waiting), "not migrated"), file=sys.stderr)
+        if lost:
+            print(_lost_checkouts_note(sorted(lost)), file=sys.stderr)
+        summaries = [migrate_store(cfg) for cfg in configs]
 
         payload = summaries[0] if len(summaries) == 1 and not args.all_registered else {"stores": summaries}
         if args.json:
@@ -218,7 +248,7 @@ def main(argv=None) -> int:
                     f"Migrated {s['store']}: plans_files={s['plans_files']} "
                     f"routes_files={s['routes_files']} lines={s['lines']} raw_bytes={s['raw_bytes']}"
                 )
-        return 0
+        return SKIPPED if waiting or lost else 0
     except KeyboardInterrupt:
         print("migrate-routes: interrupted", file=sys.stderr)
         return 130
