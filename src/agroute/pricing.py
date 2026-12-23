@@ -216,51 +216,49 @@ def _active_snapshot_entry(key, at, snapshot):
 
 def resolve_price(key, at, snapshot=None, *, _seen=()):
     """Resolve catalog ``key`` at ``at`` from the saved prices (non-expired) and ``_CATALOG``."""
-    if key is None or key in _seen:
-        return None
-    if key in _TIER_GUESSES:
-        target, subject = _TIER_GUESSES[key]
-        base = resolve_price(target, at, snapshot, _seen=(*_seen, key))
-        if base is None:
+    # A tier guess or an alias leads to another key. The chain is followed in a loop, so its
+    # length is not bounded by the interpreter's recursion limit, and each step is labelled after.
+    seen, steps = set(_seen), []
+    while True:
+        if key is None or key in seen:
             return None
-        return {
-            **base,
-            "version": GUESS_VERSION,
-            "source": f"guess: no published price for {subject}; priced as {target} from {base['version']}",
-        }
+        seen.add(key)
+        if key in _TIER_GUESSES:
+            target, subject = _TIER_GUESSES[key]
+            steps.append((f"no published price for {subject}", target))
+            key = target
+            continue
+        builtin = _builtin(key, at)
+        entry = _active_snapshot_entry(key, at, snapshot)
+        if entry is None or entry["status"] != "alias":
+            break
+        steps.append((entry["reason"], entry["alias_of"]))
+        key = entry["alias_of"]
 
-    builtin = _builtin(key, at)
-    entry = _active_snapshot_entry(key, at, snapshot)
     if entry is None:
-        return builtin
-
-    status = entry["status"]
-    if status == "unlisted":
-        if builtin is not None and builtin["effective"] >= entry["resolved"]:
-            return builtin
-        return None
-    if status == "alias":
-        target = entry["alias_of"]
-        base = resolve_price(target, at, snapshot, _seen=(*_seen, key))
-        if base is None:
-            return None
-        return {
-            **base,
-            "version": GUESS_VERSION,
-            "source": f"guess: {entry['reason']}; priced as {target} from {base['version']}",
+        price = builtin
+    elif entry["status"] == "unlisted":
+        price = builtin if builtin is not None and builtin["effective"] >= entry["resolved"] else None
+    else:
+        price = {
+            "provider": entry["provider"],
+            "source": entry["source"],
+            "version": f"resolved-{format_timestamp(entry['resolved'])}",
+            "effective": entry["resolved"],
+            "effective_at": entry["resolved_at"],
+            "rates": entry["rates"],
         }
-
-    resolved_card = {
-        "provider": entry["provider"],
-        "source": entry["source"],
-        "version": f"resolved-{format_timestamp(entry['resolved'])}",
-        "effective": entry["resolved"],
-        "effective_at": entry["resolved_at"],
-        "rates": entry["rates"],
-    }
-    if builtin is None or resolved_card["effective"] > builtin["effective"]:
-        return resolved_card
-    return builtin
+        if builtin is not None and price["effective"] <= builtin["effective"]:
+            price = builtin
+    for reason, target in reversed(steps):
+        if price is None:
+            return None
+        price = {
+            **price,
+            "version": GUESS_VERSION,
+            "source": f"guess: {reason}; priced as {target} from {price['version']}",
+        }
+    return price
 
 
 def needs_price_resolution(key, at, snapshot=None, *, _seen=()):

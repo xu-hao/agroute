@@ -381,8 +381,8 @@ what calling agents resolved.
 | `AGROUTE_DISABLE_SPOOL` set | Neither read nor written |
 
 The shared file is a set of independent entries from many writers. Each entry is validated on
-its own, and a shared `"alias"` need not have its target in the file, so no entry can make
-another one unusable.
+its own, and a shared `"alias"` need not have its target in the file, so an invalid entry or
+an alias without a target costs only itself.
 
 - **Precedence.** Configured candidate prices and per-model user prices win as before. For
   each catalog key, the repository's own entry applies while it is in force
@@ -392,24 +392,30 @@ another one unusable.
   as a saved entry always has. A model whose saved entries have all expired is requested
   again.
 - **One ordering rule.** An entry is written to the shared file only when it is in force at
-  save time and the file holds no unexpired entry for the same key that is newer: one with a
+  save time and the file holds no entry in force for the same key that is newer: one with a
   later `resolved_at`, or with the same `resolved_at` and a later `expires_at`. An expired,
   older or not-yet-started resolution therefore never replaces a newer shared one. It is
   still saved in the repository's own file, and the report warns
-  `not shared: <keys> (...)`. Every save also drops the shared entries that have expired.
+  `not shared: <keys> (...)`. A shared entry that has not started yet gives way to one in
+  force, and every save drops the shared entries that have expired.
 - **Concurrent writers.** The merge holds an exclusive lock on `<spool_dir>/prices.lock` from
   read through atomic replacement, so repositories resolving at the same time keep each
   other's entries. For the same key the ordering rule decides, and the later write wins an
   exact tie. The lock is taken after the repository's own locks are released.
-- **Alias targets.** The repository's own file stays valid on its own. When a new `"alias"`
-  names a target that only the shared file prices (a `"priced"` or `"alias"` entry in force),
-  that entry is copied into the repository's file with its expiry unchanged. In the other
-  direction, the targets of a new alias are offered to the shared file together with it,
-  unchanged and under the same ordering rule, so the repository's valid entry replaces an
-  expired shared copy. A shared alias whose target is missing, expired or `"unlisted"` has no
-  price, and its model is requested again.
+- **Alias targets.** The repository's own file stays valid on its own. The shared file is
+  consulted only for the target of a new `"alias"` that nothing else supplies: one that is
+  not built in, not in the same payload and not in the repository's file. If the shared file
+  holds a chain for it whose every link is in force and which ends in a price, that chain is
+  copied into the repository's file, whole and with every expiry unchanged. Otherwise the
+  target counts as unknown, exactly as without the shared file. In the other direction, the
+  targets of a new alias are offered to the shared file together with it, unchanged and
+  under the same ordering rule, so the repository's valid entry replaces an expired shared
+  copy. A shared alias whose target is missing, expired or `"unlisted"` has no price, and
+  its model is requested again.
 - **Failures never block.** Whatever the shared file holds, routing goes on from the
-  remaining sources, and `agr prices resolve` saves the repository's own file and exits 0.
+  remaining sources, and an `agr prices resolve` that succeeds without the shared file
+  succeeds with it, writes the same repository file and exits 0: shared content can only
+  supply the price of an alias target that would otherwise be unknown.
   A missing shared file is simply empty. Otherwise `warnings` says what happened:
 
   | Shared file | `candidates`, `inventory`, `prices pending`, `prices show`, `plan`, `close` | `prices resolve` |

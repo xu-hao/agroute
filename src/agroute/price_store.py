@@ -202,34 +202,37 @@ def _strip_runtime_fields(entry: dict) -> dict:
 def _validate_alias_targets(models: dict[str, dict], where: str) -> None:
     """Verify every alias chain terminates at a known `_CATALOG` or `priced` model without cycles."""
     for start_key, entry in models.items():
-        if entry["status"] != "alias":
-            continue
-        seen = {start_key}
-        cur = entry["alias_of"]
-        while True:
-            if cur in seen:
-                raise AgRouteError(f"{where}.{start_key}.alias_of: circular alias chain involving {cur!r}")
-            seen.add(cur)
-            target_entry = models.get(cur)
-            if target_entry is not None:
-                if target_entry["status"] == "priced":
-                    break
-                if target_entry["status"] == "alias":
-                    cur = target_entry["alias_of"]
-                    continue
-                builtin_entry = _CATALOG.get(cur)
-                if builtin_entry is not None and any(
-                    period[0] >= target_entry["resolved"] for period in builtin_entry["periods"]
-                ):
-                    break
-                raise AgRouteError(
-                    f"{where}.{start_key}.alias_of: target {cur!r} is marked 'unlisted' and has no price"
-                )
-            if cur in _CATALOG:
+        if entry["status"] == "alias":
+            _validate_alias_chain(models, start_key, where)
+
+
+def _validate_alias_chain(models: dict[str, dict], start_key: str, where: str) -> None:
+    seen = {start_key}
+    cur = models[start_key]["alias_of"]
+    while True:
+        if cur in seen:
+            raise AgRouteError(f"{where}.{start_key}.alias_of: circular alias chain involving {cur!r}")
+        seen.add(cur)
+        target_entry = models.get(cur)
+        if target_entry is not None:
+            if target_entry["status"] == "priced":
+                break
+            if target_entry["status"] == "alias":
+                cur = target_entry["alias_of"]
+                continue
+            builtin_entry = _CATALOG.get(cur)
+            if builtin_entry is not None and any(
+                period[0] >= target_entry["resolved"] for period in builtin_entry["periods"]
+            ):
                 break
             raise AgRouteError(
-                f"{where}.{start_key}.alias_of: unknown target {cur!r} (expected a built-in catalog key or 'priced' entry)"
+                f"{where}.{start_key}.alias_of: target {cur!r} is marked 'unlisted' and has no price"
             )
+        if cur in _CATALOG:
+            break
+        raise AgRouteError(
+            f"{where}.{start_key}.alias_of: unknown target {cur!r} (expected a built-in catalog key or 'priced' entry)"
+        )
 
 
 def _validate_snapshot(raw: dict, path: Path) -> dict:
@@ -398,6 +401,37 @@ def _alias_targets(resolutions: dict[str, dict], pool: dict[str, dict]) -> dict[
     return found
 
 
+def _borrowed_targets(
+    incoming: dict[str, dict], merged: dict[str, dict], shared: dict[str, dict], now_dt: datetime
+) -> dict[str, dict]:
+    """Return the shared entries to copy so that a new alias has a price in the repository's file.
+
+    `merged` is what the save holds without the shared file. Only a target that nothing else
+    supplies is looked up: one that is not built in, not in the payload and not in the
+    repository's file. Its shared chain is copied whole, unchanged, or not at all: when the
+    alias would not pass the repository's check with it, the target counts as absent, as it is
+    with the shared file switched off. So a save that succeeds without the shared file copies
+    nothing, and shared content can only supply a missing price, never refuse a save.
+    """
+    borrowed: dict[str, dict] = {}
+    for start_key, entry in incoming.items():
+        chain: dict[str, dict] = {}
+        key = entry.get("alias_of")
+        while key is not None and not (key in merged or key in _CATALOG or key in borrowed or key in chain):
+            link = shared.get(key)
+            if link is None or not _in_force(link, now_dt):
+                break
+            chain[key] = link
+            key = link.get("alias_of")
+        if chain:
+            try:
+                _validate_alias_chain({**borrowed, **chain, **merged}, start_key, "")
+            except AgRouteError:
+                continue
+            borrowed.update(chain)
+    return borrowed
+
+
 def _serializable(models: dict[str, dict], updated_iso: str) -> dict:
     return {
         "format": SNAPSHOT_FORMAT,
@@ -414,7 +448,7 @@ def _share_resolutions(path: Path, offered: dict[str, dict], named: list[str], n
     """Merge `offered` into the shared file under its lock; return what to warn about.
 
     One rule decides every entry: it is shared when it is in force at `now_dt` and the file
-    holds no unexpired entry for the model that was resolved later, or at the same time with a
+    holds no entry in force for the model that was resolved later, or at the same time with a
     later expiry. Expired entries leave the file. So an old or expired resolution never
     replaces a newer one, and no entry depends on another: aliases are not followed here.
     A warning lists the `named` keys that the rule kept back.
@@ -431,6 +465,7 @@ def _share_resolutions(path: Path, offered: dict[str, dict], named: list[str], n
                 current = models.get(key)
                 if _in_force(entry, now_dt) and (
                     current is None
+                    or not _in_force(current, now_dt)
                     or (entry["resolved"], entry["expires"]) >= (current["resolved"], current["expires"])
                 ):
                     models[key] = entry
@@ -502,19 +537,14 @@ def resolve_prices(config, payload: dict, now_dt: datetime) -> dict:
         except AgRouteError as exc:
             before, previous_error = None, str(exc)
 
-        # Each repository file stays valid on its own: an alias target that only the shared file
-        # prices is copied in, with its expiry unchanged.
-        merged_runtime = _alias_targets(
-            incoming,
-            {
-                key: entry
-                for key, entry in (shared["models"] if shared is not None else {}).items()
-                if entry["status"] != "unlisted" and _in_force(entry, now_dt)
-            },
-        )
+        merged_runtime: dict[str, dict] = {}
         if before is not None:
             merged_runtime.update(deepcopy(before["models"]))
         merged_runtime.update(incoming)
+        # Each repository file stays valid on its own: an alias target that only the shared file
+        # prices is copied in, with its expiry unchanged.
+        if shared is not None:
+            merged_runtime.update(_borrowed_targets(incoming, merged_runtime, shared["models"], now_dt))
         _validate_alias_targets(merged_runtime, f"{where}.models")
 
         serializable = _serializable(merged_runtime, updated_iso)

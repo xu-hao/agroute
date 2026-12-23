@@ -6,6 +6,8 @@ import fcntl
 import json
 import os
 from pathlib import Path
+import random
+import re
 import subprocess
 import sys
 import threading
@@ -14,6 +16,7 @@ import pytest
 
 from agroute import AgRouteError, Router
 from agroute.cli import main
+from agroute.pricing import GUESS_VERSION
 
 NOW = "2026-12-23T12:00:00Z"
 NEXT_DAY = "2026-12-24T12:00:01Z"
@@ -628,3 +631,179 @@ def test_repository_entry_not_yet_in_force_does_not_hide_an_active_shared_price(
     # From its own start the repository's entry applies again.
     cells, _ = _claude(second, "2026-12-24T00:00:01Z")
     assert cells[MODEL]["rate_card"]["rates"]["input"] == pytest.approx(3.0)
+
+
+FAR = "2027-01-22T12:00:00Z"
+
+
+def _timed(entry, resolved_at=NOW, expires_at=FAR):
+    return {**entry, "resolved_at": resolved_at, "expires_at": expires_at}
+
+
+@pytest.mark.parametrize("target", ["own-entry", "payload-entry", "claude-opus-5-6"])
+def test_alias_of_a_target_the_repository_knows_ignores_what_the_shared_file_says_of_it(tmp_path, target):
+    # Other repositories shared the target as an alias whose chain has since lost its price.
+    _repo(tmp_path, "a").prices_resolve(
+        {"models": {"x": _priced(4.0), "u": _alias("x"), target: _alias("u")}}, now="2026-12-23T12:30:00Z"
+    )
+    _repo(tmp_path, "b").prices_resolve({"models": {"x": _unlisted()}}, now="2026-12-23T13:00:00Z")
+    shared_before = _shared_models()
+    assert shared_before[target]["alias_of"] == "u" and shared_before["x"]["status"] == "unlisted"
+    third = _repo(tmp_path, "c")
+    payload = {"w": _alias(target), "unrelated": _priced(2.0)}
+    if target == "own-entry":
+        third.prices_resolve({"models": {target: _priced(3.0, resolved_at="2026-12-23T12:00:00Z")}}, now=NOW)
+    elif target == "payload-entry":
+        payload[target] = _priced(3.0, resolved_at="2026-12-23T12:00:00Z")
+
+    report = third.prices_resolve({"models": payload}, now="2026-12-23T14:00:00Z")
+
+    # Saved, and nothing of the shared chain was copied in.
+    expected = {"w", "unrelated"} | ({target} if target != "claude-opus-5-6" else set())
+    assert set(_own_models(third)) == expected
+    rate = 4.0 if target == "claude-opus-5-6" else 3.0
+    assert report["models"]["w"]["effective_rates"]["input"] == pytest.approx(rate)
+
+
+def test_alias_of_a_built_in_model_does_not_copy_a_shared_price_for_it(tmp_path):
+    _repo(tmp_path, "a").prices_resolve({"models": {"claude-opus-5-5": _priced(9.0)}}, now=NOW)
+    second = _repo(tmp_path, "b")
+
+    second.prices_resolve({"models": {"w": _alias("claude-opus-5-5")}}, now=NOW)
+
+    assert set(_own_models(second)) == {"w"}
+
+
+def test_shared_chains_are_copied_whole_when_they_end_in_a_price(tmp_path):
+    _write_claude_catalog(["w"])
+    shared_chain = {
+        "x": _priced(4.0),
+        "u": {**_alias("x"), "reason": "second step"},
+        "t": {**_alias("u"), "reason": "first step"},
+        "y": _priced(5.0),
+    }
+    _repo(tmp_path, "a").prices_resolve({"models": shared_chain}, now=NOW)
+    second = _repo(tmp_path, "b")
+
+    # Two aliases in one payload, each needing a shared target of its own.
+    report = second.prices_resolve(
+        {"models": {"w": {**_alias("t"), "reason": "new alias"}, "w2": _alias("y")}}, now=NOW
+    )
+
+    assert set(_own_models(second)) == {"w", "w2", "t", "u", "x", "y"}
+    assert all(_own_models(second)[key] == _shared_models()[key] for key in shared_chain)
+    assert report["models"]["w"]["effective_rates"]["input"] == pytest.approx(4.0)
+    assert report["models"]["w2"]["effective_rates"]["input"] == pytest.approx(5.0)
+    # A chain of guesses is labelled by its first step, as a single alias is.
+    _shared_file().unlink()
+    cells, _ = _claude(second)
+    assert cells["w"]["rate_card"]["rates"]["input"] == pytest.approx(4.0)
+    assert cells["w"]["rate_card"]["source"] == f"guess: new alias; priced as t from {GUESS_VERSION}"
+    assert cells["w"]["rate_card"]["version"] == GUESS_VERSION
+
+
+@pytest.mark.parametrize("ending", ["unlisted", "expired", "missing", "circular", "not-yet-in-force"])
+def test_shared_chain_that_does_not_end_in_a_price_counts_as_absent(tmp_path, monkeypatch, ending):
+    end = {
+        "unlisted": {"x": _timed(_unlisted())},
+        "expired": {"x": _stored(4.0, "2026-11-01T00:00:00Z", "2026-12-01T00:00:00Z")},
+        "missing": {},
+        "circular": {"x": _timed(_alias("t"))},
+        "not-yet-in-force": {"x": _stored(4.0, "2026-12-24T00:00:00Z")},
+    }[ending]
+    _write_shared({"t": _timed(_alias("u")), "u": _timed(_alias("x")), **end})
+    payload = {"models": {"w": _alias("t"), "unrelated": _priced(2.0)}}
+
+    with pytest.raises(AgRouteError) as with_shared:
+        _repo(tmp_path, "sharing").prices_resolve(payload, now=NOW)
+    monkeypatch.setenv("AGROUTE_DISABLE_SPOOL", "1")
+    with pytest.raises(AgRouteError) as alone:
+        _repo(tmp_path, "alone").prices_resolve(payload, now=NOW)
+
+    # The same refusal as without the shared file: it names only what the caller submitted.
+    assert str(with_shared.value) == str(alone.value)
+    assert "models.w.alias_of: unknown target 't'" in str(alone.value)
+
+
+def test_shared_content_never_refuses_or_changes_a_save_that_succeeds_without_it(tmp_path, monkeypatch):
+    """Resolve the same payload with the shared file switched off and on, over many shared files."""
+    rng = random.Random(306)
+    keys = ["claude-opus-5-6", "own-priced", "own-alias", "t", "u", "x"]
+    times = {
+        "in-force": (NOW, FAR),
+        "expired": ("2026-11-01T00:00:00Z", "2026-12-01T00:00:00Z"),
+        "not-yet": ("2026-12-24T00:00:00Z", FAR),
+    }
+
+    def shared_entry(key):
+        kind = rng.choice(["priced", "priced", "alias", "alias", "unlisted"])
+        if kind == "alias":
+            entry = _alias(rng.choice([other for other in [*keys, "missing"] if other != key]))
+        else:
+            entry = _priced(9.0) if kind == "priced" else _unlisted()
+        return _timed(entry, *times[rng.choice(["in-force", "in-force", "in-force", "expired", "not-yet"])])
+
+    def resolve(name, payload, shared_models):
+        monkeypatch.setenv("AGROUTE_DISABLE_SPOOL", "1")
+        _repo(tmp_path, name).prices_resolve(
+            {"models": {"own-priced": _priced(3.0), "own-alias": _alias("own-priced")}}, now=NOW
+        )
+        if shared_models is not None:
+            monkeypatch.delenv("AGROUTE_DISABLE_SPOOL")
+            _write_shared(shared_models)
+        repo = _repo(tmp_path, name)
+        try:
+            repo.prices_resolve({"models": payload}, now=NOW)
+        except AgRouteError as exc:
+            return str(exc)
+        return _own_models(repo)
+
+    saved = refused = supplied = 0
+    for case in range(40):
+        shared_models = {key: shared_entry(key) for key in keys if rng.random() < 0.7}
+        payload = {"w": _alias(rng.choice([*keys, "missing"])), "unrelated": _priced(2.0)}
+        if rng.random() < 0.4:
+            payload["t"] = rng.choice([_priced(4.0), _alias("u"), _alias("own-alias")])
+        alone = resolve(f"alone-{case}", payload, None)
+        with_shared = resolve(f"sharing-{case}", payload, shared_models)
+        context = json.dumps({"case": case, "shared": shared_models, "payload": payload}, indent=1)
+        if isinstance(alone, dict):
+            saved += 1
+            assert with_shared == alone, context
+        elif isinstance(with_shared, dict):
+            # The only difference the shared file may make: it supplies a price for a missing target.
+            supplied += 1
+            assert set(with_shared) > {"own-priced", "own-alias", *payload}, context
+            assert not set(with_shared) & {"claude-opus-5-6", "missing"}, context
+        else:
+            # Refused either way, and for an alias the caller submitted, never for a shared entry.
+            refused += 1
+            assert re.match(r"price resolution\.models\.(w|t)\.alias_of: ", with_shared), with_shared + context
+    assert saved >= 10 and refused >= 5 and supplied >= 3, (saved, refused, supplied)
+
+
+def test_entry_in_force_replaces_a_shared_one_that_is_not_in_force_yet(tmp_path):
+    _write_claude_catalog([MODEL])
+    # Left by a save made with a clock set years ahead.
+    _write_shared({MODEL: _stored(9.0, "2030-01-01T00:00:00Z", "2030-01-31T00:00:00Z")})
+
+    report = _repo(tmp_path, "second").prices_resolve({"models": {MODEL: _priced(5.0)}}, now=NOW)
+
+    assert report["warnings"] == []
+    assert _shared_models()[MODEL]["rates"]["input"] == pytest.approx(5.0)
+    cells, result = _claude(_repo(tmp_path, "third"))
+    assert result["price_request"] is None
+    assert cells[MODEL]["rate_card"]["rates"]["input"] == pytest.approx(5.0)
+
+
+def test_very_long_shared_alias_chain_is_followed_without_a_recursion_limit(tmp_path):
+    links = 1200
+    chain = {f"link-{n}": _timed(_alias(f"link-{n + 1}")) for n in range(links)}
+    _write_shared({"mystery-model": _timed(_alias("link-0")), **chain, f"link-{links}": _stored(7.0)})
+    second = _repo(tmp_path, "second", PRICED_CELL)
+
+    plan = _plan(second)
+    shown = second.prices_show(now=NOW)
+
+    assert plan["warnings"] == [] and plan["rate_card"]["rates"]["input"] == pytest.approx(7.0)
+    assert shown["shared"]["models"]["mystery-model"]["effective_rates"]["input"] == pytest.approx(7.0)
