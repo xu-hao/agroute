@@ -38,44 +38,55 @@ def _plan(router, host, *, prompt="do the task", decision="a"):
     }, prompt=prompt, now=NOW)
 
 
-def _worker_argv(tmp_path, host, claude="", *, include_user_config=False):
-    router = Router(_config(tmp_path, claude), project=tmp_path, include_user_config=include_user_config)
-    plan = _plan(router, host)
+def _worker_argv(tmp_path, monkeypatch, host, *, user="", project=""):
+    _user_config(tmp_path, monkeypatch, user)
+    plan = _plan(Router(_config(tmp_path, project), project=tmp_path), host)
     command = plan["fallback"] if host == "claude" else plan["invocation"]
     # `agr exec` receives exactly the worker argv the plan reports.
     assert command["argv"][command["argv"].index("--") + 1:] == command["worker_argv"]
     return command["worker_argv"]
 
 
-@pytest.mark.parametrize("claude", ["", 'cli_permission_mode = ""\ncli_allowed_tools = []\n'])
+@pytest.mark.parametrize("user", ["", 'cli_permission_mode = ""\ncli_allowed_tools = []\n'])
 @pytest.mark.parametrize("host", ["agy", "claude"])
-def test_unset_permissions_leave_the_worker_argv_unchanged(tmp_path, host, claude):
-    assert _worker_argv(tmp_path, host, claude) == [*HEAD, *TAIL]
+def test_unset_permissions_leave_the_worker_argv_unchanged(tmp_path, monkeypatch, host, user):
+    assert _worker_argv(tmp_path, monkeypatch, host, user=user) == [*HEAD, *TAIL]
 
 
 @pytest.mark.parametrize("mode", ["acceptEdits", "auto", "dontAsk", "manual", "plan"])
 @pytest.mark.parametrize("host", ["agy", "claude"])
-def test_permission_mode_reaches_cli_workers_and_the_native_fallback(tmp_path, host, mode):
-    argv = _worker_argv(tmp_path, host, f'cli_permission_mode = "{mode}"\n')
+@pytest.mark.parametrize("layer", ["user", "project"])
+def test_permission_mode_reaches_cli_workers_and_the_native_fallback(tmp_path, monkeypatch, layer, host, mode):
+    argv = _worker_argv(tmp_path, monkeypatch, host, **{layer: f'cli_permission_mode = "{mode}"\n'})
     assert argv == [*HEAD, "--permission-mode", mode, *TAIL]
 
 
 @pytest.mark.parametrize("host", ["agy", "claude"])
 def test_user_configuration_may_bypass_permissions(tmp_path, monkeypatch, host):
-    _user_config(tmp_path, monkeypatch, 'cli_permission_mode = "bypassPermissions"\n')
-    bypass = [*HEAD, "--permission-mode", "bypassPermissions", *TAIL]
-    # The project file that does not set the key leaves the user's value in effect; any other mode replaces it.
-    assert _worker_argv(tmp_path, host, include_user_config=True) == bypass
-    assert _worker_argv(tmp_path, host, 'cli_permission_mode = "manual"\n', include_user_config=True) == [
+    user = 'cli_permission_mode = "bypassPermissions"\n'
+    # A project file that does not set the key leaves the user's value in effect; any other mode replaces it.
+    assert _worker_argv(tmp_path, monkeypatch, host, user=user) == [
+        *HEAD, "--permission-mode", "bypassPermissions", *TAIL,
+    ]
+    assert _worker_argv(tmp_path, monkeypatch, host, user=user, project='cli_permission_mode = "manual"\n') == [
         *HEAD, "--permission-mode", "manual", *TAIL,
     ]
 
 
-@pytest.mark.parametrize("user_mode", [None, "bypassPermissions"])
+@pytest.mark.parametrize("project, refused", [
+    ('cli_permission_mode = "bypassPermissions"\n', "cli_permission_mode: 'bypassPermissions'"),
+    ('cli_allowed_tools = ["Bash"]\n', "cli_allowed_tools: "),
+    ('cli_permission_mode = "manual"\ncli_allowed_tools = ["Read"]\n', "cli_allowed_tools: "),
+    # An empty list would replace the user's list.
+    ("cli_allowed_tools = []\n", "cli_allowed_tools: "),
+], ids=["bypass", "allowlist", "mode-and-allowlist", "empty-allowlist"])
+@pytest.mark.parametrize("same_in_user_file", [False, True])
 @pytest.mark.parametrize("explicit", [False, True], ids=["project-file", "config-flag"])
-def test_project_configuration_may_not_bypass_permissions(tmp_path, monkeypatch, capsys, explicit, user_mode):
-    user = _user_config(tmp_path, monkeypatch, f'cli_permission_mode = "{user_mode}"\n' if user_mode else "")
-    cfg = _config(tmp_path, 'cli_permission_mode = "bypassPermissions"\n')
+def test_project_configuration_may_not_set_user_only_permissions(
+    tmp_path, monkeypatch, capsys, explicit, same_in_user_file, project, refused
+):
+    user = _user_config(tmp_path, monkeypatch, project if same_in_user_file else "")
+    cfg = _config(tmp_path, project)
     monkeypatch.chdir(tmp_path)
     decision = tmp_path / "decision.json"
     decision.write_text(json.dumps({"decision_id": "a" * 64, "chosen": {"model": f"claude/{MODEL}", "effort": "high"}}),
@@ -85,30 +96,31 @@ def test_project_configuration_may_not_bypass_permissions(tmp_path, monkeypatch,
         assert main([*command, *flags]) == 1
         captured = capsys.readouterr()
         assert captured.out == ""
-        assert f"{cfg}: agents.claude.cli_permission_mode: 'bypassPermissions'" in captured.err
-        assert f"user configuration ({user})" in captured.err
+        assert f"{cfg}: agents.claude.{refused}" in captured.err
+        assert f"allowed only in your user configuration ({user})" in captured.err
 
 
 @pytest.mark.parametrize("host", ["agy", "claude"])
-def test_allowlist_is_one_value_between_flags(tmp_path, host):
+def test_allowlist_is_one_value_between_flags(tmp_path, monkeypatch, host):
     tools = 'cli_allowed_tools = ["Edit", "Bash(npm run test, x *)", "mcp__srv__*"]\n'
     allow = ["--allowedTools", "Edit,Bash(npm run test, x *),mcp__srv__*"]
-    assert _worker_argv(tmp_path, host, tools) == [*HEAD, *allow, *TAIL]
-    assert _worker_argv(tmp_path, host, 'cli_permission_mode = "dontAsk"\n' + tools) == [
+    assert _worker_argv(tmp_path, monkeypatch, host, user=tools) == [*HEAD, *allow, *TAIL]
+    # The project's mode and the user's allowlist apply together.
+    assert _worker_argv(tmp_path, monkeypatch, host, user=tools, project='cli_permission_mode = "dontAsk"\n') == [
         *HEAD, "--permission-mode", "dontAsk", *allow, *TAIL,
     ]
 
 
-def test_prompt_appended_to_a_plan_without_one_is_not_read_as_an_allowed_tool(tmp_path):
-    router = Router(_config(tmp_path, 'cli_allowed_tools = ["Edit"]\n'), project=tmp_path, include_user_config=False)
-    argv = _plan(router, "agy", prompt=None)["invocation"]["worker_argv"]
+def test_prompt_appended_to_a_plan_without_one_is_not_read_as_an_allowed_tool(tmp_path, monkeypatch):
+    _user_config(tmp_path, monkeypatch, 'cli_allowed_tools = ["Edit"]\n')
+    argv = _plan(Router(_config(tmp_path), project=tmp_path), "agy", prompt=None)["invocation"]["worker_argv"]
     # `--allowedTools` takes every value up to the next flag, so it must not come last.
     assert argv == [*HEAD, "--allowedTools", "Edit", *TAIL[:-2]]
 
 
-def test_switched_to_continuation_gets_the_configured_permissions(tmp_path):
-    cfg = _config(tmp_path, 'cli_permission_mode = "acceptEdits"\ncli_allowed_tools = ["Bash(git *)"]\n')
-    router = Router(cfg, project=tmp_path, include_user_config=False)
+def test_switched_to_continuation_gets_the_configured_permissions(tmp_path, monkeypatch):
+    _user_config(tmp_path, monkeypatch, 'cli_permission_mode = "acceptEdits"\ncli_allowed_tools = ["Bash(git *)"]\n')
+    router = Router(_config(tmp_path), project=tmp_path)
     expected = [*HEAD, "--permission-mode", "acceptEdits", "--allowedTools", "Bash(git *)", *TAIL[:-2]]
     for host, key, decision in (("agy", "invocation", "a"), ("claude", "fallback", "b")):
         route_id = _plan(router, host, decision=decision)["route_id"]
@@ -118,19 +130,16 @@ def test_switched_to_continuation_gets_the_configured_permissions(tmp_path):
         assert [r[key]["worker_argv"] for r in records] == [expected]
 
 
-def test_project_layer_overrides_and_clears_user_permissions(tmp_path, monkeypatch):
-    _user_config(tmp_path, monkeypatch, 'cli_permission_mode = "auto"\ncli_allowed_tools = ["Edit", "Write"]\n')
-
-    def argv(claude, decision):
-        return _plan(Router(_config(tmp_path, claude), project=tmp_path), "agy",
-                     decision=decision)["invocation"]["worker_argv"]
-
-    assert argv("", "a") == [*HEAD, "--permission-mode", "auto", "--allowedTools", "Edit,Write", *TAIL]
-    # A project list replaces the user list; it does not extend it.
-    assert argv('cli_allowed_tools = ["Read"]\n', "b") == [
-        *HEAD, "--permission-mode", "auto", "--allowedTools", "Read", *TAIL,
-    ]
-    assert argv('cli_permission_mode = ""\ncli_allowed_tools = []\n', "c") == [*HEAD, *TAIL]
+def test_project_file_replaces_or_clears_the_user_mode_and_keeps_the_user_allowlist(tmp_path, monkeypatch):
+    user = 'cli_permission_mode = "auto"\ncli_allowed_tools = ["Edit", "Write"]\n'
+    allow = ["--allowedTools", "Edit,Write"]
+    for project, mode in (
+        ("", ["--permission-mode", "auto"]),
+        ('cli_permission_mode = "plan"\n', ["--permission-mode", "plan"]),
+        ('cli_permission_mode = ""\n', []),
+    ):
+        argv = _worker_argv(tmp_path, monkeypatch, "agy", user=user, project=project)
+        assert argv == [*HEAD, *mode, *allow, *TAIL]
 
 
 @pytest.mark.parametrize("setting, where", [
@@ -152,9 +161,9 @@ def test_project_layer_overrides_and_clears_user_permissions(tmp_path, monkeypat
     ('cli_allowed_tools = ["Bash(git *"]', "cli_allowed_tools[0]"),
     ('cli_allowed_tools = ["Bash(git\\nstatus)"]', "cli_allowed_tools[0]"),
 ])
-def test_invalid_permissions_are_refused(tmp_path, capsys, setting, where):
-    cfg = _config(tmp_path, setting + "\n")
-    assert main(["config", "show", "--json", "--config", str(cfg), "--no-user-config"]) == 1
+def test_invalid_permissions_are_refused(tmp_path, monkeypatch, capsys, setting, where):
+    _user_config(tmp_path, monkeypatch, setting + "\n")
+    assert main(["config", "show", "--json"]) == 1
     captured = capsys.readouterr()
     assert captured.out == ""
     assert f"agents.claude.{where}: " in captured.err
@@ -168,8 +177,9 @@ def test_other_agents_refuse_the_claude_settings(tmp_path, capsys, agent):
     assert f"agents.{agent}: unknown keys ['cli_permission_mode']" in capsys.readouterr().err
 
 
-def test_config_show_reports_the_effective_permissions(tmp_path, capsys):
-    cfg = _config(tmp_path, 'cli_permission_mode = "auto"\ncli_allowed_tools = ["Edit"]\n')
-    assert main(["config", "show", "--json", "--config", str(cfg), "--no-user-config"]) == 0
+def test_config_show_reports_the_effective_permissions(tmp_path, monkeypatch, capsys):
+    _user_config(tmp_path, monkeypatch, 'cli_allowed_tools = ["Edit"]\n')
+    cfg = _config(tmp_path, 'cli_permission_mode = "auto"\n')
+    assert main(["config", "show", "--json", "--config", str(cfg)]) == 0
     claude = json.loads(capsys.readouterr().out)["agents"]["claude"]
     assert (claude["cli_permission_mode"], claude["cli_allowed_tools"]) == ("auto", ["Edit"])

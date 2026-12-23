@@ -131,10 +131,11 @@ plan, or exit nonzero with a reason on standard error to refuse it.
 ## Permissions of Claude CLI workers
 
 `cli_permission_mode` and `cli_allowed_tools` under `[agents.claude]` let unattended `claude -p`
-workers edit files or run commands. Both are unset by default. `bypassPermissions` is allowed only
-in the user configuration: a project `agroute.toml` or `--config` file that sets it is refused. A
-project file can still set the other modes and any allowlist for anyone who runs `agr` in that
-checkout. Read {ref}`what each mode allows <claude-cli-permissions>` before you set them.
+workers edit files or run commands. Both are unset by default. `cli_allowed_tools` and the
+`bypassPermissions` mode are allowed only in the user configuration: a project `agroute.toml` or
+`--config` file that sets either is refused. A project file can still set the other modes for
+anyone who runs `agr` in that checkout. Read
+{ref}`what each mode allows <claude-cli-permissions>` before you set them.
 
 ## Example `agroute.toml`
 

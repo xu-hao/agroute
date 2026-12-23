@@ -238,12 +238,13 @@ def test_claude_send_lands_mid_turn_then_worker_closes_and_send_resumes(harness,
 
 
 def test_claude_worker_keeps_its_launch_permissions_through_interrupt_resume_and_send(harness, monkeypatch):
+    user = harness.tmp / "user.toml"
+    monkeypatch.setenv("AGROUTE_USER_CONFIG", str(user))
+    harness.flags = ["--config", str(harness.cfg)]
+
     def configure(settings: str) -> None:
-        text = harness.cfg.read_text(encoding="utf-8")
-        kept = [line for line in text.splitlines() if not line.startswith("cli_")]
-        kept.insert(kept.index("[agents.claude]") + 1, settings)
-        harness.cfg.write_text("\n".join(kept) + "\n", encoding="utf-8")
-        harness.router = Router(harness.cfg, project=harness.repo, include_user_config=False)
+        user.write_text(f"[agents.claude]\n{settings}\n", encoding="utf-8")
+        harness.router = Router(harness.cfg, project=harness.repo)
 
     configure('cli_permission_mode = "acceptEdits"\ncli_allowed_tools = ["Bash(git *)", "Edit"]')
     monkeypatch.setenv("FAKE_STEPS", "60")

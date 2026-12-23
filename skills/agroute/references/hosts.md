@@ -30,16 +30,18 @@ commands that need one. The user can opt in under `[agents.claude]`:
 
 - `cli_permission_mode`: `acceptEdits`, `auto`, `bypassPermissions`, `dontAsk`, `manual` or `plan`,
   passed as `--permission-mode`. `bypassPermissions` removes the permission checks and belongs only
-  in an isolated container or virtual machine. It is allowed only in the user configuration;
-  a project `agroute.toml` or `--config` file that sets it is refused.
+  in an isolated container or virtual machine.
 - `cli_allowed_tools`: a list of Claude tool rules such as `["Edit", "Bash(git diff *)"]`, passed as
   `--allowedTools`.
 
+`cli_allowed_tools` and `bypassPermissions` are allowed only in the user configuration
+(`~/.config/agroute/config.toml`). A project `agroute.toml` or `--config` file that sets either is
+refused, even with an empty list. A project file can still set the other modes for anyone who runs
+`agr` in that checkout.
+
 Both are unset by default and then add no flag. `agr plan` writes the flags into `worker_argv` (for a
-native plan, in `fallback`), and a resumed worker keeps the ones it was launched with. A project
-`agroute.toml` can set the other modes and any allowlist, even `["Bash"]`, for anyone who runs `agr`
-in that checkout. These settings give an unattended worker more power, so changing them is the
-user's decision.
+native plan, in `fallback`), and a resumed worker keeps the ones it was launched with. These settings
+give an unattended worker more power, so changing them is the user's decision.
 
 ## Provider-qualified identities for `howhard`
 

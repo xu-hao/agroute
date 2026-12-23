@@ -999,6 +999,7 @@ call that needs one. Without further settings a worker can read files but usuall
 them or run commands. Two optional `[agents.claude]` settings grant more:
 
 ```toml
+# In your user configuration, ~/.config/agroute/config.toml
 [agents.claude]
 cli_permission_mode = "acceptEdits"
 cli_allowed_tools = ["Bash(git diff *)", "Bash(npm test)"]
@@ -1030,21 +1031,24 @@ applies. The settings exist only for `claude`; other agents refuse them as unkno
 An allowlist adds permissions and never limits them. Rules in Claude's own settings still apply,
 and so does the mode. `Bash` without a specifier allows every shell command.
 
-**Who can set this.** `bypassPermissions` is allowed only in your user configuration
-(`${XDG_CONFIG_HOME:-~/.config}/agroute/config.toml`, or the file `AGROUTE_USER_CONFIG` names),
-because a project file comes with its repository. `agroute` refuses a project `agroute.toml` that
-sets it, even when your user configuration sets it too, and the error names the file. A file
-passed with `--config` takes the place of the project file, so the same rule applies to it. Once
-set in your user configuration, `bypassPermissions` applies in every checkout whose project file
-does not set another mode.
+**Who can set this.** `bypassPermissions` and `cli_allowed_tools` are allowed only in your user
+configuration (`${XDG_CONFIG_HOME:-~/.config}/agroute/config.toml`, or the file
+`AGROUTE_USER_CONFIG` names), because a project file comes with its repository. `agroute` refuses a
+project `agroute.toml` that sets `bypassPermissions`, or that contains `cli_allowed_tools` at all,
+even as an empty list. It does so even when your user configuration has the same value, and the
+error names the file. A file passed with `--config` takes the place of the project file, so the
+same rule applies to it.
 
-Both settings are otherwise accepted from either file. The project file wins: `""` and `[]` clear
-the user's values, and a project list replaces the user's list. `agroute` has no trust check for
-project configuration and prints no warning, so a repository can still give a worker, or itself,
-wide access on the machine of anyone who runs `agr` in that checkout:
+A project file can set `cli_permission_mode` to any other mode, or to `""` to pass none. Its value
+replaces yours, even when it permits more. Your allowlist applies in every checkout, whatever mode
+the project sets.
 
-- `cli_allowed_tools = ["Bash"]` or `["Bash(*)"]` lets the worker run every shell command, which
-  is close to `bypassPermissions` in effect. The `auto` mode also allows most actions.
+**What a project file can still do.** `agroute` has no trust check for project configuration and
+prints no warning, so a repository can still give a worker, or itself, wide access on the machine
+of anyone who runs `agr` in that checkout:
+
+- `cli_permission_mode = "auto"` lets the worker do most things without asking, and
+  `"acceptEdits"` lets it change files.
 - `[hooks] pre_plan` and `usage_probe_cmd` run a local command directly as you, during planning
   or a quota refresh, before any worker starts.
 - Claude Code reads the checkout's own `.claude/settings.json`, which can hold allow rules that

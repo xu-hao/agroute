@@ -668,11 +668,18 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
     if config_path is not None:
         override = _read_toml(config_path, "config")
         merged = _merge_config(merged, override, "config")
-        # This file can come with a repository, which must not switch off a worker's permission checks.
-        if override.get("agents", {}).get("claude", {}).get("cli_permission_mode") == "bypassPermissions":
+        # This file can come with a repository, which must not switch off a worker's permission checks
+        # or replace the user's allowlist, not even with an empty one.
+        claude = override.get("agents", {}).get("claude", {})
+        user_only = None
+        if claude.get("cli_permission_mode") == "bypassPermissions":
+            user_only = "cli_permission_mode: 'bypassPermissions'"
+        elif "cli_allowed_tools" in claude:
+            user_only = "cli_allowed_tools: this setting"
+        if user_only is not None:
             raise AgRouteError(
-                f"{config_path}: agents.claude.cli_permission_mode: 'bypassPermissions' is allowed only in "
-                f"your user configuration ({_resolve_default_user_config_path()}), not in a project or --config file"
+                f"{config_path}: agents.claude.{user_only} is allowed only in your user configuration "
+                f"({_resolve_default_user_config_path()}), not in a project or --config file"
             )
 
     default_host, epsilon, separator, agents = _validate_merged(merged)
