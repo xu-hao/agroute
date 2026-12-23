@@ -1213,10 +1213,9 @@ anyone who runs `agr` in that checkout:
   `"acceptEdits"` lets it change files.
 - Claude Code reads the checkout's own `.claude/settings.json`, which can hold allow rules that
   `agroute` does not see.
-- A copied or unpacked directory can come with a state directory in the default place
-  (`.agroute`, or `agroute` in its Git directory). `agr exec` and resumed turns run the worker
-  command of a route stored there. The approval covers only a `state_dir` setting, not this
-  (#317).
+- An archive that contains a complete `.git` directory can carry a state directory inside it.
+  `agr` cannot tell it from your own checkout and uses it (see
+  {ref}`the limits <default-store-approval>`).
 
 Read these files before you run `agr` in a checkout you do not trust.
 
@@ -1416,26 +1415,31 @@ before `agr` uses them:
 - `state_dir`, because `agr exec` and resumed turns run the worker command stored in that
   directory.
 
+The same approval covers a {ref}`default state directory <default-store-approval>` that may have come
+with the files.
+
 A file passed with `--config` follows the same rule, even if it is your user configuration file.
 Settings loaded from your user configuration never need approval. An empty command
 (`pre_plan = []`, `usage_probe_cmd = []`) runs nothing and needs no approval. In a project file it
 still switches off a command from your user configuration, as before.
 
 **Approving.** Run `agr config trust` in the directory where you run `agr`, or
-`agr config trust --config PATH` with the path you pass to `agr`. It prints the file, the repository and the exact settings, and
-records your approval of them. It asks no question. `agr config trust --check` prints the same and
-records nothing. `agr config untrust` withdraws every approval of that file in that repository.
+`agr config trust --config PATH` with the path you pass to `agr`. It prints the file, the repository, the exact settings and
+the default state directory, and records your approval of them. It asks no question. `agr config trust --check` prints the same and
+records nothing. `agr config untrust` withdraws every approval of that file in that repository, and
+your approval of its default state directory.
 The three commands print one JSON object:
 
 | Field | Meaning |
 | --- | --- |
 | `format` | `agroute-config-approval-v1` |
-| `status` | `approved`, `pending`, or `not_needed` when the file sets no covered setting |
-| `config_path` | The file that was read |
+| `status` | `pending` when anything waits, else `approved`, or `not_needed` when nothing needs your approval |
+| `config_path` | The file that was read, or `null` without one. The fields `repository`, `config_file`, `run_directory` and `digest` are then absent |
 | `repository` | `{"kind": "git", "path": <common Git directory>}` or `{"kind": "directory", "path": <directory>}` |
 | `config_file`, `run_directory` | Where the file is and where its commands run: relative to the checkout when inside it, otherwise absolute |
 | `settings` | The covered settings and their exact values |
 | `digest` | SHA-256 of `format`, `repository`, `config_file`, `run_directory` and `settings`: the value that is recorded |
+| `state_directory` | `{"path": <directory>, "status": <status>}` for a {ref}`default state directory <default-store-approval>` that needs a record, otherwise `null`. The status is `absent`, `created` (by `agroute`), `approved` (by you) or `pending` |
 | `approvals_path` | The approval file |
 | `approvals_error` | Present when the approval file cannot be used |
 | `removed` | `agr config untrust` only: the number of approvals withdrawn |
@@ -1519,6 +1523,59 @@ directory, such as a home directory under Git, meets this rule. The error names 
 `git init` in the project directory so that it is its own repository, or point `XDG_CONFIG_HOME`
 at a directory outside the checkout.
 
+(default-store-approval)=
+**A default state directory that came with the files.** `agr exec` and resumed turns run the worker
+command stored in the state directory. A repository can ship such a directory in a place that
+`agr` selects by default, without any setting. So `agr` uses the default state directory in two
+places only when it has a record of it:
+
+- `.agroute` in a directory outside Git, such as an unpacked archive;
+- `agroute` in a bare repository, when you run `agr` inside that bare repository. A checkout can
+  contain a committed directory with that layout.
+
+The record is an entry in the approval file. It is made in one of two ways:
+
+- `agr` creates the state directory in a place that had none. It makes the record itself, and you
+  never have to do anything.
+- You run `agr config trust`. It shows the directory in `state_directory`.
+
+Without a record, every command that needs the state directory stops with the error described
+above, in the command line and in Python. The commands that work without a `state_dir` approval
+work here too. `agr hook` prints `{}` and exits 0. Lists, hooks and calibration that look at other
+repositories skip one without a record. The list of known repositories is not a record, because
+only looking at a directory adds it there.
+
+Everything else needs no record and no step: a checkout with its own `.git` directory, its linked
+worktrees, a submodule, a clone with a separate Git directory, and a linked worktree of a bare
+repository. Git does not deliver files into those places. A state directory that you select with
+`--state-dir`, `AGROUTE_STATE_DIR` or your user configuration needs none either, and selecting it
+does not approve it for later runs without that selection.
+
+- **What the record names.** The path, the content of `store.json` and the time when the file system
+  last changed that file (its `ctime`). An archive or a copy cannot set this time. So a state
+  directory that was copied, moved to another path, restored from a backup or unpacked again needs
+  your approval. So does one after `chmod -R`, `chown -R` or hard links to its files, because they
+  change the time too.
+- **After an upgrade.** A state directory outside Git, or one used inside a bare repository, that an
+  earlier version created has no record. It needs `agr config trust` once. Nothing that an earlier
+  version left behind proves that it created the directory and did not only read it.
+- **Bare repositories.** `agr` cannot tell a bare repository that you made or cloned from one that
+  was unpacked or committed, so the same rule holds for all of them. You notice it only for a
+  state directory from an earlier version.
+- **When no record can be written.** `agr` does not create a state directory in these places when the
+  approval file cannot be written, for example in a sandbox. It says so and names `--state-dir`.
+  A state directory with a record only needs a readable file.
+- **An incomplete state directory.** One without `store.json` cannot be approved. Move it away.
+- **The home directory.** When you use `agr` in your home directory outside Git, the approval file is
+  inside the project. That is accepted for the record of the state directory, not for settings.
+- **What it does not cover.** An archive with a complete `.git` directory, or with a `.git` file that
+  points into the archive, can carry a state directory. `agr` uses it, because it looks the same as
+  a checkout with a state directory from an earlier version. Git itself trusts the configuration
+  in such a directory, which can also run commands. A record or an approval also does not follow
+  later changes inside the state directory: files that you unpack over an existing one, or a
+  `git pull` that changes a committed one you approved, are used. Delete `agroute` in the Git
+  directory, or `.agroute`, before you use `agr` in files you do not trust.
+
 **Limits.** The approval records your consent to settings that a repository ships. It is not a
 protection against a program that already runs as you, which can write the file itself. `agr`
 reads a configuration file once per command: the values it checks or records are the values it
@@ -1540,7 +1597,8 @@ write. Planning requires a writable selected store and fails with a store-path e
 temporary store. A successful plan includes its resolved `state_root` so the caller can
 identify the store holding the route.
 
-Plain folders use local `.agroute`. A previous worktree-local `.agroute` store used with
+Plain folders use local `.agroute`. There, and inside a bare repository, `agr` uses only a store that
+it created or that you approved (see {ref}`default-store-approval`). A previous worktree-local `.agroute` store used with
 `--config PATH` can be inspected or selected with `--state-dir <worktree>/.agroute`.
 `--state-dir PATH`
 (or `AGROUTE_STATE_DIR`) selects an intentional store and enforces `agroute-project-v1` and

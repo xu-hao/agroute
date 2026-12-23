@@ -12,6 +12,7 @@ import sys
 from agroute.config import load_config
 from agroute.routes import _read_cached_json, _spool_dir
 from agroute.state import check
+from agroute.trust import registered_store_usable
 from agroute.usage import _usage_locked
 from agroute.validation import AgRouteError
 
@@ -184,7 +185,10 @@ def main(argv=None) -> int:
                         if not isinstance(item, dict):
                             continue
                         cr, sr = item.get("capture_root"), item.get("state_root")
-                        if isinstance(cr, str) and isinstance(sr, str) and sr not in seen and Path(sr).is_dir():
+                        if (
+                            isinstance(cr, str) and isinstance(sr, str) and sr not in seen and Path(sr).is_dir()
+                            and registered_store_usable(cr, sr)
+                        ):
                             seen.add(sr)
                             targets.append((Path(cr), Path(sr)))
                     if not targets:

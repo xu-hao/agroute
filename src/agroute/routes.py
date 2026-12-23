@@ -59,7 +59,7 @@ from .route_store import (
 )
 from .source_reads import SourceReads, appended_rows, db_change_stamp
 from .state import check, claim, git_path, store_write_error
-from .trust import ConfigApprovalError
+from .trust import ConfigApprovalError, registered_store_usable
 from .usage import _now_utc, _usage_locked, reconcile_reservation_on_close_locked
 from .validation import AgRouteError, effort_id, format_timestamp, number, registered_agents, text
 
@@ -232,7 +232,10 @@ def registered_repositories(config) -> list[dict]:
             continue
         sr = item.get("state_root")
         cr = item.get("capture_root")
-        if isinstance(sr, str) and isinstance(cr, str) and (Path(cr).exists() or Path(sr).exists()):
+        if (
+            isinstance(sr, str) and isinstance(cr, str) and (Path(cr).exists() or Path(sr).exists())
+            and registered_store_usable(cr, sr)
+        ):
             by_state[sr] = {
                 "capture_root": cr,
                 "state_root": sr,

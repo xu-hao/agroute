@@ -84,13 +84,14 @@ def _build_parser():
 
     p_c_trust = config_sub.add_parser(
         "trust",
-        help="Approve the project file's command and state_dir settings for this repository, and show them",
+        help="Approve the project file's command and state_dir settings, and a default state directory that "
+        "agr did not create, and show them",
     )
     p_c_trust.add_argument("--check", action="store_true", help="Show what is approved or waiting; record nothing")
     _add_common_flags(p_c_trust)
 
     p_c_untrust = config_sub.add_parser(
-        "untrust", help="Withdraw the approvals recorded for the project file in this repository"
+        "untrust", help="Withdraw the approvals recorded for the project file and the default state directory"
     )
     _add_common_flags(p_c_untrust)
 

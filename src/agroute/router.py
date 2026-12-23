@@ -384,26 +384,19 @@ class Router:
             "config_path": str(self.config.config_path) if self.config.config_path else None,
             "user_config_path": str(self.config.user_config_path) if self.config.user_config_path else None,
             "config_approval": (
-                self.config.approval.report()["status"]
-                if self.config.approval is not None and self.config.approval.settings
-                else "not_needed"
+                self.config.approval.report()["status"] if self.config.approval is not None else "not_needed"
             ),
         }
 
     def config_trust(self, *, check=False):
-        """Approve the covered settings of the project or `--config` file; `check` only reports."""
+        """Approve the covered settings of the project or `--config` file, and a default state directory
+        that agroute did not create; `check` only reports."""
         approval = self.config.approval
-        if approval is None:
-            return {"format": "agroute-config-approval-v1", "status": "not_needed", "config_path": None, "settings": {}}
         return approval.report() if check else approval.approve()
 
     def config_untrust(self):
-        """Withdraw every approval recorded for this file in this repository."""
-        approval = self.config.approval
-        if approval is None:
-            return {"format": "agroute-config-approval-v1", "status": "not_needed", "config_path": None,
-                    "settings": {}, "removed": 0}
-        return approval.withdraw()
+        """Withdraw every approval recorded for this file in this repository and for its default state directory."""
+        return self.config.approval.withdraw()
 
     @staticmethod
     def _exhausted_pool_reason(pool_meta: dict) -> str:

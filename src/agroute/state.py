@@ -1,6 +1,6 @@
 """Project capture and durable project state have independent roots."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 import fcntl
 import json
 import os
@@ -109,9 +109,28 @@ def require_writable_store(config):
         )
 
 
+def default_state_directory(project, common):
+    """`(path, delivered, guarded)` of the default store of `project`, a resolved path.
+
+    `delivered`: files that come with a repository could be there. Git never delivers a path
+    with a `.git` component. `guarded`: the place was not reached through a `.git` entry, which Git
+    does not deliver either. That leaves a directory outside Git, and a directory that is itself
+    laid out as a Git directory, which can be an ordinary committed one.
+    """
+    if common is None:
+        return (project / ".agroute").resolve(), True, True
+    store = (common / "agroute").resolve()
+    if ".git" in common.parts:
+        return store, False, False
+    git_dir = git_path(project, "--absolute-git-dir")
+    return store, True, git_dir is None or project.is_relative_to(git_dir)
+
+
 def roots(project, *, explicit=False, state_directory=None, validate=True):
+    """`(capture root, store, identity path, identity, default_state_directory(...))`."""
     project = Path(project).resolve()
     common = git_path(project, "--git-common-dir")
+    default = default_state_directory(project, common)
     if not explicit:
         checkout = git_path(project, "--show-toplevel")
         if checkout:
@@ -122,11 +141,10 @@ def roots(project, *, explicit=False, state_directory=None, validate=True):
     if chosen_state is not None:
         store = Path(chosen_state).expanduser().resolve()
     else:
-        store = common / "agroute" if common else project / ".agroute"
-    store = store.resolve()
+        store = default[0]
     if validate:
         validate_selected_store(project, store)
-    return project, store, identity_path, read_identity(identity_path)
+    return project, store, identity_path, read_identity(identity_path), default
 
 
 def validate_selected_store(project, store):
@@ -137,12 +155,14 @@ def validate_selected_store(project, store):
 
 
 def check(config):
+    path = config.state_root / "store.json"
+    # Before the identity, which is written first: another process may be creating both.
+    claimed = path.exists()
     identity = read_identity(config.identity_path)
     if config.project_identity and config.project_identity != identity:
         raise AgRouteError("state: this project's identity changed or is missing")
     config.project_identity = identity
-    path = config.state_root / "store.json"
-    if path.exists():
+    if claimed:
         try:
             existing = json.loads(path.read_bytes())
         except (ValueError, UnicodeError) as exc:
@@ -199,21 +219,24 @@ def identity_locked(config):
 def claim(config):
     """Called after data validation, under both project identity and storage locks."""
     check(config)
-    if not config.project_identity:
-        config.project_identity = secrets.token_hex(16)
-        try:
-            atomic_write(
-                config.identity_path,
-                json.dumps({"format": "agroute-project-v1", "id": config.project_identity}, sort_keys=True) + "\n",
-            )
-        except OSError as exc:
-            config.project_identity = ""
-            raise AgRouteError(
-                f"state: cannot create project identity at {config.identity_path}: {exc}; "
-                "make the project Git metadata writable before writing state"
-            ) from exc
     path = config.state_root / "store.json"
-    if not path.exists():
+    if path.exists():
+        return
+    default = getattr(config, "default_store", None)
+    with default.recorded_creation(config) if default is not None else nullcontext():
+        if not config.project_identity:
+            config.project_identity = secrets.token_hex(16)
+            try:
+                atomic_write(
+                    config.identity_path,
+                    json.dumps({"format": "agroute-project-v1", "id": config.project_identity}, sort_keys=True) + "\n",
+                )
+            except OSError as exc:
+                config.project_identity = ""
+                raise AgRouteError(
+                    f"state: cannot create project identity at {config.identity_path}: {exc}; "
+                    "make the project Git metadata writable before writing state"
+                ) from exc
         try:
             atomic_write(
                 path,

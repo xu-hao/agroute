@@ -27,9 +27,26 @@
   `state_dir` in your user configuration is resolved from the directory you selected, no longer
   from the target of a symbolic link named `agroute.toml`, and for `Router(config, project=P)`
   from `P`, no longer from the directory of the configuration file. The approval is a
-  record of consent, not a protection against a program that already runs as you. It covers a
-  `state_dir` setting, not a state directory that a copied directory ships in the default place
-  (#317).
+  record of consent, not a protection against a program that already runs as you.
+
+- **Do not run stored routes from a state directory that came with the files (#317).**
+  `agr exec` and resumed turns run the worker command stored in the state directory. An unpacked
+  archive with a `.agroute` directory, or a committed directory laid out as a bare Git repository,
+  could bring such a state directory in the default place, and `agr` used it. Now `agr` uses a
+  state directory outside Git, or inside a bare repository, only when it created it or you approved
+  it with `agr config trust`. When `agr` creates one, it records that in the approval file, and you
+  do nothing. Until you approve, commands that need the state directory stop with the error of #312,
+  `agr hook` stays fail-open, and lists and hooks in other repositories skip it.
+  `agr config trust` shows the directory in the new field `state_directory`. The error can name
+  `--no-user-config` in the command to run. Checkouts with their own `.git` directory, linked
+  worktrees, submodules, clones with a separate Git directory, and state directories you select
+  yourself need no step.
+  **After upgrading**, a state directory that an earlier version created outside Git, or inside a
+  bare repository, needs `agr config trust` once, because nothing proves who created it. A copied,
+  moved or restored one needs it too. Also changed: `agr` creates no state directory in these places
+  when it cannot write the approval file, for example in a sandbox; use `--state-dir` there. An
+  archive with a complete `.git` directory can still carry a state directory that `agr` uses. See
+  the limits in the reference.
 
 - **Prefer the newest Claude model version, and record the version a native launch runs (#307).**
   The Claude Code `Agent` tool takes a family alias (`opus`, `sonnet`, `haiku`, `fable`), not a

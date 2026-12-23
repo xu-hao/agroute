@@ -30,6 +30,7 @@ from .files import atomic_write
 from . import observations
 from .source_reads import appended_rows, file_stamp, kept
 from .state import check, claim
+from .trust import registered_store_usable
 from .validation import (
     AgRouteError,
     agent_id,
@@ -273,6 +274,7 @@ def _seed_spool_calibration_from_repositories(config) -> dict:
             item["state_root"]
             for item in registry["repositories"]
             if isinstance(item, dict) and isinstance(item.get("state_root"), str)
+            and registered_store_usable(str(item.get("capture_root")), item["state_root"])
         )
     store = _empty_calibration_store()
     for state_root in dict.fromkeys(state_roots):
@@ -650,7 +652,10 @@ def _collect_telemetry_sources(config) -> tuple[dict[str, dict], list[dict], lis
                     if not isinstance(item, dict):
                         continue
                     sr, cr = item.get("state_root"), item.get("capture_root")
-                    if isinstance(sr, str) and isinstance(cr, str) and sr not in seen_states and Path(cr).exists():
+                    if (
+                        isinstance(sr, str) and isinstance(cr, str) and sr not in seen_states and Path(cr).exists()
+                        and registered_store_usable(cr, sr)
+                    ):
                         seen_states.add(sr)
                         repos.append({"capture_root": cr, "state_root": sr})
 
