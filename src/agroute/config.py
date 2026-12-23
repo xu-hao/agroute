@@ -8,7 +8,7 @@ from pathlib import Path
 import re
 import tomllib
 
-from .adapters import get_adapter
+from .adapters import CLAUDE_PERMISSION_MODES, get_adapter
 from .files import atomic_write
 from .pricing import RATE_CATEGORIES
 from .state import roots
@@ -90,6 +90,13 @@ _AGENT_KEYS = (
     "exclude_quota_groups",
 )
 _AGENT_OPTIONAL_KEYS = ("monthly_cost_usd",)
+_CLAUDE_KEYS = ("cli_permission_mode", "cli_allowed_tools")
+# One Claude tool rule: `Tool` or `Tool(specifier)`, never a flag or several rules in one entry.
+_CLAUDE_TOOL_RULE = re.compile(r"[^\s,()-][^\s,()]*(?:\([^\x00-\x1f\x7f]+\))?")
+
+
+def _agent_optional_keys(agent: str) -> tuple[str, ...]:
+    return _AGENT_OPTIONAL_KEYS + (_CLAUDE_KEYS if agent == "claude" else ())
 
 
 @dataclass
@@ -388,6 +395,26 @@ def _validate_exclude_quota_groups(raw, where):
     )
 
 
+def _validate_claude_cli_permissions(spec, where):
+    """Permissions for `claude -p` workers; `""` and `[]` leave the worker command unchanged."""
+    mode = spec.get("cli_permission_mode", "")
+    if mode != "" and mode not in CLAUDE_PERMISSION_MODES:
+        raise AgRouteError(
+            f"{where}.cli_permission_mode: unsupported mode {mode!r} "
+            f"(expected one of {list(CLAUDE_PERMISSION_MODES)}, or \"\" to pass none)"
+        )
+    tools = spec.get("cli_allowed_tools", [])
+    if not isinstance(tools, list):
+        raise AgRouteError(f"{where}.cli_allowed_tools: expected a list of tool rules")
+    for index, rule in enumerate(tools):
+        if not isinstance(rule, str) or not _CLAUDE_TOOL_RULE.fullmatch(rule):
+            raise AgRouteError(
+                f"{where}.cli_allowed_tools[{index}]: expected one tool rule such as "
+                f"'Edit', 'Bash(git *)' or 'mcp__server__*', got {rule!r}"
+            )
+    return {"cli_permission_mode": mode, "cli_allowed_tools": list(tools)}
+
+
 _PROFILE_KEYS = (
     "include_agents", "exclude_agents", "include_models", "exclude_models",
     "include_efforts", "exclude_efforts",
@@ -464,7 +491,7 @@ def _merge_config(base, override, where):
             agent_id(name, f"{where}.agents.{name}")
             merged["agents"].setdefault(name, deepcopy(_DEFAULT_AGENT_SPEC))
             table(spec, f"{where}.agents.{name}")
-            unknown_a = set(spec) - set(_AGENT_KEYS) - set(_AGENT_OPTIONAL_KEYS)
+            unknown_a = set(spec) - set(_AGENT_KEYS) - set(_agent_optional_keys(name))
             if unknown_a:
                 raise AgRouteError(f"{where}.agents.{name}: unknown keys {sorted(unknown_a)}")
             spec = deepcopy(spec)
@@ -508,7 +535,7 @@ def _validate_merged(raw):
     for name in valid_agents:
         where = f"agents.{name}"
         spec = table(agents_raw[name], where)
-        keys(spec, _AGENT_KEYS, _AGENT_OPTIONAL_KEYS, where=where)
+        keys(spec, _AGENT_KEYS, _agent_optional_keys(name), where=where)
         enabled = boolean(spec["enabled"], f"{where}.enabled")
         max_session = percentage(spec["max_session_used_pct"], f"{where}.max_session_used_pct")
         max_weekly = percentage(spec["max_weekly_used_pct"], f"{where}.max_weekly_used_pct")
@@ -584,6 +611,8 @@ def _validate_merged(raw):
             "credit_overrides": deepcopy(override_credit),
             "exclude_quota_groups": exclude_quota_groups,
         }
+        if name == "claude":
+            agents[name].update(_validate_claude_cli_permissions(spec, where))
     return default_host, epsilon, separator, agents
 
 
@@ -632,12 +661,19 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
             raise AgRouteError(f"config: file not found at {config_path}")
         if project is None:
             base_dir = config_path.parent
-        merged = _merge_config(merged, _read_toml(config_path, "config"), "config")
     else:
         local_candidate = base_dir / "agroute.toml"
         if local_candidate.is_file():
             config_path = local_candidate.resolve()
-            merged = _merge_config(merged, _read_toml(config_path, "config"), "config")
+    if config_path is not None:
+        override = _read_toml(config_path, "config")
+        merged = _merge_config(merged, override, "config")
+        # This file can come with a repository, which must not switch off a worker's permission checks.
+        if override.get("agents", {}).get("claude", {}).get("cli_permission_mode") == "bypassPermissions":
+            raise AgRouteError(
+                f"{config_path}: agents.claude.cli_permission_mode: 'bypassPermissions' is allowed only in "
+                f"your user configuration ({_resolve_default_user_config_path()}), not in a project or --config file"
+            )
 
     default_host, epsilon, separator, agents = _validate_merged(merged)
 

@@ -294,6 +294,8 @@ class AgentAdapter(abc.ABC):
 
 # Claude Code `Agent` tool `model` enum: the only values the tool accepts.
 CLAUDE_AGENT_MODELS = ("opus", "sonnet", "haiku", "fable")
+# `claude --permission-mode` choices, as listed by `claude --help` (Claude Code 2.1.357).
+CLAUDE_PERMISSION_MODES = ("acceptEdits", "auto", "bypassPermissions", "dontAsk", "manual", "plan")
 # Antigravity `invoke_subagent` model enum: abstract tiers that name no concrete model.
 AGY_SUBAGENT_TIERS = ("inherit", "flash_lite", "flash", "pro")
 # Roster names the Antigravity swarm reserves for addressing.
@@ -930,16 +932,17 @@ class ClaudeAdapter(AgentAdapter):
         effort: str | None,
         *,
         prompt: str | None = None,
+        permission_mode: str | None = None,
+        allowed_tools: list[str] | None = None,
     ) -> dict:
-        argv = [
-            "claude",
-            "-p",
-            "--verbose",
-            "--output-format",
-            "stream-json",
-            "--model",
-            model,
-        ]
+        argv = ["claude", "-p", "--verbose", "--output-format", "stream-json"]
+        if permission_mode:
+            argv.extend(["--permission-mode", permission_mode])
+        if allowed_tools:
+            # The flag takes every value up to the next flag, so `--model` must follow it:
+            # a prompt appended to this argv would otherwise be read as another tool.
+            argv.extend(["--allowedTools", ",".join(allowed_tools)])
+        argv.extend(["--model", model])
         if effort is not None:
             argv.extend(["--effort", effort])
         if prompt is not None:

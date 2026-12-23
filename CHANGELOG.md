@@ -2,6 +2,19 @@
 
 ## Unreleased
 
+- **Let Claude CLI workers edit files and run commands when you opt in (#308).** Nobody can answer a
+  permission prompt in a `claude -p` worker, so its edits and commands were refused unless you
+  loosened Claude's own settings. Two new `[agents.claude]` settings apply to these workers only:
+  `cli_permission_mode` (`acceptEdits`, `auto`, `bypassPermissions`, `dontAsk`, `manual` or `plan`)
+  and `cli_allowed_tools` (a list of tool rules such as `"Bash(git diff *)"`). `agr plan` adds them to
+  the worker command as `--permission-mode` and `--allowedTools`, including the `claude` fallback
+  command of a native plan, and a resumed worker keeps the permissions it was launched with. Both
+  are unset by default, which leaves the command unchanged. `bypassPermissions` removes Claude's
+  permission checks, so it is allowed only in your user configuration: agroute refuses a project
+  `agroute.toml` or `--config` file that sets it. A project file can still set the other modes and
+  any allowlist, including one that permits every shell command, for everyone who runs `agr` in that
+  checkout. Read "Permissions of Claude CLI workers" in the reference before you use these settings.
+
 ## 0.16.0 — 2026-12-21
 
 - Stop and clear the TUI cursor-rest detail timer on unmount and route `RouterApp`'s main-screen widget queries through the mounted base screen (`screen_stack[0]`), preventing `NoMatches` crashes when deferred timers, background snapshot refreshes, error updates, or resize callbacks fire while a modal screen is open or during teardown (#303).

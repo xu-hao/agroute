@@ -941,8 +941,10 @@ eligible candidate pool and emits an `agroute-execution-plan-v1` object:
     state-directory, and `--no-user-config` settings from the plan.
   - `codex`: `codex exec --json --model <model> [-c model_reasoning_effort=<effort>]`,
     `output_capture_adapter = "codex-exec-v1"`.
-  - `claude`: `claude -p --verbose --output-format stream-json --model <model> [--effort <effort>]`,
-    `output_capture_adapter = "claude-sdk-v1"`.
+  - `claude`: `claude -p --verbose --output-format stream-json [--permission-mode <mode>]
+    [--allowedTools <rule,...>] --model <model> [--effort <effort>]`,
+    `output_capture_adapter = "claude-sdk-v1"`. The two permission flags appear only when
+    {ref}`configured <claude-cli-permissions>`.
   - `agy`: `agy --output-format stream-json --model <model> [--effort <effort>] -p <prompt>`,
     `output_capture_adapter = "agy-print-v1"`. Fixed-effort models whose `agy models` entry
     declares no effort level (such as `gemini-pro-orchestrator*`), Codex/Claude models declaring
@@ -988,6 +990,74 @@ code. It writes `agroute-route-attach-v1` with the child's process identity at l
 `agroute-route-ended-v1` (`reason = "cli_exit"`, exit code, elapsed seconds) at exit.
 Another `agr exec` turn on an unclosed route reattaches a new worker and restores its
 active status until that turn ends. Unknown and closed routes are refused.
+
+(claude-cli-permissions)=
+### Permissions of Claude CLI workers
+
+Nobody can answer a permission prompt in a `claude -p` worker, so Claude Code refuses any tool
+call that needs one. Without further settings a worker can read files but usually cannot edit
+them or run commands. Two optional `[agents.claude]` settings grant more:
+
+```toml
+[agents.claude]
+cli_permission_mode = "acceptEdits"
+cli_allowed_tools = ["Bash(git diff *)", "Bash(npm test)"]
+```
+
+- `cli_permission_mode` (default `""`) is passed as `--permission-mode`. `agroute` accepts the
+  modes that `claude --help` lists (Claude Code 2.1.357): `acceptEdits`, `auto`,
+  `bypassPermissions`, `dontAsk`, `manual` and `plan`.
+- `cli_allowed_tools` (default `[]`) is passed as one comma-joined `--allowedTools` value. Each
+  entry is one Claude tool rule: a tool name, optionally followed by a specifier in parentheses.
+  Empty entries, entries that start with `-`, and several rules in one entry are refused.
+
+With both unset, `agroute` passes neither flag and the worker command is unchanged. It never picks
+a mode itself, and it neither reads nor writes Claude's own settings, which Claude Code still
+applies. The settings exist only for `claude`; other agents refuse them as unknown keys.
+
+**What each mode lets an unattended worker do:**
+
+| Mode | Without asking anyone, the worker can |
+| --- | --- |
+| `""` (unset) | Do what Claude's own settings allow. With no mode set there, the same as `manual`. |
+| `manual` | Read files in its working directories and use tools an allow rule covers. |
+| `dontAsk` | The same as `manual`; every other call that would prompt is denied. |
+| `plan` | Read and explore. File edits are usually blocked, but shell commands that Claude's safety classifier approves still run and can change files. |
+| `acceptEdits` | Also create and edit files in its working directories and run common file commands such as `mkdir`, `mv` and `cp`. |
+| `auto` | Do anything except what Claude's safety classifier blocks as risky. The classifier can be wrong. |
+| `bypassPermissions` | Do almost anything your user account can: run any command, change any file, use the network. **This removes the permission checks**, including those that protect `.git` and `.claude`. Use it only in an isolated container or virtual machine. |
+
+An allowlist adds permissions and never limits them. Rules in Claude's own settings still apply,
+and so does the mode. `Bash` without a specifier allows every shell command.
+
+**Who can set this.** `bypassPermissions` is allowed only in your user configuration
+(`${XDG_CONFIG_HOME:-~/.config}/agroute/config.toml`, or the file `AGROUTE_USER_CONFIG` names),
+because a project file comes with its repository. `agroute` refuses a project `agroute.toml` that
+sets it, even when your user configuration sets it too, and the error names the file. A file
+passed with `--config` takes the place of the project file, so the same rule applies to it. Once
+set in your user configuration, `bypassPermissions` applies in every checkout whose project file
+does not set another mode.
+
+Both settings are otherwise accepted from either file. The project file wins: `""` and `[]` clear
+the user's values, and a project list replaces the user's list. `agroute` has no trust check for
+project configuration and prints no warning, so a repository can still give a worker, or itself,
+wide access on the machine of anyone who runs `agr` in that checkout:
+
+- `cli_allowed_tools = ["Bash"]` or `["Bash(*)"]` lets the worker run every shell command, which
+  is close to `bypassPermissions` in effect. The `auto` mode also allows most actions.
+- `[hooks] pre_plan` and `usage_probe_cmd` run a local command directly as you, during planning
+  or a quota refresh, before any worker starts.
+- Claude Code reads the checkout's own `.claude/settings.json`, which can hold allow rules that
+  `agroute` does not see.
+
+Read these files before you run `agr` in a checkout you do not trust.
+
+**Where it applies.** The flags are part of `worker_argv`, in cross-agent plans, in the `fallback`
+command of a native plan, and in `agr close --switched-to` continuations. They are fixed when the
+route is planned: `agr exec` runs that command, and a worker resumed by `agr send` keeps the
+permissions it was launched with even if the configuration has changed since. A worker command you
+supply after `agr exec ROUTE_ID --` runs exactly as given. Native `Agent` subagents and usage
+probes are not affected.
 
 (exec-input-channel)=
 ### Messaging and interrupting `agr exec` workers (`agr send`, `agr interrupt`)
@@ -1200,7 +1270,7 @@ interface and dynamic dispatch registry (`agroute.adapters`). Each supported age
 - `validate_native_candidate`: agent-specific constraints on native subagent model parameters (in Antigravity, a concrete model slug or an `invoke_subagent` tier).
 - `discover_candidates`: surface-aware local model discovery (`native` vs `cli`).
 - `build_native_invocation`: formats the native tool call directive (`swarm` or `invoke_subagent`, `Agent`, `spawn_agent`). `native_launch_model` and `native_launch_warning` give the model value the launch tool accepts (the Claude `Agent` alias) and flag one it may refuse; `native_prompt_params` and `tag_native_invocation` name the prompt parameter and add the {ref}`route token <native-route-protocol>`; `normalize_model` makes an alias and its full id compare equal.
-- `build_cli_invocation`: constructs the non-interactive CLI argv and prompt delivery mechanism.
+- `build_cli_invocation`: constructs the non-interactive CLI argv and prompt delivery mechanism. The Claude adapter also takes `permission_mode` and `allowed_tools`, passed only when {ref}`configured <claude-cli-permissions>`.
 - `discover_live_usage_patch`: discovers rate-limit telemetry from local session files and probe caches.
 - `probe_usage`: performs zero-token or RPC rate-limit probing; Claude adds one minimal call when headless `/usage` reports no windows for a subscription login.
 - `resolve_quota_group` & `resolve_quota_pools`: resolves model-specific or multi-provider quota buckets (such as `3p` and `gemini` pools).

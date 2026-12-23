@@ -65,4 +65,6 @@ prices = {}
 plan = "auto"
 credit = {}
 exclude_quota_groups = []
+cli_permission_mode = ""
+cli_allowed_tools = []
 
