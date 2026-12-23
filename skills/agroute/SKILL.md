@@ -36,7 +36,10 @@ while `howhard` owns model/effort selection, execution accounting, and writable 
      (`status = "unlisted"` with `checked_sources` listing the official URLs checked — never
      guess from training data or mark `"unlisted"` when offline), write the JSON resolution file,
      run `agr prices resolve --file /tmp/TASK-prices.json --json`, and re-run
-     `agr candidates --host HOST --output /tmp/TASK-candidates.json --json`.
+     `agr candidates --host HOST --output /tmp/TASK-candidates.json --json`. The resolution is
+     saved for this repository and in a per-user shared file, so other repositories of the same
+     user do not ask for it again until it expires (an explicit `--state-dir` or
+     `AGROUTE_STATE_DIR` stays isolated). Report any `warnings` in the resolve output.
    - When an agent resolves a subscription `plan` (`plan = "auto"` by default from native
      `detected_plan`, or an explicit preset configurable via `agr config set-plan <agent> <plan>`),
      `agroute` keeps the plan's `monthly_cost_usd` / derived `weekly_cost_usd` separate from

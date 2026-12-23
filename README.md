@@ -165,13 +165,15 @@ the details.
 
 `agroute` never fetches prices over the network. Whenever `agr candidates --json`,
 `agr inventory --json`, or `agr prices pending --json` discovers a model whose
-catalog key is missing from configuration, the built-in catalog, and non-expired
-`<state_root>/prices.json` (or has expired), it emits a `price_request` payload listing the
+catalog key is missing from configuration, the built-in catalog, and the non-expired saved
+prices (or has expired), it emits a `price_request` payload listing the
 unknown model keys, sample slugs, and display names along with a resolution `contract`.
 The calling agent looks up official first-party provider pricing (or classifies an internal
 harness model as an `"alias"` of a known catalog key or `"unlisted"`) and persists the
 resolution locally via `agr prices resolve --file <path> --json` (inspected with
-`agr prices show --json`). `"priced"` and `"alias"` entries carry a 30-day default TTL,
+`agr prices show --json`). The resolution is saved in `<state_root>/prices.json` and in a
+per-user shared file, so one lookup serves every repository of the same user; an explicit
+state directory stays isolated. `"priced"` and `"alias"` entries carry a 30-day default TTL,
 while `"unlisted"` negative-cache entries require a live web lookup with `checked_sources`
 and carry a 1-day default TTL (and are superseded automatically if a newer built-in catalog
 card is shipped) so unpriced internal models do not re-prompt on every call. See
