@@ -17,6 +17,8 @@ from types import MethodType
 
 import pytest
 
+from conftest import trusted_router
+
 from agroute import AgRouteError, Router
 from agroute.adapters import ClaudeAdapter, get_adapter
 from agroute.cli import main as cli_main
@@ -389,7 +391,7 @@ def test_custom_claude_usage_probe_cmd_keeps_fifteen_second_bound(tmp_path, monk
         'native_candidates = [{ model = "claude-opus-5-5", effort = "high", usd_per_mtok = 10.0 }]\n',
         encoding="utf-8",
     )
-    router = Router(cfg, project=tmp_path)
+    router = trusted_router(cfg, project=tmp_path)
     real_run, calls = subprocess.run, []
 
     def recording_run(argv, *args, **kwargs):

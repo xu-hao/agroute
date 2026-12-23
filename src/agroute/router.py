@@ -25,6 +25,7 @@ from .price_store import (
 )
 from .pricing import cell_price, needs_price_resolution
 from .state import pre_plan_locked, require_writable_store
+from .trust import require_approval
 from .routes import (
     ROUTE_CLOSE_FORMAT,
     attach_plan_route,
@@ -273,6 +274,7 @@ def _pre_plan_warnings(config, plan, *, role, subagent_type, workspace, prompt, 
     }
     argv = config.hooks["pre_plan"]
     timeout = config.hooks["pre_plan_timeout_seconds"]
+    require_approval(config, "hooks.pre_plan")
     try:
         proc = subprocess.run(
             argv, input=json.dumps(payload), text=True, encoding="utf-8", errors="replace", capture_output=True,
@@ -375,12 +377,32 @@ class Router:
     def paths(self):
         return {
             "capture_root": str(self.config.capture_root),
-            "state_root": str(self.config.state_root),
+            "state_root": str(self.config.selected_state_root()),
             "identity_path": str(self.config.identity_path),
             "project_identity": self.config.project_identity or None,
             "config_path": str(self.config.config_path) if self.config.config_path else None,
             "user_config_path": str(self.config.user_config_path) if self.config.user_config_path else None,
+            "config_approval": (
+                self.config.approval.report()["status"]
+                if self.config.approval is not None and self.config.approval.settings
+                else "not_needed"
+            ),
         }
+
+    def config_trust(self, *, check=False):
+        """Approve the covered settings of the project or `--config` file; `check` only reports."""
+        approval = self.config.approval
+        if approval is None:
+            return {"format": "agroute-config-approval-v1", "status": "not_needed", "config_path": None, "settings": {}}
+        return approval.report() if check else approval.approve()
+
+    def config_untrust(self):
+        """Withdraw every approval recorded for this file in this repository."""
+        approval = self.config.approval
+        if approval is None:
+            return {"format": "agroute-config-approval-v1", "status": "not_needed", "config_path": None,
+                    "settings": {}, "removed": 0}
+        return approval.withdraw()
 
     @staticmethod
     def _exhausted_pool_reason(pool_meta: dict) -> str:
@@ -1162,6 +1184,7 @@ class Router:
             raise AgRouteError("plan: refusing recursive agr plan invocation inside pre_plan hook")
         route_meta = validate_meta(meta)
         self._profile_filters(profile)
+        require_approval(self.config, "hooks.pre_plan")
         require_writable_store(self.config)
         configured = bool(self.config.hooks["pre_plan"])
         with (pre_plan_locked(self.config) if configured else nullcontext()):

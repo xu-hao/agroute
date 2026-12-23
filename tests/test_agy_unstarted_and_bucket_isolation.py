@@ -8,6 +8,8 @@ import sys
 
 import pytest
 
+from conftest import trusted_router
+
 from agroute import AgRouteError, Router
 from agroute.cli import main as cli_main
 
@@ -131,7 +133,7 @@ def _setup_agy_probe_fixture(tmp_path: Path, initial_output: str, *, exit_code: 
         "]\n",
         encoding="utf-8",
     )
-    router = Router(cfg, project=tmp_path, state_directory=state_dir, include_user_config=False)
+    router = trusted_router(cfg, project=tmp_path, state_directory=state_dir, include_user_config=False)
     return router, cfg, state_dir, output_file, exit_file, calls_file
 
 

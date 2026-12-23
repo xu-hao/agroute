@@ -12,6 +12,7 @@ from .adapters import CLAUDE_PERMISSION_MODES, get_adapter
 from .files import atomic_write
 from .pricing import RATE_CATEGORIES
 from .state import roots
+from .trust import ConfigApproval, covered_settings
 from .validation import (
     AgRouteError,
     agent_id,
@@ -121,6 +122,32 @@ class Config:
     include_user_config: bool = True
     profiles: dict = field(default_factory=dict)
     hooks: dict = field(default_factory=lambda: {"pre_plan": [], "pre_plan_timeout_seconds": 10.0})
+    # Covered settings of the project or `--config` file, or None when no such file was loaded.
+    approval: ConfigApproval | None = None
+
+    def selected_state_root(self) -> Path:
+        """The state directory for display. It does not need the approval that using it needs."""
+        return self.state_root
+
+
+class _ProjectStateConfig(Config):
+    """A configuration whose state directory comes from the project file.
+
+    Every use of `state_root` first needs the user's approval of that file, so no command can
+    read or run stored routes from a place the repository chose, or fall back to another store.
+    """
+
+    @property
+    def state_root(self):
+        self.approval.require("state_dir")
+        return self._state_root
+
+    @state_root.setter
+    def state_root(self, value):
+        self._state_root = value
+
+    def selected_state_root(self) -> Path:
+        return self._state_root
 
 
 def _validate_rate_card(card, where, *, expected_model=None):
@@ -661,6 +688,7 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
     explicit = path is not None
     base_dir = Path(project).resolve() if project is not None else Path.cwd().resolve()
     config_path = None
+    override = {}
     if explicit:
         config_path = Path(path).expanduser().resolve()
         if not config_path.is_file():
@@ -700,18 +728,22 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
 
     default_host, epsilon, separator, agents = _validate_merged(merged)
 
+    # `--state-dir`, then `AGROUTE_STATE_DIR`, then the configured `state_dir`. A choice the user
+    # makes for one run replaces the project's value, which then needs no approval.
     cfg_state_dir = state_directory
-    if cfg_state_dir is None and "state_dir" in merged:
+    project_state = False
+    if cfg_state_dir is None and not os.environ.get("AGROUTE_STATE_DIR") and "state_dir" in merged:
         raw_state = Path(merged["state_dir"]).expanduser()
         anchor = config_path.parent if config_path is not None else base_dir
         cfg_state_dir = (anchor / raw_state).resolve() if not raw_state.is_absolute() else raw_state.resolve()
+        project_state = "state_dir" in override
 
     capture_root, state_root, identity_path, project_identity = roots(
         base_dir,
         explicit=explicit and project is None,
         state_directory=cfg_state_dir,
     )
-    return Config(
+    return (_ProjectStateConfig if project_state else Config)(
         capture_root=capture_root,
         state_root=state_root,
         identity_path=identity_path,
@@ -726,6 +758,11 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
         profiles=_validate_profiles(merged.get("profiles", {})),
         explicit_state=bool(cfg_state_dir is not None or os.environ.get("AGROUTE_STATE_DIR")),
         include_user_config=include_user_config,
+        approval=(
+            ConfigApproval(config_path, capture_root, covered_settings(override), explicit=explicit)
+            if config_path is not None
+            else None
+        ),
     )
 
 

@@ -111,6 +111,11 @@ zero admits the route and an optional JSON `warnings` array on stdout adds plan 
 Nonzero exit, timeout or launch failure refuses the route before reserving credit or closing
 its predecessor. Surface the diagnostic and resolve the refusal before launching.
 
+A project `agroute.toml` or `--config` file that sets `[hooks] pre_plan`, `usage_probe_cmd` or
+`state_dir` is used only after the user approved it with `agr config trust`. Until then `agr`
+stops with an error that names the file and the settings. Show it to the user and wait. Do not
+run `agr config trust` yourself, and do not work around it with `--state-dir` or another config.
+
 Current `agr` keeps committed plan reservations in `routes.sqlite3` alongside route events,
 using existing `reservations.json` records until the first committed snapshot. Use one `agr`
 version per store; older versions may read stale reservations from the legacy JSON file.

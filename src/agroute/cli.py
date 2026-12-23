@@ -16,6 +16,7 @@ from .price_store import (
 )
 from .router import Router
 from . import tui
+from .trust import require_approval
 from .validation import AgRouteError
 
 
@@ -80,6 +81,18 @@ def _build_parser():
         help="Write to project agroute.toml in the capture root",
     )
     _add_common_flags(p_c_set_plan)
+
+    p_c_trust = config_sub.add_parser(
+        "trust",
+        help="Approve the project file's command and state_dir settings for this repository, and show them",
+    )
+    p_c_trust.add_argument("--check", action="store_true", help="Show what is approved or waiting; record nothing")
+    _add_common_flags(p_c_trust)
+
+    p_c_untrust = config_sub.add_parser(
+        "untrust", help="Withdraw the approvals recorded for the project file in this repository"
+    )
+    _add_common_flags(p_c_untrust)
 
     # usage
     p_usage = subparsers.add_parser("usage", help="Inspect or update native agent quota and rate-limit state")
@@ -437,6 +450,12 @@ def main(argv=None):
             if sub == "show":
                 _emit(router.config_show(now=args.now), as_json=True)
                 return 0
+            if sub == "trust":
+                _emit(router.config_trust(check=args.check), as_json=True)
+                return 0
+            if sub == "untrust":
+                _emit(router.config_untrust(), as_json=True)
+                return 0
 
         if args.command == "paths":
             _emit(router.paths(), as_json=True)
@@ -701,6 +720,13 @@ def main(argv=None):
             return 0
 
         if args.command == "tui":
+            # The screen would hide a waiting approval, so stop before it opens.
+            router.config.state_root
+            if not args.no_probe:
+                for name, spec in router.config.agents.items():
+                    if spec["enabled"] and spec["usage_probe_cmd"]:
+                        require_approval(router.config, f"agents.{name}.usage_probe_cmd")
+
             def load_trace_receipt(row):
                 from .route_store import load_howhard_decision_document
                 from .routes import _resolve_howhard_root, registered_repositories

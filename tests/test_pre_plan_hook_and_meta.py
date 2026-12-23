@@ -10,7 +10,7 @@ import time
 
 import pytest
 
-from conftest import write_howhard_payload_decision
+from conftest import trusted_router, write_howhard_payload_decision
 
 from agroute import AgRouteError, Router, load_config
 from agroute.cli import main
@@ -31,7 +31,7 @@ def setup_router(root, script=None, *, timeout=10, extra=""):
     config = root / "agroute.toml"
     config.write_text(f"[hooks]\npre_plan = {json.dumps(argv)}\npre_plan_timeout_seconds = {timeout}\n{extra}")
     (root / "decision.json").write_text(json.dumps(RECEIPT))
-    return Router(config, state_directory=root / "state", include_user_config=False)
+    return trusted_router(config, state_directory=root / "state", include_user_config=False)
 
 
 def flags(root):
@@ -227,6 +227,7 @@ def test_hook_failures_leave_fresh_store_unclaimed(tmp_path, capsys, script, tim
     router = setup_router(tmp_path, script, timeout=timeout)
     if script is None:
         router.config.config_path.write_text('[hooks]\npre_plan = ["missing-admission-command"]\n')
+        trusted_router(router.config.config_path, state_directory=tmp_path / "state", include_user_config=False)
     assert main(cli_plan(tmp_path)) == 1
     assert detail in capsys.readouterr().err
     assert sorted(p.name for p in router.config.state_root.iterdir()) == ["pre_plan.lock"]

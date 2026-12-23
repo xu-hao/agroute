@@ -249,10 +249,16 @@ def main() -> None:
 
     # Exercise an installed wheel outside the source checkout. No editable install or
     # inherited PYTHONPATH can supply its resources or entry point.
-    with tempfile.TemporaryDirectory(prefix="agroute-wheel-") as directory:
+    with (
+        tempfile.TemporaryDirectory(prefix="agroute-wheel-") as directory,
+        tempfile.TemporaryDirectory(prefix="agroute-wheel-config-") as config_home,
+    ):
         root = Path(directory)
         environment = os.environ.copy()
         environment.pop("PYTHONPATH", None)
+        # The approval of this fixture's project file is written here, outside the project and
+        # away from the real user configuration.
+        environment["XDG_CONFIG_HOME"] = config_home
         environment.pop("AGROUTE_STATE_DIR", None)
         environment.pop("AGROUTE_USER_CONFIG", None)
         codex_home = root / "codex-home"
@@ -375,6 +381,12 @@ def main() -> None:
             )
             + "\n"
         )
+        approved = json.loads(
+            subprocess.check_output(
+                [str(command), "config", "trust", "--no-user-config"], cwd=root, env=environment, text=True
+            )
+        )
+        assert approved["status"] == "approved" and len(approved["settings"]) == 3
 
         # Ingest Codex rate_limits JSONL and verify candidate filtering + plan resolution
         codex_event = root / "codex.jsonl"

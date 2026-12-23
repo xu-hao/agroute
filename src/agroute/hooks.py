@@ -33,6 +33,7 @@ from .routes import (
 )
 from .state import claim
 from .usage import _now_utc, _usage_locked, reconcile_reservation_on_close_locked
+from .trust import ConfigApprovalError
 from .validation import AgRouteError, format_timestamp, registered_agents
 
 _SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,256}$")
@@ -106,13 +107,14 @@ def _candidate_repositories(config, payload: dict) -> list[dict]:
                 continue
             try:
                 sub_cfg = load_config(None, project=p, include_user_config=False)
+                sub_state_root = sub_cfg.state_root
             except Exception:
                 continue
             by_state.setdefault(
-                str(sub_cfg.state_root),
+                str(sub_state_root),
                 {
                     "capture_root": str(sub_cfg.capture_root),
-                    "state_root": str(sub_cfg.state_root),
+                    "state_root": str(sub_state_root),
                     "repository_id": sub_cfg.project_identity or sub_cfg.capture_root.name,
                 },
             )
@@ -272,16 +274,20 @@ def link_native_launch(
 
 
 def _repo_config_for(config, cr: Path, sr: Path):
-    return (
-        config
-        if sr == config.state_root
-        else load_config(
-            None,
-            project=cr,
-            state_directory=sr if getattr(config, "explicit_state", False) else None,
-            include_user_config=False,
-        )
+    """The configuration of the repository at `cr`, or None while its project `state_dir` waits for approval."""
+    if sr == config.state_root:
+        return config
+    repo_cfg = load_config(
+        None,
+        project=cr,
+        state_directory=sr if getattr(config, "explicit_state", False) else None,
+        include_user_config=False,
     )
+    try:
+        repo_cfg.state_root
+    except ConfigApprovalError:
+        return None
+    return repo_cfg
 
 
 def _append_records_by_state_root(
@@ -294,6 +300,8 @@ def _append_records_by_state_root(
         if not records or not writable_store(sr):
             continue
         repo_cfg = _repo_config_for(config, cr, sr)
+        if repo_cfg is None:
+            continue
         with _usage_locked(repo_cfg):
             if filter_records is not None:
                 records = filter_records(sr, records)
@@ -319,6 +327,8 @@ def _mark_routes_stale(
         if not writable_store(sr):
             continue
         repo_cfg = _repo_config_for(config, cr, sr)
+        if repo_cfg is None:
+            continue
         records = [
             {
                 "format": ROUTE_STALE_FORMAT,

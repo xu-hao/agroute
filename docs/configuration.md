@@ -7,6 +7,23 @@
    (or `AGROUTE_USER_CONFIG`; disable with `--no-user-config`).
 3. Project `agroute.toml` in the current directory, or `--config PATH`.
 
+## Settings that need your approval
+
+A project file comes with its repository. Three of its settings can run a command as you, so
+`agr` uses them only after you approve them once with `agr config trust`:
+
+- `[hooks] pre_plan`
+- `[agents.<agent>] usage_probe_cmd`
+- `state_dir`, the state directory. `agr exec` runs the worker command stored there. A relative
+  value is resolved from the directory of the file. `--state-dir`, then `AGROUTE_STATE_DIR`,
+  replace it.
+
+Until then, a command that needs one of them stops and names the file, the settings and the
+command to run. The same holds for a `--config` file. Your user configuration never needs
+approval, and empty commands (`[]`) run nothing and need none. A changed value needs a new
+approval. One approval covers all linked worktrees of a repository. See
+{ref}`project-config-approval` for the full rule.
+
 Unknown keys, out-of-range percentages, negative or non-finite credit reserves, negative
 `host_affinity_epsilon`, bare models containing `/` or `:`, `model_default` effort strings, and
 configured candidate `rate_card.model` mismatches are refused before any state is modified.
@@ -109,7 +126,8 @@ profile against the chosen cell and every host-affinity alternative. See the
 
 ## Plan admission hooks
 
-A trusted user or project configuration can run a local program before publishing a plan.
+A user configuration, or a project configuration that you approved, can run a local program
+before publishing a plan.
 For example, a project can check the proposed route against other assignments in its store.
 
 ```toml
@@ -122,8 +140,8 @@ Each layer overrides individual keys. The packaged command is `[]`, which disabl
 Setting `pre_plan = []` in the project disables an inherited user command. The timeout defaults
 to 10 seconds and accepts finite numbers greater than zero through 300. The command is an
 argument vector of non-empty strings. It runs directly with the caller's environment and
-permissions, with the capture root as its working directory. Review project configuration
-and hook code before planning in a new checkout.
+permissions, with the capture root as its working directory. The approval covers the command,
+not the code it runs, so review the hook code before you approve it in a new checkout.
 
 `agr config show --json` includes the effective `hooks` table. The hook reads the
 {ref}`plan admission payload <pre-plan-contract>` from standard input. Exit zero to admit the

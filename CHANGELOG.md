@@ -2,6 +2,28 @@
 
 ## Unreleased
 
+- **Ask once before a project configuration runs a command or chooses the state directory (#312).**
+  A project `agroute.toml` comes with its repository, and `agr` used all of it without asking.
+  Three settings now need your approval: `[hooks] pre_plan`, `[agents.<agent>] usage_probe_cmd`,
+  and `state_dir` (`agr exec` runs the worker command stored in that directory). Run
+  `agr config trust` in the checkout. It prints the file, the repository and the exact settings,
+  and records the approval in `${XDG_CONFIG_HOME:-~/.config}/agroute/approvals.json`.
+  `agr config trust --check` only shows them, and `agr config untrust` withdraws the approval.
+  Until then, a command that needs one of these settings stops with an error that names the file,
+  the settings and the command to run. It never prompts, never skips the setting and never uses
+  another state directory. Other commands keep working, and `agr hook` stays fail-open. One
+  approval covers all linked worktrees of a repository; a separate clone, a changed value, or the
+  same file used from another place needs its own. A `--config` file follows the same rule. Your
+  user configuration and empty commands (`[]`) need no approval. The Python API raises
+  `agroute.ConfigApprovalError` and adds `Router.config_trust()` and `Router.config_untrust()`;
+  `agr paths` adds `config_approval`.
+  **After upgrading**, every checkout whose project file sets one of these settings needs
+  `agr config trust` once; there is no exception for existing checkouts. Until then `agr plan`
+  (with `pre_plan`), quota refreshes (with `usage_probe_cmd`), or every command that uses state
+  (with `state_dir`) stop there. Also changed: `AGROUTE_STATE_DIR` now replaces a configured
+  `state_dir`. Before, the configured value won. The approval is a record of consent, not a
+  protection against a program that already runs as you.
+
 - **Prefer the newest Claude model version, and record the version a native launch runs (#307).**
   The Claude Code `Agent` tool takes a family alias (`opus`, `sonnet`, `haiku`, `fable`), not a
   version, so a route planned for `claude-opus-5-5` could run as `claude-opus-5-6` and still be

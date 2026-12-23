@@ -3,6 +3,8 @@
 import json
 import pytest
 
+from conftest import trusted_router
+
 from agroute import AgRouteError, Router
 
 
@@ -123,7 +125,7 @@ usage_probe_cmd = ["python3", "-c", "print('5h limit: 33% used (resets 2026-11-0
 """,
         encoding="utf-8",
     )
-    router = Router(cfg, project=tmp_path)
+    router = trusted_router(cfg, project=tmp_path)
     probed = router.usage_probe("codex", now="2026-11-08T17:00:00Z")
     assert probed["probed"]["codex"]["session_5h"]["used_pct"] == 33.0
 

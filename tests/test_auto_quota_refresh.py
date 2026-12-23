@@ -5,6 +5,8 @@ import sys
 
 import pytest
 
+from conftest import trusted_router
+
 from agroute import AgRouteError, Router
 from agroute.adapters import get_adapter
 
@@ -113,7 +115,7 @@ def test_command_timeout_is_bounded_and_structured_then_recovers(tmp_path, monke
 
     config = tmp_path / "agroute.toml"
     config.write_text('[agents.codex]\nusage_probe_cmd = ["fixture-probe"]\n')
-    router = Router(config, project=tmp_path)
+    router = trusted_router(config, project=tmp_path)
     calls = []
     def timeout(cmd, **kwargs):
         calls.append((cmd, kwargs["timeout"]))
@@ -313,7 +315,7 @@ def test_timestamped_old_command_report_is_not_current_evidence(tmp_path):
     script.write_text("print(" + repr(json.dumps(report)) + ")\n")
     config = tmp_path / "agroute.toml"
     config.write_text("[agents.codex]\nusage_probe_cmd = " + json.dumps([sys.executable, str(script)]) + "\n")
-    router = Router(config, project=tmp_path)
+    router = trusted_router(config, project=tmp_path)
     with pytest.raises(AgRouteError) as exc:
         router.candidates("codex", include_agents=["codex"], now=STALE)
     assert "retry" in str(exc.value)
@@ -420,7 +422,7 @@ def test_unrelated_success_does_not_refresh_old_availability(tmp_path):
     script.write_text("\n".join("print(" + repr(json.dumps(event)) + ")" for event in report) + "\n")
     config = tmp_path / "agroute.toml"
     config.write_text("[agents.codex]\nusage_probe_cmd = " + json.dumps([sys.executable, str(script)]) + "\n")
-    router = Router(config, project=tmp_path)
+    router = trusted_router(config, project=tmp_path)
     router.usage_set("codex", rate_limited=True, now=T0)
     with pytest.raises(AgRouteError) as exc:
         router.candidates("codex", include_agents=["codex"], now=STALE)
@@ -441,7 +443,7 @@ def codex_quota_probe_router(project, allowed):
         "[agents.codex]\nusage_probe_cmd = " + json.dumps(command)
         + "\n[agents.claude]\nenabled=false\n[agents.agy]\nenabled=false\n"
     )
-    return Router(config, project=project)
+    return trusted_router(config, project=project)
 
 
 @pytest.mark.parametrize("allowed, expected", [(True, True), (False, False), (None, False)])

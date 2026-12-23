@@ -995,7 +995,8 @@ Non-empty metadata contributes to the route ID in canonical key order. Omitting 
 preserves existing IDs. A replacement plan takes its own metadata. An offline
 `agr close --switched-to` continuation starts with empty metadata and skips plan admission.
 
-When configured, `hooks.pre_plan` receives one JSON object on stdin after eligibility,
+A `hooks.pre_plan` from a project or `--config` file runs only after
+{ref}`your approval <project-config-approval>`. When configured, `hooks.pre_plan` receives one JSON object on stdin after eligibility,
 profile filtering, host-affinity resolution and the initial credit check. Its fields are:
 
 | Field | Value |
@@ -1203,14 +1204,13 @@ replaces yours, even when it permits more. Your allowlist is passed to the worke
 whatever mode the project sets, but in `auto` mode Claude drops its broad shell rules as described
 above.
 
-**What a project file can still do.** `agroute` has no trust check for project configuration and
-prints no warning, so a repository can still give a worker, or itself, wide access on the machine
-of anyone who runs `agr` in that checkout:
+**What a project file can still do.** `[hooks] pre_plan`, `usage_probe_cmd` and `state_dir` in a
+project file wait for {ref}`your approval <project-config-approval>`. The rest is used without a
+question or a warning, so a repository can still give a worker wide access on the machine of
+anyone who runs `agr` in that checkout:
 
 - `cli_permission_mode = "auto"` lets the worker do most things without asking, and
   `"acceptEdits"` lets it change files.
-- `[hooks] pre_plan` and `usage_probe_cmd` run a local command directly as you, during planning
-  or a quota refresh, before any worker starts.
 - Claude Code reads the checkout's own `.claude/settings.json`, which can hold allow rules that
   `agroute` does not see.
 
@@ -1401,11 +1401,98 @@ tokens at the frozen rates) to
 {ref}`agr close --credit-usd <close-credit-reconciliation>`. Leave the credit out when usage
 was not measured.
 
+(project-config-approval)=
+## Approval of project configuration
+
+A project `agroute.toml` comes with its repository. Three of its settings need your approval
+before `agr` uses them:
+
+- `[hooks] pre_plan`, a command that runs on `agr plan`;
+- `[agents.<agent>] usage_probe_cmd`, a command that runs on a quota refresh;
+- `state_dir`, because `agr exec` and resumed turns run the worker command stored in that
+  directory.
+
+A file passed with `--config` follows the same rule, even if it is your user configuration file.
+Settings loaded from your user configuration never need approval. An empty command
+(`pre_plan = []`, `usage_probe_cmd = []`) runs nothing and needs no approval. In a project file it
+still switches off a command from your user configuration, as before.
+
+**Approving.** Run `agr config trust` in the directory of the project file, or
+`agr config trust --config PATH`. It prints the file, the repository and the exact settings, and
+records your approval of them. It asks no question. `agr config trust --check` prints the same and
+records nothing. `agr config untrust` withdraws every approval of that file in that repository.
+The three commands print one JSON object:
+
+| Field | Meaning |
+| --- | --- |
+| `format` | `agroute-config-approval-v1` |
+| `status` | `approved`, `pending`, or `not_needed` when the file sets no covered setting |
+| `config_path` | The file that was read |
+| `repository` | `{"kind": "git", "path": <common Git directory>}` or `{"kind": "directory", "path": <directory>}` |
+| `config_file`, `run_directory` | Where the file is and where its commands run: relative to the checkout when inside it, otherwise absolute |
+| `settings` | The covered settings and their exact values |
+| `digest` | SHA-256 of `format`, `repository`, `config_file`, `run_directory` and `settings`: the value that is recorded |
+| `approvals_path` | The approval file |
+| `approvals_error` | Present when the approval file cannot be used |
+| `removed` | `agr config untrust` only: the number of approvals withdrawn |
+
+The Python API has `Router.config_trust(check=False)` and `Router.config_untrust()` with the same
+results.
+
+**Until you approve.** A command that needs one of these settings stops with exit status 1. The
+error names the file, the waiting settings with their values, and the command to run. With
+`--json`, standard output also carries the object above under `config_approval`. `agr` never
+waits for an answer, never skips the setting, and never uses another state directory in its place.
+Commands that do not need the setting keep working:
+
+- `pre_plan` is needed by `agr plan`.
+- `usage_probe_cmd` is needed by `agr usage probe` for that agent, by every command that must
+  refresh that agent's quota, such as `agr candidates` and `agr plan`, and by `agr tui` unless
+  you pass `--no-probe`.
+- `state_dir` is needed by every command that reads or writes state. Only `agr paths` and
+  `agr config trust`, `untrust` and `set-plan` work without it. `agr paths` reports the
+  configured `state_root` and `"config_approval": "pending"`.
+- `--state-dir` or `AGROUTE_STATE_DIR` replaces the configured `state_dir` for that run, in this
+  order, and the project value then needs no approval.
+- `agr hook` stays fail-open: for a project that waits for approval it prints `{}`, exits 0 and
+  records nothing. A hook or a listing that looks at another repository skips one that waits.
+
+In Python the error is `agroute.ConfigApprovalError`, a subclass of `AgRouteError`.
+`Router.tui_probe` runs no unapproved command and raises nothing.
+
+**What one approval covers.** The repository, the place of the file, the directory its commands
+run in, and the values of the covered settings. Change any of them and a new approval is needed.
+A change to another setting needs none, and neither does a change to a script that a command
+calls. Approvals are kept, so going back to an approved value needs no new one.
+
+- In a Git checkout the repository is its common Git directory. All linked worktrees share an
+  approval, and a separate clone needs its own. Places inside the checkout are compared relative
+  to its top, so a relative command or `state_dir` means the same place in each worktree.
+- A directory outside Git is identified by its own path. So is a checkout whose Git metadata
+  cannot be verified: a `.git` symbolic link, a submodule, or a `.git` file that the repository
+  does not list as a linked worktree.
+- A `--config` file outside the checkout is identified by its absolute path, with symbolic links
+  resolved. The same file used for another project, or from another run directory, needs its own
+  approval.
+
+**Where it is stored.** `${XDG_CONFIG_HOME:-~/.config}/agroute/approvals.json`
+(`agroute-config-approvals-v1`), written with mode 600. `--no-user-config` does not switch it off.
+It counts only when it is a regular file that you own, that your group and others cannot write,
+that parses, and that is not inside the project it approves, also not through a symbolic link or
+`XDG_CONFIG_HOME`. Otherwise nothing is approved, the error says why, and `agr config trust`
+refuses to write over it. You may read the file, and delete entries of repositories that are gone.
+
+**Limits.** The approval records your consent to settings that a repository ships. It is not a
+protection against a program that already runs as you, which can write the file itself. `agr`
+reads a configuration file once per command: the values it checks or records are the values it
+shows and runs.
+
 (worktree-state-contract)=
 ## Worktree-aware state ownership
 
 `agr paths --json` reports `capture_root`, `state_root`, `identity_path`, `project_identity`,
-and `config_path`. Git worktrees share `<git-common-dir>/agroute` by default while
+`config_path`, `user_config_path` and `config_approval` (see
+{ref}`project-config-approval`). Git worktrees share `<git-common-dir>/agroute` by default while
 capturing the current checkout root. An explicit `--config PATH` still sets the capture
 root to the config file's directory; it does not select a state store. That store and
 `<git-common-dir>/agroute-project.json`

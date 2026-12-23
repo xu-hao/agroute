@@ -11,6 +11,8 @@ from types import MethodType
 
 import pytest
 
+from conftest import trusted_router
+
 from agroute import AgRouteError, Router
 from agroute.adapters import ClaudeAdapter, get_adapter
 from agroute.cli import main as cli_main
@@ -284,7 +286,7 @@ def test_probe_stream_json_unauthenticated_fallback_vs_api_key(tmp_path, monkeyp
     probe_script.write_text(f"print({unauth_stream!r})\n", encoding="utf-8")
     cfg = tmp_path / "agroute.toml"
     cfg.write_text(f"[agents.claude]\nusage_probe_cmd = {json.dumps([sys.executable, str(probe_script)])}\n")
-    router = Router(cfg, project=tmp_path)
+    router = trusted_router(cfg, project=tmp_path)
 
     with pytest.raises(AgRouteError) as exc_info:
         router.usage_probe("claude", now=T0)

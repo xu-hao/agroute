@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 
+from conftest import trusted_router
+
 from agroute import Router
 from agroute.cli import main
 
@@ -71,7 +73,7 @@ def plan_router(tmp_path):
         report.write_text(text, encoding="utf-8")
         return router.usage_probe("agy", now=now)
 
-    router = Router(cfg)  # the working directory, as the CLI sees it
+    router = trusted_router(cfg)  # the working directory, as the CLI sees it
     router.probe_with = probe
     router.config_path = cfg
     return router

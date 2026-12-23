@@ -21,6 +21,7 @@ from .files import atomic_write
 from .source_reads import file_stamp, kept
 from .route_store import append_route_records, read_reservation_snapshot
 from .state import StoreWriteError, _is_writable_dir, check, claim, identity_locked, store_write_error
+from .trust import ConfigApprovalError, require_approval
 from .validation import (
     AGENTS,
     AgRouteAuthError,
@@ -1434,6 +1435,8 @@ def ensure_fresh_usage(config, targets, *, host=None, now=None, pending_refresh=
                 reason = routing_freshness_reason(state, cfg, now_dt, agent_name=name, is_host=(name == host))
                 if reason is not None:
                     raise AgRouteError(f"usage probe: {reason} after partial report")
+            except ConfigApprovalError:
+                raise
             except AgRouteAuthError as exc:
                 _record_probe_failure(config, name, exc, now, pending_refresh=pending_refresh)
                 attempts[name] = REFRESH_ATTEMPTS
@@ -3577,6 +3580,8 @@ def probe_usage(config, agent=None, *, now=None, pending_refresh=None, contained
     ]
     results = {}
     for name in targets:
+        if config.agents[name]["usage_probe_cmd"]:
+            require_approval(config, f"agents.{name}.usage_probe_cmd")
         try:
             # Capture already-visible event identities before the current report.
             # Untimestamped old transcript lines cannot regain authority if their
