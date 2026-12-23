@@ -269,9 +269,11 @@ that matches its owner session, tool and model; an ambiguous launch is left unli
 `manage_subagents` `kill` / `kill_all`, synchronous Claude `Agent` completion, and Codex
 `close_agent`. `agr exec` records CLI worker attachment and exit; direct CLI calls retain
 hook fallback tracking. Finished workers leave `routed_count` immediately (`ROUTE=done`,
-`OUTCOME=—`) until scored, and the bundled plugin `Stop`/`SessionEnd` hooks (`agr hook`) nudge once on
-normal completion with unsettled routes or mark cancelled/ended conversations `ROUTE=stale` without any
-wall-clock TTL. Unplanned `howhard` receipts render `ROUTE=—`.
+`OUTCOME=—`) until scored. The bundled plugin `Stop` hook (`agr hook`) nudges once on normal
+completion with unsettled routes and changes no route; `SessionEnd` or the exit of the owning
+process marks a conversation's open routes `ROUTE=stale` without any wall-clock TTL. An Antigravity
+worker that finished its turn keeps its route open with `run_state = waiting` (`agr list --state
+waiting`) while its owning process lives: send it a message, or record its outcome. Unplanned `howhard` receipts render `ROUTE=—`.
 Use `agr attach ROUTE_ID --worker-pid PID` to bind a dedicated CLI worker while keeping the
 coordinator identity. Use `--owner-pid PID` to rebind the coordinator explicitly and
 `--session-id ID` to rebind the conversation.

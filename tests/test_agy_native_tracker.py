@@ -185,6 +185,8 @@ def test_agy_tracker_classifies_children_from_runtime_state(agy_state):
         "ended", "killed", "state:subagents")
     parked = events[PARKED]
     assert (parked["event"], parked["reason"]) == ("ended", "completed")
+    # Only a finished, unkilled child of a live owner can be woken by a message.
+    assert {cid for cid, ev in events.items() if ev.get("resumable")} == {FINISHED, PARKED}
     assert parked["route_id"] == ROSTER_ROUTE and parked["model"] == "gemini-4-hydrogen-medium"
     assert (events[SWARM_KILLED]["reason"], events[SWARM_KILLED]["source"]) == ("killed", "state:swarm-members")
     # Nested children resolve liveness through the root conversation's process.
@@ -211,6 +213,7 @@ def test_agy_tracker_reports_owner_gone_once_the_process_releases_its_lock(agy_s
     # Killed stays killed, and finished stays completed, regardless of the owner.
     assert events[KILLED]["reason"] == "killed"
     assert (events[FINISHED]["reason"], events[PARKED]["reason"]) == ("completed", "completed")
+    assert not any(ev.get("resumable") for ev in events.values())
 
 
 def test_agy_tracker_yields_nothing_for_unreadable_or_unrecognized_state(agy_state, tmp_path):
@@ -224,6 +227,7 @@ def test_agy_tracker_yields_nothing_for_unreadable_or_unrecognized_state(agy_sta
     events = _by_agent(AgyNativeTracker(agy_state.root, proc_root=fake_proc).scan([ROOT]))
     assert RUNNING not in events and BACKGROUND not in events
     assert events[FINISHED]["reason"] == "completed" and events[KILLED]["reason"] == "killed"
+    assert "resumable" not in events[FINISHED]
     # Missing state directory.
     assert AgyNativeTracker(tmp_path / "missing").scan([ROOT]) == []
     # Unsafe owner ids are never used as paths.

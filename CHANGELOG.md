@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- **Keep routes open when a coordinator goes idle, and show resumable workers as `waiting` (#305).**
+  The `stop` hook still reminds once, but no longer marks routes `stale` or releases their
+  reservations, whatever ended the turn (repeated idle stop, cancellation, error or limit). Only
+  `session-end` or an exited owner process makes a route `stale`. The new `run_state` value `waiting`
+  marks an open route whose Antigravity worker finished its turn while its owning process is alive:
+  it is stopped but resumable, and needs a message or an outcome. Such a worker was shown as
+  `ended`, like a killed one. `agr list` shows it in the `RUN` column, with `--state waiting` and in a
+  `waiting: N` line; `agroute-snapshot-v1` adds `waiting_count`; `agr tui` adds `N waiting` to the
+  headline, a `waiting` filter and help for the run states, and the `ROUTE` cell of a waiting route
+  reads `waiting` (`rev/wait` for a `review` route). `need outcome` now counts the open routes
+  that are neither running nor waiting. Codex and Claude Code workers that finished their turn stay
+  `ended`, because nothing agroute reads for them shows that they can be resumed. `stale` markers
+  already stored are unchanged; `agr attach` clears one.
+
 - **Let Claude CLI workers edit files and run commands when you opt in (#308).** Nobody can answer a
   permission prompt in a `claude -p` worker, so its edits and commands were refused unless you
   loosened Claude's own settings. Two new `[agents.claude]` settings apply to these workers only:

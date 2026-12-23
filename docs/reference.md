@@ -1389,7 +1389,7 @@ recorded owning OS process (`owner_process`) has exited without a verified live 
 finished via `swarm` `kill`, `manage_subagents` `kill` / `kill_all`,
 `close_agent`, `agr exec` CLI exit, or
 exited `worker_process` before `howhard observe` or `agr close`, without a verified running
-native agent, also displays `done` /
+or waiting native agent, also displays `done` /
 `done*` with `OUTCOME = —`, removing finished workers from `routed_count` while keeping the
 route open for observation, closure, and credit calibration). Compact displays mark completed plans
 with `needs_review` or `cap_met == false` as `done*`, preserving the review warning after
@@ -1410,8 +1410,10 @@ not create a howhard capability observation. JSON exposes `route_status`, `outco
     target status (`codex OK|BLOCKED|LOGIN|OFF · claude ... · agy ...`) in `#route-status`. `h` hides
     non-active rows (`stale`, terminal `done`/`switched`/`cancelled`, unplanned `hh-*` receipts, and
     standalone raw rows). Filter pickers select repository (`p`), target agent
-    (`a`), model (`m`), and route lifecycle or outcome (`s`); `?` explains keybindings and both
-    status columns. The `d` trace loads the full linked howhard receipt on demand and shows one
+    (`a`), model (`m`), and route lifecycle, `waiting` or outcome (`s`); `?` explains keybindings, both
+    status columns and the run states. The `ROUTE` cell of a waiting route reads `waiting` instead
+    of `routed`, or `rev/wait` instead of `review`; its `route_status`, and the `routed` and
+    `review` filters, are unchanged. The `d` trace loads the full linked howhard receipt on demand and shows one
     scrollable graph ordered weakest to strongest by capability. `#rank`, `P_clear` bars, the
     `[fit]` bracket and vertical `┃` marker show the fit band and its reach; a dashed `┊` on
     forecast rows marks the winner's sampled cost. A v7 capability receipt shows the filter's
@@ -1548,7 +1550,7 @@ not create a howhard capability observation. JSON exposes `route_status`, `outco
   scriptable tabular or JSON view of the same route records (default `--limit 50`; `--all` removes
   the row bound). `--state` accepts route lifecycle (`routed`, `review`, `stale`, `done`,
   `switched`, `cancelled`), outcome values (including `unscored`), or running state (`running`,
-  `ended`, `planned`, `unknown`). `agr list --json` emits the `agroute-snapshot-v1` envelope
+  `waiting`, `ended`, `planned`, `unknown`). `agr list --json` emits the `agroute-snapshot-v1` envelope
   (including `route_count`) and omits per-route detail fields (`forecasts`, `invocation`, `note`,
   and `task_text`) from `routes` rows; use `agr show <id> --json` for those fields.
 - `agr show <id> [--json]`: full route record (including `forecasts`, `invocation`, `note`, and
@@ -1562,7 +1564,18 @@ not create a howhard capability observation. JSON exposes `route_status`, `outco
 route stays open until it is observed or closed. Every route therefore also carries a derived
 running state, and snapshots (`agr list --json`, `agr tui`) count running agents separately:
 
-- `run_state`: `running`, `ended`, `planned` (no launch linked) or `unknown`.
+- `run_state`:
+  - `running`: continues on its own, also while a background task it started is still open.
+  - `waiting`: stopped but resumable, and needs someone else to act: a message to the worker, or an
+    observation or `agr close` for the route. The state says nothing about why the worker stopped,
+    which no runtime reports. Only an open route (`routed` or `review`) is `waiting`, and only when
+    runtime state shows that its native worker finished its turn and can still be messaged. Today that
+    is Antigravity ({ref}`antigravity-native-agent-tracking`).
+  - `ended`: cannot continue: killed, its owning process gone, or the route settled or stale. A Codex or
+    Claude Code worker that finished its turn is also `ended`, because their runtime state does not show
+    that it can be resumed ({ref}`why <codex-claude-not-waiting>`).
+  - `planned`: no launch linked.
+  - `unknown`.
 - `run_evidence`: `deterministic` when the state comes from process identity or runtime-emitted
   host instrumentation (`agroute-agent-event-v1` records linked by `route_id`, or adapter
   tracker scans of runtime state); `model` when it rests only on model-performed steps (no launch
@@ -1574,6 +1587,8 @@ running state, and snapshots (`agr list --json`, `agr tui`) count running agents
   event (by `at`, `ended` winning a tie) is `started`, including agents that no route links. A
   `started` later than an `ended` means the agent resumed and counts again.
 - `running_reported_count`: open routes whose running state is model-reported only.
+- `waiting_count`: routes whose `run_state` is `waiting`. A waiting worker is never in a running count,
+  and one that no route links is not listed.
 - `running_verified`: on every route row, `true` when `running_verified_count` rests on that route:
   a live wrapped worker on a `routed` or `review` route, or a running native agent linked to it,
   whatever the route's status. `agr tui` filters **Active agents** by this field.
@@ -1584,10 +1599,31 @@ older record therefore never changes the state, and a `started` later than an `e
 agent resumed (for example a message waking an idle worker). An Antigravity scan that confirms
 a recorded kill without a runtime timestamp preserves the recorded kill time. Records without
 a usable `at` sort oldest. `agr list` shows model-reported activity as `running?` and verified
-activity as `running`. `agr tui` headlines `N routed · V running · M reported · K need outcome` (`K` counts open routes
-that are not running), and the route detail prints `run_state · verified|model-reported · via
-<source>`. `agr list --state` also accepts `run_state` values, and `agr list` prints the two
-counts and each unrouted agent below the table.
+activity as `running`. `agr tui` headlines `N routed · V running · M reported · W waiting · K need outcome`. An open route
+is running (verified or model-reported), waiting, or one that needs an outcome, and never two of
+these: `K` counts the open routes that are neither running nor waiting, such as a planned route
+or one whose worker was killed. A waiting route needs an outcome only if its work is finished, which
+the coordinator decides. The route detail prints `run_state · verified|model-reported · via
+<source>`. `agr list --state` also accepts `run_state` values, and `agr list` prints the running
+and waiting counts and each unrouted agent below the table.
+
+(codex-claude-not-waiting)=
+**Why Codex and Claude Code workers are not shown as `waiting`.** Nothing `agroute` reads for these
+hosts says whether a finished worker can be resumed:
+
+- **Codex:** a worker whose latest turn is `completed` ends on that turn status alone. The writer lock
+  (`thread-writer-locks/<id>.lock`) is not consulted for it: a held lock shows only that some Codex
+  process holds the thread, which can be an idle daemon tab, not that the coordinator can message it.
+- **Claude Code:** a worker ends on `finished: true` in its `meta.json` or on a task notification.
+  Both record that the run ended; neither has a field for whether it can be resumed.
+
+The hosts' own descriptions say more, which `agroute` neither reads nor tests. The `close_agent` tool
+description in Codex says that completed agents remain open until closed. The Claude Code subagent
+documentation says that a finished subagent can be resumed with `SendMessage`, except that some built-in
+ones can finish without an ID to resume them with, and that one the user stopped refuses messages.
+
+Their open routes stay `routed` with `run_state = ended` and count under `need outcome`. A worker that
+is resumed anyway shows as `running` again.
 
 ### Zero-TTL conversation & process liveness (`owner_session`, `agr hook`, `agr attach`, `agr plan --replaces`)
 
@@ -1639,9 +1675,11 @@ verified and model-reported counts:
     `not continuationActive` and `executionNum == 0`, `{"decision": "block", ...}` on
     Claude/Codex) so forgotten observations/closures complete cleanly. The reminder lists the
     open routes with whether each has a linked launch and the scoped
-    `howhard observe` and `agr close` commands (see {ref}`native-route-protocol`); on `USER_CANCELED`,
-    `ERROR`, budget/invocation limits, or repeated Antigravity idle stop, it appends
-    `agroute-route-stale-v1` events and releases unspent reservations.
+    `howhard observe` and `agr close` commands (see {ref}`native-route-protocol`). `stop` changes no
+    route, whatever ended the turn (a repeated idle stop, `USER_CANCELED`, `ERROR` or a budget or
+    invocation limit): the end of a turn is not the end of the conversation, and a coordinator may
+    stop on purpose while a worker runs or waits. Its routes stay open and keep their reservations,
+    which expire on their own (after five hours, or when a usage refresh replaces them).
   - `session-end` appends `agroute-route-stale-v1` events and releases unspent reservations
     for any open routes of `session_id` when a session exits or clears.
 - **Automatic `owner_process` fallback**: `agr plan` also walks parent PIDs past transient
@@ -1678,6 +1716,13 @@ verified and model-reported counts:
   unended wrapped worker keeps the route open when only its owner process has exited. A
   verified native agent also keeps a route open after an older wrapped worker has exited,
   regardless of owner liveness; a native start newer than a route-ended event reopens it.
+  A `waiting` native agent keeps a route open only while the owner process lives. It reopens a
+  route that has a route-ended event only when the runtime's own timestamp shows that it stopped after
+  that event: a scan time says when the agent was looked at, not that it ran again. A worker relaunched
+  after a route-ended event whose row has no runtime timestamp therefore keeps its route open while it
+  runs, and the route goes back to `done` when the worker stops. A waiting agent does not keep a route open
+  after a wrapped worker that exited with no route-ended event, because that exit has no recorded
+  time to compare with.
   Explicit stale events still apply. If a late `howhard` observation or `agr close` arrives afterward, the
   route still transitions to `done` / `switched` / `cancelled`.
 - **Atomic supersession (`agr plan --replaces <route_id>`)**: when re-planning inside a
@@ -1852,7 +1897,7 @@ Failure modes and how they show (`agr list`, `agr tui`, snapshots):
 | The launch used a different model than planned | No match by model; the route stays `planned` | Re-plan (`agr plan --replaces ROUTE_ID`) or close the route with `--status cancelled` |
 | The token names a route that is closed or another session's | Nothing links; no guess is made | Plan a fresh route for the launch |
 | The agent finished but the coordinator never records it | `run_evidence = model`: the route stays open and counts only as model-reported, never as verified running | `howhard observe` or `agr close` |
-| The coordinator's session ends or is canceled first | The route turns `stale` (`session-end`, or `stop` on a cancel) | A late `howhard observe` or `agr close` still settles it |
+| The coordinator's session ends first (`session-end`, or its owning process exits) | The route turns `stale`. The end or cancellation of a turn does not do this | A late `howhard observe` or `agr close` still settles it |
 | The host rejects the native call (slot limit or HTTP 429) | The route stays `planned` | Use `fallback.argv`, or re-plan with `--replaces`, as the skill describes |
 
 A route resting on these steps is reported as model-reported; displays never present it as
@@ -1903,7 +1948,7 @@ the scan returns before reading the roster.
 | roster `phase = KILLED` / `killed` | `ended` | `killed` | `state:swarm-members` |
 | row `killed = 1` | `ended` | `killed` | `state:conversation_summaries` |
 | subagent `SUBAGENT_STATE_KILLED` with an otherwise active row | `ended` | `killed` | `state:subagents` |
-| row `IDLE` with `not_fully_idle = 0`, `killed = 0`, and no uncompleted runtime background task (finished, or an unkilled swarm worker parked after its turn) | `ended` | `completed` | `state:conversation_summaries` |
+| row `IDLE` with `not_fully_idle = 0`, `killed = 0`, and no uncompleted runtime background task (finished, or an unkilled swarm worker parked after its turn) | `ended`, with `resumable: true` when the root's presence lock is held and the subagent file does not say killed | `completed` | `state:conversation_summaries` |
 | active row with `killed = 0`, while the root's presence lock is held | `started` | — | `state:conversation_summaries` |
 | the same, but no process holds the root's presence lock | `ended` | `owner_gone` | `state:presence-lock` |
 | no row and no killed roster entry, an unrecognized `status` without a roster or DB kill, an unreadable or oversized task transcript for a fully idle row, or lock ownership cannot be verified for an otherwise-active row | none (state `unknown`) | | |
@@ -1928,13 +1973,19 @@ malformed JSON lines and symlinks and examines at most 16 MiB per transcript, pl
 truncation; a transcript exceeding that limit or an unreadable transcript leaves the fully idle
 row unknown. A missing transcript or an ignored symlink supplies no background-task evidence.
 
+A message can wake a `completed` child while the process that owns its root conversation lives, so
+that event carries `resumable: true` and its open route is `waiting`. When the lock is not held, or
+its ownership cannot be verified, the field is absent and the route is `ended`. Only a scan sets
+`resumable`; it is never stored, because it holds only while the owner lives.
+
 `at` is the row's `last_modified_time`, which the runtime writes. A swarm worker that a later
 message wakes therefore reports a newer `started`. The event reducer keeps the record with the latest `at`, and `ended` wins equal-time
 ties. Antigravity leaves some rows, `RUNNING` ones included, at Go's zero time
 (`0001-01-01 00:00:00`). That value is not a real timestamp, so rows without a usable timestamp
 normally report the scan time. A kill observed this way keeps the recorded kill time if the
 child's latest persisted event already ended it as killed. With no prior kill, or after a
-strictly later start, the scan reports the kill at scan time. A kill with a newer runtime
+strictly later start, the scan reports the kill at scan time. A recorded kill also stands against an
+unkilled completion that has only the scan time, so such a worker is not `resumable`. A kill with a newer runtime
 timestamp uses that timestamp. If an `IDLE` completion has no usable timestamp and its subagent
 file says `SUBAGENT_STATE_KILLED`, the scan emits no completion event: using the later scan time
 could otherwise replace an explicit kill hook under the latest-`at` rule.

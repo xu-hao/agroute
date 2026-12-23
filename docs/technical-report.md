@@ -346,7 +346,7 @@ conversation (`owner_session`) and OS process (`owner_process`) remain active; w
 terminated via `swarm` `kill` or `manage_subagents` `kill_all` or exited CLI
 `worker_process` executions leave `routed_count` (`ROUTE = done` with `OUTCOME = —`)
 while awaiting `howhard` observation, unplanned `howhard` receipts carry no active route
-status, and unclosed routes whose owning conversation stops via host lifecycle hooks
+status, and unclosed routes whose owning conversation ends via the host's session-end hook
 or whose owning process exits render as `stale` without imposing a wall-clock TTL on
 long runs. A planned or pending record is not proof of completed execution.
 The {ref}`state contract <worktree-state-contract>` and
