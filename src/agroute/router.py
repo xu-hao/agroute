@@ -6,12 +6,19 @@ from fnmatch import fnmatchcase
 import json
 import math
 import os
+from pathlib import Path
 import re
 import subprocess
 
 from .adapters import get_adapter
 from .calibration import build_agent_calibration_summary, read_calibration_store
-from .config import load_config, resolve_effective_plan_credit, resolve_plan_monthly_cost, set_agent_plan_in_config
+from .config import (
+    expand_config_path,
+    load_config,
+    resolve_effective_plan_credit,
+    resolve_plan_monthly_cost,
+    set_agent_plan_in_config,
+)
 from .discovery import discover_agent_candidates
 from .liveness import capture_process_identity, discover_owner_process, discover_owner_session
 from .price_store import (
@@ -367,10 +374,13 @@ class Router:
         state_directory=None,
         include_user_config=True,
     ):
-        self._state_directory = state_directory
+        # What this router was built for, as absolute paths, so that a reload reads the same project.
+        self._selection = {
+            "path": None if config_path is None else expand_config_path(config_path).absolute(),
+            "project": None if project is None and config_path is not None else Path(project or ".").resolve(),
+        }
         self.config = load_config(
-            config_path,
-            project=project,
+            **self._selection,
             state_directory=state_directory,
             include_user_config=include_user_config,
         )
@@ -1853,15 +1863,13 @@ class Router:
             project=self.config.capture_root,
             scope=scope,
         )
-        # Keep the state directory this router had. One that comes from the project file is not
-        # passed on, so that it still needs its approval.
-        keep_state = self._state_directory
-        if keep_state is None and self.config.explicit_state and not self.config.state_needs_approval:
-            keep_state = self.config.state_root
+        # Only the plan changes. Keep the state directory this router had. One that comes from the
+        # project file is not passed on, so that it still needs its approval.
+        before = self.config
         self.config = load_config(
-            self.config.config_path,
-            project=self.config.capture_root,
-            state_directory=keep_state,
-            include_user_config=True,
+            **self._selection,
+            state_directory=None if before.state_needs_approval else before.state_root,
+            include_user_config=before.include_user_config,
         )
+        self.config.explicit_state = before.explicit_state
         return res

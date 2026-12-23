@@ -1549,6 +1549,12 @@ Plain folders use local `.agroute`. A previous worktree-local `.agroute` store u
 store, quota-credit calibration lives in the user spool instead of `state_root`; see the
 {ref}`calibration store contract <credit-calibration-store>`.
 
+**Reload after `Router.config_set_plan`.** The call saves the plan in a file and reads the
+configuration again. The router keeps the configuration file, project directory and state directory
+it was built with, also after a change of the working directory. It uses the new plan only when it
+reads the file that the plan was saved in. With `include_user_config=False` it does not read your user
+configuration, so a plan saved there has no effect on that router.
+
 **Paths that are not valid UTF-8.** All commands and hooks work in a repository with such a path.
 JSON output, the route store and the repository registry keep each byte that is not UTF-8 as an
 escape from `\udc80` to `\udcff`. In Python, `os.fsencode` turns the text back into the path.

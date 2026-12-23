@@ -12,6 +12,13 @@
   in your user configuration now starts at the directory that holds the selected file, not at the
   directory of the link's target.
 
+- **Keep the project directory of a `Router` after `config_set_plan` (#321).** After
+  `Router("sub/a.toml").config_set_plan(...)` the router ran commands at the top of the checkout
+  instead of in `sub`, and the project configuration needed a new approval. The router now keeps
+  its configuration file, project directory, state directory and approval. A router built with
+  `include_user_config=False` no longer starts to read the user configuration. It therefore does
+  not use a plan that the call saves there.
+
 - **Ask once before a project configuration runs a command or chooses the state directory (#312).**
   A project `agroute.toml` comes with its repository, and `agr` used all of it without asking.
   Three settings now need your approval: `[hooks] pre_plan`, `[agents.<agent>] usage_probe_cmd`,
