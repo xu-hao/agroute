@@ -1557,7 +1557,9 @@ verified and model-reported counts:
   regardless of owner liveness; a native start newer than a route-ended event reopens it.
   A `waiting` native agent keeps a route open only while the owner process lives. It reopens a
   route that has a route-ended event only when the runtime's own timestamp shows that it stopped after
-  that event: a scan time says when the agent was looked at, not that it ran again. It does not keep a route open
+  that event: a scan time says when the agent was looked at, not that it ran again. A worker relaunched
+  after a route-ended event whose row has no runtime timestamp therefore keeps its route open while it
+  runs, and the route goes back to `done` when the worker stops. A waiting agent does not keep a route open
   after a wrapped worker that exited with no route-ended event, because that exit has no recorded
   time to compare with.
   Explicit stale events still apply. If a late `howhard` observation or `agr close` arrives afterward, the
