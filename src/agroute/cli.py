@@ -628,7 +628,7 @@ def main(argv=None):
                         repo_lbl = tui._repository_label(r["repository"])[:12]
                         ag_lbl = tui._agent_label(r)[:11]
                         rt_lbl = tui._row_route_label(r)[:8]
-                        out_lbl = tui._row_outcome_label(r)[:11]
+                        out_lbl = tui._outcome_cell_label(r)[:11]
                         eff_lbl = tui._effort_label(r["effort"])[:7]
                         lines.append(
                             f"{rt_lbl:<8} {out_lbl:<11} {r['execution_mode']:<6} {repo_lbl:<12} {ag_lbl:<11} "
@@ -643,6 +643,11 @@ def main(argv=None):
                     )
                     lines.append(
                         f"waiting: {res.get('waiting_count', 0)} (stopped but resumable: needs a message or an outcome)"
+                    )
+                if any(r.get("outcome_source") == "mismatched_receipt" for r in routes):
+                    lines.append(
+                        "outcome!: recorded with the plan's receipt for a model that did not run "
+                        "(agr show ROUTE_ID says how to correct it with raw native feedback)"
                     )
                 for agent in unrouted:
                     lines.append(

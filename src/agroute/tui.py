@@ -229,6 +229,12 @@ def _row_outcome_label(row: dict) -> str:
     return "—"
 
 
+def _outcome_cell_label(row: dict) -> str:
+    """The outcome as shown in a table: `!` marks one recorded for a model that did not run."""
+    label = _row_outcome_label(row)
+    return f"{label}!" if row.get("outcome_source") == "mismatched_receipt" else label
+
+
 def _run_label(row: dict) -> str:
     """Short running-state label; model-reported state is never shown as verified."""
     state = row.get("run_state")
@@ -401,6 +407,8 @@ def _detail_text(row: dict) -> str:
     outcome_text = f"{outcome} ({cause})" if cause else outcome
     if row.get("outcome_source") == "linked_raw":
         outcome_text += " [linked --native]"
+    if row.get("outcome_source") == "mismatched_receipt":
+        outcome_text += f" [receipt of the planned model; the launch ran {row.get('actual_model')}]"
     exec_id = row.get("execution_id") or "—"
     tokens = f"{row['tokens']:,}" if isinstance(row.get("tokens"), int) else "—"
     cost = f"${row['cost_usd']:.4f}" if type(row.get("cost_usd")) in (int, float) else "—"
@@ -493,6 +501,12 @@ def _modal_detail(row: dict) -> str:
         lines.append(
             f"Warning: the launch reported {row['actual_model']}, not the planned {row['model']}; "
             f"record raw native feedback for the launched model, not the plan's matched receipt"
+        )
+    if row.get("outcome_source") == "mismatched_receipt":
+        lines.append(
+            f"Warning: this outcome was recorded with the plan's matched receipt, so it scores the planned "
+            f"{row['model']}, which did not run; it is not an outcome of {row['actual_model']}. To correct it, "
+            f"record the raw native feedback below and link it with the close command"
         )
     feedback = row.get("feedback") or {}
     for label, key in (("Feedback", "command_template"), ("Feedback close", "close_command_template")):
@@ -1948,7 +1962,7 @@ def build_app(
                         route_id=row["route_id"],
                     ),
                     _compact_cell(
-                        out_lbl,
+                        _outcome_cell_label(row),
                         style=_OUTCOME_STYLES.get(out_lbl),
                     ),
                     _compact_cell(row["execution_mode"]),

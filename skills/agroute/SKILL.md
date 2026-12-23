@@ -137,7 +137,8 @@ while `howhard` owns model/effort selection, execution accounting, and writable 
      including a Claude launch that reported another model version than planned (the launch
      hook warns, `agr show ROUTE_ID --json` then has `model_mismatch = true`, the launched
      `actual_model` and a `raw_native` `feedback` for it, and the `Stop` hook prints the same
-     command; never use the plan's matched receipt for that route),
+     command; never use the plan's matched receipt for that route: an outcome recorded with it
+     shows as `outcome_source = "mismatched_receipt"` until the raw observation is linked),
      record raw native feedback with `howhard observe ... --native` without attaching the
      unexecuted receipt. Then run `agr close ROUTE_ID --obs EXECUTION_ID` to link the raw
      observation and remove the duplicate dashboard row, preserving a human-readable execution ID.

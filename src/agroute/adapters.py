@@ -237,8 +237,18 @@ class AgentAdapter(abc.ABC):
         """
         return None
 
+    def model_variant(self, model: str) -> str:
+        """What sets a model apart from others of its version, such as a context suffix; `""` for none.
+
+        A newer version replaces an older one only within the same variant.
+        """
+        return ""
+
     def native_launch_target(self, family: str) -> str | None:
-        """The model id the native launch tool starts for `family`, or `None` when not established."""
+        """A model id with a recognized version that the native launch tool starts for `family`.
+
+        `None` when that is not established.
+        """
         return None
 
     def launch_model_mismatch(self, planned: str, reported: str) -> bool | None:
@@ -317,6 +327,7 @@ _CLAUDE_VERSION_RE = re.compile(
     rf"^claude-({'|'.join(CLAUDE_AGENT_MODELS)})-(\d{{1,2}})(?:-(\d{{1,2}}))?(?:-\d{{8}})?(?:\[[a-z0-9]+\])?$"
 )
 # Variables that select a third-party provider, and its name in the catalog's alias targets.
+_CLAUDE_VARIANT_RE = re.compile(r"\[([a-z0-9]+)\]$")
 _CLAUDE_PROVIDER_ENV = (
     ("CLAUDE_CODE_USE_BEDROCK", "bedrock"),
     ("CLAUDE_CODE_USE_VERTEX", "vertex"),
@@ -908,10 +919,15 @@ class ClaudeAdapter(AgentAdapter):
             return None
         return match.group(1), (int(match.group(2)), int(match.group(3) or 0))
 
+    def model_variant(self, model: str) -> str:
+        match = _CLAUDE_VARIANT_RE.search(str(model).strip().lower())
+        return match.group(1) if match else ""
+
     def native_launch_target(self, family: str) -> str | None:
         # Claude Code documents both: the variable pins the alias, the provider changes its target.
+        # A value with no recognized version (an alias word, a provider id) is no evidence.
         pinned = os.environ.get(f"ANTHROPIC_DEFAULT_{family.upper()}_MODEL", "").strip()
-        if pinned:
+        if pinned and self.model_version(pinned) is not None:
             return pinned
         provider = next(
             (
@@ -923,7 +939,8 @@ class ClaudeAdapter(AgentAdapter):
         )
         from .discovery import claude_alias_targets
 
-        return claude_alias_targets(provider=provider).get(family)
+        target = claude_alias_targets(provider=provider).get(family)
+        return target if target and self.model_version(target) is not None else None
 
     def launch_model_mismatch(self, planned: str, reported: str) -> bool | None:
         planned_version, reported_version = self.model_version(planned), self.model_version(reported)

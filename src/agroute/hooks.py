@@ -818,6 +818,15 @@ def _record_agy_post_tool_agent_events(
 
 
 def _handle_post_tool(config, host: str, payload: dict, now_dt) -> dict:
+    """Record what a tool call shows, then add any warning for the coordinator to an empty answer."""
+    warnings: list[str] = []
+    out = _record_post_tool(config, host, payload, now_dt, warnings)
+    if warnings and not out:
+        return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": "\n".join(warnings)}}
+    return out
+
+
+def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[str]) -> dict:
     sid = _extract_session_id(payload)
     if not sid:
         return {}
@@ -830,7 +839,8 @@ def _handle_post_tool(config, host: str, payload: dict, now_dt) -> dict:
     if host == "claude" and tool_name in ("Agent", "TaskStop"):
         warning = _handle_claude_agent_tool(config, payload, tool_name, tool_args, sid, now_iso)
         if warning:
-            return {"hookSpecificOutput": {"hookEventName": "PostToolUse", "additionalContext": warning}}
+            # Not returned here: a foreground launch still has its route end to record below.
+            warnings.append(warning)
         if tool_name == "TaskStop":
             return {}
 

@@ -1778,6 +1778,10 @@ def _plan_routes(c: _Correlation, plans: list[dict]) -> list[dict]:
         route_agents = agents_by_route.get(route_id, [])
         execution_mode = str(rec.get("execution_mode") or ("native" if host_agent == target_agent else "cli"))
         actual_model, model_mismatch = _launched_model(host_agent, execution_mode, model, route_agents)
+        if model_mismatch and outcome_source == "matched_receipt":
+            # The receipt scores the planned model, which did not run. Its measured credit still
+            # counts for quota calibration, because that use was real.
+            outcome_source = "mismatched_receipt"
         ended_record = ended_by_route.get(route_id)
         waiting_agents = [a for a in route_agents if a.get("resumable")]
         if ended_record is not None:

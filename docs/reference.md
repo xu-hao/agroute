@@ -63,26 +63,48 @@ written. `agr models` still lists every discovered model.
   the same family is eligible, that is, when at least one cell of the newer version passed the
   profile, quota, freshness and price checks. Its `excluded` reason is `a newer version of the
   same model family is eligible: <model>`, and it raises no price request. When the newer
-  version is unavailable, unpriced under a credit budget or out of quota, the older one stays.
+  version is rate limited, out of quota, unpriced under a credit budget, excluded by the
+  profile or left without a usable effort, the older one stays. A newer version replaces only
+  ids of the same variant: `claude-opus-5-5[1m]` stays beside `claude-opus-5-6`, because that
+  newer id is not a long-context cell, and is dropped once `claude-opus-5-6[1m]` is eligible.
 - **Native cells follow the alias.** The `Agent` tool takes a family alias, not a version, so a
   native cell is offered only for the version its alias launches. agroute reads that version
   from the documented `ANTHROPIC_DEFAULT_OPUS_MODEL`, `ANTHROPIC_DEFAULT_SONNET_MODEL`,
   `ANTHROPIC_DEFAULT_HAIKU_MODEL` or `ANTHROPIC_DEFAULT_FABLE_MODEL` variable in its own
-  environment when set, else from `provider_alias_targets` in the model catalog it already
-  reads (`default`, or the `bedrock`, `vertex` or `foundry` entry when
-  `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX` or `CLAUDE_CODE_USE_FOUNDRY` is set).
-  Other discovered versions of that family are excluded from the native surface with `the
-  native launch alias '<family>' launches <model>, not <model>`, even when the launched version
-  is itself ineligible: an older version cannot be launched natively. The `claude -p` CLI takes
-  a full model id, so the CLI surface can still offer an older version.
-- **When the launched version cannot be established.** Nothing is excluded on that ground and a
-  `warnings` entry says so. This happens when neither source names the alias (with several
-  discovered versions the newest eligible one is then offered), and when the named target is not
-  a discovered version (the discovered cells stay, and the warning names the target). A single
-  discovered version with no alias evidence is offered as before, without a warning. The catalog
-  field is not documented by Claude Code, other provider selections (such as a gateway) are not
-  detected, and a variable set only inside the Claude Code session and not exported to the
-  process running `agr` is not seen. The launch report below catches what this misses.
+  environment when it holds an id with a recognized version, else from `provider_alias_targets`
+  in the model catalog it already reads (`default`, or the `bedrock`, `vertex` or `foundry`
+  entry when `CLAUDE_CODE_USE_BEDROCK`, `CLAUDE_CODE_USE_VERTEX` or `CLAUDE_CODE_USE_FOUNDRY`
+  is set). Every other discovered version of that family is excluded from the native surface:
+  - with `the native launch alias '<family>' launches <model>, not <model>` when the launched
+    version is discovered, even when that version is itself ineligible (unpriced under a credit
+    budget, out of quota or excluded by the profile). An older version cannot be launched
+    natively, so the family then has no native cell;
+  - with a reason that also says the launched model `is not a discovered model` when it is not
+    in the catalog's list. Nothing of that family is then offered natively, because a route
+    would be planned, priced and reserved as one version and run as another. Let Claude Code
+    refresh its model catalog (check the list with `agr models`), or name the launched model in
+    an explicit `[[agents.claude.native_candidates]]` entry.
+
+  The `claude -p` CLI takes a full model id, so the CLI surface can still offer those versions.
+  The alias launches the plain id, so a long-context id of another version is excluded natively
+  like any other version.
+- **When the launched version cannot be established.** Neither source names the alias with a
+  recognized version. Nothing is excluded on that ground. With several discovered versions the
+  newest eligible one is offered and a `warnings` entry says the launched version cannot be
+  established (if the newest is ineligible, the older one is offered under the same warning). A
+  single discovered version is offered as before, without a warning.
+- **Limits of the alias evidence.** The catalog field is not documented by Claude Code and its
+  `staleAt` time is not checked. A variable value without a recognized version (an alias word,
+  a provider's own id) counts as no evidence, so the catalog target is used. Gateway and other
+  provider selections are not detected, and a variable set only inside the Claude Code session
+  and not exported to the process running `agr` is not seen. `CLAUDE_CODE_SUBAGENT_MODEL` is
+  not read: by Claude Code's documentation the `model` passed on an `Agent` call ranks above
+  it, unless `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` is on, in which case every subagent runs that
+  one model whatever the plan says. The launch report below catches what these miss.
+- **`agr prices pending`** evaluates no quota, so it applies the narrowing to the discovered
+  list itself: it asks for the alias's version only on the native surface, and for the newest
+  discovered version of each family and variant. `agr candidates` can additionally ask for an
+  older version that it offers because the newer one is ineligible.
 
 `agr candidates --host HOST` evaluates enabled agents, selects `native_candidates` for
 `agent == HOST` and `cli_candidates` for `agent != HOST`, filters out quota-blocked agents
@@ -1743,13 +1765,26 @@ for every route stored by an earlier release. Both fields are derived when the r
   the launched `<agent>/<model>` and the `howhard observe ... --native` and
   `agr close ROUTE_ID --obs` templates. Other routes have no `feedback` field, as before, and
   follow the plan's;
-- `agr show` prints `Launched model` (for every route), a `Warning:` line and those commands;
+- `agr show` prints `Launched model` (for every route), a `Warning:` line and those commands,
+  and the `agr tui` detail pane adds `launched as <model> (not as planned)` to the target;
 - the Stop reminder marks the route `launched as <model>, not the planned model` and gives the
   raw native command for the launched model instead of the matched-receipt one.
 
-The plan's receipt describes the planned model, so it stays unscored. The route learns the model
-when the `PostToolUse` `Agent` hook runs: at launch for a background agent, and only when the
-agent returns for a foreground one. Without that hook the report is not linked to the route.
+The plan's receipt describes the planned model, so it should stay unscored. agroute cannot stop
+`howhard observe DECISION_ID` from being recorded anyway, so a mismatched route whose outcome
+comes from that receipt is flagged instead of shown as a normal result: `outcome_source` is
+`mismatched_receipt` (not `matched_receipt`) in `agr show --json`, `agr list --json` and the
+snapshot; `agr list` and the `agr tui` table show the outcome with a `!` (`clean!`), and
+`agr list` explains the mark; `agr show` and the detail pane say that the outcome scores the
+planned model, which did not run. To correct it, record the raw native feedback that
+`feedback` gives and link it with `agr close ROUTE_ID --obs EXECUTION_ID`: the route then shows
+that observation with `outcome_source = "linked_raw"`. The receipt's observation stays in
+`howhard`; agroute does not remove it. Its measured credit still counts for quota calibration
+and its reservation is released as usual, because the use was real whichever version ran.
+
+The route learns the model when the `PostToolUse` `Agent` hook runs: at launch for a background
+agent, and only when the agent returns for a foreground one, whose route ends in the same hook
+call whatever model it reports. Without that hook the report is not linked to the route.
 Codex and Antigravity routes are not compared and keep `actual_model = null`.
 
 `SubagentStop` and `TaskStop` carry no route token, so `ended` goes to each candidate repository whose store recorded `started` for that agent id. A `started` with no route token (for example `SubagentStart`) goes to the hook's configured repository and to the one resolved from `cwd`, which can be two stores when they differ. Hooks ignore `SubagentStop` and `TaskStop` for agent ids never seen launched in the store and

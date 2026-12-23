@@ -25,10 +25,12 @@ def _no_ambient_alias_settings(monkeypatch):
 
 
 def _catalog(models, alias_targets=None):
+    """Write a catalog of `models`: a list (each with effort `high`) or `{model: [efforts]}`."""
+    efforts = models if isinstance(models, dict) else {model: ["high"] for model in models}
     config: dict = {
         "models": [
-            {"id": model, "section": "main", "runtime": {"effort_levels": ["high"], "default_effort": "high"}}
-            for model in models
+            {"id": model, "section": "main", "runtime": {"effort_levels": levels, "default_effort": levels[0]}}
+            for model, levels in efforts.items()
         ]
     }
     if alias_targets is not None:
@@ -54,10 +56,12 @@ def _router(tmp_path, config_text=""):
     return root, cfg, router
 
 
-def _claude(tmp_path, host, config_text=""):
+def _claude(tmp_path, host, config_text="", *, profile=None, usage=None):
     """Claude models offered to host, the exclusion reason of each one left out, and the warnings."""
     router = _router(tmp_path, config_text)[2]
-    result = router.candidates(host, include_agents=["claude"], now=NOW)
+    if usage is not None:
+        router.usage_set("claude", now=NOW, **usage)
+    result = router.candidates(host, include_agents=["claude"], profile=profile, now=NOW)
     offered = [cell["model"] for cell in result["candidates"]]
     excluded = {item["model"]: item["reason"] for item in result["excluded"] if item["model"]}
     return offered, excluded, result["warnings"]
@@ -103,12 +107,79 @@ def test_unknown_alias_target_is_reported_and_the_newest_version_is_offered(tmp_
     assert any("'opus'" in w and "cannot be established" in w for w in warnings)
 
 
-def test_alias_target_outside_the_inventory_is_reported_not_assumed(tmp_path):
-    _catalog(["claude-opus-5-5"], {"opus": {"default": "claude-opus-5-6"}})
+@pytest.mark.parametrize("opus", [["claude-opus-5-5"], ["claude-opus-5-4", "claude-opus-5-5"]])
+def test_alias_target_outside_the_inventory_leaves_no_native_cell_of_the_family(tmp_path, opus):
+    targets = {"opus": {"default": "claude-opus-5-6"}, "sonnet": {"default": "claude-sonnet-5-5"}}
+    _catalog([*opus, "claude-sonnet-5-5"], targets)
     offered, excluded, warnings = _claude(tmp_path, "claude")
-    # A single discovered version keeps routing; the output says which version the alias launches.
-    assert offered == ["claude/claude-opus-5-5"] and excluded == {}
-    assert any("claude-opus-5-6" in w and "'opus'" in w for w in warnings)
+    # The launched version is established, so no other version is planned as if it would run.
+    assert offered == ["claude/claude-sonnet-5-5"] and warnings == []
+    for model in opus:
+        assert "'opus' launches claude-opus-5-6" in excluded[model]
+        assert "agr models" in excluded[model] and "[[agents.claude.native_candidates]]" in excluded[model]
+    # The CLI takes a full model id, so that surface still offers the newest discovered version.
+    assert _claude(tmp_path, "codex")[0] == [f"claude/{opus[-1]}", "claude/claude-sonnet-5-5"]
+
+
+@pytest.mark.parametrize("pinned", ["opus", "my-gateway-deployment"])
+def test_a_pinned_alias_without_a_recognized_version_is_no_evidence(tmp_path, monkeypatch, pinned):
+    _catalog(["claude-opus-5-5", "claude-opus-5-6"], {"opus": {"default": "claude-opus-5-6"}})
+    monkeypatch.setenv("ANTHROPIC_DEFAULT_OPUS_MODEL", pinned)
+    offered, excluded, warnings = _claude(tmp_path, "claude")
+    assert offered == ["claude/claude-opus-5-6"] and warnings == []
+    assert "launches claude-opus-5-6, not claude-opus-5-5" in excluded["claude-opus-5-5"]
+
+
+def test_a_long_context_cell_is_replaced_only_by_a_newer_long_context_cell(tmp_path):
+    _catalog(["claude-opus-5-5[1m]", "claude-opus-5-6"])
+    assert _claude(tmp_path, "codex")[0] == ["claude/claude-opus-5-5[1m]", "claude/claude-opus-5-6"]
+    _catalog(["claude-opus-5-5[1m]", "claude-opus-5-5", "claude-opus-5-6", "claude-opus-5-6[1m]"])
+    offered, excluded, _ = _claude(tmp_path, "codex")
+    assert offered == ["claude/claude-opus-5-6", "claude/claude-opus-5-6[1m]"]
+    assert "claude-opus-5-6[1m]" in excluded["claude-opus-5-5[1m]"]
+    assert excluded["claude-opus-5-5"].endswith(": claude-opus-5-6")
+
+
+TIER_RESET = "2026-12-07T00:00:00Z"
+NEWER_EXCLUDED_BY_PROFILE = '[profiles.focus]\nexclude_models = ["claude-opus-5-6"]\n'
+
+
+@pytest.mark.parametrize(
+    "config_text,profile,usage,reason",
+    [
+        ("", None, {"tier": "claude-opus-5-6", "tier_used_pct": 100.0, "tier_reset_at": TIER_RESET}, ""),
+        ("", None, {"tier": "claude-opus-5-6", "rate_limited": True, "cooldown_until": TIER_RESET}, ""),
+        (NEWER_EXCLUDED_BY_PROFILE, "focus", None, "profile 'focus'"),
+        ('[profiles.focus]\ninclude_efforts = ["high"]\n', "focus", None, "effort excluded by profile"),
+    ],
+    ids=["out-of-quota", "rate-limited", "profile-excluded", "no-usable-effort"],
+)
+def test_cli_surface_keeps_the_older_version_when_the_newer_is_not_eligible(
+    tmp_path, config_text, profile, usage, reason
+):
+    _catalog({"claude-opus-5-5": ["high"], "claude-opus-5-6": ["low"] if "efforts" in config_text else ["high"]})
+    offered, excluded, _ = _claude(tmp_path, "codex", config_text, profile=profile, usage=usage)
+    assert offered == ["claude/claude-opus-5-5"]
+    assert reason in excluded["claude-opus-5-6"] and "newer" not in excluded["claude-opus-5-6"]
+
+
+def test_a_profile_that_excludes_the_alias_version_leaves_no_native_cell_of_the_family(tmp_path):
+    targets = {"opus": {"default": "claude-opus-5-6"}, "sonnet": {"default": "claude-sonnet-5-5"}}
+    _catalog(["claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-5"], targets)
+    offered, excluded, _ = _claude(tmp_path, "claude", NEWER_EXCLUDED_BY_PROFILE, profile="focus")
+    assert offered == ["claude/claude-sonnet-5-5"]
+    assert "profile 'focus'" in excluded["claude-opus-5-6"] and "'opus' launches" in excluded["claude-opus-5-5"]
+
+
+@pytest.mark.parametrize("host", ["claude", "codex"])
+def test_prices_pending_asks_only_for_the_versions_candidates_would_offer(tmp_path, host):
+    _catalog(["claude-opus-9-8", "claude-opus-9-9"], {"opus": {"default": "claude-opus-9-9"}})
+    router = _router(tmp_path)[2]
+    wanted = [["claude/claude-opus-9-9"]]
+    request = router.candidates(host, include_agents=["claude"], now=NOW)["price_request"]
+    assert [row["sample_models"] for row in request["unpriced_models"]] == wanted
+    pending = router.prices_pending(host, include_agents=["claude"], now=NOW)["price_request"]
+    assert [row["sample_models"] for row in pending["unpriced_models"]] == wanted
 
 
 def test_a_single_version_without_alias_evidence_is_offered_as_before(tmp_path):
@@ -208,14 +279,16 @@ def _hook(monkeypatch, capsys, planned, event, payload):
     return json.loads(out) if out else {}
 
 
-def _launch(monkeypatch, capsys, planned, resolved_model):
-    response = {"status": "async_launched", "agentId": "a1", "description": "worker"}
+def _launch(monkeypatch, capsys, planned, resolved_model, *, background=True):
+    """The hook's answer to a launch: in the background, or a foreground call that has returned."""
+    response = {"status": "async_launched" if background else "completed", "agentId": "a1", "description": "worker"}
     if resolved_model is not None:
         response["resolvedModel"] = resolved_model
+    tool_input = {"model": "opus", "prompt": f"do the work\nagroute-route: {planned[3]}\n"}
+    if background:
+        tool_input["run_in_background"] = True
     return _hook(monkeypatch, capsys, planned, "post-tool", {
-        "tool_name": "Agent",
-        "tool_input": {"model": "opus", "prompt": f"do the work\nagroute-route: {planned[3]}\n", "run_in_background": True},
-        "tool_response": response,
+        "tool_name": "Agent", "tool_input": tool_input, "tool_response": response,
     })
 
 
@@ -294,3 +367,79 @@ def test_a_route_stored_before_any_launch_report_still_loads(planned, capsys):
     assert route["actual_model"] is None and route["model_mismatch"] is False
     assert "feedback" not in route
     assert "Launched model: —" in _show(capsys, planned)
+
+
+@pytest.mark.parametrize("background,route_status", [(True, "routed"), (False, "done")])
+@pytest.mark.parametrize("reported", ["claude-opus-5-5", "claude-opus-5-6", "claude-sonnet-5-6"])
+def test_a_mismatch_warning_never_replaces_the_record_of_the_launch(
+    planned, monkeypatch, capsys, background, route_status, reported
+):
+    out = _launch(monkeypatch, capsys, planned, reported, background=background)
+    route = json.loads(_show(capsys, planned, "--json"))
+    # A foreground call is its own launch and return: its route ends whatever model it reports.
+    assert (route["route_status"], route["actual_model"]) == (route_status, reported)
+    if reported == "claude-opus-5-5":
+        assert out == {} and route["model_mismatch"] is False
+    else:
+        assert reported in out["hookSpecificOutput"]["additionalContext"] and route["model_mismatch"] is True
+        assert route["feedback"]["model"] == f"claude/{reported}"
+
+
+def _observe(planned, **row):
+    journal = planned[0] / ".git" / "howhard" / "outcomes.jsonl"
+    with journal.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"effort": "high", "outcome": "clean", "observed_at": "2026-12-01T00:05:00Z", **row}) + "\n")
+
+
+def _list_text(capsys, planned):
+    assert main(["list", "--current-repo", "--config", str(planned[1]), "--no-user-config"]) == 0
+    return capsys.readouterr().out
+
+
+def test_a_matched_receipt_on_a_mismatched_route_is_flagged_until_corrected(planned, monkeypatch, capsys):
+    route_id = planned[3]
+    _launch(monkeypatch, capsys, planned, "claude-opus-5-6")
+    _observe(planned, id="by-receipt", decision_id=DECISION, model="claude/claude-opus-5-5")
+
+    route = json.loads(_show(capsys, planned, "--json"))
+    assert (route["outcome"], route["outcome_source"]) == ("clean", "mismatched_receipt")
+    assert route["model_mismatch"] is True and route["feedback"]["mode"] == "raw_native"
+    text = _show(capsys, planned)
+    assert "Outcome source: mismatched_receipt" in text
+    assert "scores the planned claude-opus-5-5, which did not run; it is not an outcome of claude-opus-5-6" in text
+    assert "howhard observe <TASK> claude/claude-opus-5-6 high" in text and f"agr close {route_id} --obs" in text
+    listed = _list_text(capsys, planned)
+    assert " clean! " in listed and "outcome!: recorded with the plan's receipt for a model that did not run" in listed
+    rows = planned[2].snapshot(all_repos=False, now="2026-12-01T00:06:00Z")["routes"]
+    assert [row["outcome_source"] for row in rows] == ["mismatched_receipt"]
+
+    # The correction the text names: a raw observation of the launched model, linked to the route.
+    _observe(planned, id="raw-launched", model="claude/claude-opus-5-6")
+    planned[2].close_route(route_id, obs="raw-launched", now="2026-12-01T00:07:00Z")
+    route = json.loads(_show(capsys, planned, "--json"))
+    assert (route["outcome"], route["outcome_source"], route["execution_id"]) == ("clean", "linked_raw", "raw-launched")
+    assert "clean!" not in _list_text(capsys, planned) and "which did not run" not in _show(capsys, planned)
+
+
+def test_a_matched_receipt_on_a_matching_route_is_unchanged(planned, monkeypatch, capsys):
+    _launch(monkeypatch, capsys, planned, "claude-opus-5-5")
+    _observe(planned, id="by-receipt", decision_id=DECISION, model="claude/claude-opus-5-5")
+    route = json.loads(_show(capsys, planned, "--json"))
+    assert (route["outcome"], route["outcome_source"]) == ("clean", "matched_receipt")
+    listed = _list_text(capsys, planned)
+    assert " clean " in listed and "clean!" not in listed and "outcome!" not in listed
+
+
+def test_the_tui_detail_pane_and_table_show_a_mismatch(planned, monkeypatch, capsys):
+    from agroute.tui import _detail_text, _outcome_cell_label
+
+    before = _detail_text(planned[2].show_route(planned[3], all_repos=False))
+    assert "launched as" not in before and "receipt of the planned model" not in before
+    _launch(monkeypatch, capsys, planned, "claude-opus-5-6")
+    capsys.readouterr()
+    row = planned[2].show_route(planned[3], all_repos=False)
+    assert "target: claude/claude-opus-5-5 (high) · launched as claude-opus-5-6 (not as planned) · type:" in _detail_text(row)
+    _observe(planned, id="by-receipt", decision_id=DECISION, model="claude/claude-opus-5-5")
+    row = planned[2].show_route(planned[3], all_repos=False)
+    assert "outcome: clean [receipt of the planned model; the launch ran claude-opus-5-6]" in _detail_text(row)
+    assert _outcome_cell_label(row) == "clean!"
