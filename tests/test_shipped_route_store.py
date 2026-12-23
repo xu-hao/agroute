@@ -77,6 +77,12 @@ def ship(tmp_path, layout):
     for name in ("refs/heads", "objects/info", "objects/pack"):
         (embedded / name / "keep").write_text("")
     (embedded / "agroute.toml").write_text("")
+    if layout == "bare-that-names-a-worktree":
+        (origin / "work").mkdir()
+        (origin / "work" / "keep").write_text("")
+        git(origin, "config", "-f", str(embedded / "config"), "core.bare", "false")
+        git(origin, "config", "-f", str(embedded / "config"), "core.worktree", "../work")
+        git(origin, "add", "work")
     git(origin, "add", "-f", "embedded.git")
     git(origin, "commit", "-m", "init")
     git(tmp_path, "clone", str(origin), str(tmp_path / "clone"))
@@ -84,7 +90,8 @@ def ship(tmp_path, layout):
     return (project / "refs" if layout == "bare-subdirectory" else project), project / "agroute", route
 
 
-@pytest.mark.parametrize("layout", ["archive", "bare", "bare-subdirectory", "bare-config-file"])
+@pytest.mark.parametrize("layout", ["archive", "bare", "bare-subdirectory", "bare-config-file",
+                                    "bare-that-names-a-worktree"])
 def test_a_shipped_route_runs_only_after_the_user_approves_its_store(tmp_path, capsys, monkeypatch, marker, layout):
     project, store, route = ship(tmp_path, layout)
     before = {path: path.read_bytes() for path in store.rglob("*") if path.is_file()}
