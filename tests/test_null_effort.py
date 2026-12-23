@@ -18,6 +18,7 @@ from agroute.decision_trace import build_decision_trace, render_decision_trace
 from agroute.discovery import discover_claude_candidates, discover_codex_candidates, parse_agy_models_output
 from agroute.tui import _detail_text, _modal_detail, build_app
 from agroute.validation import effort_id
+from tui_helpers import settle
 
 NOW = "2026-12-07T12:00:00Z"
 
@@ -556,7 +557,7 @@ async def test_tui_renders_em_dash_for_null_effort_route_and_modal_title():
     }
     app = build_app(lambda: snapshot, refresh_interval=60.0)
     async with app.run_test(size=(120, 30)) as pilot:
-        await pilot.pause()
+        await settle(app, pilot)
         table = app.query_one("#routes", DataTable)
         row_cells = table.get_row("route-null00000001")
         assert str(row_cells[6]) == "—"

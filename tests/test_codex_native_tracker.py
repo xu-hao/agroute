@@ -21,6 +21,7 @@ import pytest
 from agroute import Router, get_adapter
 from agroute.message_log import MISSING, read_agent_messages
 from agroute.route_store import append_route_records
+from tui_helpers import settle
 
 pytestmark = pytest.mark.skipif(not Path("/proc/locks").is_file(), reason="needs Linux /proc/locks")
 
@@ -1417,7 +1418,7 @@ async def test_tui_active_agents_and_strict_no_write_runtime_contract(codex_stat
         probe_factory=None,
     )
     async with app.run_test(size=(120, 30)) as pilot:
-        await pilot.pause()
+        await settle(app, pilot)
         table = app.query_one("#routes", DataTable)
         await pilot.press("s")
         await pilot.pause()
@@ -1432,14 +1433,14 @@ async def test_tui_active_agents_and_strict_no_write_runtime_contract(codex_stat
 
         # Open bound message log modal via `g` on the selected live Codex worker.
         await pilot.press("g")
-        await pilot.pause()
+        await settle(app, pilot)
         first_modal = str(app.screen.query_one("#show-body", Static).render())
         await pilot.press("escape")
         await pilot.pause()
         await pilot.press("down")
         await pilot.pause()
         await pilot.press("g")
-        await pilot.pause()
+        await settle(app, pilot)
         second_modal = str(app.screen.query_one("#show-body", Static).render())
         await pilot.press("escape")
         await pilot.pause()
@@ -1452,10 +1453,10 @@ async def test_tui_active_agents_and_strict_no_write_runtime_contract(codex_stat
         codex_state.add_turn(LIVE, turn_id="t1", ordinal=2, status="completed", started_at=1797120060, completed_at=1797120600)
         before_writable = _snapshot_tree_state(codex_state.root)
         app.action_refresh()
-        await pilot.pause()
+        await settle(app, pilot)
         assert table.row_count == 1
         await pilot.press("g")
-        await pilot.pause()
+        await settle(app, pilot)
         assert "UNLINKED_TUI_LOG_BODY" in str(app.screen.query_one("#show-body", Static).render())
         await pilot.press("escape")
         await pilot.pause()

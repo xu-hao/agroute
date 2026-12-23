@@ -15,6 +15,7 @@ from agroute import Router
 from agroute.cli import main
 from agroute.route_store import append_route_records
 from agroute.routes import ROUTE_ATTACH_FORMAT
+from tui_helpers import settle
 
 NOW = "2026-11-30T10:01:00Z"
 
@@ -326,7 +327,7 @@ def test_unrouted_agents_are_deduplicated_across_repositories(setup, tmp_path):
     async def check_scope():
         app = build_app(lambda: snap, refresh_interval=3600)
         async with app.run_test(size=(110, 28)) as pilot:
-            await pilot.pause()
+            await settle(app, pilot)
             table = app.query_one("#routes", DataTable)
             await pilot.press("s")
             await pilot.pause()

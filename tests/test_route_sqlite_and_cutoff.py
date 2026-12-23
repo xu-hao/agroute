@@ -17,6 +17,7 @@ from agroute.routes import _JSON_CACHE, load_repository_routes
 from agroute.tui import build_app
 from conftest import write_howhard_payload_decision
 from textual.widgets import DataTable, Static
+from tui_helpers import settle
 
 MIGRATE_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "migrate-routes.py"
 
@@ -277,7 +278,7 @@ async def test_tui_cutoff_preserves_old_active_rows_and_total_counts(limit, coun
     snapshot.update(routed_count=2, observed_count=5)
     app = build_app(lambda: snapshot, limit=limit, refresh_interval=60)
     async with app.run_test(size=(140, 28)) as pilot:
-        await pilot.pause()
+        await settle(app, pilot)
         table = app.query_one("#routes", DataTable)
         assert table.row_count == count
         assert table.get_row("route-0") and table.get_row("route-1")
