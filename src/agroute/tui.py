@@ -211,6 +211,14 @@ def _row_route_label(row: dict) -> str:
     return rs
 
 
+def _route_cell_label(row: dict) -> str:
+    """The `ROUTE` table cell: the route label, naming a waiting row in text (8 columns wide)."""
+    label = _row_route_label(row)
+    if row.get("run_state") != "waiting":
+        return label
+    return "rev/wait" if label == "review" else "waiting"
+
+
 def _row_outcome_label(row: dict) -> str:
     out = row.get("outcome")
     if out:
@@ -410,7 +418,7 @@ def _detail_text(row: dict) -> str:
     worker_suffix = f" · worker_pid: {worker_txt}" if worker_txt else ""
     eff_suffix = f" ({row['effort'] if row.get('effort') is not None else '—'})"
     return (
-        f"running: {_run_detail(row)}\n"
+        f"run state: {_run_detail(row)}\n"
         f"{row['route_id']} · route={route_lbl} · {row['execution_mode']} "
         f"({row['host_agent']} → {row['target_agent']}) · {_repository_label(row['repository'])}\n"
         f"target: {row['qualified_model']}{eff_suffix} · type: {row['task_type']} · "
@@ -1747,7 +1755,8 @@ def build_app(
                     self._repository_filter,
                     self._agent_filter,
                     self._model_filter,
-                    self._state_filter if self._state_filter != "active_agents" else None,
+                    # Running and waiting rows are in every list read, however old the route is.
+                    self._state_filter if self._state_filter not in ("active_agents", "waiting") else None,
                 )
             )
 
@@ -1916,7 +1925,7 @@ def build_app(
                 out_lbl = _row_outcome_label(row)
                 rendered[row["route_id"]] = (
                     _compact_cell(
-                        rt_lbl,
+                        _route_cell_label(row),
                         style=_ROUTE_STYLES.get(rt_lbl),
                         route_id=row["route_id"],
                     ),
@@ -2076,8 +2085,9 @@ def build_app(
             routed_count = snapshot.get("routed_count", 0)
             running_verified = snapshot.get("running_verified_count", 0)
             running_reported = snapshot.get("running_reported_count", 0)
+            waiting = snapshot.get("waiting_count", 0)
             need_outcome = sum(
-                1 for row in all_rows if _is_active_row(row) and row.get("run_state") != "running"
+                1 for row in all_rows if _is_active_row(row) and row.get("run_state") not in ("running", "waiting")
             )
             observed_count = snapshot.get("observed_count", 0)
             history = "shown · h hide" if self._show_history else "hidden · h show"
@@ -2109,7 +2119,7 @@ def build_app(
                     subject.update(
                         f"MACHINE │ AGROUTE │ [ROUTES] · quotas (u) │ "
                         f"{routed_count} routed · {running_verified} running · {running_reported} reported · "
-                        f"{need_outcome} need outcome · {observed_count} observed · "
+                        f"{waiting} waiting · {need_outcome} need outcome · {observed_count} observed · "
                         f"{repository} · {agent} · {model} · {state} · observed {history}"
                     )
             agent_summary = _agent_status_summary(snapshot.get("agents") or {})
@@ -2421,6 +2431,7 @@ def build_app(
                     "routed",
                     "review",
                     "stale",
+                    "waiting",
                     "done",
                     "switched",
                     "cancelled",
@@ -2437,7 +2448,7 @@ def build_app(
             choices.insert(0, ("active_agents", "Active agents"))
             self.push_screen(
                 FilterPicker(
-                    "Route / outcome filter",
+                    "Route / run / outcome filter",
                     "All states",
                     choices,
                     self._state_filter,
@@ -2473,12 +2484,19 @@ def build_app(
                     + "\n\nROUTE (agroute lifecycle):"
                     + "\n  routed      planned route in flight, awaiting completion"
                     + "\n  review      planned route in flight with silent-risk review required"
-                    + "\n  stale       owning process exited before outcome or agr close"
+                    + "\n  waiting     routed, and its worker is waiting (see RUN STATE); rev/wait is the same for review"
+                    + "\n  stale       session ended or owning process exited before outcome or agr close"
                     + "\n  done/done*  route finished (done* preserves needs_review / cap_met=false)"
                     + "\n  switched    route handed off mid-task via model switch (agr close --status switched)"
                     + "\n  cancelled   planned route declined or abandoned before execution (agr close --status cancelled)"
                     + "\n  —           unplanned howhard receipt or standalone raw observation"
                     + "\n  Active agents  running routed and unlinked native workers"
+                    + "\n\nRUN STATE (each open route is running, waiting, or needs an outcome):"
+                    + "\n  running     continues on its own, also while its own background task is open"
+                    + "\n  waiting     stopped but resumable; needs a message or an outcome"
+                    + "\n  ended       killed, owner gone, route settled, or not known to be resumable"
+                    + "\n  planned     no launch linked"
+                    + "\n  need outcome  open routes neither running nor waiting"
                     + "\n\nOUTCOME (howhard observation):"
                     + "\n  clean       observed execution completed without rework or escaped defect"
                     + "\n  loud        observed execution required caught rework/retry"

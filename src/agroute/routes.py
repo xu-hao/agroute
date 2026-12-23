@@ -1178,7 +1178,9 @@ def _combine_timed_and_scan(timed_cand: dict | None, scan_cand: dict | None) -> 
         return timed_cand
     if (
         timed_cand["state"] == scan_cand["state"] == "ended"
-        and timed_cand["reason"] == scan_cand["reason"] == "killed"
+        and timed_cand["reason"] == "killed"
+        # A scan time does not show that a killed agent ran again, so it cannot make it resumable.
+        and (scan_cand["reason"] == "killed" or scan_cand["resumable"])
     ):
         return timed_cand
     t_key = (timed_cand["time_rank"], True, timed_cand["is_seq"], str(timed_cand["reason"] or ""), timed_cand["source"])
@@ -1226,6 +1228,7 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
         is_ended = event == "ended"
         source = str(rec.get("source") or "")
         reason = rec.get("reason")
+        resumable = is_ended and reason == "completed" and rec.get("resumable") is True
         raw_turn = rec.get("turn_seq")
         rec_turn = raw_turn if type(raw_turn) is int and raw_turn > 0 else None
         time_rank = (event_dt, is_ended)
@@ -1250,6 +1253,7 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
                     "source": source,
                     "at": at,
                     "reason": reason,
+                    "resumable": resumable,
                 }
         else:
             slot = "unseq_scan" if is_scan else "unseq_timed"
@@ -1264,6 +1268,7 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
                     "source": source,
                     "at": at,
                     "reason": reason,
+                    "resumable": resumable,
                 }
 
     states: dict[tuple[str, str], dict] = {}
@@ -1281,6 +1286,8 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
             "at": winner["at"],
             "reason": winner["reason"],
         }
+        if winner["resumable"]:
+            state_entry["resumable"] = True
         for field in ("owner_session_id", "model"):
             if bucket[field] is not None:
                 state_entry[field] = bucket[field]
@@ -1354,10 +1361,15 @@ def _route_run_fields(
     worker_alive: bool | None,
     launch_linked: bool,
     agent_states: list[dict],
+    waiting_agent: dict | None,
 ) -> dict:
-    """Derive run_state, run_evidence and run_source for one route."""
+    """Derive run_state, run_evidence and run_source for one route.
+
+    `waiting_agent` is a stopped agent that a message can resume; it makes an open route `waiting`.
+    """
     running = [a for a in agent_states if a["state"] == "running"]
-    if worker_proc is not None and worker_alive is not None and (worker_alive or not running):
+    waiting = waiting_agent if route_status in ("routed", "review") else None
+    if worker_proc is not None and worker_alive is not None and (worker_alive or not (running or waiting)):
         return {
             "run_state": "running" if worker_alive and not closed and not ended else "ended",
             "run_evidence": "deterministic",
@@ -1366,6 +1378,8 @@ def _route_run_fields(
     done = [a for a in agent_states if a["state"] == "ended"]
     if running:
         return {"run_state": "running", "run_evidence": "deterministic", "run_source": running[0].get("source") or None}
+    if waiting:
+        return {"run_state": "waiting", "run_evidence": "deterministic", "run_source": waiting.get("source") or None}
     if done:
         return {"run_state": "ended", "run_evidence": "deterministic", "run_source": done[0].get("source") or None}
     if closed:
@@ -1708,11 +1722,20 @@ def _plan_routes(c: _Correlation, plans: list[dict]) -> list[dict]:
         owner_sess = deepcopy(owner_sess) if isinstance(owner_sess, dict) else None
         route_agents = agents_by_route.get(route_id, [])
         ended_record = ended_by_route.get(route_id)
+        waiting_agents = [a for a in route_agents if a.get("resumable")]
         if ended_record is not None:
             ended_at = _event_time(ended_record.get("ended_at"))
             route_agents = [a for a in route_agents if a["state"] != "running" or _event_time(a.get("at")) > ended_at]
+            # A scan time says when the agent was looked at, not that it ran after the recorded end.
+            waiting_agents = [
+                a for a in waiting_agents if not isinstance(a.get("at"), ScanTime) and _event_time(a.get("at")) > ended_at
+            ]
+        elif worker_alive is False:
+            # The wrapped worker's exit has no recorded time, so nothing shows a parked agent is newer.
+            waiting_agents = []
         live_agent = any(a["state"] == "running" for a in route_agents)
-        ended = ended_record is not None and not live_agent
+        open_agent = live_agent or bool(waiting_agents)
+        ended = ended_record is not None and not open_agent
         live_worker = worker_alive is True and ended_record is None
         dead_owner = owner_alive is False and not (live_agent or live_worker)
 
@@ -1723,7 +1746,7 @@ def _plan_routes(c: _Correlation, plans: list[dict]) -> list[dict]:
             route_status = "done"
         elif route_id in stale_by_route or dead_owner:
             route_status = "stale"
-        elif ended or (worker_alive is False and not live_agent):
+        elif ended or (worker_alive is False and not open_agent):
             route_status = "done"
         elif needs_review or cap_met is False:
             route_status = "review"
@@ -1811,6 +1834,7 @@ def _plan_routes(c: _Correlation, plans: list[dict]) -> list[dict]:
             worker_alive=worker_alive,
             launch_linked=route_id in subagent_by_route or route_id in worker_name_by_route or route_id in agents_by_route,
             agent_states=route_agents,
+            waiting_agent=waiting_agents[0] if waiting_agents else None,
         )
 
         route_entry: dict = {
@@ -2296,6 +2320,8 @@ class _Repository:
 
         self.open: list[int] = []
         self.finished: list[int] = []
+        # Finished only by a worker-ended record: a later running or waiting agent reopens these.
+        self.reopenable: set[str] = set()
         linked: set[str] = set()
         stale, ended = store.over["stale"], store.over["ended"]
         for sequence, (route_id, _, decision_id) in store.plans.items():
@@ -2307,8 +2333,11 @@ class _Repository:
                     if linked_obs is not None and not linked_obs.get("decision_id"):
                         linked.add(close_extra)
                 self.finished.append(sequence)
-            elif route_id in stale or route_id in ended or (obs is not None and obs.get("outcome") in OBSERVED_STATUSES):
+            elif route_id in stale or (obs is not None and obs.get("outcome") in OBSERVED_STATUSES):
                 self.finished.append(sequence)
+            elif route_id in ended:
+                self.finished.append(sequence)
+                self.reopenable.add(route_id)
             else:
                 self.open.append(sequence)
         seen: set[str] = set()
@@ -2577,9 +2606,11 @@ def _selected_routes(
             if follow_agents:
                 for running in repositories:
                     for state in running.agent_states.values():
-                        if state["state"] != "running" or not state["route_id"]:
+                        if not state["route_id"] or not (state["state"] == "running" or state.get("resumable")):
                             continue
                         for repository in owners.get(state["route_id"], ()):
+                            if state["state"] != "running" and state["route_id"] not in repository.reopenable:
+                                continue
                             plans = set(repository.store.plan_at[state["route_id"]])
                             if not plans <= repository.selected:
                                 repository.selected |= plans
@@ -2656,6 +2687,7 @@ def build_snapshot(
         and r.get("run_state") == "running"
         and r.get("run_evidence") == "model"
     )
+    waiting_count = sum(1 for r in routes if r.get("run_state") == "waiting")
     if limit is not None:
         over = [r for r in routes if r.get("route_status") not in ("routed", "review") and not r["running_verified"]]
         beyond = {id(r) for r in over[limit:]}
@@ -2685,6 +2717,7 @@ def build_snapshot(
         "route_count": route_count,
         "running_verified_count": len(wrapped_live) + len(running_agents),
         "running_reported_count": running_reported_count,
+        "waiting_count": waiting_count,
         "unrouted_agents": list(unrouted_by_identity.values()),
         "routes": routes,
     }

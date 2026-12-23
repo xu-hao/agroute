@@ -268,7 +268,7 @@ def _build_parser():
     p_list.add_argument(
         "--state",
         default=None,
-        help="Filter by route lifecycle (routed|review|stale|done|switched|cancelled) or howhard outcome (clean|loud|silent|interrupted|unscored) or running state (running|ended|planned|unknown)",
+        help="Filter by route lifecycle (routed|review|stale|done|switched|cancelled) or howhard outcome (clean|loud|silent|interrupted|unscored) or running state (running|waiting|ended|planned|unknown)",
     )
     shown = p_list.add_mutually_exclusive_group()
     shown.add_argument("--limit", type=int, default=50, help="Maximum routes to display (default: 50)")
@@ -640,6 +640,9 @@ def main(argv=None):
                     lines.append(
                         f"running: {res.get('running_verified_count', 0)} verified, "
                         f"{res.get('running_reported_count', 0)} model-reported (running? = model-reported)"
+                    )
+                    lines.append(
+                        f"waiting: {res.get('waiting_count', 0)} (stopped but resumable: needs a message or an outcome)"
                     )
                 for agent in unrouted:
                     lines.append(

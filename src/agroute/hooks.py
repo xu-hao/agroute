@@ -1116,7 +1116,7 @@ def _stop_reminder(open_items: list[tuple[Path, Path, dict]], *, closing: str) -
     return "\n".join(lines)
 
 
-def _handle_stop(config, host: str, payload: dict, now_dt) -> dict:
+def _handle_stop(config, host: str, payload: dict) -> dict:
     sid = _extract_session_id(payload)
     if not sid:
         return {}
@@ -1131,23 +1131,24 @@ def _handle_stop(config, host: str, payload: dict, now_dt) -> dict:
         # Antigravity encodes Stop payloads with protojson (`omitempty`), omitting `fullyIdle` when false.
         if not bool(payload.get("fullyIdle", False)):
             return {}
+        # The end of a turn is not the end of the conversation: remind once, and leave the routes open.
+        term_reason = str(payload.get("terminationReason") or "NO_TOOL_CALL")
+        cont_active = bool(payload.get("continuationActive", False)) or _nonneg_int(payload.get("executionNum")) > 0
+        if term_reason != "NO_TOOL_CALL" or cont_active:
+            return {}
         open_items = _open_routes_for_session(config, payload, sid)
         if not open_items:
             return {}
-        term_reason = str(payload.get("terminationReason") or "NO_TOOL_CALL")
-        cont_active = bool(payload.get("continuationActive", False)) or _nonneg_int(payload.get("executionNum")) > 0
-        if term_reason == "NO_TOOL_CALL" and not cont_active:
-            return {
-                "decision": "continue",
-                "reason": _stop_reminder(
-                    open_items,
-                    closing="Record the howhard observation or agr close for each before ending the turn.",
+        return {
+            "decision": "continue",
+            "reason": _stop_reminder(
+                open_items,
+                closing=(
+                    "Record the howhard observation or agr close for each finished or abandoned route before "
+                    "ending the turn. Leave a route open if its worker still has work to do."
                 ),
-            }
-        _mark_routes_stale(
-            config, open_items, session_id=sid, reason=term_reason.lower(), now_dt=now_dt
-        )
-        return {}
+            ),
+        }
 
     open_items = _open_routes_for_session(config, payload, sid)
     if not open_items:
@@ -1192,7 +1193,7 @@ def run_hook(config, event: str, raw_stdin: str, *, host: str | None = None, now
         if event in ("subagent-start", "subagent-stop"):
             return _handle_subagent(config, parsed, event, now_dt)
         if event == "stop":
-            return _handle_stop(config, eff_host, parsed, now_dt)
+            return _handle_stop(config, eff_host, parsed)
         if event == "session-end":
             return _handle_session_end(config, parsed, now_dt)
         return {}

@@ -383,7 +383,8 @@ def test_antigravity_stop_hook_requires_explicit_fully_idle_true_and_honors_exec
     assert router.show_route(planned["route_id"], all_repos=False)["route_status"] == "routed"
 
     # 2. When `fullyIdle` is `True` and `executionNum >= 1` (already nudged once this turn, even if
-    # `continuationActive` is omitted), `Stop` marks the abandoned route `stale` instead of looping forever!
+    # `continuationActive` is omitted), `Stop` lets the turn end instead of looping forever, and the route stays open:
+    # an idle coordinator is not evidence that its routes are abandoned.
     rc2, resp2 = _run_hook(
         monkeypatch,
         capsys,
@@ -398,7 +399,7 @@ def test_antigravity_stop_hook_requires_explicit_fully_idle_true_and_honors_exec
         },
     )
     assert rc2 == 0 and resp2 == {}
-    assert router.show_route(planned["route_id"], all_repos=False)["route_status"] == "stale"
+    assert router.show_route(planned["route_id"], all_repos=False)["route_status"] == "routed"
 
 
 @pytest.mark.asyncio
@@ -522,7 +523,7 @@ async def test_swarm_kill_and_subagent_kill_all_drop_routed_count_immediately_wh
     app = build_app(lambda: snap_after_kill, refresh_interval=60.0)
     async with app.run_test(size=(130, 28)) as pilot:
         await pilot.pause()
-        assert "2 routed · 0 running · 1 reported · 1 need outcome · 1 observed" in str(app.query_one("#route-subject", Static).render())
+        assert "2 routed · 0 running · 1 reported · 0 waiting · 1 need outcome · 1 observed" in str(app.query_one("#route-subject", Static).render())
         table = app.query_one("#routes", DataTable)
         assert table.get_row(r_beta["route_id"])[0].plain == "done*"
         assert table.get_row(r_beta["route_id"])[1].plain == "—"

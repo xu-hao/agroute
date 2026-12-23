@@ -101,7 +101,10 @@ while `howhard` owns model/effort selection, execution accounting, and writable 
      - Hooks cannot see most native agents finish, so you are the record of it. Every route
        needs a `howhard observe` or `agr close` (use `--status cancelled` for one you never
        launched or abandoned). The `Stop` hook lists your open routes, marks any with
-       `no linked launch`, and prints the exact commands; follow them. The failure modes
+       `no linked launch`, and prints the exact commands; follow them for finished and abandoned
+       work. It reminds once and never closes or marks a route, so you may end your turn while a
+       worker still has work to do. `run_state = waiting` means the worker stopped but a message can
+       resume it: message it, or record its outcome. The failure modes
        (`run_state = planned`, `run_evidence = model`) are in the "Native route protocol"
        section of the `agroute` reference documentation.
      - **Native launch failure / host 429 recovery**: If native delegation fails at launch
@@ -149,7 +152,7 @@ while `howhard` owns model/effort selection, execution accounting, and writable 
    `native` and `cli` modes while the worker execution, owning conversation (`owner_session`), and
    owning process remain active (dropping out of `routed_count` to `done` with `OUTCOME=—` once a
    `swarm` worker is killed or a CLI `worker_process` exits before scoring, or turning `stale` with
-   no wall-clock TTL via plugin `Stop`/`SessionEnd` hooks or coordinator exit if abandoned), then
+   no wall-clock TTL via the plugin `SessionEnd` hook or coordinator exit if abandoned), then
    `done` / `switched` / `cancelled`; `done*` retains a plan review warning, and unplanned
    `howhard` receipts display `—`. For a mid-task
    model switch, score only the first model's interruption (`--cause usage_limit`), use
