@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from copy import deepcopy
 import json
 from types import SimpleNamespace
@@ -30,6 +31,7 @@ from textual.containers import VerticalScroll  # noqa: E402
 from textual.events import Resize  # noqa: E402
 from textual.geometry import Size  # noqa: E402
 from textual.widgets import DataTable, Input, Label, OptionList, Static  # noqa: E402
+from tui_helpers import settle  # noqa: E402
 
 
 @pytest.mark.asyncio
@@ -45,7 +47,7 @@ async def test_codex_invocation_summary_keeps_brief_out_of_dashboard(field):
     )
     app = build_app(lambda: deepcopy(snapshot), refresh_interval=60.0)
     async with app.run_test(size=(150, 32)) as pilot:
-        await pilot.pause()
+        await settle(app, pilot)
         detail = str(app.query_one("#route-detail", Static).render())
         assert "spawn_agent" in detail and "Long worker instructions" not in detail
 
@@ -62,7 +64,7 @@ async def test_decision_trace_key_opens_receipt_and_missing_message():
 
     app = build_app(lambda: deepcopy(snapshot), decision_loader=load, refresh_interval=60.0)
     async with app.run_test(size=(150, 32)) as pilot:
-        await pilot.pause()
+        await settle(app, pilot)
         assert loaded == []
         await pilot.press("d")
         await pilot.pause()
@@ -113,7 +115,7 @@ async def test_decision_trace_context_toggle_shows_task_and_project_context():
         refresh_interval=60.0,
     )
     async with app.run_test(size=(120, 32)) as pilot:
-        await pilot.pause()
+        await settle(app, pilot)
         await pilot.press("d")
         await pilot.pause()
         trace_txt = str(app.screen.query_one("#trace-body", Static).render())
@@ -170,7 +172,7 @@ async def test_decision_trace_shows_short_project_description_not_captured_readm
     snap["routes"][1]["decision_id"] = None
     app = build_app(lambda: deepcopy(snap), decision_loader=lambda _row: receipt, refresh_interval=60.0)
     async with app.run_test(size=(120, 32)) as pilot:
-        await pilot.pause()
+        await settle(app, pilot)
         await pilot.press("d")
         await pilot.pause()
         trace_txt = str(app.screen.query_one("#trace-body", Static).render())
@@ -203,7 +205,7 @@ async def test_trace_scrolls_both_axes_with_black_ink_scrollbars():
     app = build_app(lambda: deepcopy(_make_snapshot()), decision_loader=lambda row: receipt,
                     refresh_interval=60.0)
     async with app.run_test(size=(100, 24)) as pilot:
-        await pilot.pause()
+        await settle(app, pilot)
         await pilot.press("d")
         await pilot.pause()
         scroll = app.screen.query_one("#show-scroll", VerticalScroll)
@@ -422,7 +424,7 @@ async def test_tui_renders_routes_modals_and_filters():
     app = build_app(lambda: deepcopy(snap), refresh_interval=60.0)
 
     async with app.run_test(size=(110, 28)) as pilot:
-        await pilot.pause()
+        await settle(app, pilot)
 
         subject = app.query_one("#route-subject", Static)
         assert "MACHINE │ AGROUTE │ [ROUTES] · quotas (u) │ 2 routed · 0 running · 0 reported · 0 waiting · 2 need outcome · 1 observed" in str(subject.render())
@@ -580,7 +582,7 @@ async def test_tui_handles_snapshot_error_gracefully():
 
     app = build_app(failing_factory, refresh_interval=60.0)
     async with app.run_test(size=(90, 24)) as pilot:
-        await pilot.pause()
+        await settle(app, pilot)
         subject = app.query_one("#route-subject", Static)
         assert "unavailable" in str(subject.render())
         detail = app.query_one("#route-detail", Static)
@@ -775,10 +777,10 @@ async def test_tui_automatically_probes_and_manual_probe_refreshes():
         calls.append(manual)
     app = build_app(lambda: deepcopy(_make_snapshot()), probe_factory=probe, refresh_interval=60)
     async with app.run_test(size=(100, 24)) as pilot:
-        await pilot.pause()
+        await settle(app, pilot)
         assert calls == [False]
         await pilot.press('P')
-        await pilot.pause()
+        await settle(app, pilot)
         assert calls == [False, True]
 
 
@@ -799,19 +801,18 @@ async def test_probe_single_flight_cooldown_and_manual_bypass():
     app = build_app(lambda: deepcopy(_make_snapshot()), probe_factory=probe, refresh_interval=60)
     try:
         async with app.run_test(size=(100, 24)) as pilot:
-            await pilot.pause()
-            assert entered.is_set()
+            assert await asyncio.to_thread(entered.wait, 5)
             await pilot.press('P')
             app.action_refresh()
             await pilot.pause()
             assert calls == [False]
             release.set()
-            await pilot.pause()
+            await settle(app, pilot)
             app.action_refresh()
             await pilot.pause()
             assert calls == [False]
             await pilot.press('P')
-            await pilot.pause()
+            await settle(app, pilot)
             assert calls == [False, True]
     finally:
         release.set()
@@ -951,7 +952,7 @@ async def test_tui_shows_estimated_credit_alongside_percentages():
 
     app = build_app(lambda: deepcopy(snap), refresh_interval=60.0)
     async with app.run_test(size=(140, 32)) as pilot:
-        await pilot.pause()
+        await settle(app, pilot)
 
         routes_table = app.query_one("#routes", DataTable)
         quotas_table = app.query_one("#quotas", DataTable)
@@ -1270,7 +1271,7 @@ effort = "high"
 
     app = build_app(lambda: router.snapshot(all_repos=False, now="2026-11-20T12:00:00Z"), refresh_interval=60.0)
     async with app.run_test(size=(130, 30)) as pilot:
-        await pilot.pause()
+        await settle(app, pilot)
         await pilot.press("u")
         await pilot.pause()
         quotas_table = app.query_one("#quotas", DataTable)
@@ -1360,7 +1361,7 @@ native_candidates = [{ model = "claude-sonnet-4-6", effort = "high" }]
     )
     app = build_app(lambda: router.snapshot(all_repos=False, now="2026-11-22T06:00:30Z"), refresh_interval=60.0)
     async with app.run_test(size=(160, 34)) as pilot:
-        await pilot.pause()
+        await settle(app, pilot)
         await pilot.press("u")
         await pilot.pause()
         quotas_table = app.query_one("#quotas", DataTable)

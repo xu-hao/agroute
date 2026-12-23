@@ -13,6 +13,7 @@ from agroute.cli import main
 textual = pytest.importorskip("textual", reason="the TUI dependency is not installed")
 from agroute.tui import build_app  # noqa: E402
 from textual.widgets import DataTable, Input, OptionList, Static  # noqa: E402
+from tui_helpers import settle  # noqa: E402
 
 
 def _seed_repo(tmp_path: Path) -> tuple[Path, Path, Path]:
@@ -390,7 +391,7 @@ async def test_tui_renders_separate_route_and_outcome_columns_and_done_review_ma
         refresh_interval=60.0,
     )
     async with app.run_test(size=(120, 28)) as pilot:
-        await pilot.pause()
+        await settle(app, pilot)
         table = app.query_one("#routes", DataTable)
         col_labels = [str(col.label) for col in table.ordered_columns]
         assert col_labels[:3] == ["ROUTE", "OUTCOME", "MODE"]
