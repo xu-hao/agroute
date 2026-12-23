@@ -23,8 +23,9 @@ using it; independently fresh providers remain available.
 
 Emitted cells carry a per-token `rate_card` when agroute can price their model. `agroute` is
 100% offline for pricing and never fetches rates over the network: prices come from user/project
-configuration, `<state_root>/prices.json` written via `agr prices resolve --file <path>`, or
-the built-in catalog. Some cards are labelled guesses, with a `source` starting `guess:`.
+configuration, the saved prices written via `agr prices resolve --file <path>`
+(`<state_root>/prices.json`, then the per-user shared `<spool_dir>/prices.json` that every
+repository without an explicit state directory reads), or the built-in catalog. Some cards are labelled guesses, with a `source` starting `guess:`.
 Whenever `agr candidates --host HOST --json` (or `agr prices pending --host HOST --json`)
 returns a non-null `price_request`, inspect `price_request.unpriced_models` and fulfill
 `price_request.contract` once before calling `howhard`:
@@ -36,7 +37,7 @@ agr prices pending --host agy --json
 # 2. Write resolutions (`"priced"`, `"alias"`, or `"unlisted"` with `checked_sources` after a live web lookup) and persist locally
 agr prices resolve --file /tmp/task-price-resolutions.json --json
 
-# 3. Re-emit candidates now that prices.json is populated
+# 3. Re-emit candidates now that the saved prices are populated
 agr candidates --host agy --output /tmp/task-candidates.json --json
 ```
 

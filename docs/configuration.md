@@ -34,7 +34,8 @@ Prices follow the {ref}`rate-card precedence <price-precedence>`:
   valid across hosts and surfaces) and emit a routing warning when they match no configured or
   discovered candidate on an enabled agent. See {ref}`per-model user prices <per-model-prices>`.
 - Otherwise the non-expired snapshot entry from `agr prices resolve --file <path>`
-  (`<state_root>/prices.json`) or the built-in catalog prices the cell, whichever took effect
+  (`<state_root>/prices.json`, then the per-user
+  {ref}`shared price file <shared-price-file>`) or the built-in catalog prices the cell, whichever took effect
   later (or via a labelled `"alias"` guess; see {ref}`calling-agent price resolution <calling-agent-price-resolution>`).
 
 A configured candidate `rate_card`'s `model` must match the cell's emitted qualified model ID

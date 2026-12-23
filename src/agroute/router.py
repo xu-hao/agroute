@@ -18,7 +18,7 @@ from .price_store import (
     PENDING_FORMAT,
     build_price_request,
     planned_cell_price,
-    read_snapshot,
+    read_effective_snapshot,
     resolve_prices,
     show_prices,
     snapshot_path,
@@ -664,7 +664,11 @@ class Router:
         pending_prices: dict[str, dict] = {}
         credit_calibration_out: dict[str, dict] = {}
         # Execution planning needs eligibility only, so it never depends on price state.
-        snapshot = read_snapshot(self.config) if priced and agent_order else None
+        snapshot, price_warning = (
+            read_effective_snapshot(self.config, now_dt) if priced and agent_order else (None, None)
+        )
+        if price_warning is not None:
+            warnings.append(price_warning)
 
         for name in agent_order:
             cfg = self.config.agents[name]
@@ -915,7 +919,7 @@ class Router:
         else:
             agent_order = [host] + [a for a in registered_agents() if a != host]
 
-        snapshot = read_snapshot(self.config)
+        snapshot, price_warning = read_effective_snapshot(self.config, now_dt)
         pending_prices: dict[str, dict] = {}
         for name in agent_order:
             cfg = self.config.agents[name]
@@ -948,14 +952,15 @@ class Router:
             "state_path": str(snapshot_path(self.config)),
             "pending_count": len(req["unpriced_models"]) if req else 0,
             "price_request": req,
+            "warnings": [price_warning] if price_warning is not None else [],
         }
 
     def prices_resolve(self, payload, *, now=None):
-        """Validate and store calling-agent model price resolutions in `<state_root>/prices.json`."""
+        """Validate and store calling-agent price resolutions in `<state_root>/prices.json` and the shared file."""
         return resolve_prices(self.config, payload, _now_utc(now))
 
     def prices_show(self, *, now=None):
-        """Show stored calling-agent price resolutions in `<state_root>/prices.json`."""
+        """Show stored calling-agent price resolutions in `<state_root>/prices.json` and the shared file."""
         return show_prices(self.config, _now_utc(now))
 
     def candidates(self, host=None, *, include_agents=None, profile: str | None = None, now=None):

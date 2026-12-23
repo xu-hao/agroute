@@ -154,17 +154,19 @@ For each cell, the first rule that applies sets its price. Higher rules come fir
    `native_candidates` or `cli_candidates`.
 2. **A per-model user price**: `[agents.<agent>.prices."<model>"]`. See
    {ref}`per-model-prices`.
-3. **Non-expired `<state_root>/prices.json` resolution or the built-in catalog**
-   (see {ref}`calling-agent-price-resolution`):
-   - If `<state_root>/prices.json` holds an active (`resolved_at <= evaluated_at < expires_at`)
+3. **Non-expired saved resolution or the built-in catalog**
+   (see {ref}`calling-agent-price-resolution`). The saved entry for a catalog key is the
+   repository's own entry in `<state_root>/prices.json` while it is unexpired, and otherwise an
+   unexpired entry in the {ref}`shared price file <shared-price-file>`:
+   - If the saved entry is an active (`resolved_at <= evaluated_at < expires_at`)
      `"unlisted"` entry for the catalog key, the cell stays unpriced and is omitted from
      `price_request` until `expires_at` **unless** the built-in catalog carries an active card
      whose `effective_at >= resolved_at`, in which case the built-in card supersedes the older
      `"unlisted"` entry.
-   - If `<state_root>/prices.json` holds an active `"alias"` entry (`alias_of`), the cell resolves
+   - If the saved entry is an active `"alias"` entry (`alias_of`), the cell resolves
      to `alias_of`'s card and emits a labelled guess (`source = "guess: <reason>; priced as
      <alias_of> from <version>"`, `version = "agroute-guess-2026-11-12"`).
-   - Otherwise the later-effective of an active `"priced"` entry in `<state_root>/prices.json`
+   - Otherwise the later-effective of an active `"priced"` saved entry
      (`effective_at = resolved_at`) and the built-in catalog card (`effective_at` at the start of
      its active period) wins; on an exact tie, the built-in card wins. Either side applies only
      once its `effective_at` has passed.
@@ -196,11 +198,14 @@ is the later of the verification time and its period's start:
 - A price already in force at verification is effective from `2026-11-12T02:18:20Z`.
 - A published scheduled change is effective from its own start, at UTC midnight. For
   example, `gemini-4-argon` changes on `2026-12-01T00:00:00Z`.
+- A model added at a later check is effective from that check, at UTC midnight:
+  `gpt-6.2-*` and `gemini-4-neon` from `2026-11-21T00:00:00Z`, `claude-opus-5-6` and
+  `claude-sonnet-5-6` from `2026-12-23T00:00:00Z`.
 - No built-in card applies before the verification time.
 
 | Provider | Source (`source`, `version`) | Mapping onto the six categories |
 | --- | --- | --- |
-| Anthropic | [Claude API pricing](https://platform.claude.com/docs/en/about-claude/pricing), `anthropic-list-2026-11-12` | `input` = base input; `output`; `cache_read` = cache hits and refreshes; `cache_write` and `cache_write_5m` = 5-minute cache write; `cache_write_1h` = 1-hour cache write. |
+| Anthropic | [Claude API pricing](https://platform.claude.com/docs/en/about-claude/pricing), `anthropic-list-2026-11-12` (and `anthropic-list-2026-12-23` for `claude-opus-5-6` and `claude-sonnet-5-6`) | `input` = base input; `output`; `cache_read` = cache hits and refreshes; `cache_write` and `cache_write_5m` = 5-minute cache write; `cache_write_1h` = 1-hour cache write. |
 | OpenAI | [OpenAI API pricing](https://developers.openai.com/api/docs/pricing), `openai-list-2026-11-12` (and `openai-list-2026-11-21` for `gpt-6.2-*`) | Standard short-context rows. `cache_read` = cached input. `cache_write`, `cache_write_5m` and `cache_write_1h` all equal the default 30-minute cache write (1.25x input). The optional 12-hour write (2.5x input) is not represented: Codex writes at the default lifetime, and `howhard`'s Codex usage collection records every Codex write as `cache_write`, with zero 5m and 1h tokens. |
 | Google | [Google Cloud generative AI pricing](https://cloud.google.com/vertex-ai/generative-ai/pricing) (Global, Standard), `google-cloud-list-2026-11-12` (and `google-cloud-list-2026-11-21` for `gemini-4-neon`) | `cache_read` = cached input (implicit caching). All three write categories equal input, because implicit caching bills writes as ordinary input. The per-hour storage price of explicit caches is excluded. Antigravity overage credits are consumed at Gemini Enterprise (Google Cloud) consumption pricing. For these models, the Global rates equal the Gemini Developer API list prices. |
 | Open-weight market estimate (`openai-oss`) | `published open-weight market estimate (gpt-oss-120b)`, `openai-oss-estimate-2026-11-12` | Only for `gpt-oss-120b`, which has no first-party list price. `input`, `output`, and `cache_read` reflect published open-weight token market rates; all three writes equal input. |
@@ -220,8 +225,10 @@ Catalog prices in USD per million tokens:
 | `claude-fable-5-2`, `claude-mythos-5-2` | 8 | 40 | 0.20 | 10 | 16 |
 | `claude-fable-5-1`, `claude-mythos-5-1` | 10 | 50 | 0.25 | 12.50 | 20 |
 | `claude-fable-5`, `claude-mythos-5` | 10 | 50 | 1 | 12.50 | 20 |
+| `claude-opus-5-6` (from 2026-12-23) | 4 | 20 | 0.20 | 5 | 8 |
 | `claude-opus-5-5` | 4 | 20 | 0.20 | 5 | 8 |
 | `claude-opus-5`, `claude-opus-4-8`, `claude-opus-4-7`, `claude-opus-4-6`, `claude-opus-4-5` | 5 | 25 | 0.50 | 6.25 | 10 |
+| `claude-sonnet-5-6` (from 2026-12-23) | 2 | 10 | 0.10 | 2.50 | 4 |
 | `claude-sonnet-5-5` | 2 | 10 | 0.10 | 2.50 | 4 |
 | `claude-sonnet-5` | 2 | 10 | 0.20 | 2.50 | 4 |
 | `claude-sonnet-4-6`, `claude-sonnet-4-5` | 3 | 15 | 0.30 | 3.75 | 6 |
@@ -318,8 +325,9 @@ cards turns the comparison off. Prefer six-rate entries.
 ### Calling-agent price resolution (`price_request` and `agr prices`)
 
 `agroute` never fetches prices over the network. Instead, whenever model discovery surfaces a
-catalog key that has no configured price, no active built-in catalog card, and no active entry in
-`<state_root>/prices.json` (or whose `<state_root>/prices.json` entry has expired),
+catalog key that has no configured price, no active built-in catalog card, and no active saved
+entry in `<state_root>/prices.json` or the {ref}`shared price file <shared-price-file>` (or whose
+saved entries have all expired),
 `agr candidates --json`, `agr inventory --json`, and
 `agr prices pending [--host HOST] [--include-agents ...] [--json]` emit a deterministic
 `price_request` (`format = "agroute-price-request-v1"`, or `null` when nothing is pending):
@@ -350,8 +358,50 @@ catalog key that has no configured price, no active built-in catalog card, and n
 `<state_root>/prices.json` (`format = "agroute-price-snapshot-v2"`) atomically under the store
 identity lock, and repairs an unreadable snapshot if one existed. `agr prices show [--json]`
 inspects stored entries with active/expired status annotations. `candidates`, `inventory`, and
-`prices show` refuse an unreadable or unclaimed `prices.json` and direct the caller to
-`agr prices resolve --file <path>`. `plan` never reads `prices.json`.
+`prices show` refuse an unreadable or unclaimed `<state_root>/prices.json` and direct the caller
+to `agr prices resolve --file <path>`. `plan` never reads `prices.json`.
+
+(shared-price-file)=
+#### Shared looked-up prices
+
+A price looked up in one repository serves every repository of the same user. After saving
+the repository's own file, `agr prices resolve` merges the same entries into
+`<spool_dir>/prices.json`, where `<spool_dir>` is
+`${AGROUTE_SPOOL_DIR:-${XDG_DATA_HOME:-~/.local/share}/agroute}`. The file has the same format,
+validation and expiry as `<state_root>/prices.json`, including the one-day default for
+`"unlisted"`. agroute still never fetches a price over the network: the shared file holds only
+what calling agents resolved.
+
+| State selection | Shared price file |
+| --- | --- |
+| Default | Read by `candidates`, `inventory`, `prices pending`, `prices show`, `plan` and `close --switched-to`; written by `prices resolve` |
+| `--state-dir`, `AGROUTE_STATE_DIR`, configured `state_dir`, or `Router(..., state_directory=...)` | Neither read nor written |
+| `AGROUTE_DISABLE_SPOOL` set | Neither read nor written |
+
+- **Precedence.** Configured candidate prices and per-model user prices win as before. For
+  each catalog key, the repository's own entry applies while it is unexpired; an unexpired
+  shared entry applies when the repository has no entry or only an expired one. The entry that
+  applies then competes with the built-in catalog exactly as a saved entry always has. A model
+  whose saved entries have all expired is requested again.
+- **Concurrent writers.** The merge holds an exclusive lock on `<spool_dir>/prices.lock` from
+  read through atomic replacement, so repositories resolving at the same time keep each
+  other's entries; the later write wins for the same key. The lock is taken after the
+  repository's own locks are released.
+- **Alias targets.** Each file stays valid on its own. When a new `"alias"` names a target that
+  only the other file holds, that target's entry is copied in with its expiry unchanged.
+- **Failures never block.** A missing shared file is simply empty. An unreadable or invalid
+  one is ignored: routing continues from the repository's own file and the built-in catalog,
+  and `warnings` of `candidates`, `inventory`, `prices pending`, `plan` and `close` gains
+  `shared prices ignored: ...`. The next `agr prices resolve` replaces such a file and reports
+  `replaced unreadable shared prices: ...`. When the shared file cannot be written, the
+  repository's own save still succeeds, the command exits 0, and the report carries
+  `shared prices not updated at <path>: ...`.
+
+The `agroute-price-resolve-v1` report names the file in `shared_path` (`null` for an isolated
+state) and lists these messages in `warnings`; `agroute-price-pending-v1` also carries
+`warnings`. `agr prices show` describes each file on its own: the repository's entries at
+the top level as before, and the shared file under `shared` (`path`, `exists`, `updated_at`,
+`models`; `null` for an isolated state).
 
 (pricing-unpriced-cells)=
 ### Unpriced cells turn off cost comparison
@@ -1140,7 +1190,9 @@ and `agr show <id> --json` return it. This price is frozen: later configuration 
 usage accounting instead of looking the price up after the run. Price state never changes
 eligibility. If `prices.json` is unreadable and no configured price applies, the plan still
 resolves with `rate_card: null`, and `warnings` gains a
-`plan: rate card unavailable for <model>: ...` entry.
+`plan: rate card unavailable for <model>: ...` entry. An unusable
+{ref}`shared price file <shared-price-file>` is ignored instead: the price comes from the
+remaining sources and `warnings` gains `plan: shared prices ignored: ...`.
 
 To price measured usage, copy the plan's `rate_card` unchanged into the optional `rate_card`
 field of a `howhard-usage-manifest-v1`, and set the manifest's `provider` and `service_tier`
@@ -2054,7 +2106,8 @@ contribute within cleanly bounded quota intervals. Cancellation releases its res
 A continuation route stores its own {ref}`frozen cell price <plan-rate-card>`, resolved
 offline at close time: a price on the configured candidate for that model, effort, and surface
 (`native` when the target is the route's host, otherwise `cli`), then the per-model user price,
-then `prices.json` or the built-in catalog. Closing never probes usage, discovers models, or
+then the saved prices (`prices.json` and the {ref}`shared price file <shared-price-file>`) or
+the built-in catalog. Closing never probes usage, discovers models, or
 re-runs `--profile` candidate admission: a `--switched-to` continuation route intentionally
 leaves `profile` unset (`null`) even when the superseded parent route carried a profile (use
 `agr plan --profile NAME --replaces ROUTE_ID` when full profile admission and `profile`

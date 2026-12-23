@@ -160,13 +160,15 @@ def _build_parser():
     _add_common_flags(p_p_pending)
 
     p_p_resolve = prices_sub.add_parser(
-        "resolve", help="Validate and store calling-agent model price resolutions in <state_root>/prices.json"
+        "resolve",
+        help="Validate and store calling-agent model price resolutions in <state_root>/prices.json and the shared file",
     )
     p_p_resolve.add_argument("--file", required=True, help="Path to JSON resolution payload")
     _add_common_flags(p_p_resolve)
 
     p_p_show = prices_sub.add_parser(
-        "show", help="Inspect stored calling-agent model price entries in <state_root>/prices.json"
+        "show",
+        help="Inspect stored calling-agent model price entries in <state_root>/prices.json and the shared file",
     )
     _add_common_flags(p_p_show)
 

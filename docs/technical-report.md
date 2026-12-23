@@ -157,7 +157,9 @@ to their precedence rules. Alias estimates and unlisted models remain identifiab
 The runtime does not fetch price lists from the network. An unresolved discovered
 model creates a `price_request` for the calling agent, which can supply official
 rates, identify an alias, or record that a model is unlisted. The response is
-validated and stored locally with expiry before candidates are emitted again.
+validated and stored locally with expiry before candidates are emitted again. The same
+validated entries are kept in a per-user file, so a lookup made in one repository serves
+the user's other repositories.
 
 A rate card describes token-price estimates. It is not evidence of the user's
 subscription invoice or a native provider's exact credit-consumption formula.

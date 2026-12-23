@@ -4,8 +4,9 @@ The built-in catalog is a hardcoded snapshot of published list prices, verified 
 provider's pricing page at ``VERIFIED_AT`` and updated in this package when prices are
 re-checked. A price in force at verification takes effect at ``VERIFIED_AT``; a published
 future change takes effect at its own start. Unknown or newer discovered models are resolved
-offline by the calling agent into ``<state_root>/prices.json``. Every card follows the
-``howhard-rate-card-v1`` contract: USD per million tokens in six categories.
+offline by the calling agent into ``<state_root>/prices.json`` and the per-user shared copy.
+Every card follows the ``howhard-rate-card-v1`` contract: USD per million tokens in six
+categories.
 """
 
 from copy import deepcopy
@@ -16,6 +17,7 @@ RATE_CARD_FORMAT = "howhard-rate-card-v1"
 RATE_CATEGORIES = ("input", "output", "cache_read", "cache_write", "cache_write_5m", "cache_write_1h")
 VERIFIED_AT = "2026-11-12T02:18:20+00:00"
 VERIFIED_AT_2026_11_21 = "2026-11-21T00:00:00+00:00"
+VERIFIED_AT_2026_12_23 = "2026-12-23T00:00:00+00:00"
 GUESS_VERSION = "agroute-guess-2026-11-12"
 USER_SOURCE = "user config"
 USER_VERSION = "user-config"
@@ -24,6 +26,11 @@ _ANTHROPIC = {
     "provider": "anthropic",
     "source": "https://platform.claude.com/docs/en/about-claude/pricing",
     "version": "anthropic-list-2026-11-12",
+}
+_ANTHROPIC_2026_12_23 = {
+    "provider": "anthropic",
+    "source": "https://platform.claude.com/docs/en/about-claude/pricing",
+    "version": "anthropic-list-2026-12-23",
 }
 _OPENAI = {
     "provider": "openai",
@@ -109,12 +116,16 @@ _CATALOG = {
     "claude-mythos-5-1": _entry(_ANTHROPIC, (VERIFIED_AT, anthropic_rates(10, 50, 0.25, 12.50, 20))),
     "claude-fable-5": _entry(_ANTHROPIC, (VERIFIED_AT, anthropic_rates(10, 50, 1, 12.50, 20))),
     "claude-mythos-5": _entry(_ANTHROPIC, (VERIFIED_AT, anthropic_rates(10, 50, 1, 12.50, 20))),
+    "claude-opus-5-6": _entry(_ANTHROPIC_2026_12_23, (VERIFIED_AT_2026_12_23, anthropic_rates(4, 20, 0.20, 5, 8))),
     "claude-opus-5-5": _entry(_ANTHROPIC, (VERIFIED_AT, anthropic_rates(4, 20, 0.20, 5, 8))),
     "claude-opus-5": _entry(_ANTHROPIC, (VERIFIED_AT, anthropic_rates(5, 25, 0.50, 6.25, 10))),
     "claude-opus-4-8": _entry(_ANTHROPIC, (VERIFIED_AT, anthropic_rates(5, 25, 0.50, 6.25, 10))),
     "claude-opus-4-7": _entry(_ANTHROPIC, (VERIFIED_AT, anthropic_rates(5, 25, 0.50, 6.25, 10))),
     "claude-opus-4-6": _entry(_ANTHROPIC, (VERIFIED_AT, anthropic_rates(5, 25, 0.50, 6.25, 10))),
     "claude-opus-4-5": _entry(_ANTHROPIC, (VERIFIED_AT, anthropic_rates(5, 25, 0.50, 6.25, 10))),
+    "claude-sonnet-5-6": _entry(
+        _ANTHROPIC_2026_12_23, (VERIFIED_AT_2026_12_23, anthropic_rates(2, 10, 0.10, 2.50, 4))
+    ),
     "claude-sonnet-5-5": _entry(_ANTHROPIC, (VERIFIED_AT, anthropic_rates(2, 10, 0.10, 2.50, 4))),
     "claude-sonnet-5": _entry(_ANTHROPIC, (VERIFIED_AT, anthropic_rates(2, 10, 0.20, 2.50, 4))),
     "claude-sonnet-4-6": _entry(_ANTHROPIC, (VERIFIED_AT, anthropic_rates(3, 15, 0.30, 3.75, 6))),
@@ -204,7 +215,7 @@ def _active_snapshot_entry(key, at, snapshot):
 
 
 def resolve_price(key, at, snapshot=None, *, _seen=()):
-    """Resolve catalog ``key`` at ``at`` from ``prices.json`` (non-expired) and ``_CATALOG``."""
+    """Resolve catalog ``key`` at ``at`` from the saved prices (non-expired) and ``_CATALOG``."""
     if key is None or key in _seen:
         return None
     if key in _TIER_GUESSES:
