@@ -130,7 +130,7 @@ def test_user_file_passed_with_config_is_refused_with_a_way_out(tmp_path, monkey
 
 @pytest.mark.parametrize("setting", USER_ONLY)
 @pytest.mark.parametrize("explicit", [False, True], ids=["project-file", "config-flag"])
-def test_refusal_without_user_configuration_says_it_is_ignored(tmp_path, monkeypatch, capsys, explicit, setting):
+def test_refusal_without_user_configuration_says_it_was_not_loaded(tmp_path, monkeypatch, capsys, explicit, setting):
     user = _user_config(tmp_path, monkeypatch, "")
     cfg = _config(tmp_path, setting + "\n")
     monkeypatch.chdir(tmp_path)
@@ -139,7 +139,7 @@ def test_refusal_without_user_configuration_says_it_is_ignored(tmp_path, monkeyp
     captured = capsys.readouterr()
     assert captured.out == ""
     assert f"{cfg}: agents.claude.cli_" in captured.err
-    assert f"only in your user configuration ({user}), which --no-user-config ignores" in captured.err
+    assert f"only in your user configuration ({user}), and no user configuration was loaded here" in captured.err
 
 
 @pytest.mark.parametrize("text", [
@@ -164,6 +164,8 @@ def test_load_config_refuses_every_toml_spelling_and_a_symlinked_project_file(
             load_config(path, project=tmp_path, include_user_config=include_user_config)
         assert str(refused.value).startswith(f"{target}: agents.claude.cli_")
         assert " is not allowed in a " in str(refused.value)
+        # Internal callers skip the user configuration too, when nobody passed the flag.
+        assert "--no-user-config" not in str(refused.value)
 
 
 @pytest.mark.parametrize("host", ["agy", "claude"])

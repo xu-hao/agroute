@@ -10,11 +10,12 @@
   the worker command as `--permission-mode` and `--allowedTools`, including the `claude` fallback
   command of a native plan, and a resumed worker keeps the permissions it was launched with. Both
   are unset by default, which leaves the command unchanged. `bypassPermissions` removes Claude's
-  permission checks, and an allowlist such as `["Bash"]` permits every shell command, so
-  `bypassPermissions` and `cli_allowed_tools` are allowed only in your user configuration: agroute
-  refuses a project `agroute.toml` or `--config` file that sets either. A project file can still set
-  the other modes for everyone who runs `agr` in that checkout. Read "Permissions of Claude CLI
-  workers" in the reference before you use these settings.
+  permission checks, and an allowlist such as `["Bash"]` permits every shell command (except in
+  `auto` mode, where Claude's documentation says broad shell rules are dropped and its classifier
+  decides), so `bypassPermissions` and `cli_allowed_tools` are allowed only in your user
+  configuration: agroute refuses a project `agroute.toml` or `--config` file that sets either. A
+  project file can still set the other modes for everyone who runs `agr` in that checkout. Read
+  "Permissions of Claude CLI workers" in the reference before you use these settings.
 
 ## 0.16.0 — 2026-12-21
 

@@ -1012,9 +1012,12 @@ cli_allowed_tools = ["Bash(git diff *)", "Bash(npm test)"]
   entry is one Claude tool rule: a tool name, optionally followed by a specifier in parentheses.
   Empty entries, entries that start with `-`, and several rules in one entry are refused.
   A specifier may contain parentheses, but `claude` ends a rule in this flag at the first space or
-  comma after a `)` (checked with Claude Code 2.1.357). So `Edit(./Finance (2024)/**)` works, and
+  comma after a `)` that is not inside another pair. So `Edit(./Finance (2024)/**)` is accepted, and
   `Edit(./Finance (2024) old/**)` is refused because `claude` would read it as two rules. Put such a
-  rule under `permissions.allow` in Claude's own settings instead.
+  rule under `permissions.allow` in Claude's own settings instead. Claude's documentation does not
+  describe this splitting. It was observed only in the warnings that Claude Code 2.1.357 prints about
+  rules given to `--allowedTools` and `--disallowedTools`, without starting a worker, so other
+  versions may split differently.
 
 With both unset, `agroute` passes neither flag and the worker command is unchanged. It never picks
 a mode itself, and it neither reads nor writes Claude's own settings, which Claude Code still
@@ -1033,7 +1036,10 @@ applies. The settings exist only for `claude`; other agents refuse them as unkno
 | `bypassPermissions` | Do almost anything your user account can: run any command, change any file, use the network. **This removes the permission checks**, including those that protect `.git` and `.claude`. Use it only in an isolated container or virtual machine. |
 
 An allowlist adds permissions and never limits them. Rules in Claude's own settings still apply,
-and so does the mode. `Bash` without a specifier allows every shell command.
+and so does the mode. `Bash` without a specifier allows every shell command, except in `auto` mode.
+[Claude's documentation](https://code.claude.com/docs/en/permission-modes) says that `auto` drops
+broad shell rules and lets its classifier decide, while narrow rules such as `Bash(npm test)` stay
+in effect.
 
 **Who can set this.** `bypassPermissions` and `cli_allowed_tools` are allowed only in your user
 configuration (`${XDG_CONFIG_HOME:-~/.config}/agroute/config.toml`, or the file
@@ -1045,8 +1051,9 @@ same rule applies to it, even if it is your user configuration file. With `--no-
 neither `bypassPermissions` nor `cli_allowed_tools` can be used.
 
 A project file can set `cli_permission_mode` to any other mode, or to `""` to pass none. Its value
-replaces yours, even when it permits more. Your allowlist applies in every checkout, whatever mode
-the project sets.
+replaces yours, even when it permits more. Your allowlist is passed to the worker in every checkout,
+whatever mode the project sets, but in `auto` mode Claude drops its broad shell rules as described
+above.
 
 **What a project file can still do.** `agroute` has no trust check for project configuration and
 prints no warning, so a repository can still give a worker, or itself, wide access on the machine

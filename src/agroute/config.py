@@ -94,6 +94,7 @@ _CLAUDE_KEYS = ("cli_permission_mode", "cli_allowed_tools")
 # One Claude tool rule: `Tool` or `Tool(specifier)`, never a flag or several rules in one entry.
 # `claude --allowedTools` does not match nested parentheses: any `)` ends the group, and a space or
 # comma outside a group ends the rule. So `Edit(./a (b)/**)` is one rule and `Edit(./a (b) c)` is two.
+# This is undocumented; it was observed in the rule warnings of Claude Code 2.1.357.
 _CLAUDE_TOOL_RULE = re.compile(
     r"[^\s,()-][^\s,()]*"
     r"(?:\([^)\x00-\x1f\x7f]+\)(?:[^\s,(\x00-\x1f\x7f]|\([^)\x00-\x1f\x7f]*\))*(?<=\)))?"
@@ -685,7 +686,10 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
             layer = "a file passed with --config, which follows the project rule" if explicit else "a project file"
             user_path = _resolve_default_user_config_path()
             if not include_user_config:
-                remedy = f"It is allowed only in your user configuration ({user_path}), which --no-user-config ignores"
+                remedy = (
+                    f"It is allowed only in your user configuration ({user_path}), "
+                    "and no user configuration was loaded here"
+                )
             elif config_path == user_path:
                 remedy = "This is your user configuration file: " + (
                     "run agr without --config" if explicit else "keep it apart from the project file"
