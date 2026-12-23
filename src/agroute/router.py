@@ -1853,10 +1853,15 @@ class Router:
             project=self.config.capture_root,
             scope=scope,
         )
+        # Keep the state directory this router had. One that comes from the project file is not
+        # passed on, so that it still needs its approval.
+        keep_state = self._state_directory
+        if keep_state is None and self.config.explicit_state and not self.config.state_needs_approval:
+            keep_state = self.config.state_root
         self.config = load_config(
             self.config.config_path,
             project=self.config.capture_root,
-            state_directory=self._state_directory,
+            state_directory=keep_state,
             include_user_config=True,
         )
         return res

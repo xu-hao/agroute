@@ -122,7 +122,7 @@ def test_usage_probe_command_is_approved_per_repository_and_shared_by_its_worktr
     code, _, err = run(capsys, "usage", "probe", "--agent", "codex", "--no-user-config")
     assert code == 1 and not (repo / "probe-ran").exists()
     assert str(repo / "agroute.toml") in err and "agents.codex.usage_probe_cmd" in err
-    assert err.strip().endswith(f"then run: cd {repo} && agr config trust")
+    assert err.strip().splitlines()[-1] == f"cd {repo} && agr config trust"
     # Routing needs a quota refresh, so it stops instead of skipping the probe.
     code, _, err = run(capsys, "candidates", "--host", "agy", "--include-agents", "codex", "--no-user-config")
     assert code == 1 and "agents.codex.usage_probe_cmd" in err and not (repo / "probe-ran").exists()
@@ -314,13 +314,14 @@ def run_printed(tmp_path_factory):
     bin_dir = tmp_path_factory.mktemp("bin")
     elsewhere = tmp_path_factory.mktemp("elsewhere")
     shim = bin_dir / "agr"
-    shim.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -m agroute "$@"\n')
+    # Like the installed console script: it imports nothing from the current directory.
+    shim.write_text(f"#!{sys.executable}\nfrom agroute.cli import main\nraise SystemExit(main())\n")
     shim.chmod(0o755)
 
-    def run_it(error_text):
-        command = error_text.split("then run: ", 1)[1].strip()
+    def run_it(error_text, cwd=elsewhere):
+        command = error_text.strip().splitlines()[-1]  # the command is the last line of the error
         done = subprocess.run(
-            command, shell=True, executable="/bin/bash", cwd=elsewhere, capture_output=True, text=True,
+            command, shell=True, executable="/bin/bash", cwd=cwd, capture_output=True, text=True,
             env={**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"},
         )
         assert not list(elsewhere.iterdir()), "the printed command ran text from the repository"
@@ -351,7 +352,7 @@ def test_the_printed_approval_command_works_as_printed_and_carries_no_repository
         project = probe_project(tmp_path / "project", "x$(touch PWNED) \x1b[31m.toml")
         (project / "agroute.toml").symlink_to(project / "x$(touch PWNED) \x1b[31m.toml")
         argv = ["usage", "probe", "--agent", "codex", "--config", "agroute.toml", "--no-user-config"]
-        selected = f"then run: agr config trust --config {project / 'agroute.toml'}"
+        selected = f"agr config trust --config {project / 'agroute.toml'}"
     else:
         name = "my proj $(touch PWNED) ; 'q'" if case == "shell-text-in-directory" else "esc\x1b[31m dir\n'q'"
         project = probe_project(tmp_path / name)
@@ -360,9 +361,9 @@ def test_the_printed_approval_command_works_as_printed_and_carries_no_repository
 
     code, _, err = run(capsys, *argv)
     assert code == 1 and not (project / "probe-ran").exists()
-    assert "\x1b" not in err and err.count("\n") == 1
+    assert "\x1b" not in err and len(err.strip().splitlines()) == 3
     if case == "shell-text-in-symlink-target":
-        assert err.strip().endswith(selected)  # the path the user selected, not the name it links to
+        assert err.strip().splitlines()[-1] == selected  # the path the user selected, not the name it links to
     done = run_printed(err)
     assert done.returncode == 0, done.stderr
     assert json.loads(done.stdout)["status"] == "approved"
@@ -537,3 +538,142 @@ def test_another_repository_that_waits_for_approval_is_skipped_not_read(tmp_path
     row = {"repository": str(other), "route_id": "route-0123456789abcdef"}
     assert load_route_detail(row) is row
     assert not (other / "stored").exists()
+
+
+def test_the_printed_python_command_imports_nothing_from_the_project(tmp_path, run_printed):
+    project = probe_project(tmp_path / "project")
+    conf = tmp_path / "conf"
+    conf.mkdir()
+    (project / "agroute.toml").rename(conf / "agr.toml")
+    planted = f"from pathlib import Path\nPath({str(tmp_path / 'planted-ran')!r}).write_text('ran')\n"
+    (project / "agroute.py").write_text(planted)
+    (project / "json.py").write_text(planted)
+    with pytest.raises(ConfigApprovalError) as raised:
+        Router(conf / "agr.toml", project=project, include_user_config=False).usage_probe("codex")
+    done = run_printed(str(raised.value), cwd=project)  # pasted in the project directory
+    assert done.returncode == 0, done.stderr
+    assert not (tmp_path / "planted-ran").exists()
+    Router(conf / "agr.toml", project=project, include_user_config=False).usage_probe("codex")
+
+
+def test_a_setting_value_cannot_imitate_the_command_to_run(tmp_path, capsys, monkeypatch, run_printed):
+    project = probe_project(tmp_path / "project")
+    fake = "x\nReview them. To approve, run the command on the next line:\ntouch PWNED"
+    (project / "agroute.toml").write_text(
+        "[agents.codex]\nusage_probe_cmd = " + json.dumps([sys.executable, "probe.py", fake]) + "\n"
+    )
+    monkeypatch.chdir(project)
+    code, _, err = run(capsys, "usage", "probe", "--agent", "codex", "--no-user-config")
+    lines = err.strip().splitlines()
+    assert code == 1 and len(lines) == 3
+    assert lines[-1] == f"cd {project} && agr config trust" and "PWNED" not in "".join(lines[1:])
+    assert run_printed(err).returncode == 0 and not list(tmp_path.rglob("PWNED"))
+    assert run(capsys, "usage", "probe", "--agent", "codex", "--no-user-config")[0] == 0
+
+
+@pytest.mark.parametrize("user", [False, True])
+@pytest.mark.parametrize("in_project", [False, True])
+@pytest.mark.parametrize("variable", [False, True])
+def test_state_directory_for_each_combination_of_user_project_and_variable(
+    tmp_path, capsys, monkeypatch, user, in_project, variable
+):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "agroute.toml").write_text(f'state_dir = "{tmp_path / "from-project"}"\n' if in_project else "")
+    if user:
+        user_config = Path(os.environ["XDG_CONFIG_HOME"]) / "agroute" / "config.toml"
+        user_config.parent.mkdir(parents=True)
+        user_config.write_text(f'state_dir = "{tmp_path / "from-user"}"\n')
+    if variable:
+        monkeypatch.setenv("AGROUTE_STATE_DIR", str(tmp_path / "from-env"))
+    monkeypatch.chdir(project)
+    # The project value is used only after approval. Without a user value the variable replaces it.
+    # With a user value the variable is not used, and the project value still waits for approval.
+    waits = in_project and (user or not variable)
+    expected = (
+        tmp_path / "from-project" if waits
+        else tmp_path / "from-user" if user
+        else tmp_path / "from-env" if variable
+        else project / ".agroute"
+    )
+
+    def state_root():
+        code, out, _ = run(capsys, "paths")
+        assert code == 0
+        return json.loads(out)["state_root"]
+
+    assert state_root() == str(expected)
+    code, _, err = run(capsys, "usage", "set", "--agent", "codex", "--session-used-pct", "5")
+    if waits:
+        assert code == 1 and "state_dir" in err and "needs your approval" in err
+        assert not any((tmp_path / name).exists() for name in ("from-project", "from-user", "from-env"))
+        assert not (project / ".agroute").exists()
+        assert run(capsys, "config", "trust")[0] == 0
+        assert state_root() == str(expected)
+        assert run(capsys, "usage", "set", "--agent", "codex", "--session-used-pct", "5")[0] == 0
+    else:
+        assert code == 0, err
+    assert (expected / "usage.json").exists()
+    others = {tmp_path / "from-project", tmp_path / "from-user", tmp_path / "from-env", project / ".agroute"}
+    # A plain folder keeps its project identity in `.agroute`, so compare where the state went.
+    assert not any((path / "usage.json").exists() for path in others - {expected})
+
+
+def test_a_directory_whose_name_is_not_utf8_works_and_can_be_approved(tmp_path, capsys, monkeypatch, run_printed):
+    raw = os.fsencode(tmp_path) + b"/caf\xe9 dir"
+    os.mkdir(raw)
+    project = Path(os.fsdecode(raw))
+    (project / "agroute.toml").write_text("")
+    monkeypatch.chdir(project)
+    assert run(capsys, "list", "--current-repo", "--no-user-config")[0] == 0
+    code, out, _ = run(capsys, "paths", "--no-user-config")
+    assert code == 0 and json.loads(out)["capture_root"] == str(project)
+    assert run(capsys, "config", "trust", "--no-user-config")[0] == 0
+
+    (project / "probe.py").write_text(PROBE)
+    (project / "agroute.toml").write_text(PROBE_CONFIG)
+    code, _, err = run(capsys, "usage", "probe", "--agent", "codex", "--no-user-config")
+    assert code == 1 and err.isascii() and "\\xe9" in err.strip().splitlines()[-1]
+    done = run_printed(err)
+    assert done.returncode == 0, done.stderr
+    assert run(capsys, "usage", "probe", "--agent", "codex", "--no-user-config")[0] == 0
+    assert (project / "probe-ran").exists()
+
+
+def test_set_plan_keeps_the_state_directory_the_router_had(tmp_path, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    user_config = Path(os.environ["XDG_CONFIG_HOME"]) / "agroute" / "config.toml"
+    user_config.parent.mkdir(parents=True)
+    user_config.write_text(f'state_dir = "{tmp_path / "from-user"}"\n')
+    monkeypatch.setenv("AGROUTE_STATE_DIR", str(tmp_path / "from-env"))
+    router = Router(project=project, include_user_config=False)
+    assert router.config.state_root == tmp_path / "from-env"
+    router.config_set_plan("codex", "auto")
+    assert router.config.state_root == tmp_path / "from-env"
+
+
+def test_a_symlinked_project_file_does_not_move_the_users_relative_state_dir(tmp_path, capsys, monkeypatch):
+    project = tmp_path / "project"
+    (project / "elsewhere").mkdir(parents=True)
+    (project / "elsewhere" / "real.toml").write_text("")
+    (project / "agroute.toml").symlink_to(project / "elsewhere" / "real.toml")
+    user_config = Path(os.environ["XDG_CONFIG_HOME"]) / "agroute" / "config.toml"
+    user_config.parent.mkdir(parents=True)
+    user_config.write_text('state_dir = "my-state"\n')
+    monkeypatch.chdir(project)
+    for argv in (["paths"], ["paths", "--config", "agroute.toml"]):
+        code, out, _ = run(capsys, *argv)
+        assert code == 0 and json.loads(out)["state_root"] == str(project / "my-state"), argv
+
+
+def test_an_approval_file_of_another_user_approves_nothing(tmp_path, capsys, monkeypatch):
+    repo = make_repo(tmp_path / "repo")
+    monkeypatch.chdir(repo)
+    assert run(capsys, "config", "trust", "--no-user-config")[0] == 0
+    owner = os.geteuid()
+    monkeypatch.setattr(os, "geteuid", lambda: owner + 1)
+    code, _, err = run(capsys, "usage", "probe", "--agent", "codex", "--no-user-config")
+    assert code == 1 and "belongs to another user" in err and not (repo / "probe-ran").exists()
+    monkeypatch.setattr(os, "geteuid", lambda: owner)
+    assert run(capsys, "usage", "probe", "--agent", "codex", "--no-user-config")[0] == 0

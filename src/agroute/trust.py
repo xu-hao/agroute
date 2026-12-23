@@ -57,12 +57,14 @@ def _printable(text: str) -> str:
     return "".join(ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii") for ch in text)
 
 
-def _shell_word(text: str) -> str:
-    """One shell argument: quoted, and without raw control characters when the path holds any."""
+def _shell_word(path) -> str:
+    """One shell argument: quoted, and without a raw control character or undecodable byte."""
+    text = os.fspath(path)
     if text.isprintable():
         return shlex.quote(text)
+    # The `$'...'` form of bash, zsh and ksh. A path that is not valid UTF-8 gives its bytes back.
     escaped = "".join(
-        "\\" + ch if ch in "\\'" else ch if ch.isprintable() else "".join(f"\\x{b:02x}" for b in ch.encode("utf-8"))
+        "\\" + ch if ch in "\\'" else ch if ch.isprintable() else "".join(f"\\x{b:02x}" for b in os.fsencode(ch))
         for ch in text
     )
     return f"$'{escaped}'"
@@ -75,11 +77,12 @@ def approve_command(directory: Path, selected: Path | None, project: Path | None
     a project file was looked up. With both a file and a project, only the Python API can name them.
     """
     if selected is None:
-        return f"cd {_shell_word(str(directory))} && agr config trust"
+        return f"cd {_shell_word(directory)} && agr config trust"
     if project is None:
-        return f"agr config trust --config {_shell_word(str(selected))}"
+        return f"agr config trust --config {_shell_word(selected)}"
+    # -P: import nothing from the directory the command is pasted in, which may be the project.
     code = "import sys; from agroute import Router; print(Router(sys.argv[1], project=sys.argv[2]).config_trust())"
-    return " ".join(_shell_word(word) for word in (sys.executable, "-c", code, str(selected), str(project)))
+    return " ".join(_shell_word(word) for word in (sys.executable, "-P", "-c", code, selected, project))
 
 
 def _repository(capture_root: Path) -> tuple[dict, Path, Path | None]:
@@ -156,11 +159,11 @@ class ConfigApproval:
     The values checked, shown, recorded and run are these in-memory values. The file is not read again.
     """
 
-    def __init__(self, config_path: Path, capture_root: Path, settings: dict, *, command: str):
+    def __init__(self, config_path: Path, capture_root: Path, settings: dict, *, selection: tuple):
         self.config_path = config_path
         self.capture_root = capture_root
         self.settings = settings
-        self.command = command
+        self.selection = selection  # the arguments of `approve_command`, used only for an error
         self._subject = None
         self._guarded = ()
         self._approved = False
@@ -225,14 +228,15 @@ class ConfigApproval:
             return
         waiting = "; ".join(f"{key} = {json.dumps(value)}" for key, value in self.settings.items())
         store_note = f" Note: {report['approvals_error']}." if "approvals_error" in report else ""
-        # Paths and values come from the repository: print none of their control characters, and
-        # quote the command so that it can be pasted.
+        # Paths and values come from the repository: print none of their control characters, so a
+        # value cannot start a line of its own. The command, quoted for a shell, is the last line.
         raise ConfigApprovalError(
             _printable(
                 f"config: {self.config_path} sets {name}, which needs your approval before agr uses it "
-                f"in {report['repository']['path']}. Settings waiting for approval: {waiting}.{store_note} "
-                f"Review them, then run: {self.command}"
-            ),
+                f"in {report['repository']['path']}. Settings waiting for approval: {waiting}.{store_note}"
+            )
+            + "\nReview them. To approve, run the command on the next line:\n"
+            + approve_command(*self.selection),
             report,
         )
 
@@ -243,12 +247,12 @@ class ConfigApproval:
         try:
             path, _ = self._store()  # before the lock, which would create the directory
         except AgRouteError as exc:
-            raise AgRouteError(f"config trust: {exc}") from exc
+            raise AgRouteError(_printable(f"config trust: {exc}")) from exc
         with _store_locked(path):
             try:
                 _, entries = self._store()
             except AgRouteError as exc:
-                raise AgRouteError(f"config trust: {exc}") from exc
+                raise AgRouteError(_printable(f"config trust: {exc}")) from exc
             digest = self.digest()
             if not any(entry["digest"] == digest for entry in entries):
                 approved_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -267,7 +271,7 @@ class ConfigApproval:
                 try:
                     _, entries = self._store()
                 except AgRouteError as exc:
-                    raise AgRouteError(f"config untrust: {exc}") from exc
+                    raise AgRouteError(_printable(f"config untrust: {exc}")) from exc
                 kept = [
                     entry for entry in entries
                     if (entry.get("repository"), entry.get("config_file"))

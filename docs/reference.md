@@ -1444,11 +1444,14 @@ The Python API has `Router.config_trust(check=False)` and `Router.config_untrust
 results.
 
 **Until you approve.** A command that needs one of these settings stops with exit status 1. The
-error names the file, the waiting settings with their values, and ends with the command to run.
-That command names the directory or the `--config` path that this run selected, before symbolic
-links are resolved, and is quoted for a shell, so it can be pasted as printed. Control characters
-in paths and values are shown escaped. For a `Router` built with both a configuration file and a
-`project`, which the command line cannot express, the command is a Python call. With
+error names the file and the waiting settings with their values. The command to run stands alone
+on the last line. Paths and values are shown with control characters escaped, so a value cannot
+start a line of its own or pass for the command. The command names the directory or the
+`--config` path that this run selected, before symbolic links are resolved, and is quoted for a
+shell, so it can be pasted as printed. A path with control characters, or one that is not valid
+UTF-8, is printed in the `$'...'` form, which needs bash, zsh or ksh. For a `Router` built with
+both a configuration file and a `project`, which the command line cannot express, the command is
+a Python call. It runs with `-P`, so it imports nothing from the directory you paste it in. With
 `--json`, standard output also carries the object above under `config_approval`. `agr` never
 waits for an answer, never skips the setting, and never uses another state directory in its place.
 Commands that do not need the setting keep working:
@@ -1462,12 +1465,26 @@ Commands that do not need the setting keep working:
   configured `state_root` and `"config_approval": "pending"`. `agr` does not look into the
   directory before the approval, so a value that cannot be used, such as `state_dir = "."`, is
   still shown by `agr config trust --check` and is refused on first use after the approval.
-- The state directory is chosen in this order: `--state-dir`; a `state_dir` in your user
-  configuration; `AGROUTE_STATE_DIR`; a `state_dir` in the project or `--config` file. So
-  `--state-dir` or `AGROUTE_STATE_DIR` replaces the project value for that run, which then
-  needs no approval. Before this rule existed, a project `state_dir` won over
-  `AGROUTE_STATE_DIR`. A `state_dir` in your user configuration wins over the variable, as
-  before.
+- The state directory is chosen like this, and a project file never moves you to another one
+  without approval:
+
+  | `state_dir` in your user configuration | `state_dir` in the project or `--config` file | `AGROUTE_STATE_DIR` | State directory |
+  | --- | --- | --- | --- |
+  | no | no | unset | the default store |
+  | no | no | set | the variable |
+  | no | yes | unset | the project value, after approval |
+  | no | yes | set | the variable; no approval needed |
+  | yes | no | unset or set | your value; the variable is not used |
+  | yes | yes | unset or set | the project value, after approval; the variable is not used |
+
+  `--state-dir` wins over all of them and needs no approval. "After approval" means that the
+  command stops until then. Changed by this rule: a project `state_dir` used to win over
+  `AGROUTE_STATE_DIR` in the fourth row, and now the variable wins there. The other rows choose
+  the same directory as before.
+- A relative `state_dir` in your user configuration starts at the directory this run selected:
+  the working directory, the `project` of a `Router`, or the directory of the `--config` path
+  as you typed it. A project file that is a symbolic link no longer moves it. A relative
+  `state_dir` in a project file starts at the directory of that file.
 - `agr hook` stays fail-open: for a project that waits for approval it prints `{}`, exits 0 and
   records nothing. A hook or a listing that looks at another repository skips one that waits.
 
