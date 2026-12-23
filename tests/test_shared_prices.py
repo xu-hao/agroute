@@ -782,10 +782,13 @@ def test_shared_content_never_refuses_or_changes_a_save_that_succeeds_without_it
     assert saved >= 10 and refused >= 5 and supplied >= 3, (saved, refused, supplied)
 
 
-def test_entry_in_force_replaces_a_shared_one_that_is_not_in_force_yet(tmp_path):
+@pytest.mark.parametrize(
+    "starts", ["2030-01-01T00:00:00Z", "2026-12-23T13:00:01Z"], ids=["years-ahead", "just-over-an-hour-ahead"]
+)
+def test_entry_in_force_replaces_a_shared_one_that_starts_well_after_the_save(tmp_path, starts):
     _write_claude_catalog([MODEL])
-    # Left by a save made with a clock set years ahead.
-    _write_shared({MODEL: _stored(9.0, "2030-01-01T00:00:00Z", "2030-01-31T00:00:00Z")})
+    # Left by a save made with a clock set ahead: no save that overlaps this one wrote it.
+    _write_shared({MODEL: _stored(9.0, starts, "2030-01-31T00:00:00Z")})
 
     report = _repo(tmp_path, "second").prices_resolve({"models": {MODEL: _priced(5.0)}}, now=NOW)
 
@@ -794,6 +797,81 @@ def test_entry_in_force_replaces_a_shared_one_that_is_not_in_force_yet(tmp_path)
     cells, result = _claude(_repo(tmp_path, "third"))
     assert result["price_request"] is None
     assert cells[MODEL]["rate_card"]["rates"]["input"] == pytest.approx(5.0)
+
+
+@pytest.mark.parametrize("behind", ["2026-12-23T11:55:00Z", "2026-12-23T11:00:00Z"], ids=["five-minutes", "an-hour"])
+def test_save_with_a_clock_running_behind_never_replaces_a_newer_shared_resolution(tmp_path, behind):
+    _write_claude_catalog([MODEL])
+    _repo(tmp_path, "first").prices_resolve({"models": {MODEL: _priced(6.0)}}, now=NOW)
+    newer = _shared_models()[MODEL]
+    second = _repo(tmp_path, "second")
+
+    # To this save the shared entry has not started yet, but it is the newer lookup.
+    report = second.prices_resolve({"models": {MODEL: _priced(3.0)}}, now=behind)
+
+    assert len(report["warnings"]) == 1 and report["warnings"][0].startswith(f"not shared: {MODEL} (")
+    assert _own_models(second)[MODEL]["rates"]["input"] == pytest.approx(3.0)
+    assert _shared_models()[MODEL] == newer
+    cells, _ = _claude(_repo(tmp_path, "third"))
+    assert cells[MODEL]["rate_card"]["rates"]["input"] == pytest.approx(6.0)
+
+
+def test_overlapping_save_never_puts_back_an_older_copy_of_a_target(tmp_path):
+    _repo(tmp_path, "first").prices_resolve({"models": {"t": _priced(4.0)}}, now="2026-12-23T11:00:00Z")
+    slow = _repo(tmp_path, "slow")
+    slow.prices_resolve({"models": {"other": _priced(1.0)}}, now="2026-12-23T11:00:00Z")
+    outcome = {}
+
+    def save():
+        outcome["report"] = slow.prices_resolve({"models": {"w": _alias("t")}}, now=NOW)
+
+    # The slow save fixes its time, reads the shared target, then waits for its repository's lock.
+    writer = threading.Thread(target=save)
+    with (slow.config.state_root / "prices.lock").open("a+b") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        try:
+            writer.start()
+            writer.join(timeout=1.0)
+            assert writer.is_alive()
+            # Meanwhile another repository finds the target delisted, half a minute later.
+            _repo(tmp_path, "quick").prices_resolve({"models": {"t": _unlisted()}}, now="2026-12-23T12:00:30Z")
+            newer = _shared_models()["t"]
+            assert newer["status"] == "unlisted"
+        finally:
+            fcntl.flock(handle, fcntl.LOCK_UN)
+            writer.join(timeout=60)
+    assert not writer.is_alive()
+
+    # The slow save keeps its own copy of the target and shares its alias, not the older target.
+    assert set(_own_models(slow)) == {"other", "w", "t"} and _own_models(slow)["t"]["status"] == "priced"
+    assert _shared_models()["t"] == newer
+    assert "w" in _shared_models() and outcome["report"]["warnings"] == []
+
+
+@pytest.mark.parametrize(
+    "own_times",
+    [("2026-11-01T00:00:00Z", "2026-12-01T00:00:00Z"), ("2026-12-24T00:00:00Z", FAR)],
+    ids=["expired", "not-yet-started"],
+)
+def test_shared_chain_through_a_repository_entry_that_gives_no_price_is_not_copied(tmp_path, monkeypatch, own_times):
+    resolved_at, expires_at = own_times
+    own = {"models": {"u": _priced(3.0, resolved_at=resolved_at, expires_at=expires_at)}}
+    payload = {"models": {"w": _alias("t"), "unrelated": _priced(2.0)}}
+    sharing = _repo(tmp_path, "sharing")
+    sharing.prices_resolve(own, now=NOW)
+    _write_shared({"t": _timed(_alias("u"))})
+
+    with pytest.raises(AgRouteError) as with_shared:
+        sharing.prices_resolve(payload, now=NOW)
+    monkeypatch.setenv("AGROUTE_DISABLE_SPOOL", "1")
+    alone = _repo(tmp_path, "alone")
+    alone.prices_resolve(own, now=NOW)
+    with pytest.raises(AgRouteError) as without:
+        alone.prices_resolve(payload, now=NOW)
+
+    assert str(with_shared.value) == str(without.value)
+    assert "models.w.alias_of: unknown target 't'" in str(without.value)
+    assert set(_own_models(sharing)) == {"u"}
 
 
 def test_very_long_shared_alias_chain_is_followed_without_a_recursion_limit(tmp_path):

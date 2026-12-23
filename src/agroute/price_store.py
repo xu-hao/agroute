@@ -274,6 +274,11 @@ def read_snapshot(config) -> dict | None:
         raise AgRouteError(f"{exc}; repair with agr prices resolve --file <path>") from exc
 
 
+# How far after a save's own time a shared entry may be resolved and still count as a newer
+# lookup: saves overlap and clocks differ a little. One resolved later than that was written
+# with a clock set far ahead, and an entry in force replaces it.
+SHARED_CLOCK_ALLOWANCE = timedelta(hours=1)
+
 # The shared file as another version of agroute writes it; anything else unreadable is damage.
 _OTHER_FORMAT = re.compile(r"agroute-price-snapshot-v\d{1,9}")
 
@@ -409,9 +414,10 @@ def _borrowed_targets(
     `merged` is what the save holds without the shared file. Only a target that nothing else
     supplies is looked up: one that is not built in, not in the payload and not in the
     repository's file. Its shared chain is copied whole, unchanged, or not at all: when the
-    alias would not pass the repository's check with it, the target counts as absent, as it is
-    with the shared file switched off. So a save that succeeds without the shared file copies
-    nothing, and shared content can only supply a missing price, never refuse a save.
+    alias would not pass the repository's check with it, or would still have no price at
+    `now_dt`, the target counts as absent, as it is with the shared file switched off. So a
+    save that succeeds without the shared file copies nothing, and shared content can only
+    supply a missing price, never refuse a save.
     """
     borrowed: dict[str, dict] = {}
     for start_key, entry in incoming.items():
@@ -424,11 +430,14 @@ def _borrowed_targets(
             chain[key] = link
             key = link.get("alias_of")
         if chain:
+            trial = {**chain, **merged}
             try:
-                _validate_alias_chain({**chain, **merged}, start_key, "")
+                _validate_alias_chain(trial, start_key, "")
             except AgRouteError:
                 continue
-            borrowed.update(chain)
+            # A chain may also run into an entry of the repository that is not in force.
+            if resolve_price(entry["alias_of"], now_dt, {"models": trial}) is not None:
+                borrowed.update(chain)
     return borrowed
 
 
@@ -448,9 +457,12 @@ def _share_resolutions(path: Path, offered: dict[str, dict], named: list[str], n
     """Merge `offered` into the shared file under its lock; return what to warn about.
 
     One rule decides every entry: it is shared when it is in force at `now_dt` and the file
-    holds no entry in force for the model that was resolved later, or at the same time with a
+    holds no unexpired entry for the model that was resolved later, or at the same time with a
     later expiry. Expired entries leave the file. So an old or expired resolution never
     replaces a newer one, and no entry depends on another: aliases are not followed here.
+    `now_dt` was fixed before this save waited for its locks, so a shared entry resolved a
+    little after it is a newer lookup by an overlapping save and stays. Only one resolved more
+    than `SHARED_CLOCK_ALLOWANCE` after `now_dt`, as a clock set far ahead leaves, gives way.
     A warning lists the `named` keys that the rule kept back.
 
     The repository's own save is already complete, so nothing that fails here is raised.
@@ -465,7 +477,7 @@ def _share_resolutions(path: Path, offered: dict[str, dict], named: list[str], n
                 current = models.get(key)
                 if _in_force(entry, now_dt) and (
                     current is None
-                    or not _in_force(current, now_dt)
+                    or current["resolved"] - now_dt > SHARED_CLOCK_ALLOWANCE
                     or (entry["resolved"], entry["expires"]) >= (current["resolved"], current["expires"])
                 ):
                     models[key] = entry

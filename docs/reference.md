@@ -396,8 +396,11 @@ an alias without a target costs only itself.
   later `resolved_at`, or with the same `resolved_at` and a later `expires_at`. An expired,
   older or not-yet-started resolution therefore never replaces a newer shared one. It is
   still saved in the repository's own file, and the report warns
-  `not shared: <keys> (...)`. A shared entry that has not started yet gives way to one in
-  force, and every save drops the shared entries that have expired.
+  `not shared: <keys> (...)`. A save fixes its time before it waits for locks, so a shared
+  entry resolved up to one hour after that time is a newer lookup, by an overlapping save or
+  a slightly different clock, and is kept. One resolved more than an hour after it was
+  written with a clock set far ahead, and gives way to an entry in force. Every save drops
+  the shared entries that have expired.
 - **Concurrent writers.** The merge holds an exclusive lock on `<spool_dir>/prices.lock` from
   read through atomic replacement, so repositories resolving at the same time keep each
   other's entries. For the same key the ordering rule decides, and the later write wins an
@@ -405,13 +408,14 @@ an alias without a target costs only itself.
 - **Alias targets.** The repository's own file stays valid on its own. The shared file is
   consulted only for the target of a new `"alias"` that nothing else supplies: one that is
   not built in, not in the same payload and not in the repository's file. If the shared file
-  holds a chain for it whose every link is in force and which ends in a price, that chain is
-  copied into the repository's file, whole and with every expiry unchanged. Otherwise the
-  target counts as unknown, exactly as without the shared file. In the other direction, the
-  targets of a new alias are offered to the shared file together with it, unchanged and
-  under the same ordering rule, so the repository's valid entry replaces an expired shared
-  copy. A shared alias whose target is missing, expired or `"unlisted"` has no price, and
-  its model is requested again.
+  holds a chain for it whose every link is in force and which gives the alias a price at save
+  time, that chain is copied into the repository's file, whole and with every expiry
+  unchanged. Otherwise, also when the chain runs into an entry of the repository that has
+  expired or has not started, the target counts as unknown, exactly as without the shared
+  file. In the other direction, the targets of a new alias are offered to the shared file
+  together with it, unchanged and under the same ordering rule, so the repository's valid
+  entry replaces an expired shared copy. A shared alias whose target is missing, expired or
+  `"unlisted"` has no price, and its model is requested again.
 - **Failures never block.** Whatever the shared file holds, routing goes on from the
   remaining sources, and an `agr prices resolve` that succeeds without the shared file
   succeeds with it, writes the same repository file and exits 0: shared content can only
