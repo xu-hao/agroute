@@ -674,6 +674,19 @@ def _load_default_config_dict() -> dict:
     return merged
 
 
+def expand_config_path(path, where="config") -> Path:
+    """`path` with a leading `~` expanded. A name like `~t` that is no user is a plain file name."""
+    path = Path(path)
+    try:
+        return path.expanduser()
+    except RuntimeError as exc:
+        if path.exists():
+            return path
+        raise AgRouteError(
+            f"{where}: file not found at {path}: no file has that name, and it names no known home directory"
+        ) from exc
+
+
 def load_config(path=None, *, project=None, state_directory=None, include_user_config=True):
     merged = _load_default_config_dict()
 
@@ -699,16 +712,17 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
     # The directory this run selected, before a symbolic link of the project file is followed.
     selected = None
     if explicit:
-        selected = Path(os.path.abspath(Path(path).expanduser()))
-        # Shortening `link/../file` drops the link and can name another file than the one that is
-        # read. Keep the resolved path then.
-        if selected.resolve() != Path(path).expanduser().resolve():
-            selected = Path(path).expanduser().resolve()
+        path = expand_config_path(path)
+        selected = Path(os.path.abspath(path))
+        # Shortening `link/../file` drops the link and can name another directory than the one that
+        # is read. Resolve the directory then, and keep the name of the file, which can be a link.
+        if selected.parent.resolve() != path.parent.resolve():
+            selected = path.parent.resolve() / path.name
     selected_dir = selected.parent if explicit and project is None else base_dir
     config_path = None
     override = {}
     if explicit:
-        config_path = Path(path).expanduser().resolve()
+        config_path = path.resolve()
         if not config_path.is_file():
             raise AgRouteError(f"config: file not found at {config_path}")
         if project is None:
@@ -1040,13 +1054,13 @@ def set_agent_plan_in_config(
 
     if scope == "project":
         if config_path is not None:
-            target_path = Path(config_path).expanduser().resolve()
+            target_path = expand_config_path(config_path, "config set-plan").resolve()
         else:
             base_dir = Path(project).resolve() if project is not None else Path.cwd().resolve()
             target_path = (base_dir / "agroute.toml").resolve()
     else:
         if config_path is not None:
-            target_path = Path(config_path).expanduser().resolve()
+            target_path = expand_config_path(config_path, "config set-plan").resolve()
         else:
             target_path = _resolve_default_user_config_path()
 

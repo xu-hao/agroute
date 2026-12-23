@@ -17,7 +17,7 @@ from .price_store import (
 from .router import Router
 from . import tui
 from .trust import require_approval
-from .validation import AgRouteError
+from .validation import AgRouteError, displayable
 
 
 def _add_common_flags(parser):
@@ -364,6 +364,7 @@ def _parse_include_agents(raw):
 
 def _emit(payload, *, as_json=True):
     if isinstance(payload, str) and not as_json:
+        payload = displayable(payload)
         sys.stdout.write(payload if payload.endswith("\n") else payload + "\n")
     else:
         sys.stdout.write(json.dumps(payload, indent=2, sort_keys=False) + "\n")
@@ -386,6 +387,8 @@ def main(argv=None):
         if args.command == "hook":
             from .hooks import run_hook
 
+            if hasattr(sys.stdin, "reconfigure"):
+                sys.stdin.reconfigure(errors="surrogateescape")  # a payload can hold a path that is not UTF-8
             raw_in = sys.stdin.read()
             try:
                 router = Router(

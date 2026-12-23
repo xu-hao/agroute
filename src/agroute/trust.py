@@ -17,7 +17,7 @@ import sys
 
 from .files import atomic_write
 from .state import git_path
-from .validation import AgRouteError
+from .validation import AgRouteError, displayable
 
 APPROVAL_FORMAT = "agroute-config-approval-v1"
 STORE_FORMAT = "agroute-config-approvals-v1"
@@ -70,6 +70,11 @@ def _shell_word(path) -> str:
     return f"$'{escaped}'"
 
 
+def shell_quote(text: str) -> str:
+    """`shlex.quote`, also for a path that is not valid UTF-8."""
+    return shlex.quote(text) if displayable(text) == text else _shell_word(text)
+
+
 def approve_command(directory: Path, selected: Path | None, project: Path | None) -> str:
     """The shell command that approves the file as this run selected it.
 
@@ -103,8 +108,9 @@ def _repository(capture_root: Path) -> tuple[dict, Path, Path | None]:
             if dot_git.is_file() and git_dir.parent == common / "worktrees":
                 # The repository records where each linked worktree is. A checkout cannot write that.
                 try:
-                    back = (git_dir / (git_dir / "gitdir").read_text(encoding="utf-8").strip()).resolve()
-                except (OSError, UnicodeError):
+                    listed = os.fsdecode((git_dir / "gitdir").read_bytes().removesuffix(b"\n"))
+                    back = (git_dir / listed).resolve()
+                except (OSError, ValueError):
                     back = None
                 if back == dot_git:
                     return {"kind": "git", "path": str(common)}, top, common

@@ -1483,7 +1483,8 @@ Commands that do not need the setting keep working:
   the same directory as before.
 - A relative `state_dir` in your user configuration starts at the directory this run selected:
   the working directory, the `project` of a `Router`, or the directory of the `--config` path
-  as you typed it. A project file that is a symbolic link no longer moves it. A relative
+  as you typed it. When that path has `..` after a symbolic link, the directory is the one that
+  holds the file `agr` reads. A project file that is a symbolic link no longer moves it. A relative
   `state_dir` in a project file starts at the directory of that file.
 - `agr hook` stays fail-open: for a project that waits for approval it prints `{}`, exits 0 and
   records nothing. A hook or a listing that looks at another repository skips one that waits.
@@ -1547,6 +1548,17 @@ Plain folders use local `.agroute`. A previous worktree-local `.agroute` store u
 `agroute-store-v1` identity checks so another project's store is refused. Without an explicit
 store, quota-credit calibration lives in the user spool instead of `state_root`; see the
 {ref}`calibration store contract <credit-calibration-store>`.
+
+**Paths that are not valid UTF-8.** All commands and hooks work in a repository with such a path.
+JSON output, the route store and the repository registry keep each byte that is not UTF-8 as an
+escape from `\udc80` to `\udcff`. In Python, `os.fsencode` turns the text back into the path.
+Tables, `agr show` and `agr tui` show the same escapes as plain text. The commands that a `stop`
+hook prints use the `$'...'` form of bash, zsh and ksh for such a path, so they run as printed.
+White space at the end of a repository path is part of the path.
+
+**A `--config` name that starts with `~`.** `~` and `~name` stand for a home directory. When
+`~name` is not a user, it is the name of a file. If no such file exists, the command stops with an
+error. `./~name` always means the file.
 
 (agent-adapters-and-dynamic-dispatch)=
 ## Agent adapters and dynamic dispatch

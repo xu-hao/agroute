@@ -39,10 +39,11 @@ def git_path(root, option):
         result = subprocess.run(
             ["git", "--no-optional-locks", "-C", str(root), "rev-parse", option],
             capture_output=True,
-            text=True,
             timeout=5,
         )
-        return (root / result.stdout.strip()).resolve() if result.returncode == 0 else None
+        # A path is bytes. Only the line end that git adds is not part of it.
+        path = os.fsdecode(result.stdout.removesuffix(b"\n"))
+        return (root / path).resolve() if result.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired):
         return None
 

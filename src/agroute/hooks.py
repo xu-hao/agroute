@@ -33,7 +33,7 @@ from .routes import (
 )
 from .state import claim
 from .usage import _now_utc, _usage_locked, reconcile_reservation_on_close_locked
-from .trust import ConfigApprovalError
+from .trust import ConfigApprovalError, shell_quote
 from .validation import AgRouteError, format_timestamp, registered_agents
 
 _SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,256}$")
@@ -1108,7 +1108,7 @@ def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[s
 
 def _finished_command(route: dict, project: Path, state_root: Path) -> str:
     journal = _observation_root(project, _resolve_howhard_root(project, state_root))
-    store = " --state-dir " + shlex.quote(str(journal)) if journal is not None else ""
+    store = " --state-dir " + shell_quote(str(journal)) if journal is not None else ""
     outcome = "<clean|loud|silent|interrupted>"
     decision = route.get("decision_id")
     mismatch = bool(route.get("model_mismatch"))
@@ -1123,7 +1123,7 @@ def _finished_command(route: dict, project: Path, state_root: Path) -> str:
     return (
         f"howhard observe <TASK> {cell} {outcome} --native --id <EXECUTION_ID> "
         f"--text-file <ORIGINAL_TASK_FILE> --project-context <ORIGINAL_CONTEXT_JSON> --json{store} "
-        f"&& {close} --obs <EXECUTION_ID> --state-dir {shlex.quote(str(state_root))} --json"
+        f"&& {close} --obs <EXECUTION_ID> --state-dir {shell_quote(str(state_root))} --json"
     )
 
 
@@ -1151,8 +1151,8 @@ def _stop_reminder(open_items: list[tuple[Path, Path, dict]], *, closing: str) -
         if route.get("model_mismatch"):
             state += f"; launched as {route['actual_model']}, not the planned model, so record raw native feedback"
         lines.append(f"- {rid} ({route.get('target_agent')}/{route.get('model')}, {route.get('execution_mode')}): {state}")
-        owner = shlex.quote(str(cr))
-        cancel = shlex.join(["agr", "close", rid, "--status", "cancelled", "--state-dir", str(sr)])
+        owner = shell_quote(str(cr))
+        cancel = shlex.join(["agr", "close", rid, "--status", "cancelled", "--state-dir"]) + " " + shell_quote(str(sr))
         lines.append(f"    finished: (cd {owner} && {_finished_command(route, cr, sr)})")
         lines.append(f"    abandoned or never launched: (cd {owner} && {cancel})")
     if len(open_items) > _REMINDER_MAX_ROUTES:

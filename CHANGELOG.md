@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Handle repository paths that are not UTF-8 and `--config` names that start with a tilde (#320).**
+  `agr` ended with a traceback in a Git repository whose path is not valid UTF-8. Commands and
+  hooks now work there. JSON output and stored records keep such a path exactly, as escapes. Text
+  output shows the escapes, and the commands of the `stop` hook run as printed. White space at the
+  end of a repository path is no longer dropped. `--config ~name` also ended with a traceback when
+  no user has that name. It now reads the file of that name, or stops with a clear error. With
+  `--config link/../agroute.toml`, where that file is itself a symbolic link, a relative `state_dir`
+  in your user configuration now starts at the directory that holds the selected file, not at the
+  directory of the link's target.
+
 - **Ask once before a project configuration runs a command or chooses the state directory (#312).**
   A project `agroute.toml` comes with its repository, and `agr` used all of it without asking.
   Three settings now need your approval: `[hooks] pre_plan`, `[agents.<agent>] usage_probe_cmd`,

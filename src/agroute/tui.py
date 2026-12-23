@@ -14,7 +14,8 @@ from .adapters import get_adapter
 from .decision_trace import build_decision_trace, render_decision_inputs, render_decision_trace
 from .message_log import read_agent_messages
 from .routes import DETAIL_FIELDS, OBSERVED_STATUSES, load_route_detail
-from .validation import AgRouteError, registered_agents
+from .trust import shell_quote
+from .validation import AgRouteError, displayable, registered_agents
 
 App = None
 Text = None  # type: ignore[assignment,misc]
@@ -296,7 +297,7 @@ def _row_matches_state(row: dict, needle: str) -> bool:
 
 def _compact_cell(value: object, style: str | None = None, *, route_id: str = "") -> Text:
     """Render one fixed-width table value with an explicit overflow marker."""
-    cell = _KeyedText(str(value), style=style, no_wrap=True, overflow="ellipsis")
+    cell = _KeyedText(displayable(str(value)), style=style, no_wrap=True, overflow="ellipsis")
     cell.route_id = route_id
     return cell
 
@@ -364,7 +365,7 @@ def _invocation_summary(invocation: dict | None, *, mode: str | None = None, loa
         shown = list(argv[:10])
         if len(argv) > 10:
             shown.append("…")
-        return f"cli_command {shlex.join(str(a) for a in shown)}"
+        return f"cli_command {' '.join(shell_quote(str(a)) for a in shown)}"
     return json.dumps(invocation, sort_keys=True)
 
 
@@ -431,7 +432,7 @@ def _detail_text(row: dict) -> str:
     worker_suffix = f" · worker_pid: {worker_txt}" if worker_txt else ""
     eff_suffix = f" ({row['effort'] if row.get('effort') is not None else '—'})"
     launched = f" · launched as {row['actual_model']} (not as planned)" if row.get("model_mismatch") else ""
-    return (
+    return displayable(
         f"run state: {_run_detail(row)}\n"
         f"{row['route_id']} · route={route_lbl} · {row['execution_mode']} "
         f"({row['host_agent']} → {row['target_agent']}) · {_repository_label(row['repository'])}\n"
@@ -550,7 +551,7 @@ def _modal_detail(row: dict) -> str:
         lines.append(f"\nTask prompt excerpt:\n{row['task_text']}")
     if row.get("decision_id"):
         lines.append("\nDecision trace & full context/inputs: press d (then c) from the routes view.")
-    return "\n".join(lines)
+    return displayable("\n".join(lines))
 
 
 def _is_num(value: object) -> bool:
@@ -2157,7 +2158,7 @@ def build_app(
                         f"MACHINE │ AGROUTE │ [ROUTES] · quotas (u) │ "
                         f"{routed_count} routed · {running_verified} running · {running_reported} reported · "
                         f"{waiting} waiting · {need_outcome} need outcome · {observed_count} observed · "
-                        f"{repository} · {agent} · {model} · {state} · observed {history}"
+                        f"{displayable(repository)} · {agent} · {model} · {state} · observed {history}"
                     )
             agent_summary = _agent_status_summary(snapshot.get("agents") or {})
             self._message = (
@@ -2367,9 +2368,9 @@ def build_app(
                 for entry in _repository_memberships(row):
                     repo_id = str(entry.get("repository_id") or "")
                     repository = str(entry.get("repository") or "—")
-                    seen.setdefault(repo_id, f"{_repository_label(repository)} · {repository}")
+                    seen.setdefault(repo_id, displayable(f"{_repository_label(repository)} · {repository}"))
             if self._repository_filter is not None:
-                seen.setdefault(self._repository_filter, self._repository_filter)
+                seen.setdefault(self._repository_filter, displayable(self._repository_filter))
             choices = sorted(seen.items(), key=lambda item: item[1].lower())
             self.push_screen(
                 FilterPicker(
