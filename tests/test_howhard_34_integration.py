@@ -14,6 +14,7 @@ textual = pytest.importorskip("textual", reason="the TUI dependency is not insta
 
 from agroute.tui import build_app  # noqa: E402
 from textual.widgets import DataTable, Input, OptionList, Static  # noqa: E402
+from tui_helpers import settle  # noqa: E402
 
 
 def test_routes_correlate_flushed_outcomes_and_interrupted_cause(tmp_path):
@@ -391,7 +392,7 @@ async def test_tui_renders_interrupted_status_cause_filter_and_history_toggle():
 
     app = build_app(lambda: deepcopy(snap), refresh_interval=60.0)
     async with app.run_test(size=(120, 28)) as pilot:
-        await pilot.pause()
+        await settle(app, pilot)
 
         table = app.query_one("#routes", DataTable)
         assert table.row_count == 2

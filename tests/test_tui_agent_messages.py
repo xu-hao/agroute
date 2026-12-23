@@ -14,6 +14,7 @@ from agroute.message_log import MISSING, read_agent_messages
 from agroute.tui import build_app
 from test_tui import _make_snapshot
 from textual.widgets import DataTable, Input, OptionList, Static
+from tui_helpers import settle
 
 
 @pytest.mark.asyncio
@@ -38,7 +39,7 @@ async def test_active_agent_picker_scope_and_bound_live_log():
 
     app = build_app(lambda: deepcopy(snapshot), message_loader=load, refresh_interval=60)
     async with app.run_test(size=(110, 28)) as pilot:
-        await pilot.pause()
+        await settle(app, pilot)
         table = app.query_one("#routes", DataTable)
         await pilot.press("s")
         await pilot.pause()
@@ -51,14 +52,14 @@ async def test_active_agent_picker_scope_and_bound_live_log():
         assert "Active agents" in str(app.query_one("#route-subject", Static).render())
         assert "route-beta0000002" not in [str(r.key.value) for r in table.ordered_rows]
         await pilot.press("g")
-        await pilot.pause()
+        await settle(app, pilot)
         assert "ASSISTANT\nfirst" in str(app.screen.query_one("#show-body", Static).render())
         content["worker-1"] = "ASSISTANT\nsecond"
         running.update(run_state="ended", running_verified=False)
         app.action_refresh()
-        await pilot.pause()
+        await settle(app, pilot)
         await pilot.press("r")
-        await pilot.pause()
+        await settle(app, pilot)
         assert "ASSISTANT\nsecond" in str(app.screen.query_one("#show-body", Static).render())
         assert seen == ["worker-1", "worker-1"]
         await pilot.press("escape")
@@ -86,7 +87,7 @@ async def test_active_agent_picker_scope_and_bound_live_log():
         await pilot.pause()
         assert table.row_count == 1
         await pilot.press("g")
-        await pilot.pause()
+        await settle(app, pilot)
         assert "USER\nhello" in str(app.screen.query_one("#show-body", Static).render())
         await pilot.press("escape", "u")
         await pilot.pause()
@@ -157,10 +158,13 @@ async def test_message_modal_refreshes_on_schedule_without_reselecting_worker():
     app = build_app(lambda: deepcopy(snapshot), message_loader=lambda _row: response[0],
                     refresh_interval=0.05)
     async with app.run_test(size=(100, 26)) as pilot:
-        await pilot.pause()
+        await settle(app, pilot)
         await pilot.press("g")
-        await pilot.pause()
+        await settle(app, pilot)
         assert "first response" in str(app.screen.query_one("#show-body", Static).render())
         response[0] = "later response"
-        await pilot.pause(0.25)
+        for _ in range(200):
+            if "later response" in str(app.screen.query_one("#show-body", Static).render()):
+                break
+            await pilot.pause(0.05)
         assert "later response" in str(app.screen.query_one("#show-body", Static).render())

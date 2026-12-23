@@ -14,6 +14,7 @@ from agroute.cli import main
 textual = pytest.importorskip("textual", reason="the TUI dependency is not installed")
 from agroute.tui import build_app  # noqa: E402
 from textual.widgets import Static  # noqa: E402
+from tui_helpers import settle  # noqa: E402
 
 
 def _seed_repo(root: Path, name: str = "repo") -> tuple[Path, Path, Path]:
@@ -124,7 +125,7 @@ async def test_owner_session_captured_consistently_across_native_and_cli_routes_
     snap = router.snapshot(all_repos=False, now="2026-11-30T10:04:00Z")
     app = build_app(lambda: snap, refresh_interval=60.0)
     async with app.run_test(size=(140, 28)) as pilot:
-        await pilot.pause()
+        await settle(app, pilot)
         detail = str(app.query_one("#route-detail", Static).render())
         assert "session: claude:explicit-session-7" in detail
         await pilot.press("enter")

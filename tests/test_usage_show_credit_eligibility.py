@@ -6,6 +6,7 @@ import pytest
 
 from agroute import Router
 from agroute.tui import _agent_quota_badge, _fmt_credit
+from tui_helpers import settle
 
 
 def test_usage_show_marks_target_and_host_ineligible_when_post_reserve_credit_exhausted(tmp_path: Path):
@@ -336,7 +337,7 @@ native_candidates = [
     # First inspect agy/gemini 7d target and host reserves before in-flight reservation:
     pre_app = build_app(lambda: router.snapshot(all_repos=False, now="2026-11-22T06:00:30Z"), refresh_interval=60.0)
     async with pre_app.run_test(size=(160, 34)) as pre_pilot:
-        await pre_pilot.pause()
+        await settle(pre_app, pre_pilot)
         await pre_pilot.press("u")
         await pre_pilot.pause()
         from textual.widgets import DataTable
@@ -377,7 +378,7 @@ native_candidates = [
 
     app = build_app(lambda: router.snapshot(all_repos=False, now="2026-11-22T06:02:00Z"), refresh_interval=60.0)
     async with app.run_test(size=(160, 36)) as pilot:
-        await pilot.pause()
+        await settle(app, pilot)
         status = str(app.query_one("#route-status", Static).render())
         assert "codex BLOCKED · claude BLOCKED · agy OK" in status
 

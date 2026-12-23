@@ -29,6 +29,7 @@ from agroute.validation import AgRouteError
 from test_claude_native_tracker import BOOT as CLAUDE_BOOT, SESSION as CLAUDE_SESSION, _Runtime
 from test_codex_native_tracker import CodexState, _spawn_source
 from test_howhard_payloads_sqlite import _insert_howhard_v9_decision
+from tui_helpers import settle
 
 pytestmark = pytest.mark.skipif(not Path("/proc/locks").is_file(), reason="needs Linux /proc/locks")
 
@@ -1174,16 +1175,14 @@ def test_filters_all_flag_label_precedence_and_immutability_match_full_correlati
                 probe_factory=None,
             )
             async with app.run_test(size=(160, 40)) as pilot:
-                await app.workers.wait_for_complete()
+                await settle(app, pilot)
                 await pilot.press("p")
-                await app.workers.wait_for_complete()
-                await pilot.pause()
+                await settle(app, pilot)
                 for ch in "filter-a":
                     await pilot.press(ch)
                 await pilot.pause()
                 await pilot.press("enter")
-                await app.workers.wait_for_complete()
-                await pilot.pause()
+                await settle(app, pilot)
                 table = app.query_one("#routes")
                 return [str(r.key.value) for r in table.ordered_rows]
 

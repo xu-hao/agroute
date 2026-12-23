@@ -25,6 +25,7 @@ from agroute.cli import main
 from agroute.route_store import append_route_records
 from agroute.tui import build_app
 from textual.widgets import DataTable, Input, Static
+from tui_helpers import settle
 
 
 pytestmark = pytest.mark.skipif(not Path("/proc/locks").is_file(), reason="requires Linux flocks")
@@ -383,7 +384,7 @@ async def _tui(world, *, routed, running, reported=0, waiting=None, active_ids=(
             table.move_cursor(row=i)
             await pilot.pause()
             await pilot.press("g")
-            await pilot.pause()
+            await settle(app, pilot)
             modals.append(str(app.screen.query_one("#show-body", Static).render()))
             await pilot.press("escape")
             await pilot.pause()
@@ -1032,7 +1033,7 @@ async def test_cross_repository_worktree_route_counted_once(world):
         assert listing["routes"][0]["route_id"] == plan["route_id"]
         app = build_app(lambda: world.snapshot(all_repos=True), refresh_interval=60, probe_factory=None)
         async with app.run_test(size=(150, 30)) as pilot:
-            await pilot.pause()
+            await settle(app, pilot)
             assert "1 routed · 1 running" in str(app.query_one("#route-subject", Static).render())
             assert app.query_one("#routes", DataTable).row_count == 1
     finally:

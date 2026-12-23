@@ -20,6 +20,7 @@ from agroute.cli import main
 textual = pytest.importorskip("textual", reason="the TUI dependency is not installed")
 from agroute.tui import build_app  # noqa: E402
 from textual.widgets import DataTable, Static  # noqa: E402
+from tui_helpers import settle  # noqa: E402
 
 
 def _seed_repo(root: Path, name: str = "repo") -> tuple[Path, Path, Path]:
@@ -522,7 +523,7 @@ async def test_swarm_kill_and_subagent_kill_all_drop_routed_count_immediately_wh
     # TUI immediately shows `2 routed`, renders `done*` / `—` for `rev-beta`, and hides it on `h`!
     app = build_app(lambda: snap_after_kill, refresh_interval=60.0)
     async with app.run_test(size=(130, 28)) as pilot:
-        await pilot.pause()
+        await settle(app, pilot)
         assert "2 routed · 0 running · 1 reported · 0 waiting · 1 need outcome · 1 observed" in str(app.query_one("#route-subject", Static).render())
         table = app.query_one("#routes", DataTable)
         assert table.get_row(r_beta["route_id"])[0].plain == "done*"

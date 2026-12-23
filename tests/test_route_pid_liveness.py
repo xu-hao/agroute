@@ -18,6 +18,7 @@ from conftest import write_howhard_payload_decision
 textual = pytest.importorskip("textual", reason="the TUI dependency is not installed")
 from agroute.tui import build_app  # noqa: E402
 from textual.widgets import DataTable, OptionList, Static  # noqa: E402
+from tui_helpers import settle  # noqa: E402
 
 
 def _seed_repo(tmp_path: Path) -> tuple[Path, Path, Path, Path]:
@@ -133,7 +134,7 @@ async def test_unplanned_howhard_receipts_do_not_inflate_routed_count(tmp_path, 
 
     app = build_app(lambda: snap, refresh_interval=60.0)
     async with app.run_test(size=(130, 28)) as pilot:
-        await pilot.pause()
+        await settle(app, pilot)
         assert "1 routed" in str(app.query_one("#route-subject", Static).render())
         table = app.query_one("#routes", DataTable)
         assert table.row_count == 3
@@ -504,7 +505,7 @@ async def test_agr_plan_replaces_is_atomic_hands_off_credit_and_tui_supports_sta
 
     app = build_app(lambda: snap, refresh_interval=60.0)
     async with app.run_test(size=(130, 28)) as pilot:
-        await pilot.pause()
+        await settle(app, pilot)
         assert "1 routed · 0 running · 0 reported · 0 waiting · 1 need outcome · 2 observed" in str(app.query_one("#route-subject", Static).render())
         table = app.query_one("#routes", DataTable)
         assert table.get_row(plan_stale["route_id"])[0].plain == "stale"
