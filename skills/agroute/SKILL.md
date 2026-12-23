@@ -122,7 +122,10 @@ while `howhard` owns model/effort selection, execution accounting, and writable 
      `agr exec` binds the worker PID and records its exit automatically. While the worker runs,
      `agr send ROUTE_ID "MESSAGE"` steers it and `agr interrupt ROUTE_ID` stops its current turn
      (Antigravity workers take messages but no interrupt). After it finishes, `agr send` on the
-     still-open route resumes its session as a new turn.
+     still-open route resumes its session as a new turn. A Claude worker whose edits or commands
+     are refused (`permission_denials` in its result) needs the opt-in
+     [permission settings](references/hosts.md#permissions-of-claude-cli-workers). Report that to
+     the user; never add permission flags or widen the configuration yourself.
 5. After actual execution, record feedback in `howhard` following `feedback` in the resolved plan:
    - When `feedback.mode == "matched_receipt"`, record `howhard observe DECISION_ID OUTCOME --id EXECUTION_ID --json`.
      Record usage-limit, provider/host error, or cancellation aborts as `interrupted --cause usage_limit`

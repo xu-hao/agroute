@@ -23,6 +23,26 @@ continuation worker, or call `action = "model"` on the existing waiting/stopped 
 original `name` (`ROUTE_ID`, without calling `continuation_invocation`'s `action = "add"`,
 later killing `ROUTE_ID`) to switch its model in place while keeping its conversation.
 
+## Permissions of Claude CLI workers
+
+Nobody can answer a permission prompt in a `claude -p` worker, so Claude Code refuses the edits and
+commands that need one. The user can opt in under `[agents.claude]`:
+
+- `cli_permission_mode`: `acceptEdits`, `auto`, `bypassPermissions`, `dontAsk`, `manual` or `plan`,
+  passed as `--permission-mode`. `bypassPermissions` removes the permission checks and belongs only
+  in an isolated container or virtual machine.
+- `cli_allowed_tools`: a list of Claude tool rules such as `["Edit", "Bash(git diff *)"]`, passed as
+  `--allowedTools`.
+
+`cli_allowed_tools` and `bypassPermissions` are allowed only in the user configuration
+(`~/.config/agroute/config.toml`). A project `agroute.toml` or `--config` file that sets either is
+refused, even with an empty list. A project file can still set the other modes for anyone who runs
+`agr` in that checkout.
+
+Both are unset by default and then add no flag. `agr plan` writes the flags into `worker_argv` (for a
+native plan, in `fallback`), and a resumed worker keeps the ones it was launched with. These settings
+give an unattended worker more power, so changing them is the user's decision.
+
 ## Provider-qualified identities for `howhard`
 
 `howhard` evaluates `(model, effort)` cells and treats provider-qualified model IDs as

@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+- **Let Claude CLI workers edit files and run commands when you opt in (#308).** Nobody can answer a
+  permission prompt in a `claude -p` worker, so its edits and commands were refused unless you
+  loosened Claude's own settings. Two new `[agents.claude]` settings apply to these workers only:
+  `cli_permission_mode` (`acceptEdits`, `auto`, `bypassPermissions`, `dontAsk`, `manual` or `plan`)
+  and `cli_allowed_tools` (a list of tool rules such as `"Bash(git diff *)"`). `agr plan` adds them to
+  the worker command as `--permission-mode` and `--allowedTools`, including the `claude` fallback
+  command of a native plan, and a resumed worker keeps the permissions it was launched with. Both
+  are unset by default, which leaves the command unchanged. `bypassPermissions` removes Claude's
+  permission checks, and an allowlist such as `["Bash"]` permits every shell command (except in
+  `auto` mode, where Claude's documentation says broad shell rules are dropped and its classifier
+  decides), so `bypassPermissions` and `cli_allowed_tools` are allowed only in your user
+  configuration: agroute refuses a project `agroute.toml` or `--config` file that sets either. A
+  project file can still set the other modes for everyone who runs `agr` in that checkout. Read
+  "Permissions of Claude CLI workers" in the reference before you use these settings.
+
 - Price `claude-opus-5-6` and `claude-sonnet-5-6` in the built-in catalog
   (`anthropic-list-2026-12-23`, effective `2026-12-23T00:00:00Z`), so both are emitted as priced
   candidates under an active credit budget without a `price_request`. `agr prices resolve` now
