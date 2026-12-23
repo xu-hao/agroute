@@ -18,6 +18,7 @@ from datetime import datetime, timedelta
 import fcntl
 import json
 from pathlib import Path
+import re
 
 from .adapters import get_adapter
 from .calibration import _shared_spool_dir
@@ -252,52 +253,98 @@ def _validate_snapshot(raw: dict, path: Path) -> dict:
     }
 
 
-def _load_snapshot(path: Path) -> dict | None:
+def read_snapshot(config) -> dict | None:
+    """Return the validated price snapshot at `<state_root>/prices.json`, or `None` if absent."""
+    check(config)
+    path = snapshot_path(config)
     if not path.exists():
         return None
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, UnicodeError) as exc:
-        raise AgRouteError(f"price snapshot: invalid JSON at {path}: {exc}") from exc
-    return _validate_snapshot(raw, path)
-
-
-def read_snapshot(config) -> dict | None:
-    """Return the validated price snapshot at `<state_root>/prices.json`, or `None` if absent."""
-    check(config)
+        raise AgRouteError(
+            f"price snapshot: invalid JSON at {path}: {exc}; repair with agr prices resolve --file <path>"
+        ) from exc
     try:
-        return _load_snapshot(snapshot_path(config))
+        return _validate_snapshot(raw, path)
     except AgRouteError as exc:
         raise AgRouteError(f"{exc}; repair with agr prices resolve --file <path>") from exc
 
 
+# The shared file as another version of agroute writes it; anything else unreadable is damage.
+_OTHER_FORMAT = re.compile(r"agroute-price-snapshot-v\d{1,9}")
+
+
+def _in_force(entry: dict, at: datetime) -> bool:
+    return entry["resolved"] <= at < entry["expires"]
+
+
+def _load_shared(path: Path) -> tuple[dict, tuple[str, str] | None]:
+    """Return `(snapshot, problem)` for the shared file, whatever it holds.
+
+    Unlike a repository's file, the shared one is a set of independent entries from many
+    writers: each is validated on its own and aliases are not followed, so a bad entry or an
+    alias without a target costs only itself. `problem` is `None` or `(kind, description)`:
+    an `unreadable` file and another version's `format` are left as they are, `damaged`
+    content and invalid `entries` are dropped by the next save.
+    """
+    snapshot = {"exists": True, "updated_at": None, "models": {}}
+    try:
+        content = path.read_bytes()
+    except FileNotFoundError:
+        return {**snapshot, "exists": False}, None
+    except OSError as exc:
+        return snapshot, ("unreadable", f"cannot read {path}: {exc}")
+    try:
+        raw = json.loads(content.decode("utf-8"))
+    except Exception as exc:  # any content at all: bad encoding, bad syntax, nesting too deep to parse
+        return snapshot, ("damaged", f"{path} is not valid JSON ({type(exc).__name__})")
+    declared = raw.get("format") if isinstance(raw, dict) else None
+    if declared != SNAPSHOT_FORMAT and isinstance(declared, str) and _OTHER_FORMAT.fullmatch(declared):
+        return snapshot, ("format", f"{path} has format {declared!r}, which this version does not read")
+    if declared != SNAPSHOT_FORMAT or not isinstance(raw.get("models"), dict):
+        return snapshot, ("damaged", f"{path} is not a price snapshot")
+    if isinstance(raw.get("updated_at"), str):
+        snapshot["updated_at"] = raw["updated_at"]
+    invalid = []
+    for key, raw_entry in raw["models"].items():
+        try:
+            _validate_model_key(key, "key")
+            snapshot["models"][key] = _validate_entry(key, raw_entry, key, default_now=None)
+        except Exception:  # not only validation errors: an out-of-range time or number raises its own
+            invalid.append(key[:64])
+    if invalid:
+        shown = ", ".join(repr(key) for key in sorted(invalid)[:3])
+        more = f" and {len(invalid) - 3} more" if len(invalid) > 3 else ""
+        return snapshot, ("entries", f"invalid entries in {path}: {shown}{more}")
+    return snapshot, None
+
+
 def _read_shared_snapshot(config) -> tuple[dict | None, str | None]:
-    """Return `(snapshot, warning)` for the shared file. It never raises: prices only add to routing."""
+    """Return `(snapshot, warning)` for the shared file; `(None, None)` for an isolated state."""
     path = shared_snapshot_path(config)
     if path is None:
         return None, None
-    try:
-        return _load_snapshot(path), None
-    except (AgRouteError, OSError) as exc:
-        return None, f"shared prices ignored: {exc}; the next agr prices resolve replaces {path}"
+    snapshot, problem = _load_shared(path)
+    return snapshot, None if problem is None else f"shared prices ignored: {problem[1]}"
 
 
 def read_effective_snapshot(config, at: datetime) -> tuple[dict | None, str | None]:
     """Return `(snapshot, warning)`: the repository's saved prices over the shared ones at `at`.
 
-    For each model the repository's own entry applies while it is unexpired, then an unexpired
-    shared entry. An unusable shared file is ignored with a warning; the repository's own file
-    is refused as before.
+    For each model the repository's own entry applies while it is in force; otherwise a shared
+    entry that is in force applies. What the shared file cannot offer is ignored with a
+    warning; the repository's own file is refused as before.
     """
     own = read_snapshot(config)
     shared, warning = _read_shared_snapshot(config)
-    if shared is None:
+    if shared is None or not shared["models"]:
         return own, warning
     models = dict(shared["models"])
     for key, entry in (own["models"] if own is not None else {}).items():
-        if key not in models or at < entry["expires"] or models[key]["expires"] <= at:
+        if key not in models or _in_force(entry, at) or not _in_force(models[key], at):
             models[key] = entry
-    return {**shared, "models": models}, warning
+    return {"models": models}, warning
 
 
 def planned_cell_price(
@@ -338,59 +385,69 @@ def _prices_locked(config):
         yield
 
 
-def _merge_resolutions(
-    before: dict | None,
-    incoming: dict[str, dict],
-    known: dict[str, dict],
-    updated_iso: str,
-    path: Path,
-    where: str,
-) -> tuple[dict, dict]:
-    """Return the serializable and validated snapshot of `incoming` merged over `before`.
-
-    Each file stays valid on its own: an alias target saved only in the other file (`known`) is
-    copied in with its expiry unchanged.
-    """
-    models = {**(before["models"] if before is not None else {}), **incoming}
-    targets = [entry["alias_of"] for entry in incoming.values() if entry["status"] == "alias"]
+def _alias_targets(resolutions: dict[str, dict], pool: dict[str, dict]) -> dict[str, dict]:
+    """Return the entries of `pool` that the aliases among `resolutions` lead to, unchanged."""
+    found: dict[str, dict] = {}
+    targets = [entry["alias_of"] for entry in resolutions.values() if entry["status"] == "alias"]
     while targets:
         key = targets.pop()
-        if key in models or key in _CATALOG or key not in known:
-            continue
-        models[key] = known[key]
-        if known[key]["status"] == "alias":
-            targets.append(known[key]["alias_of"])
-    _validate_alias_targets(models, f"{where}.models")
-    serializable = {
+        if key not in found and key in pool:
+            found[key] = pool[key]
+            if pool[key]["status"] == "alias":
+                targets.append(pool[key]["alias_of"])
+    return found
+
+
+def _serializable(models: dict[str, dict], updated_iso: str) -> dict:
+    return {
         "format": SNAPSHOT_FORMAT,
         "updated_at": updated_iso,
         "models": {k: _strip_runtime_fields(v) for k, v in sorted(models.items())},
     }
-    return serializable, _validate_snapshot(serializable, path)
 
 
 def _write_snapshot(path: Path, serializable: dict) -> None:
     atomic_write(path, json.dumps(serializable, indent=2, sort_keys=True) + "\n")
 
 
-def _share_resolutions(
-    path: Path, incoming: dict[str, dict], own: dict[str, dict], updated_iso: str, where: str
-) -> str | None:
-    """Merge `incoming` into the shared file under its lock; return a warning or `None`.
+def _share_resolutions(path: Path, offered: dict[str, dict], named: list[str], now_dt: datetime) -> list[str]:
+    """Merge `offered` into the shared file under its lock; return what to warn about.
 
-    The repository's own save is already complete, so a failure here is reported, never raised.
+    One rule decides every entry: it is shared when it is in force at `now_dt` and the file
+    holds no unexpired entry for the model that was resolved later, or at the same time with a
+    later expiry. Expired entries leave the file. So an old or expired resolution never
+    replaces a newer one, and no entry depends on another: aliases are not followed here.
+    A warning lists the `named` keys that the rule kept back.
+
+    The repository's own save is already complete, so nothing that fails here is raised.
     """
     try:
         with _directory_locked(path.parent):
-            try:
-                before, replaced = _load_snapshot(path), None
-            except AgRouteError as exc:
-                before, replaced = None, f"replaced unreadable shared prices: {exc}"
-            serializable, _ = _merge_resolutions(before, incoming, own, updated_iso, path, where)
-            _write_snapshot(path, serializable)
-    except (AgRouteError, OSError) as exc:
-        return f"shared prices not updated at {path}: {exc}"
-    return replaced
+            snapshot, problem = _load_shared(path)
+            if problem is not None and problem[0] in ("unreadable", "format"):
+                return [f"shared prices not updated: {problem[1]}"]
+            models = {key: entry for key, entry in snapshot["models"].items() if now_dt < entry["expires"]}
+            for key, entry in offered.items():
+                current = models.get(key)
+                if _in_force(entry, now_dt) and (
+                    current is None
+                    or (entry["resolved"], entry["expires"]) >= (current["resolved"], current["expires"])
+                ):
+                    models[key] = entry
+            _write_snapshot(path, _serializable(models, format_timestamp(now_dt)))
+    except Exception as exc:
+        return [f"shared prices not updated at {path}: {exc}"]
+    warnings = []
+    if problem is not None:
+        done = "replaced damaged shared prices" if problem[0] == "damaged" else "removed from shared prices"
+        warnings.append(f"{done}: {problem[1]}")
+    kept_back = [key for key in named if models.get(key) is not offered[key]]
+    if kept_back:
+        warnings.append(
+            f"not shared: {', '.join(kept_back)} (not in force at {format_timestamp(now_dt)}, "
+            "or the shared file holds a newer resolution)"
+        )
+    return warnings
 
 
 def build_price_request(config, now_dt: datetime, pending_by_key: dict[str, dict]) -> dict | None:
@@ -444,17 +501,35 @@ def resolve_prices(config, payload: dict, now_dt: datetime) -> dict:
             before, previous_error = read_snapshot(config), None
         except AgRouteError as exc:
             before, previous_error = None, str(exc)
-        serializable, validated = _merge_resolutions(
-            before, incoming, shared["models"] if shared is not None else {}, updated_iso, path, where
+
+        # Each repository file stays valid on its own: an alias target that only the shared file
+        # prices is copied in, with its expiry unchanged.
+        merged_runtime = _alias_targets(
+            incoming,
+            {
+                key: entry
+                for key, entry in (shared["models"] if shared is not None else {}).items()
+                if entry["status"] != "unlisted" and _in_force(entry, now_dt)
+            },
         )
+        if before is not None:
+            merged_runtime.update(deepcopy(before["models"]))
+        merged_runtime.update(incoming)
+        _validate_alias_targets(merged_runtime, f"{where}.models")
+
+        serializable = _serializable(merged_runtime, updated_iso)
+        validated = _validate_snapshot(serializable, path)
         claim(config)
         _write_snapshot(path, serializable)
 
     # Outside the repository's locks: no writer ever holds both, and this save is already done.
-    warning = (
-        _share_resolutions(shared_path, incoming, validated["models"], updated_iso, where)
+    # The targets of new aliases go along, so that the shared alias has a price elsewhere too.
+    warnings = (
+        _share_resolutions(
+            shared_path, {**_alias_targets(incoming, validated["models"]), **incoming}, sorted(incoming), now_dt
+        )
         if shared_path is not None
-        else None
+        else []
     )
 
     resolved_summaries = {}
@@ -475,17 +550,17 @@ def resolve_prices(config, payload: dict, now_dt: datetime) -> dict:
         "resolved_models": sorted(incoming),
         "total_models": len(validated["models"]),
         "models": resolved_summaries,
-        "warnings": [warning] if warning is not None else [],
+        "warnings": warnings,
     }
 
 
-def _shown_snapshot(path: Path, snap: dict | None, now_dt: datetime, *, unreadable: bool = False) -> dict:
+def _shown_snapshot(path: Path, snap: dict | None, now_dt: datetime) -> dict:
     if snap is None:
-        return {"path": str(path), "exists": unreadable, "updated_at": None, "models": {}}
+        return {"path": str(path), "exists": False, "updated_at": None, "models": {}}
     models_out = {}
     for key in sorted(snap["models"]):
         entry = snap["models"][key]
-        active = entry["resolved"] <= now_dt < entry["expires"]
+        active = _in_force(entry, now_dt)
         expired = now_dt >= entry["expires"]
         eff = resolve_price(key, now_dt, snap) if active else None
         models_out[key] = {
@@ -500,7 +575,7 @@ def _shown_snapshot(path: Path, snap: dict | None, now_dt: datetime, *, unreadab
 def show_prices(config, now_dt: datetime) -> dict:
     """Inspect `<state_root>/prices.json` and the shared file with active/expired status annotations.
 
-    Each file is described on its own; routing lets the repository's unexpired entry win.
+    Each file is described on its own; routing lets the repository's entry in force win.
     """
     snap = read_snapshot(config)
     shared_path = shared_snapshot_path(config)
@@ -510,7 +585,7 @@ def show_prices(config, now_dt: datetime) -> dict:
         "evaluated_at": format_timestamp(now_dt),
         **_shown_snapshot(snapshot_path(config), snap, now_dt),
         "shared": (
-            _shown_snapshot(shared_path, shared, now_dt, unreadable=warning is not None)
+            _shown_snapshot(shared_path, shared if shared["exists"] else None, now_dt)
             if shared_path is not None
             else None
         ),

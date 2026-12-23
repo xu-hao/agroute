@@ -12,7 +12,7 @@ import threading
 
 import pytest
 
-from agroute import Router
+from agroute import AgRouteError, Router
 from agroute.cli import main
 
 NOW = "2026-12-23T12:00:00Z"
@@ -57,6 +57,34 @@ def _priced(base, **times):
                   "cache_write_5m": 1.25 * base, "cache_write_1h": 2 * base},
         **times,
     }
+
+
+def _stored(base, resolved_at=NOW, expires_at="2027-01-22T12:00:00Z"):
+    """A priced entry as a price file holds it, with both times written out."""
+    return _priced(base, resolved_at=resolved_at, expires_at=expires_at)
+
+
+def _write_shared(models, **top_level):
+    document = {"format": "agroute-price-snapshot-v2", "updated_at": NOW, "models": models, **top_level}
+    _shared_file().write_text(json.dumps(document), encoding="utf-8")
+
+
+def _shared_models():
+    return json.loads(_shared_file().read_text(encoding="utf-8"))["models"]
+
+
+def _own_models(router):
+    return json.loads((router.config.state_root / "prices.json").read_text(encoding="utf-8"))["models"]
+
+
+def _alias(target):
+    return {"status": "alias", "alias_of": target, "reason": "wraps the next model"}
+
+
+def _plan(router, now=NOW):
+    return router.plan(
+        "codex", {"decision_id": "a" * 64, "chosen": {"model": "agy/mystery-model", "effort": "high"}}, now=now
+    )
 
 
 def _unlisted():
@@ -182,7 +210,9 @@ def test_precedence_configuration_then_own_unexpired_then_shared_then_builtin(tm
     assert (card["version"], card["rates"]["input"]) == ("user-config", 1.0)
 
 
-@pytest.mark.parametrize("isolation", ["state-dir", "AGROUTE_STATE_DIR", "AGROUTE_DISABLE_SPOOL"])
+@pytest.mark.parametrize(
+    "isolation", ["state-dir", "configured-state-dir", "AGROUTE_STATE_DIR", "AGROUTE_DISABLE_SPOOL"]
+)
 def test_isolated_state_neither_reads_nor_writes_the_shared_file(tmp_path, monkeypatch, isolation):
     _write_claude_catalog([MODEL])
     _repo(tmp_path, "sharing").prices_resolve({"models": {MODEL: _priced(6.0)}}, now=NOW)
@@ -192,6 +222,8 @@ def test_isolated_state_neither_reads_nor_writes_the_shared_file(tmp_path, monke
     options = {}
     if isolation == "state-dir":
         options["state_directory"] = tmp_path / "isolated-state"
+    elif isolation == "configured-state-dir":
+        options["config_text"] = f'state_dir = "{tmp_path / "isolated-state"}"\n'
     elif isolation == "AGROUTE_STATE_DIR":
         monkeypatch.setenv("AGROUTE_STATE_DIR", str(tmp_path / "isolated-state"))
     else:
@@ -264,6 +296,7 @@ def test_unusable_shared_file_warns_without_breaking_routing_or_the_repository_s
     _repo(tmp_path, "first").prices_resolve({"models": {MODEL: _priced(6.0)}}, now=NOW)
     second = _repo(tmp_path, "second", PRICED_CELL)
     shared, spool = _shared_file(), _shared_file().parent
+    intact = shared.read_bytes()
 
     def spoil():
         if damage == "corrupt":
@@ -308,10 +341,15 @@ def test_unusable_shared_file_warns_without_breaking_routing_or_the_repository_s
         assert cells[MODEL]["rate_card"]["rates"]["input"] == pytest.approx(5.0)
         if damage == "unwritable":
             assert "shared prices not updated" in report["warnings"][0] and not shared.exists()
+        elif damage == "unreadable":
+            # A file that cannot be read now may be fine later: it is left as it was.
+            assert "shared prices not updated" in report["warnings"][0]
+            shared.chmod(0o600)
+            assert shared.read_bytes() == intact
         else:
-            # An unreadable shared file is replaced, as an unreadable repository file is.
-            assert "replaced unreadable shared prices" in report["warnings"][0]
-            assert set(json.loads(shared.read_text(encoding="utf-8"))["models"]) == {MODEL}
+            # Damaged content is replaced, as a damaged repository file is.
+            assert "replaced damaged shared prices" in report["warnings"][0]
+            assert set(_shared_models()) == {MODEL}
             assert result["warnings"] == []
     finally:
         spool.chmod(0o755)
@@ -351,3 +389,242 @@ def test_prices_show_lists_the_shared_entries_beside_the_repository_ones(tmp_pat
     monkeypatch.chdir(second.config.capture_root)
     assert main(["prices", "show", "--no-user-config", "--now", NEXT_DAY]) == 0
     assert f"shared price snapshot at {_shared_file()} (2 model(s)" in capsys.readouterr().out
+
+
+def _damaged(change):
+    document = {"format": "agroute-price-snapshot-v2", "updated_at": NOW, "models": {"mystery-model": _stored(5.0)}}
+    change(document)
+    return json.dumps(document)
+
+
+# Valid JSON, or nearly, that makes loading raise something other than a validation error.
+DAMAGED = {
+    "millisecond-epoch-expiry": _damaged(lambda d: d["models"]["mystery-model"].update(expires_at=1798200000000)),
+    "1e300-expiry": _damaged(lambda d: d["models"]["mystery-model"].update(expires_at=1e300)),
+    "year-out-of-range": _damaged(
+        lambda d: d["models"]["mystery-model"].update(resolved_at="0001-01-01T00:00:00+14:00")
+    ),
+    "400-digit-rate": _damaged(lambda d: d["models"]["mystery-model"]["rates"].update(input=10**400)),
+    "deep-nesting": "[" * 200000,
+    "foreign-format": _damaged(lambda d: d.update(format="not-a-price-snapshot")),
+    "millisecond-epoch-updated-at": _damaged(lambda d: d.update(updated_at=1798200000000)),
+    "1e300-updated-at": _damaged(lambda d: d.update(updated_at=1e300)),
+}
+
+
+@pytest.mark.parametrize("damage", sorted(DAMAGED))
+def test_damaged_shared_content_never_breaks_routing_or_saving_and_the_next_resolve_repairs_it(tmp_path, damage):
+    _write_claude_catalog([MODEL])
+    _shared_file().write_text(DAMAGED[damage], encoding="utf-8")
+    second = _repo(tmp_path, "second", PRICED_CELL)
+    # Only an entry's own fields decide whether it is usable; the file's update time is not read.
+    entry_usable = damage.endswith("updated-at")
+
+    cells, result = _claude(second)
+    pending = second.prices_pending("claude", include_agents=["claude"], now=NOW)
+    plan = _plan(second)
+    assert _pending_keys(result) == [MODEL] == _pending_keys(pending)
+    assert (plan["rate_card"] is not None) == entry_usable
+    shown = second.prices_show(now=NOW)
+    for warnings in (result["warnings"], pending["warnings"], plan["warnings"], shown["warnings"]):
+        assert bool([w for w in warnings if "shared prices ignored" in w and str(_shared_file()) in w]) != entry_usable
+
+    report = second.prices_resolve({"models": {MODEL: _priced(5.0)}}, now=NOW)
+
+    assert set(_own_models(second)) == {MODEL}
+    assert len(report["warnings"]) == (0 if entry_usable else 1)
+    # Repaired: the file is whole again and another repository reads it without a warning.
+    repaired = json.loads(_shared_file().read_text(encoding="utf-8"))
+    assert (repaired["format"], repaired["updated_at"]) == ("agroute-price-snapshot-v2", NOW)
+    assert set(repaired["models"]) == ({MODEL, "mystery-model"} if entry_usable else {MODEL})
+    cells, result = _claude(_repo(tmp_path, "third"))
+    assert result["warnings"] == [] and result["price_request"] is None
+    assert cells[MODEL]["rate_card"]["rates"]["input"] == pytest.approx(5.0)
+    assert second.prices_show(now=NOW)["warnings"] == []
+
+
+def test_one_damaged_entry_does_not_cost_the_other_shared_prices(tmp_path):
+    _write_claude_catalog([MODEL])
+    _write_shared({MODEL: _stored(6.0), "broken-model": {**_stored(1.0), "expires_at": 1798200000000}})
+
+    cells, result = _claude(_repo(tmp_path, "second"))
+
+    assert cells[MODEL]["rate_card"]["rates"]["input"] == pytest.approx(6.0)
+    assert len(result["warnings"]) == 1 and "broken-model" in result["warnings"][0]
+
+
+def test_shared_alias_without_a_known_target_costs_only_itself(tmp_path):
+    _write_claude_catalog([MODEL, "claude-wrapper-0"])
+    # Another version of agroute may know a built-in model that this one does not.
+    orphan = {**_alias("claude-future-9"), "resolved_at": NOW, "expires_at": "2027-01-22T12:00:00Z"}
+    _write_shared({MODEL: _stored(6.0), "claude-wrapper-0": orphan})
+    second = _repo(tmp_path, "second")
+
+    cells, result = _claude(second)
+    assert result["warnings"] == [] and _pending_keys(result) == ["claude-wrapper-0"]
+    assert cells[MODEL]["rate_card"]["rates"]["input"] == pytest.approx(6.0)
+
+    report = second.prices_resolve({"models": {"claude-other-0": _priced(2.0)}}, now=NOW)
+
+    assert report["warnings"] == []
+    assert set(_shared_models()) == {MODEL, "claude-wrapper-0", "claude-other-0"}
+    assert _shared_models()["claude-wrapper-0"] == orphan
+
+
+def test_unknown_newer_format_is_left_in_place(tmp_path):
+    _write_claude_catalog([MODEL])
+    _write_shared({MODEL: _stored(6.0)}, format="agroute-price-snapshot-v3", future_field={"kept": True})
+    newer = _shared_file().read_bytes()
+    second = _repo(tmp_path, "second")
+
+    cells, result = _claude(second)
+    assert _pending_keys(result) == [MODEL]
+    assert [w for w in result["warnings"] if "shared prices ignored" in w and "agroute-price-snapshot-v3" in w]
+
+    report = second.prices_resolve({"models": {MODEL: _priced(5.0)}}, now=NOW)
+
+    assert _own_models(second)[MODEL]["rates"]["input"] == pytest.approx(5.0)
+    assert len(report["warnings"]) == 1 and "shared prices not updated" in report["warnings"][0]
+    assert "agroute-price-snapshot-v3" in report["warnings"][0]
+    assert _shared_file().read_bytes() == newer
+
+
+def test_expired_entries_of_another_repository_never_block_sharing(tmp_path):
+    first = _repo(tmp_path, "first")
+    first.prices_resolve({"models": {MODEL: _priced(6.0), "claude-wrapper-0": _alias(MODEL)}}, now=NOW)
+
+    # Months later every entry above has expired. Another repository finds the model delisted.
+    report = _repo(tmp_path, "second").prices_resolve(
+        {"models": {MODEL: _unlisted(), "claude-other-0": _priced(2.0)}}, now="2027-03-01T00:00:00Z"
+    )
+
+    assert report["warnings"] == []
+    shared = _shared_models()
+    assert set(shared) == {MODEL, "claude-other-0"} and shared[MODEL]["status"] == "unlisted"
+
+
+def test_unexpired_alias_of_another_repository_never_blocks_sharing(tmp_path):
+    _write_claude_catalog([MODEL, "claude-wrapper-0", "claude-other-0"])
+    first = _repo(tmp_path, "first")
+    first.prices_resolve({"models": {MODEL: _priced(6.0), "claude-wrapper-0": _alias(MODEL)}}, now=NOW)
+    later = "2026-12-23T13:00:00Z"
+
+    report = _repo(tmp_path, "second").prices_resolve(
+        {"models": {MODEL: _unlisted(), "claude-other-0": _priced(2.0)}}, now=later
+    )
+
+    # Nothing is refused: the newer lookup is shared, and the alias that lost its price is asked for again.
+    assert report["warnings"] == []
+    shared = _shared_models()
+    assert set(shared) == {MODEL, "claude-wrapper-0", "claude-other-0"} and shared[MODEL]["status"] == "unlisted"
+    cells, result = _claude(_repo(tmp_path, "third"), later)
+    assert result["warnings"] == [] and _pending_keys(result) == ["claude-wrapper-0"]
+    assert cells["claude-other-0"]["rate_card"]["rates"]["input"] == pytest.approx(2.0)
+    assert "rate_card" not in cells[MODEL] and "rate_card" not in cells["claude-wrapper-0"]
+    # The repository that resolved the alias keeps its own unexpired entries.
+    cells, result = _claude(first, later)
+    assert cells["claude-wrapper-0"]["rate_card"]["rates"]["input"] == pytest.approx(6.0)
+
+
+@pytest.mark.parametrize(
+    "times",
+    [
+        {"resolved_at": "2026-11-01T00:00:00Z", "expires_at": "2026-12-01T00:00:00Z"},  # already expired
+        {"resolved_at": "2026-12-20T00:00:00Z"},  # still valid, but looked up earlier
+        {"resolved_at": NOW, "expires_at": "2026-12-30T00:00:00Z"},  # same lookup time, expires sooner
+        {"resolved_at": "2026-12-24T00:00:00Z"},  # not in force yet
+    ],
+    ids=["expired", "older", "same-time-sooner-expiry", "not-yet-in-force"],
+)
+def test_older_or_expired_resolution_never_replaces_a_newer_shared_one(tmp_path, times):
+    _write_claude_catalog([MODEL])
+    _repo(tmp_path, "first").prices_resolve({"models": {MODEL: _priced(6.0)}}, now=NOW)
+    newer = _shared_models()[MODEL]
+    second = _repo(tmp_path, "second")
+
+    report = second.prices_resolve({"models": {MODEL: _priced(3.0, **times)}}, now=NOW)
+
+    # The repository keeps what it was told; the shared file keeps the newer lookup, and the report says so.
+    assert len(report["warnings"]) == 1 and report["warnings"][0].startswith(f"not shared: {MODEL} (")
+    assert _own_models(second)[MODEL]["rates"]["input"] == pytest.approx(3.0)
+    assert _shared_models()[MODEL] == newer
+    cells, result = _claude(_repo(tmp_path, "third"))
+    assert result["price_request"] is None
+    assert cells[MODEL]["rate_card"]["rates"]["input"] == pytest.approx(6.0)
+
+
+@pytest.mark.parametrize(
+    "now, times",
+    [
+        ("2026-12-24T00:00:00Z", {}),  # looked up later
+        (NOW, {"expires_at": "2027-02-01T00:00:00Z"}),  # same lookup time, expires later
+    ],
+    ids=["newer", "same-time-later-expiry"],
+)
+def test_newer_resolution_replaces_an_older_shared_one(tmp_path, now, times):
+    _write_claude_catalog([MODEL])
+    _repo(tmp_path, "first").prices_resolve({"models": {MODEL: _priced(6.0)}}, now=NOW)
+
+    report = _repo(tmp_path, "second").prices_resolve({"models": {MODEL: _priced(3.0, **times)}}, now=now)
+
+    assert report["warnings"] == []
+    assert _shared_models()[MODEL]["rates"]["input"] == pytest.approx(3.0)
+    cells, _ = _claude(_repo(tmp_path, "third"), now)
+    assert cells[MODEL]["rate_card"]["rates"]["input"] == pytest.approx(3.0)
+
+
+def test_alias_target_is_copied_into_the_repository_with_its_expiry(tmp_path):
+    _repo(tmp_path, "first").prices_resolve(
+        {"models": {MODEL: _priced(6.0, expires_at="2026-12-25T00:00:00Z")}}, now=NOW
+    )
+    second = _repo(tmp_path, "second")
+
+    second.prices_resolve({"models": {"claude-wrapper-0": _alias(MODEL)}}, now=NOW)
+
+    assert _own_models(second)[MODEL] == _shared_models()[MODEL]
+    assert _own_models(second)[MODEL]["expires_at"] == "2026-12-25T00:00:00Z"
+
+
+def test_alias_target_that_the_shared_file_no_longer_prices_is_not_copied(tmp_path):
+    _repo(tmp_path, "first").prices_resolve({"models": {MODEL: _priced(6.0)}}, now=NOW)
+    second = _repo(tmp_path, "second")
+
+    with pytest.raises(AgRouteError, match=f"unknown target '{MODEL}'"):
+        second.prices_resolve({"models": {"claude-wrapper-0": _alias(MODEL)}}, now=NEXT_MONTH)
+
+    assert not (second.config.state_root / "prices.json").exists()
+
+
+@pytest.mark.parametrize("shared_copy", ["absent", "expired"])
+def test_alias_target_is_copied_into_the_shared_file_with_its_expiry(tmp_path, shared_copy):
+    _write_claude_catalog(["claude-wrapper-0"])
+    second = _repo(tmp_path, "second")
+    second.prices_resolve({"models": {MODEL: _priced(6.0, expires_at="2027-01-10T00:00:00Z")}}, now=NOW)
+    _shared_file().unlink()
+    if shared_copy == "expired":
+        _write_shared({MODEL: _stored(9.0, "2026-11-01T00:00:00Z", "2026-12-01T00:00:00Z")})
+
+    report = second.prices_resolve({"models": {"claude-wrapper-0": _alias(MODEL)}}, now=NOW)
+
+    assert report["warnings"] == []
+    assert set(_shared_models()) == {MODEL, "claude-wrapper-0"}
+    assert _shared_models()[MODEL] == _own_models(second)[MODEL]
+    assert _shared_models()[MODEL]["expires_at"] == "2027-01-10T00:00:00Z"
+    cells, result = _claude(_repo(tmp_path, "third"))
+    assert result["price_request"] is None
+    assert cells["claude-wrapper-0"]["rate_card"]["rates"]["input"] == pytest.approx(6.0)
+
+
+def test_repository_entry_not_yet_in_force_does_not_hide_an_active_shared_price(tmp_path):
+    _write_claude_catalog([MODEL])
+    second = _repo(tmp_path, "second")
+    second.prices_resolve({"models": {MODEL: _priced(3.0, resolved_at="2026-12-24T00:00:00Z")}}, now=NOW)
+    assert not _shared_file().exists() or MODEL not in _shared_models()
+    _repo(tmp_path, "first").prices_resolve({"models": {MODEL: _priced(6.0)}}, now=NOW)
+
+    cells, result = _claude(second)
+    assert result["price_request"] is None
+    assert cells[MODEL]["rate_card"]["rates"]["input"] == pytest.approx(6.0)
+    # From its own start the repository's entry applies again.
+    cells, _ = _claude(second, "2026-12-24T00:00:01Z")
+    assert cells[MODEL]["rate_card"]["rates"]["input"] == pytest.approx(3.0)

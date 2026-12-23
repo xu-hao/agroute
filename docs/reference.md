@@ -156,8 +156,8 @@ For each cell, the first rule that applies sets its price. Higher rules come fir
    {ref}`per-model-prices`.
 3. **Non-expired saved resolution or the built-in catalog**
    (see {ref}`calling-agent-price-resolution`). The saved entry for a catalog key is the
-   repository's own entry in `<state_root>/prices.json` while it is unexpired, and otherwise an
-   unexpired entry in the {ref}`shared price file <shared-price-file>`:
+   repository's own entry in `<state_root>/prices.json` while it is in force, and otherwise an
+   entry in force in the {ref}`shared price file <shared-price-file>`:
    - If the saved entry is an active (`resolved_at <= evaluated_at < expires_at`)
      `"unlisted"` entry for the catalog key, the cell stays unpriced and is omitted from
      `price_request` until `expires_at` **unless** the built-in catalog carries an active card
@@ -359,16 +359,18 @@ saved entries have all expired),
 identity lock, and repairs an unreadable snapshot if one existed. `agr prices show [--json]`
 inspects stored entries with active/expired status annotations. `candidates`, `inventory`, and
 `prices show` refuse an unreadable or unclaimed `<state_root>/prices.json` and direct the caller
-to `agr prices resolve --file <path>`. `plan` never reads `prices.json`.
+to `agr prices resolve --file <path>`. `plan` and `close --switched-to` read the saved prices
+only to freeze a cell price that no configured price supplies, and an unreadable `prices.json`
+never blocks them (see {ref}`plan-rate-card`).
 
 (shared-price-file)=
 #### Shared looked-up prices
 
 A price looked up in one repository serves every repository of the same user. After saving
-the repository's own file, `agr prices resolve` merges the same entries into
+the repository's own file, `agr prices resolve` offers the same entries to
 `<spool_dir>/prices.json`, where `<spool_dir>` is
 `${AGROUTE_SPOOL_DIR:-${XDG_DATA_HOME:-~/.local/share}/agroute}`. The file has the same format,
-validation and expiry as `<state_root>/prices.json`, including the one-day default for
+entry validation and expiry as `<state_root>/prices.json`, including the one-day default for
 `"unlisted"`. agroute still never fetches a price over the network: the shared file holds only
 what calling agents resolved.
 
@@ -378,30 +380,51 @@ what calling agents resolved.
 | `--state-dir`, `AGROUTE_STATE_DIR`, configured `state_dir`, or `Router(..., state_directory=...)` | Neither read nor written |
 | `AGROUTE_DISABLE_SPOOL` set | Neither read nor written |
 
+The shared file is a set of independent entries from many writers. Each entry is validated on
+its own, and a shared `"alias"` need not have its target in the file, so no entry can make
+another one unusable.
+
 - **Precedence.** Configured candidate prices and per-model user prices win as before. For
-  each catalog key, the repository's own entry applies while it is unexpired; an unexpired
-  shared entry applies when the repository has no entry or only an expired one. The entry that
-  applies then competes with the built-in catalog exactly as a saved entry always has. A model
-  whose saved entries have all expired is requested again.
+  each catalog key, the repository's own entry applies while it is in force
+  (`resolved_at <= evaluated_at < expires_at`). Otherwise a shared entry that is in force
+  applies: a repository entry that has expired, or has not started yet, does not hide an
+  active shared price. The entry that applies then competes with the built-in catalog exactly
+  as a saved entry always has. A model whose saved entries have all expired is requested
+  again.
+- **One ordering rule.** An entry is written to the shared file only when it is in force at
+  save time and the file holds no unexpired entry for the same key that is newer: one with a
+  later `resolved_at`, or with the same `resolved_at` and a later `expires_at`. An expired,
+  older or not-yet-started resolution therefore never replaces a newer shared one. It is
+  still saved in the repository's own file, and the report warns
+  `not shared: <keys> (...)`. Every save also drops the shared entries that have expired.
 - **Concurrent writers.** The merge holds an exclusive lock on `<spool_dir>/prices.lock` from
   read through atomic replacement, so repositories resolving at the same time keep each
-  other's entries; the later write wins for the same key. The lock is taken after the
-  repository's own locks are released.
-- **Alias targets.** Each file stays valid on its own. When a new `"alias"` names a target that
-  only the other file holds, that target's entry is copied in with its expiry unchanged.
-- **Failures never block.** A missing shared file is simply empty. An unreadable or invalid
-  one is ignored: routing continues from the repository's own file and the built-in catalog,
-  and `warnings` of `candidates`, `inventory`, `prices pending`, `plan` and `close` gains
-  `shared prices ignored: ...`. The next `agr prices resolve` replaces such a file and reports
-  `replaced unreadable shared prices: ...`. When the shared file cannot be written, the
-  repository's own save still succeeds, the command exits 0, and the report carries
-  `shared prices not updated at <path>: ...`.
+  other's entries. For the same key the ordering rule decides, and the later write wins an
+  exact tie. The lock is taken after the repository's own locks are released.
+- **Alias targets.** The repository's own file stays valid on its own. When a new `"alias"`
+  names a target that only the shared file prices (a `"priced"` or `"alias"` entry in force),
+  that entry is copied into the repository's file with its expiry unchanged. In the other
+  direction, the targets of a new alias are offered to the shared file together with it,
+  unchanged and under the same ordering rule, so the repository's valid entry replaces an
+  expired shared copy. A shared alias whose target is missing, expired or `"unlisted"` has no
+  price, and its model is requested again.
+- **Failures never block.** Whatever the shared file holds, routing goes on from the
+  remaining sources, and `agr prices resolve` saves the repository's own file and exits 0.
+  A missing shared file is simply empty. Otherwise `warnings` says what happened:
+
+  | Shared file | `candidates`, `inventory`, `prices pending`, `prices show`, `plan`, `close` | `prices resolve` |
+  | --- | --- | --- |
+  | Cannot be read (for example permissions) | Ignored: `shared prices ignored: cannot read ...` | Left as it is: `shared prices not updated: cannot read ...` |
+  | Written in another version's format (`agroute-price-snapshot-v<N>`) | Ignored: `shared prices ignored: ... has format ...` | Left as it is: `shared prices not updated: ... has format ...` |
+  | Damaged (not JSON, or not a price snapshot) | Ignored: `shared prices ignored: ...` | Replaced by the new entries: `replaced damaged shared prices: ...` |
+  | Holds invalid entries (for example a time or number out of range) | Those entries are ignored and the others apply: `shared prices ignored: invalid entries in ...` | Those entries are removed: `removed from shared prices: invalid entries in ...` |
+  | Cannot be written | No warning | `shared prices not updated at <path>: ...` |
 
 The `agroute-price-resolve-v1` report names the file in `shared_path` (`null` for an isolated
-state) and lists these messages in `warnings`; `agroute-price-pending-v1` also carries
-`warnings`. `agr prices show` describes each file on its own: the repository's entries at
-the top level as before, and the shared file under `shared` (`path`, `exists`, `updated_at`,
-`models`; `null` for an isolated state).
+state) and lists these messages in `warnings`; `agroute-price-pending-v1` and
+`agroute-price-show-v1` also carry `warnings`. `agr prices show` describes each file on its
+own: the repository's entries at the top level as before, and the shared file under `shared`
+(`path`, `exists`, `updated_at`, `models`; `null` for an isolated state).
 
 (pricing-unpriced-cells)=
 ### Unpriced cells turn off cost comparison

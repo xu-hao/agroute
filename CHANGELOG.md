@@ -8,13 +8,16 @@
   also saves its resolutions in a per-user shared file
   (`${AGROUTE_SPOOL_DIR:-${XDG_DATA_HOME:-~/.local/share}/agroute}/prices.json`, same format,
   validation and expiry), which every repository of the user reads: one lookup serves them all.
-  Configured prices still win, a repository's own unexpired entry wins over the shared one, and
-  expired entries are requested again. Writers merge under `<spool_dir>/prices.lock`; a missing,
-  unreadable or unwritable shared file never blocks routing or the repository's own save and is
-  reported in `warnings`. An explicit state directory (`--state-dir`, `AGROUTE_STATE_DIR`,
-  configured `state_dir`) or `AGROUTE_DISABLE_SPOOL` neither reads nor writes it. The resolve
-  report gains `shared_path` and `warnings`, the pending report `warnings`, and
-  `agr prices show` a `shared` section (#306).
+  Configured prices still win, a repository's own entry in force wins over the shared one, and
+  expired entries are requested again. Writers merge under `<spool_dir>/prices.lock`: the shared
+  file keeps the newest resolution of each model (later `resolved_at`, then later `expires_at`),
+  drops expired entries, and treats every entry on its own. A missing, unreadable, damaged or
+  unwritable shared file never blocks routing or the repository's own save and is reported in
+  `warnings`; the next resolve replaces damaged content, and leaves alone a file it cannot read
+  or one in another version's format. An explicit state directory (`--state-dir`,
+  `AGROUTE_STATE_DIR`, configured `state_dir`) or `AGROUTE_DISABLE_SPOOL` neither reads nor
+  writes it. The resolve report gains `shared_path` and `warnings`, the pending and show reports
+  `warnings`, and `agr prices show` a `shared` section (#306).
 
 ## 0.16.0 — 2026-12-21
 
