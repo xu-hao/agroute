@@ -392,14 +392,15 @@ an alias without a target costs only itself.
   as a saved entry always has. A model whose saved entries have all expired is requested
   again.
 - **One ordering rule.** An entry is written to the shared file only when it is in force at
-  save time and the file holds no entry in force for the same key that is newer: one with a
+  save time and the file holds no unexpired entry for the same key that is newer: one with a
   later `resolved_at`, or with the same `resolved_at` and a later `expires_at`. An expired,
   older or not-yet-started resolution therefore never replaces a newer shared one. It is
   still saved in the repository's own file, and the report warns
   `not shared: <keys> (...)`. A save fixes its time before it waits for locks, so a shared
   entry resolved up to one hour after that time is a newer lookup, by an overlapping save or
-  a slightly different clock, and is kept. One resolved more than an hour after it was
-  written with a clock set far ahead, and gives way to an entry in force. Every save drops
+  a slightly different clock, and is kept. One resolved more than an hour after it is taken
+  as written with a clock set far ahead, and gives way to an entry in force. So a save that
+  waits more than an hour for its locks can replace a newer shared entry. Every save drops
   the shared entries that have expired.
 - **Concurrent writers.** The merge holds an exclusive lock on `<spool_dir>/prices.lock` from
   read through atomic replacement, so repositories resolving at the same time keep each
