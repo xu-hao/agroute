@@ -71,7 +71,7 @@ _MAX_OUTCOMES_TAIL_BYTES = 4 * 1024 * 1024
 _OBSERVED_OUTCOMES = frozenset({"clean", "loud", "silent", "interrupted"})
 _STORE_NAME = "credit_calibration.json"
 _LOCK_NAME = "credit_calibration.lock"
-_UNWRITABLE_ERRNOS = frozenset({errno.EACCES, errno.EPERM, errno.EROFS})
+_UNWRITABLE_ERRNOS = frozenset({errno.EACCES, errno.EPERM, errno.EROFS, errno.EEXIST, errno.ENOTDIR})
 
 # `flock` excludes other open file descriptions, including this process's own, so nested
 # acquisitions are tracked here. The `RLock` makes that bookkeeping safe across threads.
@@ -125,7 +125,8 @@ def _calibration_locked(config):
 def _skip_unwritable_spool(config):
     """Abandon a calibration update, not the usage command, when the spool is not writable.
 
-    Sandboxed hosts can expose the user spool read-only. Any other error still propagates.
+    Sandboxed hosts can expose the user spool read-only, and its path can name a file (`EEXIST`)
+    or lead through one (`ENOTDIR`). Any other error still propagates.
     """
     try:
         yield

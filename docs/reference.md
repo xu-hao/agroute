@@ -577,7 +577,8 @@ Subscription quotas belong to the account, so the store's location follows state
   `agr usage clear` for an agent with seeded pools) saves it. After that, per-repository
   files are no longer read as calibration stores.
 - If the host does not permit writing to the spool (for example, a sandbox that mounts it
-  read-only), usage commands still succeed but skip the calibration update.
+  read-only), or `<spool_dir>` is not a directory, usage and routing commands still succeed but
+  skip the calibration update.
 
 - Windows with `<600s` `reset_at` jitter stay in the same window; `>=600s` shifts, passed
   `reset_at` timestamps, or declining `used_pct` roll over `last_snapshot`.

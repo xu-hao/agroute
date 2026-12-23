@@ -28,6 +28,11 @@
   list. The older version is then offered on the CLI surface only; an explicit
   `native_candidates` list restores it.
 
+- **Do not fail when the spool path is not a directory (#313).** When `AGROUTE_SPOOL_DIR` named a
+  regular file, or a path below one, commands that refresh usage ended with an unhandled
+  `FileExistsError` or `NotADirectoryError`. The calibration update is now skipped, as it already
+  was for a read-only spool, and the file is left untouched.
+
 - **Keep routes open when a coordinator goes idle, and show resumable workers as `waiting` (#305).**
   The `stop` hook still reminds once, but no longer marks routes `stale` or releases their
   reservations, whatever ended the turn (repeated idle stop, cancellation, error or limit). Only

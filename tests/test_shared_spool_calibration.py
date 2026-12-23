@@ -455,3 +455,21 @@ def test_unwritable_spool_skips_calibration_without_failing_usage_commands(tmp_p
         assert shared_path.read_bytes() == before
     finally:
         spool.chmod(mode)
+
+
+@pytest.mark.parametrize("below", [False, True], ids=["file", "below-a-file"])
+def test_spool_path_that_is_not_a_directory_skips_calibration(tmp_path, monkeypatch, below):
+    """A spool variable naming a file, or a path under one, is as unusable as a read-only spool (#313)."""
+    repo, cfg = _git_repo(tmp_path, "repo")
+    not_a_directory = tmp_path / "spool-file"
+    not_a_directory.write_text("keep me\n", encoding="utf-8")
+    monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(not_a_directory / "spool" if below else not_a_directory))
+    router = _router(repo, cfg)
+
+    _set_session(router, 10.0, "2026-11-12T12:00:00Z")
+    _set_session(router, 15.0, "2026-11-12T12:15:00Z")
+    assert _session_calibration(router, "2026-11-12T12:15:00Z")["used_pct"] == 15.0
+    assert router.candidates(host="codex", now="2026-11-12T12:15:00Z")
+    router.usage_clear(agent="codex")
+
+    assert not_a_directory.read_text(encoding="utf-8") == "keep me\n"
