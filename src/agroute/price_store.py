@@ -417,7 +417,7 @@ def _borrowed_targets(
     for start_key, entry in incoming.items():
         chain: dict[str, dict] = {}
         key = entry.get("alias_of")
-        while key is not None and not (key in merged or key in _CATALOG or key in borrowed or key in chain):
+        while key is not None and not (key in merged or key in _CATALOG or key in chain):
             link = shared.get(key)
             if link is None or not _in_force(link, now_dt):
                 break
@@ -425,7 +425,7 @@ def _borrowed_targets(
             key = link.get("alias_of")
         if chain:
             try:
-                _validate_alias_chain({**borrowed, **chain, **merged}, start_key, "")
+                _validate_alias_chain({**chain, **merged}, start_key, "")
             except AgRouteError:
                 continue
             borrowed.update(chain)

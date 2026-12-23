@@ -685,12 +685,12 @@ def test_shared_chains_are_copied_whole_when_they_end_in_a_price(tmp_path):
     _repo(tmp_path, "a").prices_resolve({"models": shared_chain}, now=NOW)
     second = _repo(tmp_path, "b")
 
-    # Two aliases in one payload, each needing a shared target of its own.
-    report = second.prices_resolve(
-        {"models": {"w": {**_alias("t"), "reason": "new alias"}, "w2": _alias("y")}}, now=NOW
-    )
+    # Three aliases in one payload: one needs a shared target of its own, two share a tail.
+    payload = {"w": {**_alias("t"), "reason": "new alias"}, "w2": _alias("y"), "w3": _alias("u")}
+    report = second.prices_resolve({"models": payload}, now=NOW)
 
-    assert set(_own_models(second)) == {"w", "w2", "t", "u", "x", "y"}
+    assert set(_own_models(second)) == {"w", "w2", "w3", "t", "u", "x", "y"}
+    assert report["models"]["w3"]["effective_rates"]["input"] == pytest.approx(4.0)
     assert all(_own_models(second)[key] == _shared_models()[key] for key in shared_chain)
     assert report["models"]["w"]["effective_rates"]["input"] == pytest.approx(4.0)
     assert report["models"]["w2"]["effective_rates"]["input"] == pytest.approx(5.0)
