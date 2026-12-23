@@ -1165,7 +1165,9 @@ def _combine_timed_and_scan(timed_cand: dict | None, scan_cand: dict | None) -> 
         return timed_cand
     if (
         timed_cand["state"] == scan_cand["state"] == "ended"
-        and timed_cand["reason"] == scan_cand["reason"] == "killed"
+        and timed_cand["reason"] == "killed"
+        # A scan time does not show that a killed agent ran again, so it cannot make it resumable.
+        and (scan_cand["reason"] == "killed" or scan_cand["resumable"])
     ):
         return timed_cand
     t_key = (timed_cand["time_rank"], True, timed_cand["is_seq"], str(timed_cand["reason"] or ""), timed_cand["source"])
@@ -1711,7 +1713,13 @@ def _plan_routes(c: _Correlation, plans: list[dict]) -> list[dict]:
         if ended_record is not None:
             ended_at = _event_time(ended_record.get("ended_at"))
             route_agents = [a for a in route_agents if a["state"] != "running" or _event_time(a.get("at")) > ended_at]
-            waiting_agents = [a for a in waiting_agents if _event_time(a.get("at")) > ended_at]
+            # A scan time says when the agent was looked at, not that it ran after the recorded end.
+            waiting_agents = [
+                a for a in waiting_agents if not isinstance(a.get("at"), ScanTime) and _event_time(a.get("at")) > ended_at
+            ]
+        elif worker_alive is False:
+            # The wrapped worker's exit has no recorded time, so nothing shows a parked agent is newer.
+            waiting_agents = []
         live_agent = any(a["state"] == "running" for a in route_agents)
         open_agent = live_agent or bool(waiting_agents)
         ended = ended_record is not None and not open_agent

@@ -1250,7 +1250,9 @@ not create a howhard capability observation. JSON exposes `route_status`, `outco
     non-active rows (`stale`, terminal `done`/`switched`/`cancelled`, unplanned `hh-*` receipts, and
     standalone raw rows). Filter pickers select repository (`p`), target agent
     (`a`), model (`m`), and route lifecycle, `waiting` or outcome (`s`); `?` explains keybindings, both
-    status columns and the run states. The `d` trace loads the full linked howhard receipt on demand and shows one
+    status columns and the run states. The `ROUTE` cell of a waiting route reads `waiting` instead
+    of `routed`, or `rev/wait` instead of `review`; its `route_status`, and the `routed` and
+    `review` filters, are unchanged. The `d` trace loads the full linked howhard receipt on demand and shows one
     scrollable graph ordered weakest to strongest by capability. `#rank`, `P_clear` bars, the
     `[fit]` bracket and vertical `┃` marker show the fit band and its reach; a dashed `┊` on
     forecast rows marks the winner's sampled cost. A v7 capability receipt shows the filter's
@@ -1445,18 +1447,19 @@ the coordinator decides. The route detail prints `run_state · verified|model-re
 and waiting counts and each unrouted agent below the table.
 
 (codex-claude-not-waiting)=
-**Why Codex and Claude Code workers are not shown as `waiting`.** Both hosts can often resume a
-finished worker, but neither records whether a given one is resumable:
+**Why Codex and Claude Code workers are not shown as `waiting`.** Nothing `agroute` reads for these
+hosts says whether a finished worker can be resumed:
 
-- **Codex** keeps a completed agent open until it is closed. The only live evidence,
-  `thread-writer-locks/<id>.lock`, shows that some Codex process has the thread loaded. That process
-  may be another client rather than the coordinator, and a thread that is no longer loaded can still be
-  resumed from its history. A held lock therefore does not show that the coordinator can message the
-  worker, and a free lock does not show that it cannot.
-- **Claude Code** can resume many finished subagents with `SendMessage`. Some cannot be resumed (a
-  built-in one can finish without giving the coordinator an ID, and one the user stopped refuses
-  messages). The state `agroute` reads (`finished` in `meta.json`, the task notification) records that
-  the run ended, not whether it can be resumed.
+- **Codex:** a worker whose latest turn is `completed` ends on that turn status alone. The writer lock
+  (`thread-writer-locks/<id>.lock`) is not consulted for it: a held lock shows only that some Codex
+  process holds the thread, which can be an idle daemon tab, not that the coordinator can message it.
+- **Claude Code:** a worker ends on `finished: true` in its `meta.json` or on a task notification.
+  Both record that the run ended; neither has a field for whether it can be resumed.
+
+The hosts' own descriptions say more, which `agroute` neither reads nor tests. The `close_agent` tool
+description in Codex says that completed agents remain open until closed. The Claude Code subagent
+documentation says that a finished subagent can be resumed with `SendMessage`, except that some built-in
+ones can finish without an ID to resume them with, and that one the user stopped refuses messages.
 
 Their open routes stay `routed` with `run_state = ended` and count under `need outcome`. A worker that
 is resumed anyway shows as `running` again.
@@ -1552,8 +1555,11 @@ verified and model-reported counts:
   unended wrapped worker keeps the route open when only its owner process has exited. A
   verified native agent also keeps a route open after an older wrapped worker has exited,
   regardless of owner liveness; a native start newer than a route-ended event reopens it.
-  A `waiting` native agent does the same while the owner process lives, and does not keep the
-  route open once that process has exited.
+  A `waiting` native agent keeps a route open only while the owner process lives. It reopens a
+  route that has a route-ended event only when the runtime's own timestamp shows that it stopped after
+  that event: a scan time says when the agent was looked at, not that it ran again. It does not keep a route open
+  after a wrapped worker that exited with no route-ended event, because that exit has no recorded
+  time to compare with.
   Explicit stale events still apply. If a late `howhard` observation or `agr close` arrives afterward, the
   route still transitions to `done` / `switched` / `cancelled`.
 - **Atomic supersession (`agr plan --replaces <route_id>`)**: when re-planning inside a
@@ -1815,7 +1821,8 @@ ties. Antigravity leaves some rows, `RUNNING` ones included, at Go's zero time
 (`0001-01-01 00:00:00`). That value is not a real timestamp, so rows without a usable timestamp
 normally report the scan time. A kill observed this way keeps the recorded kill time if the
 child's latest persisted event already ended it as killed. With no prior kill, or after a
-strictly later start, the scan reports the kill at scan time. A kill with a newer runtime
+strictly later start, the scan reports the kill at scan time. A recorded kill also stands against an
+unkilled completion that has only the scan time, so such a worker is not `resumable`. A kill with a newer runtime
 timestamp uses that timestamp. If an `IDLE` completion has no usable timestamp and its subagent
 file says `SUBAGENT_STATE_KILLED`, the scan emits no completion event: using the later scan time
 could otherwise replace an explicit kill hook under the latest-`at` rule.

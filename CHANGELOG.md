@@ -10,9 +10,10 @@
   it is stopped but resumable, and needs a message or an outcome. Such a worker was shown as
   `ended`, like a killed one. `agr list` shows it in the `RUN` column, with `--state waiting` and in a
   `waiting: N` line; `agroute-snapshot-v1` adds `waiting_count`; `agr tui` adds `N waiting` to the
-  headline, a `waiting` filter and help for the run states. `need outcome` now counts the open routes
+  headline, a `waiting` filter and help for the run states, and the `ROUTE` cell of a waiting route
+  reads `waiting` (`rev/wait` for a `review` route). `need outcome` now counts the open routes
   that are neither running nor waiting. Codex and Claude Code workers that finished their turn stay
-  `ended`, because their runtime state does not show that they can be resumed. `stale` markers
+  `ended`, because nothing agroute reads for them shows that they can be resumed. `stale` markers
   already stored are unchanged; `agr attach` clears one.
 
 ## 0.16.0 — 2026-12-21

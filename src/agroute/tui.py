@@ -211,6 +211,14 @@ def _row_route_label(row: dict) -> str:
     return rs
 
 
+def _route_cell_label(row: dict) -> str:
+    """The `ROUTE` table cell: the route label, naming a waiting row in text (8 columns wide)."""
+    label = _row_route_label(row)
+    if row.get("run_state") != "waiting":
+        return label
+    return "rev/wait" if label == "review" else "waiting"
+
+
 def _row_outcome_label(row: dict) -> str:
     out = row.get("outcome")
     if out:
@@ -1917,7 +1925,7 @@ def build_app(
                 out_lbl = _row_outcome_label(row)
                 rendered[row["route_id"]] = (
                     _compact_cell(
-                        rt_lbl,
+                        _route_cell_label(row),
                         style=_ROUTE_STYLES.get(rt_lbl),
                         route_id=row["route_id"],
                     ),
@@ -2476,6 +2484,7 @@ def build_app(
                     + "\n\nROUTE (agroute lifecycle):"
                     + "\n  routed      planned route in flight, awaiting completion"
                     + "\n  review      planned route in flight with silent-risk review required"
+                    + "\n  waiting     routed, and its worker is waiting (see RUN STATE); rev/wait is the same for review"
                     + "\n  stale       session ended or owning process exited before outcome or agr close"
                     + "\n  done/done*  route finished (done* preserves needs_review / cap_met=false)"
                     + "\n  switched    route handed off mid-task via model switch (agr close --status switched)"

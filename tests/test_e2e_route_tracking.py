@@ -145,12 +145,13 @@ class World:
         except ValueError:
             return captured.out
 
-    def plan(self, host, target=None, *, session=None, prompt="Do the task", role="Worker", repo=None):
+    def plan(self, host, target=None, *, session=None, prompt="Do the task", role="Worker", repo=None, review=False):
         self.seq += 1
         target = target or host
         model = {"codex": "gpt-5.4", "agy": "gemini-4-carbon-high", "claude": "claude-opus-4-6"}[target]
         decision = self.root / f"decision-{self.seq}.json"
-        decision.write_text(json.dumps({"decision_id": f"{self.seq:064x}", "chosen": {"model": f"{target}/{model}", "effort": "high"}}))
+        decision.write_text(json.dumps({"decision_id": f"{self.seq:064x}", "needs_review": review,
+                                        "chosen": {"model": f"{target}/{model}", "effort": "high"}}))
         args = ["plan", "--host", host, "--decision", str(decision), "--prompt", prompt,
                 "--role", role, "--session-id", session or (AGY_ROOT if host == "agy" else ROOT),
                 "--now", "2026-12-13T09:01:00Z", "--json"]
@@ -639,17 +640,25 @@ def _swarm(world, action, worker, *, now=None, **result):
               **({"toolResult": json.dumps(result)} if result else {}))
 
 
-def _park(world, child=PARKED_WORKER, *, minute=11):
+def _park(world, child=PARKED_WORKER, *, minute=11, parent=AGY_ROOT):
     """The worker ends its turn with no background task open."""
     world.notice(child, 'Task id "x" finished with result: success')
-    world.agy_conversation(child, parent=AGY_ROOT, status=IDLE, modified=f"2026-12-13 00:{minute}:00+00:00")
+    world.agy_conversation(child, parent=parent, status=IDLE, modified=f"2026-12-13 00:{minute}:00+00:00")
 
 
-def _parked_route(world):
-    rid = world.plan("agy")["route_id"]
+def _parked_route(world, **plan):
+    rid = world.plan("agy", **plan)["route_id"]
     world.agy_worker(PARKED_WORKER, route=rid)
     _park(world)
     return rid
+
+
+def _end_route(world, rid, at):
+    append_route_records(world.router.config.state_root, [{"format": "agroute-route-ended-v1",
+        "route_id": rid, "ended_at": at, "reason": "swarm_kill"}])
+
+
+ZERO_TIME = "0001-01-01 00:00:00+00:00"
 
 
 def _state(world, rid):
@@ -742,8 +751,7 @@ def test_parked_agy_worker_that_cannot_continue_is_ended(world, ending):
 
 def test_relaunched_worker_that_parks_reopens_a_killed_route_in_a_bounded_read(world):
     rid = world.plan("agy")["route_id"]
-    append_route_records(world.router.config.state_root, [{"format": "agroute-route-ended-v1",
-        "route_id": rid, "ended_at": "2026-12-13T00:05:00Z", "reason": "swarm_kill"}])
+    _end_route(world, rid, "2026-12-13T00:05:00Z")
     assert _state(world, rid) == ("done", "ended")
     world.agy_worker(PARKED_WORKER, route=rid)
     _park(world)
@@ -753,14 +761,86 @@ def test_relaunched_worker_that_parks_reopens_a_killed_route_in_a_bounded_read(w
     assert (bounded["routed_count"], bounded["waiting_count"]) == (1, 1)
 
     # An end recorded after the worker parked wins.
-    append_route_records(world.router.config.state_root, [{"format": "agroute-route-ended-v1",
-        "route_id": rid, "ended_at": "2026-12-13T00:30:00Z", "reason": "swarm_kill"}])
+    _end_route(world, rid, "2026-12-13T00:30:00Z")
     assert _state(world, rid) == ("done", "ended")
 
     # A settled route stays out of a bounded read although its worker could still be messaged.
     world.cli("close", rid, "--status", "done")
     bounded = world.router.snapshot(all_repos=False, limit=0)
     assert (bounded["routes"], bounded["routed_count"], bounded["waiting_count"]) == ([], 0, 0)
+
+
+def test_scan_time_of_a_parked_agy_worker_does_not_reopen_an_ended_route(world):
+    rid = _parked_route(world)
+    # Without a runtime timestamp the worker is still waiting while nothing recorded its end.
+    world.agy_conversation(PARKED_WORKER, parent=AGY_ROOT, status=IDLE, modified=ZERO_TIME)
+    assert _state(world, rid) == ("routed", "waiting")
+    # The scan time is later than this end, but does not show that the worker ran again.
+    _end_route(world, rid, "2026-12-13T00:30:00Z")
+    assert _state(world, rid) == ("done", "ended")
+    bounded = world.router.snapshot(all_repos=False, limit=0)
+    assert (bounded["routes"], bounded["routed_count"], bounded["waiting_count"]) == ([], 0, 0)
+    # A worker that is running did run again.
+    world.agy_conversation(PARKED_WORKER, parent=AGY_ROOT, status=RUN, modified=ZERO_TIME)
+    assert _state(world, rid) == ("routed", "running")
+
+
+def test_scan_time_of_a_parked_agy_worker_does_not_undo_a_recorded_kill(world):
+    rid = _parked_route(world)
+    world.agy_conversation(PARKED_WORKER, parent=AGY_ROOT, status=IDLE, modified=ZERO_TIME)
+    # The hook saw the kill; the roster, the row and the subagent file do not show it.
+    _swarm(world, "kill", f"worker-{rid}", now="2026-12-13T00:30:00Z")
+    assert _state(world, rid) == ("routed", "ended")
+
+
+def test_parked_agy_worker_on_a_review_route_waits(world):
+    rid = _parked_route(world, review=True)
+    assert _state(world, rid) == ("review", "waiting")
+    snap = world.snapshot()
+    assert (snap["routed_count"], snap["waiting_count"]) == (1, 1)
+
+
+def test_observed_route_with_a_parked_agy_worker_is_ended(world):
+    plan = world.plan("agy")
+    rid = plan["route_id"]
+    world.agy_worker(PARKED_WORKER, route=rid)
+    _park(world)
+    assert _state(world, rid) == ("routed", "waiting")
+    (world.repo / ".git" / "howhard" / "outcomes.jsonl").write_text(json.dumps({
+        "id": "parked-clean", "decision_id": plan["decision_id"], "model": "agy/gemini-4-carbon-high",
+        "effort": "high", "outcome": "clean", "observed_at": "2026-12-13T09:20:00Z"}) + "\n")
+    assert _state(world, rid) == ("done", "ended")
+    assert world.row(rid)["outcome"] == "clean"
+    bounded = world.router.snapshot(all_repos=False, limit=0)
+    assert (bounded["routes"], bounded["waiting_count"]) == ([], 0)
+
+
+def test_parked_agy_worker_with_an_unverifiable_owner_is_ended(world, monkeypatch):
+    from agroute.native_agy import AgyNativeTracker
+
+    rid = _parked_route(world)
+    assert _state(world, rid) == ("routed", "waiting")
+    unreadable = world.root / "unreadable-proc"
+    unreadable.mkdir()
+    original = AgyNativeTracker.__init__
+    monkeypatch.setattr(AgyNativeTracker, "__init__",
+                        lambda self, state_dir=None, *, proc_root=None: original(self, state_dir, proc_root=unreadable))
+    assert _state(world, rid) == ("routed", "ended")
+
+
+def test_exited_wrapped_worker_is_not_kept_open_by_a_parked_agy_child(world):
+    rid = _parked_route(world)
+    proc = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(120)"], start_new_session=True)
+    world.procs.append(proc)
+    world.cli("attach", rid, "--worker-pid", str(proc.pid), "--json")
+    assert _state(world, rid) == ("routed", "running")
+    proc.kill()
+    proc.wait(timeout=10)
+    # The exit has no recorded time, so nothing shows that the parked child outlasted it.
+    assert _state(world, rid) == ("done", "ended")
+    # With a recorded end, a child that ran after it is what the route waits for.
+    _end_route(world, rid, "2026-12-13T00:05:00Z")
+    assert _state(world, rid) == ("routed", "waiting")
 
 
 def test_parked_agy_worker_without_a_route_is_not_listed(world):
@@ -775,26 +855,47 @@ def test_parked_agy_worker_without_a_route_is_not_listed(world):
 async def test_tui_filters_and_explains_waiting_routes(world):
     rid = _parked_route(world)
     other = world.plan("agy")["route_id"]
+    review = world.plan("agy", session=ROOT, review=True)["route_id"]
+    world.agy_worker("22222222-0000-4000-8000-000000000033", route=review, parent_session=ROOT)
+    _park(world, "22222222-0000-4000-8000-000000000033", parent=ROOT)
+    plain_review = world.plan("agy", review=True)["route_id"]
     app = build_app(lambda: world.snapshot(), refresh_interval=60, probe_factory=None)
     async with app.run_test(size=(180, 60)) as pilot:
         await pilot.pause()
         await app.workers.wait_for_complete()
         await pilot.pause()
-        assert "2 routed · 0 running · 0 reported · 1 waiting · 1 need outcome" in str(
+        assert "4 routed · 0 running · 0 reported · 2 waiting · 2 need outcome" in str(
             app.query_one("#route-subject", Static).render())
         table = app.query_one("#routes", DataTable)
-        assert {str(row.key.value) for row in table.ordered_rows} == {rid, other}
-        await pilot.press("s")
+
+        def route_cells():
+            return {str(row.key.value): table.get_row(row.key)[0].plain for row in table.ordered_rows}
+
+        # Each row says in text whether it waits, and a review route still reads as review.
+        assert route_cells() == {rid: "waiting", other: "routed", review: "rev/wait", plain_review: "review"}
+        assert max(map(len, route_cells().values())) <= table.ordered_columns[0].width
+
+        async def choose(state):
+            await pilot.press("s")
+            await pilot.pause()
+            app.screen.query_one("#filter-query", Input).value = state
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+            return set(route_cells())
+
+        assert await choose("routed") == {rid, other}
+        assert await choose("review") == {review, plain_review}
+        assert await choose("waiting") == {rid, review}
+        table.move_cursor(row=table.get_row_index(rid))
         await pilot.pause()
-        app.screen.query_one("#filter-query", Input).value = "waiting"
-        await pilot.pause()
-        await pilot.press("enter")
-        await pilot.pause()
-        assert [str(row.key.value) for row in table.ordered_rows] == [rid]
         assert "run state: waiting · verified" in str(app.query_one("#route-detail", Static).render())
         await pilot.press("question_mark")
         await pilot.pause()
-        assert "waiting     stopped but resumable" in str(app.screen.query_one("#show-body", Static).render())
+        help_text = str(app.screen.query_one("#show-body", Static).render())
+        assert "waiting     stopped but resumable" in help_text and "rev/wait" in help_text
+    listed = {r["route_id"]: r["route_status"] for r in world.cli("list", "--json")["routes"]}
+    assert listed == {rid: "routed", other: "routed", review: "review", plain_review: "review"}
 
 
 def _fake_proc(proc, pid, parent, argv, *, nspid=None):
