@@ -40,13 +40,19 @@
   `agr config trust` shows the directory in the new field `state_directory`. The error can name
   `--no-user-config` in the command to run. Checkouts with their own `.git` directory, linked
   worktrees, submodules, clones with a separate Git directory, and state directories you select
-  yourself need no step.
+  yourself need no step. `GIT_DIR` and `GIT_COMMON_DIR` do not make a committed Git directory
+  trusted.
+  `agr config trust --check` lists the stored worker commands of a state directory that waits.
+  `--store-only` approves or withdraws only the state directory. Lists and
+  `scripts/migrate-routes.py --all-registered` print one line on standard error that names the state
+  directories they leave out. `agr config trust` and `untrust` print a clear error, not a traceback,
+  when the approval file cannot be written, and no longer wait without limit for its lock.
   **After upgrading**, a state directory that an earlier version created outside Git, or inside a
-  bare repository, needs `agr config trust` once, because nothing proves who created it. A copied,
-  moved or restored one needs it too. Also changed: `agr` creates no state directory in these places
-  when it cannot write the approval file, for example in a sandbox; use `--state-dir` there. An
-  archive with a complete `.git` directory can still carry a state directory that `agr` uses. See
-  the limits in the reference.
+  bare repository, needs `agr config trust` once, because nothing proves who created it. A copied
+  or restored one needs it too; a renamed project directory does not. Also changed: `agr` creates
+  no state directory in these places when it cannot write the approval file, for example in a
+  sandbox; use `--state-dir` there. An archive with a complete `.git` directory can still carry a
+  state directory that `agr` uses. See the limits in the reference.
 
 - **Prefer the newest Claude model version, and record the version a native launch runs (#307).**
   The Claude Code `Agent` tool takes a family alias (`opus`, `sonnet`, `haiku`, `fable`), not a

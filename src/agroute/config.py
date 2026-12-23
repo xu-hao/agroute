@@ -126,7 +126,7 @@ class Config:
     approval: ConfigApproval | None = None
     # The default store, used by this run or not, where agroute records a store that it creates.
     default_store: DefaultStore | None = None
-    state_needs_approval = False  # not a field: True where `state_root` comes from the project file
+    state_needs_approval = False  # not a field: True where using `state_root` can need an approval
 
     def selected_state_root(self) -> Path:
         """The state directory for display. It does not need the approval that using it needs."""
@@ -165,6 +165,8 @@ class _DefaultStateConfig(Config):
     Every use of `state_root` first needs a record that agroute created the store there, or the
     user's approval. An empty place needs neither.
     """
+
+    state_needs_approval = True
 
     @property
     def state_root(self):

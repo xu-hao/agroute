@@ -388,15 +388,17 @@ class Router:
             ),
         }
 
-    def config_trust(self, *, check=False):
+    def config_trust(self, *, check=False, store_only=False):
         """Approve the covered settings of the project or `--config` file, and a default state directory
-        that agroute did not create; `check` only reports."""
+        that agroute did not create. `check` only reports, with the commands stored in a directory that
+        waits. `store_only` approves the state directory and leaves the settings waiting."""
         approval = self.config.approval
-        return approval.report() if check else approval.approve()
+        return approval.report(commands=True) if check else approval.approve(store_only=store_only)
 
-    def config_untrust(self):
-        """Withdraw every approval recorded for this file in this repository and for its default state directory."""
-        return self.config.approval.withdraw()
+    def config_untrust(self, *, store_only=False):
+        """Withdraw every approval recorded for this file in this repository and for its default state
+        directory, or with `store_only` only the latter."""
+        return self.config.approval.withdraw(store_only=store_only)
 
     @staticmethod
     def _exhausted_pool_reason(pool_meta: dict) -> str:

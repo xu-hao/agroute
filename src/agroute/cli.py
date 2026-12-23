@@ -16,7 +16,8 @@ from .price_store import (
 )
 from .router import Router
 from . import tui
-from .trust import require_approval
+from .routes import waiting_stores
+from .trust import require_approval, waiting_stores_note
 from .validation import AgRouteError
 
 
@@ -87,11 +88,18 @@ def _build_parser():
         help="Approve the project file's command and state_dir settings, and a default state directory that "
         "agr did not create, and show them",
     )
-    p_c_trust.add_argument("--check", action="store_true", help="Show what is approved or waiting; record nothing")
+    p_c_trust.add_argument(
+        "--check", action="store_true",
+        help="Show what is approved or waiting, with the stored commands; record nothing",
+    )
+    p_c_trust.add_argument("--store-only", action="store_true", help="Approve only the default state directory")
     _add_common_flags(p_c_trust)
 
     p_c_untrust = config_sub.add_parser(
         "untrust", help="Withdraw the approvals recorded for the project file and the default state directory"
+    )
+    p_c_untrust.add_argument(
+        "--store-only", action="store_true", help="Withdraw only the approval of the default state directory"
     )
     _add_common_flags(p_c_untrust)
 
@@ -357,6 +365,14 @@ def _parse_plan_meta(items):
     return meta
 
 
+def _note_waiting_stores(router, args) -> None:
+    """Say on standard error which stores of other repositories the list leaves out."""
+    if not args.current_repo:
+        waiting = waiting_stores(router.config)
+        if waiting:
+            print(waiting_stores_note(waiting), file=sys.stderr)
+
+
 def _parse_include_agents(raw):
     if not raw:
         return None
@@ -452,10 +468,10 @@ def main(argv=None):
                 _emit(router.config_show(now=args.now), as_json=True)
                 return 0
             if sub == "trust":
-                _emit(router.config_trust(check=args.check), as_json=True)
+                _emit(router.config_trust(check=args.check, store_only=args.store_only), as_json=True)
                 return 0
             if sub == "untrust":
-                _emit(router.config_untrust(), as_json=True)
+                _emit(router.config_untrust(store_only=args.store_only), as_json=True)
                 return 0
 
         if args.command == "paths":
@@ -627,6 +643,7 @@ def main(argv=None):
             return 0
 
         if args.command == "list":
+            _note_waiting_stores(router, args)
             res = router.list_routes(
                 all_repos=not args.current_repo,
                 repo=args.repo,
@@ -709,6 +726,7 @@ def main(argv=None):
             return 0
 
         if args.command == "show":
+            _note_waiting_stores(router, args)
             route = router.show_route(
                 args.identifier,
                 all_repos=not args.current_repo,
@@ -723,6 +741,7 @@ def main(argv=None):
         if args.command == "tui":
             # The screen would hide a waiting approval, so stop before it opens.
             router.config.state_root
+            _note_waiting_stores(router, args)
             if not args.no_probe:
                 for name, spec in router.config.agents.items():
                     if spec["enabled"] and spec["usage_probe_cmd"]:

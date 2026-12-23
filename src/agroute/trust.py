@@ -15,16 +15,19 @@ from pathlib import Path
 import shlex
 import stat
 import sys
+import time
 
-from .files import atomic_write
+from .files import TEMPORARY_NAME, atomic_write
 from .state import StoreWriteError, default_state_directory, git_path
 from .validation import AgRouteError
 
 APPROVAL_FORMAT = "agroute-config-approval-v1"
 STORE_FORMAT = "agroute-config-approvals-v1"
-# What agroute can leave in a default state directory before it creates a store there. None of these
-# files can hold a route. Anything else needs a record.
-_NO_STORE = frozenset({"project.json", "project.lock", "usage.lock", "prices.lock", "pre_plan.lock"})
+# What agroute can leave in a default state directory before it has recorded the store there: also
+# `store.json`, and the temporary file of a write that was killed. Nothing here can hold a route or a
+# command, and agroute never reads such a temporary file. Anything else needs a record.
+_NO_STATE = frozenset({"project.json", "project.lock", "usage.lock", "prices.lock", "pre_plan.lock", "store.json"})
+_LOCK_SECONDS = 3.0  # less than the time limit of a host for a hook
 
 
 class ConfigApprovalError(AgRouteError):
@@ -74,8 +77,10 @@ def _shell_word(path) -> str:
     return f"$'{escaped}'"
 
 
-def approve_command(directory: Path, selected: Path | None, project: Path | None, *, user_config=True) -> str:
-    """The shell command that approves the file as this run selected it.
+def approve_command(
+    directory: Path, selected: Path | None, project: Path | None, *, user_config=True, store_only=False, check=False
+) -> str:
+    """The shell command that approves the file as this run selected it, or with `check` only shows it.
 
     `selected` is the `--config` path before symbolic links are resolved, and `directory` is where
     a project file was looked up. With both a file and a project, only the Python API can name them.
@@ -83,15 +88,17 @@ def approve_command(directory: Path, selected: Path | None, project: Path | None
     another state directory than the one that waits.
     """
     if selected is None or project is None:
-        command = "agr config trust" + ("" if user_config else " --no-user-config")
+        flags = (("--check", check), ("--store-only", store_only), ("--no-user-config", not user_config))
+        command = " ".join(["agr config trust", *(flag for flag, wanted in flags if wanted)])
         if selected is None:
             return f"cd {_shell_word(directory)} && {command}"
         return f"{command} --config {_shell_word(selected)}"
     # -P: import nothing from the directory the command is pasted in, which may be the project.
-    options = "" if user_config else ", include_user_config=False"
+    router = "" if user_config else ", include_user_config=False"
+    options = ", ".join(f"{name}=True" for name, wanted in (("check", check), ("store_only", store_only)) if wanted)
     code = (
         "import sys; from agroute import Router; "
-        f"print(Router(sys.argv[1], project=sys.argv[2]{options}).config_trust())"
+        f"print(Router(sys.argv[1], project=sys.argv[2]{router}).config_trust({options}))"
     )
     return " ".join(_shell_word(word) for word in (sys.executable, "-P", "-c", code, selected, project))
 
@@ -144,28 +151,49 @@ def _read_store(path: Path) -> list[dict]:
             return []
         _check_store_file(path)
         data = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, UnicodeError) as exc:
+    except AgRouteError:
+        raise
+    except OSError as exc:
         raise AgRouteError(f"it cannot be read ({exc})") from exc
+    except ValueError as exc:
+        raise AgRouteError(f"it is damaged ({exc}); repair it or move it away") from exc
     if not isinstance(data, dict) or data.get("format") != STORE_FORMAT:
-        raise AgRouteError("it is not an agroute approval file")
+        raise AgRouteError("it is not an agroute approval file; repair it or move it away")
     entries = data.get("approvals")
     if not isinstance(entries, list) or not all(
         isinstance(entry, dict) and isinstance(entry.get("digest"), str) for entry in entries
     ):
-        raise AgRouteError("it is not an agroute approval file")
+        raise AgRouteError("it is not an agroute approval file; repair it or move it away")
     return entries
 
 
 @contextmanager
 def _store_locked(path: Path):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with path.with_suffix(".lock").open("a+b") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+    lock = path.with_suffix(".lock")
+    with lock.open("a+b") as handle:
+        give_up = time.monotonic() + _LOCK_SECONDS
+        while True:
+            try:
+                fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                break
+            except BlockingIOError:
+                if time.monotonic() > give_up:
+                    raise AgRouteError(f"another process holds {lock}; try again when it has ended") from None
+                time.sleep(0.02)
         yield
 
 
-def _open_store(guarded) -> tuple[Path, list[dict]]:
-    """The approval file and its entries. It is not believed inside one of the `guarded` directories."""
+def _cannot_write(exc: OSError) -> str:
+    return f"the approval file {approvals_path()} cannot be written ({exc}); make it and its directory writable"
+
+
+def _open_store(guarded=()) -> tuple[Path, list[dict]]:
+    """The approval file and its entries.
+
+    For settings it is not believed inside one of the `guarded` directories, their project. A record of
+    a store needs no such rule: files that come with a project cannot name the time in the record.
+    """
     path = approvals_path()
     inside = next((root for root in guarded if path.is_relative_to(root)), None)
     if inside is not None:
@@ -206,65 +234,65 @@ class DefaultStore:
         self.path = path
         self._usable = False
 
-    def _subject(self) -> dict | None:
-        """This very store, or None where there is none.
-
-        `changed_ns` is when the system put the present `store.json` in place. agroute writes that
-        file once. No archive, checkout or copy can choose the time, so a store that was copied,
-        unpacked or replaced is another store, even with the same path and identity.
-        """
+    def _holds_state(self) -> bool:
+        """Whether anything is there that agroute does not put there before it records the store."""
         try:
-            found = [entry for entry in self.path.iterdir() if not self._is_no_store(entry)]
-            if not found:
-                return None
-            marker = self.path / "store.json"
-            info = marker.lstat()
-            identity = hashlib.sha256(marker.read_bytes()).hexdigest() if stat.S_ISREG(info.st_mode) else None
+            entries = list(self.path.iterdir())
         except FileNotFoundError:
-            if not self.path.exists():
+            return False
+        for entry in entries:
+            try:
+                regular = stat.S_ISREG(entry.lstat().st_mode)
+            except FileNotFoundError:
+                continue  # a temporary file that was just renamed
+            if not regular or not (entry.name in _NO_STATE or TEMPORARY_NAME.fullmatch(entry.name)):
+                return True
+        return False
+
+    def _mark(self) -> dict | None:
+        """What identifies this very store, or None without a regular `store.json`.
+
+        agroute writes that file once, with a random identity. `changed_ns` is when the system put it
+        in place. No archive, checkout or copy can choose that time, so a store that was copied,
+        unpacked or replaced is another store. One in a renamed directory is still the same.
+        """
+        marker = self.path / "store.json"
+        try:
+            info = marker.lstat()
+            if not stat.S_ISREG(info.st_mode):
                 return None
-            info = identity = None
-        except OSError as exc:
-            raise AgRouteError(f"state: cannot read {self.path}: {exc}") from exc
-        return {
-            "format": APPROVAL_FORMAT,
-            "state_directory": str(self.path),
-            "store_sha256": identity,
-            "changed_ns": info.st_ctime_ns if identity else None,
-        }
+            digest = hashlib.sha256(marker.read_bytes()).hexdigest()
+        except FileNotFoundError:
+            return None
+        return {"format": APPROVAL_FORMAT, "store_sha256": digest, "changed_ns": info.st_ctime_ns}
 
-    @staticmethod
-    def _is_no_store(entry: Path) -> bool:
-        return entry.name in _NO_STORE and stat.S_ISREG(entry.lstat().st_mode)
+    def _entry(self, mark: dict, **more) -> dict:
+        return _entry(mark, state_directory=str(self.path), **more)  # the place is only for the reader
 
-    def _entries(self) -> tuple[Path, list[dict]]:
-        # The home directory can be a project outside Git. It holds the approval file by default,
-        # and it did not come with a repository.
-        project = self.path.parent
-        return _open_store(() if Path.home().resolve().is_relative_to(project) else (project,))
-
-    def _status(self) -> str:
-        subject = self._subject()
-        if subject is None:
-            return "absent"
-        digest = _digest(subject)
-        known = next((entry for entry in self._entries()[1] if entry["digest"] == digest), None)
-        return "pending" if known is None else "created" if known.get("created") else "approved"
+    def _known(self) -> dict | None:
+        mark = self._mark()
+        digest = _digest(mark) if mark is not None else None
+        return next((entry for entry in _open_store()[1] if entry["digest"] == digest), None)
 
     def report(self) -> dict:
         """`status` is `absent`, `created` (by agroute), `approved` (by the user) or `pending`."""
         report = {"path": str(self.path)}
         try:
-            status = self._status()
-            lock = approvals_path().with_suffix(".lock")
-            if status == "pending" and lock.is_file():
-                # Another process may be creating this store, and records it before it lets go.
-                with lock.open("rb") as handle:
-                    fcntl.flock(handle, fcntl.LOCK_SH)
-                    status = self._status()
+            # In this order: a store is recorded before anything else is written there.
+            if not self._holds_state():
+                return {**report, "status": "absent"}
+            if self._mark() is None:
+                return {**report, "status": "pending", "approvals_error": self._incomplete()}
+            known = self._known()
         except (OSError, AgRouteError) as exc:
             return {**report, "status": "pending", "approvals_error": str(exc)}
-        return {**report, "status": status}
+        return {**report, "status": "pending" if known is None else "created" if known.get("created") else "approved"}
+
+    def _incomplete(self) -> str:
+        return (
+            f"{self.path} has no store.json, so it is not a complete state directory and cannot be approved; "
+            "move it away, or select another state directory with --state-dir PATH"
+        )
 
     def usable(self) -> bool:
         if not self._usable:
@@ -273,50 +301,85 @@ class DefaultStore:
             return self._usable or status == "absent"
         return True
 
-    def approved_entries(self, entries: list[dict]) -> list[dict]:
-        """`entries` with the user's approval of the store that is there now."""
-        subject = self._subject()
-        if subject is None or subject["store_sha256"] is None:
-            raise AgRouteError(
-                f"state: {self.path} has no store.json, so it is not a complete state directory and cannot "
-                "be approved; move it away, or select another state directory with --state-dir PATH"
-            )
-        return [*self.other_entries(entries), _entry(subject)]
+    def commands(self) -> dict:
+        """Every command stored there, for a review. Reads only, and runs nothing."""
+        from .exec_channel import load_channel_meta
+        from .route_store import DATABASE, read_route_records
 
-    def other_entries(self, entries: list[dict], *, keep_created=False) -> list[dict]:
+        found = []
+        try:
+            if (self.path / DATABASE).is_symlink():
+                raise AgRouteError(f"{self.path / DATABASE} is a symbolic link")
+            for record in read_route_records(self.path):
+                for part in ("invocation", "fallback"):
+                    holder = record.get(part)
+                    command = (holder.get("worker_argv") or holder.get("argv")) if isinstance(holder, dict) else None
+                    if command:
+                        found.append({"route_id": record.get("route_id"), "command": command})
+            for path in sorted((self.path / "exec").glob("*.json")):
+                meta = load_channel_meta(self.path, path.stem)
+                if meta is not None:
+                    found.append({"route_id": path.stem, "command": meta.get("worker_argv"), "resumed": True})
+        except (OSError, AgRouteError) as exc:
+            return {"commands": found, "commands_error": str(exc)}
+        return {"commands": found}
+
+    def with_approval(self, entries: list[dict]) -> list[dict]:
+        """`entries` with the user's approval of the store that is there now."""
+        mark = self._mark()
+        if mark is None:
+            raise AgRouteError(f"state: {self._incomplete()}")
+        return [*(entry for entry in entries if entry["digest"] != _digest(mark)), self._entry(mark)]
+
+    def without_approval(self, entries: list[dict]) -> list[dict]:
+        """`entries` without the user's approvals of this store. The record of a created one stays."""
+        mark = self._mark()
+        digest = _digest(mark) if mark is not None else None
         return [
             entry for entry in entries
-            if entry.get("state_directory") != str(self.path) or (keep_created and entry.get("created"))
+            if entry.get("created") or (entry["digest"] != digest and entry.get("state_directory") != str(self.path))
         ]
+
+    def creation_was_cut_short(self, config) -> bool:
+        """Whether `store.json` is there alone, without a record, as when a process was killed.
+
+        Nothing there can hold a command, also when an archive brought it, so the store is made anew.
+        """
+        if config.state_root != self.path or self._holds_state():
+            return False
+        try:
+            return self._known() is None
+        except (OSError, AgRouteError):
+            return True
 
     @contextmanager
     def recorded_creation(self, config):
-        """Record the store whose `store.json` the body writes, if the place holds no store before.
+        """Record the store whose `store.json` the body writes, if the place holds no state before.
 
         A store that later runs could not use for want of a record is not created.
         """
-        if config.state_root != self.path or self._subject() is not None:
+        if config.state_root != self.path or self._holds_state():
             yield
             return
         needed = config.approval.store is self
         with ExitStack() as stack:
             failure = None
             try:
-                path, _ = self._entries()  # before the lock, which would create the directory
+                path, _ = _open_store()  # before the lock, which would create the directory
                 stack.enter_context(_store_locked(path))
-                _, entries = self._entries()
+                _, entries = _open_store()
                 if not os.access(path.parent, os.W_OK):
-                    raise AgRouteError("its directory cannot be written")
+                    raise PermissionError(f"{path.parent} is not writable")
             except (OSError, AgRouteError) as exc:
                 failure = exc
             if failure is not None and needed:
                 raise self._not_recorded(failure) from failure
-            self._usable = True  # this run makes it, and holds the lock that a check would wait for
+            self._usable = True  # this run makes it
             try:
                 yield
                 if failure is None:
                     try:
-                        _write_store(path, [*self.other_entries(entries), _entry(self._subject(), created=True)])
+                        _write_store(path, [*entries, self._entry(self._mark(), created=True)])
                     except OSError as exc:
                         if needed:
                             raise self._not_recorded(exc) from exc
@@ -327,9 +390,10 @@ class DefaultStore:
                 raise
 
     def _not_recorded(self, exc) -> StoreWriteError:
+        cause = str(exc) if isinstance(exc, AgRouteError) else _cannot_write(exc)
         return StoreWriteError(_printable(
-            f"state: cannot create a store in {self.path}: agroute could not record in {approvals_path()} that it "
-            f"made it ({exc}); make that file writable or select a store with --state-dir PATH (or AGROUTE_STATE_DIR)"
+            f"state: cannot create a store in {self.path}, because agr has to record that it made it: {cause}. "
+            "Or select a store with --state-dir PATH (or AGROUTE_STATE_DIR), which needs no record"
         ))
 
 
@@ -339,15 +403,25 @@ def registered_store_usable(capture_root, state_root) -> bool:
     The list also names stores that were only looked at, so it is no evidence of who made them.
     """
     path = Path(state_root)
-    if path.name == "agroute" and ".git" in path.parts:
+    if path.name == "agroute" and path.parent.name == ".git":
         return True
     if DefaultStore(path).usable():
         return True
     if path.name == ".agroute":
         return False
     project = Path(capture_root).resolve()
-    place, _, guarded = default_state_directory(project, git_path(project, "--git-common-dir"))
+    place, _, guarded = default_state_directory(project, git_path(project, "--git-common-dir", environment=False))
     return place == path and not guarded
+
+
+def waiting_stores_note(paths, what="not shown") -> str:
+    """One line that names the stores a list leaves out, and how to approve them."""
+    names = ", ".join(json.dumps(str(path)) for path in paths)
+    many = len(paths) != 1
+    return (
+        f"agroute: {len(paths)} state director{'ies' if many else 'y'} {what}, because agr has no record that it "
+        f"created {'them' if many else 'it'}: {names}. To approve one, run `agr config trust` in the directory that holds it."
+    )
 
 
 class ConfigApproval:
@@ -386,17 +460,20 @@ class ConfigApproval:
         return _digest(self.subject())
 
     def _store(self) -> tuple[Path, list[dict]]:
-        if not self.settings and self.store is not None:
-            return self.store._entries()
         self.subject()
         return _open_store(self._guarded)
 
-    def report(self) -> dict:
-        """What is approved or waiting, for display. Never raises for an unusable approval file."""
+    def report(self, *, commands: bool = False) -> dict:
+        """What is approved or waiting, for display. Never raises for an unusable approval file.
+
+        `commands` adds the commands stored in a default state directory that waits.
+        """
         report = self._settings_report()
         store = self.store.report() if self.store is not None else None
         waiting = {report["status"], store["status"] if store else None}
         status = next((status for status in ("pending", "approved") if status in waiting), "not_needed")
+        if commands and store and store["status"] == "pending":
+            store.update(self.store.commands())
         return {**report, "status": status, "state_directory": store}
 
     def _settings_report(self) -> dict:
@@ -437,77 +514,94 @@ class ConfigApproval:
             self._stop(
                 f"state: agr has no record that it created the state directory {self.store.path}. It may have "
                 "come with the files, and agr runs commands stored there, so it needs your approval before "
-                "agr uses it."
+                "agr uses it.",
+                for_store=True,
             )
 
-    def _stop(self, reason: str) -> None:
+    def _stop(self, reason: str, *, for_store: bool = False) -> None:
         report = self.report()
         settings, store = self._settings_report(), report["state_directory"] or {"status": None}
-        # `agr config trust` approves all of these at once, so name them all.
+        # `agr config trust` approves all that waits at once, so name it all. When the approval file
+        # cannot hold the settings of this project, the store alone can still be approved.
+        store_only = for_store and "approvals_error" in settings and "approvals_error" not in store
+        parts = [store] if store_only else [settings, store]
         waiting = [f"{key} = {json.dumps(value)}" for key, value in self.settings.items()
-                   if settings["status"] == "pending"]
+                   if settings["status"] == "pending" and not store_only]
         if store["status"] == "pending":
             waiting.append(f"default state directory = {json.dumps(store['path'])}")
-        errors = dict.fromkeys(part["approvals_error"] for part in (settings, store) if "approvals_error" in part)
+        errors = dict.fromkeys(part["approvals_error"] for part in parts if "approvals_error" in part)
         notes = "".join(f" Note: {error}." for error in errors)
+        user_config = self.user_config or store["status"] != "pending"
+        look = (
+            "\nTo see the commands stored there without running them, run:\n"
+            + approve_command(*self.selection, user_config=user_config, check=True)
+            if store["status"] == "pending" else ""
+        )
         # Paths and values come from the repository: print none of their control characters, so a
         # value cannot start a line of its own. The command, quoted for a shell, is the last line.
         raise ConfigApprovalError(
             _printable(f"{reason} Settings waiting for approval: {'; '.join(waiting)}.{notes}")
+            + look
             + "\nReview them. To approve, run the command on the next line:\n"
-            + approve_command(*self.selection, user_config=self.user_config or store["status"] != "pending"),
+            + approve_command(*self.selection, user_config=user_config, store_only=store_only),
             report,
         )
 
-    def approve(self) -> dict:
+    @contextmanager
+    def _entries_locked(self, action: str, *, for_settings: bool):
+        """The approval file and its entries under its lock, with every failure as a clear error."""
+        read = self._store if for_settings else _open_store
+        try:
+            try:
+                path, _ = read()  # before the lock, which would create the directory
+            except AgRouteError as exc:
+                if not for_settings or self.store is None:
+                    raise
+                _open_store()  # fails for a file that also a state directory cannot use
+                raise AgRouteError(f"{exc}. To {action} only the state directory, add --store-only") from exc
+            with _store_locked(path):
+                yield read()
+        except AgRouteError as exc:
+            raise AgRouteError(_printable(f"config {action}: {exc}")) from exc
+        except OSError as exc:
+            raise AgRouteError(_printable(f"config {action}: {_cannot_write(exc)}")) from exc
+
+    def approve(self, *, store_only: bool = False) -> dict:
         """Record the approval of exactly the settings this object holds, and of its default store."""
         store_waits = self.store is not None and self.store.report()["status"] == "pending"
-        if not self.settings and not store_waits:
+        settings = bool(self.settings) and not store_only
+        if not settings and not store_waits:
             return self.report()
-        try:
-            path, _ = self._store()  # before the lock, which would create the directory
-        except AgRouteError as exc:
-            raise AgRouteError(_printable(f"config trust: {exc}")) from exc
-        with _store_locked(path):
-            try:
-                _, entries = self._store()
-            except AgRouteError as exc:
-                raise AgRouteError(_printable(f"config trust: {exc}")) from exc
+        with self._entries_locked("trust", for_settings=settings) as (path, entries):
             kept = list(entries)
-            if self.settings and not any(entry["digest"] == self.digest() for entry in entries):
+            if settings and not any(entry["digest"] == self.digest() for entry in entries):
                 kept.append(_entry(self.subject()))
             if store_waits:
-                kept = self.store.approved_entries(kept)
+                kept = self.store.with_approval(kept)
             if kept != entries:
                 _write_store(path, kept)
-        self._approved = True
+        self._approved = self._approved or settings
         return self.report()
 
-    def withdraw(self) -> dict:
+    def withdraw(self, *, store_only: bool = False) -> dict:
         """Remove every approval recorded for this file in this repository, and that of its default
         store. A store that agroute created stays usable."""
-        if self.config_path is None and self.store is None:
-            return {**self.report(), "removed": 0}
-        subject = self.subject() if self.config_path is not None else None
+        settings = self.config_path is not None and not store_only
         path = approvals_path()
         removed = 0
-        if path.exists() or path.is_symlink():
-            with _store_locked(path):
-                try:
-                    _, entries = self._store()
-                except AgRouteError as exc:
-                    raise AgRouteError(_printable(f"config untrust: {exc}")) from exc
-                kept = [
-                    entry for entry in entries
-                    if subject is None or (entry.get("repository"), entry.get("config_file"))
-                    != (subject["repository"], subject["config_file"])
-                ]
+        if (settings or self.store is not None) and (path.exists() or path.is_symlink()):
+            with self._entries_locked("untrust", for_settings=settings) as (path, entries):
+                kept = list(entries)
+                if settings:
+                    place = (self.subject()["repository"], self.subject()["config_file"])
+                    kept = [entry for entry in kept if (entry.get("repository"), entry.get("config_file")) != place]
                 if self.store is not None:
-                    kept = self.store.other_entries(kept, keep_created=True)
+                    kept = self.store.without_approval(kept)
                 removed = len(entries) - len(kept)
                 if removed:
                     _write_store(path, kept)
-        self._approved = False
+        if not store_only:
+            self._approved = False
         if self.store is not None:
             self.store._usable = False
         return {**self.report(), "removed": removed}

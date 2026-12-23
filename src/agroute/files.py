@@ -3,7 +3,11 @@
 import json
 import os
 from pathlib import Path
+import re
 import tempfile
+
+# The name `atomic_write` gives its temporary file. A killed process can leave one; nothing reads it.
+TEMPORARY_NAME = re.compile(r"tmp[a-z0-9_]{8}")
 
 
 def append_jsonl(path, item):

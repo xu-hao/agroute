@@ -54,10 +54,12 @@ def approvals_file():
 
 
 def approved_settings():
-    """The recorded approvals of settings, without the record of a store that agroute created itself (#317)."""
+    """The recorded approvals of settings. Any other entry must be a store that agroute created itself (#317)."""
     if not approvals_file().exists():
         return []
-    return [entry for entry in json.loads(approvals_file().read_text())["approvals"] if "settings" in entry]
+    entries = json.loads(approvals_file().read_text())["approvals"]
+    assert all(entry.get("created") is True for entry in entries if "settings" not in entry)
+    return [entry for entry in entries if "settings" in entry]
 
 
 def hook_project(root, script, *, timeout=10):

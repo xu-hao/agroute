@@ -58,7 +58,7 @@ from .route_store import (
     writable_store,
 )
 from .source_reads import SourceReads, appended_rows, db_change_stamp
-from .state import check, claim, git_path, store_write_error
+from .state import StoreWriteError, check, claim, git_path, store_write_error
 from .trust import ConfigApprovalError, registered_store_usable
 from .usage import _now_utc, _usage_locked, reconcile_reservation_on_close_locked
 from .validation import AgRouteError, effort_id, format_timestamp, number, registered_agents, text
@@ -242,6 +242,21 @@ def registered_repositories(config) -> list[dict]:
                 "repository_id": str(item.get("repository_id") or Path(cr).name),
             }
     return list(by_state.values())
+
+
+def waiting_stores(config) -> list[str]:
+    """The registered stores that `registered_repositories` leaves out until the user approves them."""
+    spool = None if getattr(config, "explicit_state", False) else _spool_dir()
+    data = _read_cached_json(spool / "repositories.json") if spool is not None else None
+    items = data.get("repositories") if data else None
+    found = {
+        item["state_root"]
+        for item in (items if isinstance(items, list) else [])
+        if isinstance(item, dict) and isinstance(item.get("state_root"), str) and isinstance(item.get("capture_root"), str)
+        and item["state_root"] != str(config.state_root)
+        and not registered_store_usable(item["capture_root"], item["state_root"])
+    }
+    return sorted(found)
 
 
 def wrap_cli_exec_argv(config, route_id, worker_argv):
@@ -2618,8 +2633,11 @@ def _repositories(router, all_repos: bool) -> list[_Repository]:
     if cache_decisions and writable_store(router.config.state_root) and _resolve_howhard_root(
         router.config.capture_root, router.config.state_root
     ) is not None:
-        with _usage_locked(router.config):
-            claim(router.config)
+        try:
+            with _usage_locked(router.config):
+                claim(router.config)
+        except StoreWriteError:
+            cache_decisions = False  # reading goes on without a store to keep the summaries in
     repos = registered_repositories(router.config) if all_repos else [
         {
             "capture_root": str(router.config.capture_root),

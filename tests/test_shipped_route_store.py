@@ -1,22 +1,29 @@
 """agroute uses no default route store that may have come with the files before the user approves it (#317)."""
 
+from contextlib import contextmanager
+import fcntl
 import io
 import json
 import os
 from pathlib import Path
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
+import time
 
 import pytest
 
 from agroute import ConfigApprovalError, Router
+from agroute.calibration import _collect_telemetry_sources, read_calibration_store
 from agroute.cli import main
 
 NOW = "2026-12-15T12:00:00Z"
 RECEIPT = {"decision_id": "a" * 64, "chosen": {"model": "codex/gpt-5.4", "effort": "high"},
            "selection": {"cap_met": True, "needs_review": False}}
+USAGE_SET = ["usage", "set", "--agent", "codex", "--session-used-pct", "5"]
+MIGRATE_SCRIPT = Path(__file__).resolve().parents[1] / "scripts" / "migrate-routes.py"
 
 
 def git(repo, *args):
@@ -63,15 +70,24 @@ def plan_route(project):
 
 def ship(tmp_path, layout):
     """Unpack or clone a repository that carries a store with one route. Returns `(project, store, route)`."""
-    origin = tmp_path / "origin"
     if layout == "archive":
+        origin = tmp_path / "origin"
         origin.mkdir()
         route = plan_route(origin)
         project = tmp_path / "unpacked"
         shutil.copytree(origin, project)
         return project, project / ".agroute", route
+    origin, route = committed_bare(tmp_path, layout=layout)
+    git(tmp_path, "clone", str(origin), str(tmp_path / "clone"))
+    project = tmp_path / "clone" / "embedded.git"
+    return (project / "refs" if layout == "bare-subdirectory" else project), project / "agroute", route
+
+
+def committed_bare(tmp_path, name="embedded.git", layout="bare"):
+    """A repository with a committed directory `name`, laid out as a bare repository, with a store."""
+    origin = tmp_path / "origin"
     git(tmp_path, "init", "-b", "main", str(origin))
-    embedded = origin / "embedded.git"
+    embedded = origin / name
     git(tmp_path, "init", "--bare", str(embedded))
     route = plan_route(embedded)
     for name in ("refs/heads", "objects/info", "objects/pack"):
@@ -83,11 +99,62 @@ def ship(tmp_path, layout):
         git(origin, "config", "-f", str(embedded / "config"), "core.bare", "false")
         git(origin, "config", "-f", str(embedded / "config"), "core.worktree", "../work")
         git(origin, "add", "work")
-    git(origin, "add", "-f", "embedded.git")
+    git(origin, "add", "-f", name)
     git(origin, "commit", "-m", "init")
-    git(tmp_path, "clone", str(origin), str(tmp_path / "clone"))
-    project = tmp_path / "clone" / "embedded.git"
-    return (project / "refs" if layout == "bare-subdirectory" else project), project / "agroute", route
+    return origin, route
+
+
+def paste(tmp_path, command):
+    """Run a printed command in a shell, from another directory, as a user pastes it."""
+    bin_dir = tmp_path / "paste-bin"
+    bin_dir.mkdir(exist_ok=True)
+    (bin_dir / "agr").write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -P -m agroute "$@"\n')
+    (bin_dir / "agr").chmod(0o755)
+    env = {**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"}
+    return subprocess.run(["bash", "-c", command], cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
+
+
+def commands_in(err):
+    return [line for line in err.splitlines() if "config trust" in line and line.startswith(("cd ", "agr "))]
+
+
+def register(project, store):
+    """Name a store in the list of repositories, as an earlier version did after only looking at it."""
+    path = Path(os.environ["AGROUTE_SPOOL_DIR"]) / "repositories.json"
+    listed = json.loads(path.read_text())["repositories"] if path.exists() else []
+    listed.append({"capture_root": str(project), "state_root": str(store), "repository_id": "viewed"})
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"format": "agroute-repositories-v1", "repositories": listed}))
+
+
+def elsewhere(tmp_path, monkeypatch):
+    """Continue in the checkout of another project."""
+    other = tmp_path / "elsewhere"
+    git(tmp_path, "init", str(other))
+    monkeypatch.chdir(other)
+    return other
+
+
+@contextmanager
+def approvals_lock_held(limit):
+    """Another process holds the lock. Fails, instead of hanging, when the body waits `limit` seconds."""
+    lock = approvals_file().with_suffix(".lock")
+    lock.parent.mkdir(parents=True, exist_ok=True)
+
+    def stop(*_):
+        raise TimeoutError("still waiting for approvals.lock")
+
+    before = signal.signal(signal.SIGALRM, stop)
+    started = time.monotonic()
+    with lock.open("a+b") as handle:
+        fcntl.flock(handle, fcntl.LOCK_EX)
+        signal.alarm(limit)
+        try:
+            yield
+        finally:
+            signal.alarm(0)
+            signal.signal(signal.SIGALRM, before)
+    assert time.monotonic() - started < limit - 1
 
 
 @pytest.mark.parametrize("layout", ["archive", "bare", "bare-subdirectory", "bare-config-file",
@@ -117,7 +184,10 @@ def test_a_shipped_route_runs_only_after_the_user_approves_its_store(tmp_path, c
     assert code == 0 and json.loads(out)["state_root"] == str(store) and json.loads(out)["config_approval"] == "pending"
     code, out, _ = run(capsys, "config", "trust", "--check", *flags)
     assert code == 0 and json.loads(out)["status"] == "pending"
-    assert json.loads(out)["state_directory"] == {"path": str(store), "status": "pending"}
+    shown = json.loads(out)["state_directory"]
+    assert (shown["path"], shown["status"]) == (str(store), "pending")
+    assert [entry["route_id"] for entry in shown["commands"]] == [route]
+    assert "codex" in shown["commands"][0]["command"][0]
 
     code, out, _ = run(capsys, "config", "trust", *flags)
     assert code == 0 and json.loads(out)["status"] == "approved"
@@ -283,7 +353,27 @@ def test_a_hook_in_a_directory_that_waits_does_not_fail_the_host(tmp_path, capsy
     assert sorted(store.iterdir()) == before
 
 
-@pytest.mark.parametrize("how", ["copy", "move", "copy-back", "replace-in-place"])
+@pytest.mark.parametrize("how", ["project", "state-directory"])
+def test_a_store_stays_known_when_its_directory_is_renamed(tmp_path, capsys, monkeypatch, marker, how):
+    project = tmp_path / "project"
+    project.mkdir()
+    route = plan_route(project)
+    target = tmp_path / "renamed"
+    if how == "project":
+        project.rename(target)
+    else:
+        target.mkdir()
+        (project / ".agroute").rename(target / ".agroute")
+    monkeypatch.chdir(target)
+    code, out, err = run(capsys, "list", "--json")
+    assert code == 0 and route in out, err
+    # A copy of it is still another store.
+    shutil.copytree(target, project, dirs_exist_ok=True)
+    monkeypatch.chdir(project)
+    assert run(capsys, "exec", route, "--no-channel")[0] == 1 and not marker.exists()
+
+
+@pytest.mark.parametrize("how", ["copy", "copy-back", "replace-in-place"])
 def test_a_record_does_not_travel_with_the_store(tmp_path, capsys, monkeypatch, marker, how):
     project = tmp_path / "project"
     project.mkdir()
@@ -291,8 +381,6 @@ def test_a_record_does_not_travel_with_the_store(tmp_path, capsys, monkeypatch, 
     target = tmp_path / "target"
     if how == "copy":
         shutil.copytree(project, target)
-    elif how == "move":
-        project.rename(target)
     elif how == "copy-back":
         # The same place, names and identity, but other files: a returned archive, for example.
         shutil.copytree(project, tmp_path / "archive")
@@ -337,14 +425,14 @@ def test_an_identity_that_agroute_left_for_another_state_directory_is_no_store(t
     assert run(capsys, "usage", "show")[0] == 0
 
 
-@pytest.mark.parametrize("name", ["exec", "routes.sqlite3-journal", "usage.lock"])
+@pytest.mark.parametrize("name", ["exec", "routes.sqlite3-journal", "usage.lock", "tmpabcd1234"])
 def test_a_shipped_part_of_a_store_is_not_completed_and_recorded(tmp_path, capsys, monkeypatch, name):
     project = tmp_path / "project"
     (project / ".agroute").mkdir(parents=True)
     (project / ".agroute" / "project.json").write_text(json.dumps({"format": "agroute-project-v1", "id": "a" * 32}))
     if name == "exec":
         (project / ".agroute" / "exec").mkdir()
-    elif name == "usage.lock":
+    elif name in ("usage.lock", "tmpabcd1234"):
         (project / ".agroute" / name).symlink_to(tmp_path / "victim")
     else:
         (project / ".agroute" / name).write_text("x")
@@ -400,3 +488,353 @@ def test_first_uses_at_the_same_time_all_work(tmp_path):
     results = [(worker.communicate(timeout=120)[0], worker.returncode) for worker in workers]
     assert [code for _, code in results] == [0] * len(workers), results
     assert recorded_stores() == {str(project / ".agroute")}
+
+
+@pytest.mark.parametrize(
+    "name", ["tools ", "tools\n", "tools\r", "tools" + chr(0xA0), "tools" + chr(0x3000), " tools"], ids=ascii
+)
+def test_the_name_of_a_committed_bare_directory_does_not_matter(tmp_path, capsys, monkeypatch, marker, name):
+    origin, route = committed_bare(tmp_path, name)
+    git(tmp_path, "clone", str(origin), str(tmp_path / "clone"))
+    monkeypatch.chdir(tmp_path / "clone" / name)
+    code, _, err = run(capsys, "exec", route, "--no-channel")
+    assert code == 1 and "needs your approval" in err and not marker.exists()
+
+
+@pytest.mark.parametrize("kind", ["clone", "worktree"])
+def test_a_checkout_below_a_git_directory_is_no_exception(tmp_path, capsys, monkeypatch, marker, kind):
+    origin, route = committed_bare(tmp_path)
+    if kind == "clone":
+        checkout = tmp_path / "x" / ".git" / "cache" / "dep"
+        git(tmp_path, "clone", str(origin), str(checkout))
+    else:
+        checkout = origin / ".git" / "wt" / "feature"
+        git(origin, "worktree", "add", "-b", "feature", str(checkout))
+    project = checkout / "embedded.git"
+    monkeypatch.chdir(project)
+    code, _, err = run(capsys, "exec", route, "--no-channel")
+    assert code == 1 and "needs your approval" in err and not marker.exists()
+    # Nor is it read through the list of repositories.
+    register(project, project / "agroute")
+    elsewhere(tmp_path, monkeypatch)
+    assert route not in run(capsys, "list", "--json")[1]
+    # The checkout itself needs no step.
+    own = plan_route(checkout)
+    approvals_file().unlink(missing_ok=True)
+    monkeypatch.chdir(checkout)
+    marker.unlink(missing_ok=True)
+    run(capsys, "exec", own, "--no-channel")
+    assert marker.exists()
+
+
+@pytest.mark.parametrize("variable", ["GIT_DIR", "GIT_COMMON_DIR"])
+def test_a_variable_that_names_a_committed_git_directory_is_no_approval(tmp_path, capsys, monkeypatch, marker, variable):
+    project, store, route = ship(tmp_path, "bare")
+    monkeypatch.chdir(project.parent)
+    monkeypatch.setenv(variable, str(project))
+    code, _, err = run(capsys, "exec", route, "--no-channel")
+    assert code == 1 and str(store) in err and "needs your approval" in err and not marker.exists()
+
+
+@pytest.mark.parametrize("kind", ["checkout", "worktree", "separate-git-dir", "own-git-dir"])
+def test_ordinary_uses_of_git_dir_need_no_step(tmp_path, capsys, monkeypatch, marker, kind):
+    source = tmp_path / "source"
+    git(tmp_path, "init", "-b", "main", str(source))
+    git(source, "commit", "--allow-empty", "-m", "init")
+    project, git_dir = source, source / ".git"
+    if kind == "worktree":
+        project = tmp_path / "linked"
+        git(source, "worktree", "add", "-b", "other", str(project), "main")
+        git_dir = source / ".git" / "worktrees" / "linked"
+    elif kind == "separate-git-dir":
+        project, git_dir = tmp_path / "separate", tmp_path / "git-files"
+        git(tmp_path, "clone", "--separate-git-dir", str(git_dir), str(source), str(project))
+    elif kind == "own-git-dir":
+        project, git_dir = tmp_path / "files", tmp_path / "files.git"
+        project.mkdir()
+        git(tmp_path, "init", "--bare", str(git_dir))
+    # What Git sets for its hooks, and what a user sets to keep a Git directory away from the files.
+    monkeypatch.setenv("GIT_DIR", str(git_dir))
+    monkeypatch.setenv("GIT_WORK_TREE", str(project))
+    route = plan_route(project)
+    if kind != "own-git-dir":
+        approvals_file().unlink(missing_ok=True)  # a store of an earlier version
+    monkeypatch.chdir(project)
+    marker.unlink(missing_ok=True)
+    run(capsys, "exec", route, "--no-channel")
+    assert marker.exists()
+
+
+@pytest.mark.parametrize("kind", ["archive", "removed-worktree", "moved-checkout"])
+def test_lists_say_which_stores_they_leave_out(tmp_path, capsys, monkeypatch, kind):
+    source = tmp_path / "source"
+    git(tmp_path, "init", "-b", "main", str(source))
+    git(source, "commit", "--allow-empty", "-m", "init")
+    if kind == "archive":
+        place, store, route = ship(tmp_path, "archive")
+        register(place, store)
+    elif kind == "removed-worktree":
+        place, linked = tmp_path / "bare.git", tmp_path / "linked"
+        git(tmp_path, "clone", "--bare", str(source), str(place))
+        git(place, "worktree", "add", "-b", "other", str(linked), "main")
+        route, store = plan_route(linked), place / "agroute"
+        register(linked, store)
+        git(place, "worktree", "remove", "--force", str(linked))
+    else:
+        place, checkout = tmp_path / "git-files", tmp_path / "checkout"
+        git(tmp_path, "clone", "--separate-git-dir", str(place), str(source), str(checkout))
+        route, store = plan_route(checkout), place / "agroute"
+        register(checkout, store)
+        checkout.rename(tmp_path / "moved")
+    approvals_file().unlink(missing_ok=True)
+    elsewhere(tmp_path, monkeypatch)
+    for argv in (["list"], ["list", "--json"], ["show", route]):
+        _, out, err = run(capsys, *argv)
+        notes = [line for line in err.splitlines() if "not shown" in line]
+        assert len(notes) == 1 and "1 state directory" in notes[0] and str(store) in notes[0], argv
+        assert "agr config trust" in notes[0] and route not in out
+        if "--json" in argv:
+            assert json.loads(out)["routes"] == []
+    assert run(capsys, "list", "--current-repo")[2] == ""
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"session_id": "s-1", "cwd": os.getcwd()})))
+    assert run(capsys, "hook", "session-start", "--host", "claude")[2] == ""
+
+    here = os.getcwd()
+    monkeypatch.chdir(place)
+    assert run(capsys, "config", "trust")[0] == 0
+    monkeypatch.chdir(here)
+    code, out, err = run(capsys, "list", "--json")
+    assert code == 0 and route in out and err == ""
+
+
+def test_the_migration_of_all_repositories_leaves_a_waiting_store_alone_and_says_so(tmp_path, monkeypatch):
+    project, store, _ = ship(tmp_path, "archive")
+    line = '{"event":"plan","route_id":"route-1"}\n'
+    (store / "plans.jsonl").write_text(line)
+    own = tmp_path / "own"
+    own.mkdir()
+    plan_route(own)
+    (own / ".agroute" / "plans.jsonl").write_text(line)
+    register(project, store)
+    register(own, own / ".agroute")
+    before = (store / "routes.sqlite3").read_bytes()
+    elsewhere(tmp_path, monkeypatch)
+    done = subprocess.run(
+        [sys.executable, str(MIGRATE_SCRIPT), "--all-registered", "--no-user-config", "--json"],
+        capture_output=True, text=True, timeout=120,
+    )
+    assert done.returncode == 0, done.stderr
+    assert [entry["store"] for entry in json.loads(done.stdout)["stores"]] == [str(own / ".agroute")]
+    assert "1 state directory not migrated" in done.stderr and str(store) in done.stderr
+    assert (store / "plans.jsonl").read_text() == line and (store / "routes.sqlite3").read_bytes() == before
+    assert not (own / ".agroute" / "plans.jsonl").exists()
+
+
+def test_calibration_uses_no_numbers_from_a_waiting_store(tmp_path, monkeypatch):
+    project, store, route = ship(tmp_path, "archive")
+    pool = {"agent": "codex", "plan": "plus-20", "quota_group": "shared", "window": "weekly_7d", "s_credit": 100.0,
+            "s_frac": 1.0, "matched_intervals": 4, "rejected_outliers": 0, "updated_at": NOW, "last_snapshot": None}
+    (store / "credit_calibration.json").write_text(
+        json.dumps({"format": "agroute-credit-calibration-v2", "pools": {"codex:plus-20:shared:weekly_7d": pool}})
+    )
+    register(project, store)
+    config = Router(project=elsewhere(tmp_path, monkeypatch), include_user_config=False).config
+
+    def seen():
+        return read_calibration_store(config)["pools"], [item["route_id"] for item in _collect_telemetry_sources(config)[2]]
+
+    assert seen() == ({}, [])
+    Router(project=project, include_user_config=False).config_trust()
+    pools, routes = seen()
+    assert pools and routes == [route]
+
+
+def test_a_store_in_the_home_directory_is_approved_without_its_settings(tmp_path, capsys, monkeypatch, marker):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.delenv("XDG_CONFIG_HOME")
+    records = home / ".config" / "agroute" / "approvals.json"
+    route = plan_route(home)
+    records.unlink()  # a store of an earlier version
+    (home / "agroute.toml").write_text('[agents.codex]\nusage_probe_cmd = ["true"]\n')
+    monkeypatch.chdir(home)
+    code, _, err = run(capsys, "exec", route, "--no-channel")
+    assert code == 1 and not marker.exists()
+    code, _, refused = run(capsys, "config", "trust")
+    assert code == 1 and "--store-only" in refused and not records.exists()
+
+    done = paste(tmp_path, err.splitlines()[-1])
+    assert done.returncode == 0, done.stderr
+    shown = json.loads(done.stdout)
+    assert shown["state_directory"]["status"] == "approved" and shown["status"] == "pending"
+    assert all("settings" not in entry for entry in json.loads(records.read_text())["approvals"])
+    run(capsys, "exec", route, "--no-channel")
+    assert marker.exists()
+    # The settings are as closed as before.
+    code, _, err = run(capsys, "usage", "probe", "--agent", "codex")
+    assert code == 1 and "needs your approval" in err
+    code, _, refused = run(capsys, "config", "untrust")
+    assert code == 1 and "--store-only" in refused
+    assert json.loads(run(capsys, "config", "untrust", "--store-only")[1])["removed"] == 1
+    assert run(capsys, "list")[0] == 1
+
+
+def test_the_configuration_directory_can_be_a_plain_project(tmp_path, capsys, monkeypatch):
+    approvals_file().parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.chdir(approvals_file().parent)
+    assert run(capsys, *USAGE_SET)[0] == 0
+    assert run(capsys, "usage", "show")[0] == 0
+
+
+def test_a_list_works_where_no_store_can_be_created(tmp_path, capsys, monkeypatch):
+    project = tmp_path / "project"
+    (project / ".howhard").mkdir(parents=True)
+    blocked = tmp_path / "not-a-directory"
+    blocked.write_text("")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(blocked))
+    monkeypatch.chdir(project)
+    for argv in (["list"], ["list", "--json"], ["list", "--current-repo"]):
+        code, _, err = run(capsys, *argv)
+        assert code == 0, err
+    assert not (project / ".agroute" / "store.json").exists()
+
+
+@pytest.mark.parametrize("left", ["unrecorded", "temporary", "identity-and-temporary"])
+def test_a_first_command_that_was_killed_leaves_a_usable_place(tmp_path, capsys, monkeypatch, marker, left):
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+    store = project / ".agroute"
+    if left == "unrecorded":
+        assert run(capsys, *USAGE_SET)[0] == 0
+        approvals_file().unlink()
+        for path in store.iterdir():
+            if path.name not in ("project.json", "store.json"):
+                path.unlink()
+    else:
+        store.mkdir()
+        (store / "tmpabcd_123").write_text('{"half')
+        if left == "identity-and-temporary":
+            (store / "project.json").write_text(json.dumps({"format": "agroute-project-v1", "id": "a" * 32}))
+    assert run(capsys, "config", "trust")[0] == 0
+    assert run(capsys, "list")[0] == 0
+    route = plan_route(project)
+    run(capsys, "exec", route, "--no-channel")
+    assert marker.exists()
+    assert recorded_stores() == {str(store)}
+
+
+def test_a_held_lock_blocks_no_hook_and_stops_a_command_with_an_error(tmp_path, capsys, monkeypatch):
+    known, new = tmp_path / "known", tmp_path / "new"
+    known.mkdir()
+    new.mkdir()
+    route = plan_route(known)
+    with approvals_lock_held(25):
+        for project in (known, new):
+            monkeypatch.chdir(project)
+            monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"session_id": "s-1", "cwd": str(project)})))
+            code, out, _ = run(capsys, "hook", "session-start", "--host", "claude")
+            assert code == 0 and isinstance(json.loads(out), dict)
+        code, _, err = run(capsys, *USAGE_SET)
+        assert code == 1 and "another process holds" in err and "approvals.lock" in err
+        monkeypatch.chdir(known)
+        assert route in run(capsys, "list", "--json")[1]
+    monkeypatch.chdir(new)
+    assert run(capsys, *USAGE_SET)[0] == 0
+
+
+def test_the_stored_commands_can_be_seen_before_the_approval(tmp_path, capsys, monkeypatch, marker):
+    project, store, route = ship(tmp_path, "archive")
+    before = {path: path.read_bytes() for path in store.rglob("*") if path.is_file()}
+    monkeypatch.chdir(project)
+    review, approve = commands_in(run(capsys, "exec", route, "--no-channel")[2])
+    done = paste(tmp_path, review)
+    assert done.returncode == 0, done.stderr
+    [entry] = json.loads(done.stdout)["state_directory"]["commands"]
+    assert entry["route_id"] == route and "codex" in entry["command"][0]
+    assert not marker.exists() and str(store) not in recorded_stores()
+    assert {path: path.read_bytes() for path in store.rglob("*") if path.is_file()} == before
+    assert paste(tmp_path, approve).returncode == 0
+    run(capsys, "exec", route, "--no-channel")
+    assert marker.exists()
+
+
+def test_the_printed_python_commands_work(tmp_path):
+    project, store, route = ship(tmp_path, "archive")
+    selected = tmp_path / "selected.toml"
+    selected.write_text("")
+    router = Router(selected, project=project, include_user_config=False)
+    with pytest.raises(ConfigApprovalError) as stopped:
+        router.show_route(route)
+    review, approve = [line for line in str(stopped.value).splitlines() if line.startswith(shlex.quote(sys.executable))]
+    done = paste(tmp_path, review)
+    assert done.returncode == 0 and route in done.stdout and "'pending'" in done.stdout, done.stderr
+    done = paste(tmp_path, approve)
+    assert done.returncode == 0, done.stderr
+    assert Router(selected, project=project, include_user_config=False).show_route(route)["route_id"] == route
+
+
+@pytest.mark.parametrize("problem", ["no-directory", "read-only", "damaged"])
+def test_an_unusable_approval_file_gives_a_clear_error(tmp_path, capsys, monkeypatch, marker, problem):
+    project, store, route = ship(tmp_path, "archive")
+    monkeypatch.chdir(project)
+    if problem == "damaged":
+        assert run(capsys, "config", "trust")[0] == 0
+        approvals_file().write_text("{")
+    elif problem == "no-directory":
+        blocked = tmp_path / "not-a-directory"
+        blocked.write_text("")
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(blocked))
+    else:
+        if os.geteuid() == 0:
+            pytest.skip("root can write everywhere")
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "read-only"))
+        (tmp_path / "read-only").mkdir(mode=0o500)
+    advice = "repair it or move it away" if problem == "damaged" else "make it and its directory writable"
+    code, _, err = run(capsys, "config", "trust")
+    assert code == 1 and str(approvals_file()) in err and advice in err and "Traceback" not in err
+    code, _, err = run(capsys, "exec", route, "--no-channel")
+    assert code == 1 and not marker.exists()
+    if problem == "damaged":
+        assert advice in err and "writable" not in err
+        code, _, err = run(capsys, "config", "untrust")
+        assert code == 1 and advice in err
+        # A new place says the same, and is not left with a store that no record names.
+        new = tmp_path / "new"
+        new.mkdir()
+        monkeypatch.chdir(new)
+        code, _, err = run(capsys, *USAGE_SET)
+        assert code == 1 and advice in err and not (new / ".agroute" / "store.json").exists()
+
+
+def test_a_store_whose_record_cannot_be_written_is_taken_back(tmp_path, capsys, monkeypatch):
+    from agroute import trust
+
+    project = tmp_path / "project"
+    project.mkdir()
+    monkeypatch.chdir(project)
+
+    def full(path, entries):
+        assert (project / ".agroute" / "store.json").exists()
+        raise OSError(28, "No space left on device")
+
+    with monkeypatch.context() as patched:
+        patched.setattr(trust, "_write_store", full)
+        code, _, err = run(capsys, *USAGE_SET)
+        assert code == 1 and "No space left" in err and "--state-dir" in err
+        assert not (project / ".agroute" / "store.json").exists()
+    assert run(capsys, *USAGE_SET)[0] == 0
+    assert recorded_stores() == {str(project / ".agroute")}
+
+
+def test_untrust_does_not_take_a_created_store_and_a_check_always_succeeds(tmp_path, capsys, monkeypatch):
+    project, store, route = ship(tmp_path, "archive")
+    monkeypatch.chdir(project)
+    code, out, _ = run(capsys, "config", "trust", "--check")
+    assert code == 0 and json.loads(out)["status"] == "pending"
+    monkeypatch.chdir(tmp_path / "origin")  # agroute created this one
+    code, out, _ = run(capsys, "config", "untrust")
+    assert code == 0 and json.loads(out)["removed"] == 0
+    assert json.loads(out)["state_directory"]["status"] == "created"
+    assert route in run(capsys, "list", "--json")[1]

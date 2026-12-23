@@ -116,7 +116,7 @@ A project `agroute.toml` or `--config` file that sets `[hooks] pre_plan`, `usage
 stops with an error that names the file and the settings. Show it to the user and wait. Do not
 run `agr config trust` yourself, and do not work around it with `--state-dir` or another config.
 The same holds when `agr` has no record that it created the default state directory, outside Git or
-inside a bare repository.
+inside a bare repository. `agr config trust --check` lists the stored commands without running them.
 
 Current `agr` keeps committed plan reservations in `routes.sqlite3` alongside route events,
 using existing `reservations.json` records until the first committed snapshot. Use one `agr`

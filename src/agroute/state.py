@@ -9,7 +9,7 @@ import re
 import secrets
 import subprocess
 
-from .files import atomic_write
+from .files import TEMPORARY_NAME, atomic_write
 from .validation import AgRouteError
 
 KNOWN_STORE_ENTRIES = {
@@ -34,15 +34,23 @@ class StoreWriteError(AgRouteError):
     """The selected store or its claim cannot be written."""
 
 
-def git_path(root, option):
+# The variables that name a repository instead of the one Git finds from the directory.
+_GIT_PLACE_VARIABLES = ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE")
+
+
+def git_path(root, option, *, environment=True):
+    """The path `git rev-parse` prints. `environment=False` ignores variables that name a repository."""
+    env = None if environment else {k: v for k, v in os.environ.items() if k not in _GIT_PLACE_VARIABLES}
     try:
         result = subprocess.run(
             ["git", "--no-optional-locks", "-C", str(root), "rev-parse", option],
             capture_output=True,
-            text=True,
             timeout=5,
+            env=env,
         )
-        return (root / result.stdout.strip()).resolve() if result.returncode == 0 else None
+        # A path is bytes. Only the line end that git adds is not part of it.
+        path = os.fsdecode(result.stdout.removesuffix(b"\n"))
+        return (root / path).resolve() if result.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired):
         return None
 
@@ -52,7 +60,7 @@ def validate_store(path):
         return
     if not path.is_dir():
         raise AgRouteError(f"state: expected a directory at {path}")
-    names = {entry.name for entry in path.iterdir()}
+    names = {entry.name for entry in path.iterdir() if not TEMPORARY_NAME.fullmatch(entry.name)}
     if names and not (names & KNOWN_STORE_ENTRIES):
         raise AgRouteError(f"state: refusing unrelated existing directory {path}")
     unclaimed = sorted(names & {"usage.json", "prices.json", "credit_calibration.json", "reservations.json", "routes.sqlite3"}) if "store.json" not in names else []
@@ -112,18 +120,27 @@ def require_writable_store(config):
 def default_state_directory(project, common):
     """`(path, delivered, guarded)` of the default store of `project`, a resolved path.
 
-    `delivered`: files that come with a repository could be there. Git never delivers a path
-    with a `.git` component. `guarded`: the place was not reached through a `.git` entry, which Git
-    does not deliver either. That leaves a directory outside Git, and a directory that is itself
-    laid out as a Git directory, which can be an ordinary committed one.
+    Git never delivers a `.git` entry. `guarded`: this place was not reached through one, so its
+    files may have come with a repository or an archive. That is a directory outside Git, a project
+    inside a directory laid out as a Git directory, which can be an ordinary committed one, and a
+    Git directory that only `GIT_DIR` or `GIT_COMMON_DIR` names. `delivered`: another run could reach
+    the same place in such a way.
     """
     if common is None:
         return (project / ".agroute").resolve(), True, True
     store = (common / "agroute").resolve()
-    if ".git" in common.parts:
+    if common.name == ".git":
         return store, False, False
-    git_dir = git_path(project, "--absolute-git-dir")
-    return store, True, git_dir is None or project.is_relative_to(git_dir)
+    named = any(os.environ.get(name) for name in _GIT_PLACE_VARIABLES)
+    git_dir = git_path(project, "--absolute-git-dir", environment=False)
+    guarded = (
+        git_dir is None
+        or project.is_relative_to(git_dir)
+        or (named and git_path(project, "--git-common-dir", environment=False) != common)
+    )
+    # A directory above the checkout can also be called `.git`, so the path alone decides only
+    # when nothing else speaks against it.
+    return store, guarded or ".git" not in common.parts, guarded
 
 
 def roots(project, *, explicit=False, state_directory=None, validate=True):
@@ -220,9 +237,9 @@ def claim(config):
     """Called after data validation, under both project identity and storage locks."""
     check(config)
     path = config.state_root / "store.json"
-    if path.exists():
-        return
     default = getattr(config, "default_store", None)
+    if path.exists() and (default is None or not default.creation_was_cut_short(config)):
+        return
     with default.recorded_creation(config) if default is not None else nullcontext():
         if not config.project_identity:
             config.project_identity = secrets.token_hex(16)
