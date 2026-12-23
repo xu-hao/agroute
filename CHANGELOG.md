@@ -20,9 +20,12 @@
   **After upgrading**, every checkout whose project file sets one of these settings needs
   `agr config trust` once; there is no exception for existing checkouts. Until then `agr plan`
   (with `pre_plan`), quota refreshes (with `usage_probe_cmd`), or every command that uses state
-  (with `state_dir`) stop there. Also changed: `AGROUTE_STATE_DIR` now replaces a configured
-  `state_dir`. Before, the configured value won. The approval is a record of consent, not a
-  protection against a program that already runs as you.
+  (with `state_dir`) stop there. Also changed: `AGROUTE_STATE_DIR` now replaces a `state_dir`
+  from the project or `--config` file. Before, that value won over the variable. A `state_dir`
+  in your user configuration still wins over `AGROUTE_STATE_DIR`, as before. The approval is a
+  record of consent, not a protection against a program that already runs as you. It covers a
+  `state_dir` setting, not a state directory that a copied directory ships in the default place
+  (#317).
 
 - **Prefer the newest Claude model version, and record the version a native launch runs (#307).**
   The Claude Code `Agent` tool takes a family alias (`opus`, `sonnet`, `haiku`, `fable`), not a

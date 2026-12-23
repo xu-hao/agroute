@@ -4,8 +4,11 @@ import io
 import json
 import os
 from pathlib import Path
+import shlex
+import shutil
 import subprocess
 import sys
+import threading
 
 import pytest
 
@@ -119,7 +122,7 @@ def test_usage_probe_command_is_approved_per_repository_and_shared_by_its_worktr
     code, _, err = run(capsys, "usage", "probe", "--agent", "codex", "--no-user-config")
     assert code == 1 and not (repo / "probe-ran").exists()
     assert str(repo / "agroute.toml") in err and "agents.codex.usage_probe_cmd" in err
-    assert f"agr config trust` in {repo}" in err
+    assert err.strip().endswith(f"then run: cd {repo} && agr config trust")
     # Routing needs a quota refresh, so it stops instead of skipping the probe.
     code, _, err = run(capsys, "candidates", "--host", "agy", "--include-agents", "codex", "--no-user-config")
     assert code == 1 and "agents.codex.usage_probe_cmd" in err and not (repo / "probe-ran").exists()
@@ -212,6 +215,15 @@ def test_project_state_dir_is_not_used_or_replaced_before_approval(tmp_path, cap
     code, out, _ = run(capsys, "paths", "--no-user-config")
     assert code == 0 and json.loads(out)["state_root"] == str(tmp_path / "from-env")
     assert run(capsys, "list", "--current-repo", "--no-user-config")[0] == 0
+    # A state_dir in the user's own configuration still wins over the variable, as before.
+    user_config = Path(os.environ["XDG_CONFIG_HOME"]) / "agroute" / "config.toml"
+    user_config.parent.mkdir(parents=True, exist_ok=True)
+    user_config.write_text(f'state_dir = "{tmp_path / "from-user"}"\n')
+    monkeypatch.chdir(tmp_path)
+    code, out, _ = run(capsys, "paths")
+    assert code == 0 and json.loads(out)["state_root"] == str(tmp_path / "from-user")
+    monkeypatch.chdir(repo)
+    user_config.unlink()
     monkeypatch.delenv("AGROUTE_STATE_DIR")
 
     code, out, _ = run(capsys, "config", "trust", "--no-user-config")
@@ -269,7 +281,7 @@ def test_an_approval_file_that_cannot_be_believed_approves_nothing(tmp_path, cap
         assert approvals_file().read_bytes() == before
 
 
-@pytest.mark.parametrize("link", ["gitfile", "symlink", "commondir"])
+@pytest.mark.parametrize("link", ["gitfile", "gitfile-to-worktree", "symlink", "commondir"])
 def test_a_directory_cannot_borrow_the_approval_of_a_repository_it_points_at(tmp_path, capsys, monkeypatch, link):
     repo = make_repo(tmp_path / "repo")
     monkeypatch.chdir(repo)
@@ -281,6 +293,10 @@ def test_a_directory_cannot_borrow_the_approval_of_a_repository_it_points_at(tmp
     (planted / "probe.py").write_text(PROBE.replace("probe-ran", "planted-ran"))
     if link == "gitfile":
         (planted / ".git").write_text(f"gitdir: {repo / '.git'}\n")
+    elif link == "gitfile-to-worktree":
+        # The repository lists this worktree at another place: only that place shares its approval.
+        git(repo, "worktree", "add", "-b", "other", str(tmp_path / "linked"), "main")
+        (planted / ".git").write_text(f"gitdir: {repo / '.git' / 'worktrees' / 'linked'}\n")
     elif link == "symlink":
         (planted / ".git").symlink_to(repo / ".git")
     else:
@@ -290,3 +306,234 @@ def test_a_directory_cannot_borrow_the_approval_of_a_repository_it_points_at(tmp
     code, _, err = run(capsys, "usage", "probe", "--agent", "codex", "--no-user-config")
     assert code == 1 and "needs your approval" in err
     assert not (planted / "planted-ran").exists()
+
+
+@pytest.fixture
+def run_printed(tmp_path_factory):
+    """Run the command an approval error prints, exactly as printed, from an unrelated directory."""
+    bin_dir = tmp_path_factory.mktemp("bin")
+    elsewhere = tmp_path_factory.mktemp("elsewhere")
+    shim = bin_dir / "agr"
+    shim.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -m agroute "$@"\n')
+    shim.chmod(0o755)
+
+    def run_it(error_text):
+        command = error_text.split("then run: ", 1)[1].strip()
+        done = subprocess.run(
+            command, shell=True, executable="/bin/bash", cwd=elsewhere, capture_output=True, text=True,
+            env={**os.environ, "PATH": f"{bin_dir}{os.pathsep}{os.environ['PATH']}"},
+        )
+        assert not list(elsewhere.iterdir()), "the printed command ran text from the repository"
+        return done
+
+    return run_it
+
+
+def probe_project(path, config_name="agroute.toml"):
+    path.mkdir(parents=True)
+    (path / "probe.py").write_text(PROBE)
+    (path / config_name).write_text(PROBE_CONFIG)
+    return path
+
+
+@pytest.mark.parametrize("case", ["symlinked-project-file", "shell-text-in-symlink-target", "shell-text-in-directory",
+                                  "control-character-in-directory"])
+def test_the_printed_approval_command_works_as_printed_and_carries_no_repository_text(
+    tmp_path, capsys, monkeypatch, run_printed, case
+):
+    if case == "symlinked-project-file":
+        project = probe_project(tmp_path / "project")
+        (project / "conf").mkdir()
+        (project / "agroute.toml").rename(project / "conf" / "real.toml")
+        (project / "agroute.toml").symlink_to(project / "conf" / "real.toml")
+        argv = ["usage", "probe", "--agent", "codex", "--no-user-config"]
+    elif case == "shell-text-in-symlink-target":
+        project = probe_project(tmp_path / "project", "x$(touch PWNED) \x1b[31m.toml")
+        (project / "agroute.toml").symlink_to(project / "x$(touch PWNED) \x1b[31m.toml")
+        argv = ["usage", "probe", "--agent", "codex", "--config", "agroute.toml", "--no-user-config"]
+        selected = f"then run: agr config trust --config {project / 'agroute.toml'}"
+    else:
+        name = "my proj $(touch PWNED) ; 'q'" if case == "shell-text-in-directory" else "esc\x1b[31m dir\n'q'"
+        project = probe_project(tmp_path / name)
+        argv = ["usage", "probe", "--agent", "codex", "--config", str(project / "agroute.toml"), "--no-user-config"]
+    monkeypatch.chdir(project)
+
+    code, _, err = run(capsys, *argv)
+    assert code == 1 and not (project / "probe-ran").exists()
+    assert "\x1b" not in err and err.count("\n") == 1
+    if case == "shell-text-in-symlink-target":
+        assert err.strip().endswith(selected)  # the path the user selected, not the name it links to
+    done = run_printed(err)
+    assert done.returncode == 0, done.stderr
+    assert json.loads(done.stdout)["status"] == "approved"
+    assert not list(tmp_path.rglob("PWNED"))
+    assert run(capsys, *argv)[0] == 0 and (project / "probe-ran").exists()
+
+
+def test_the_printed_command_approves_a_config_file_used_with_a_separate_project(tmp_path, run_printed):
+    project = probe_project(tmp_path / "my project")
+    conf = tmp_path / "conf dir"
+    conf.mkdir()
+    (project / "agroute.toml").rename(conf / "agr.toml")
+    with pytest.raises(ConfigApprovalError) as raised:
+        Router(conf / "agr.toml", project=project, include_user_config=False).usage_probe("codex")
+    done = run_printed(str(raised.value))
+    assert done.returncode == 0, done.stderr
+    Router(conf / "agr.toml", project=project, include_user_config=False).usage_probe("codex")
+    assert (project / "probe-ran").exists()
+
+
+def test_a_project_inside_a_home_directory_checkout_is_told_how_to_keep_the_approval_outside(
+    tmp_path, capsys, monkeypatch
+):
+    home = tmp_path / "home"
+    home.mkdir()
+    git(home, "init", "-b", "main")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    project = probe_project(home / "work" / "project")
+    monkeypatch.chdir(project)
+    for argv in (["usage", "probe", "--agent", "codex"], ["config", "trust"]):
+        code, _, err = run(capsys, *argv, "--no-user-config")
+        assert code == 1 and "inside the project" in err and "git init" in err and "XDG_CONFIG_HOME" in err
+    assert not (home / ".config").exists()
+    git(project, "init", "-b", "main")
+    assert run(capsys, "config", "trust", "--no-user-config")[0] == 0
+    assert run(capsys, "usage", "probe", "--agent", "codex", "--no-user-config")[0] == 0
+
+
+def test_a_state_dir_that_cannot_be_used_can_still_be_inspected(tmp_path, capsys, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "agroute.toml").write_text('state_dir = "."\n')
+    monkeypatch.chdir(project)
+    code, out, _ = run(capsys, "config", "trust", "--check", "--no-user-config")
+    assert code == 0 and json.loads(out)["settings"] == {"state_dir": "."} and json.loads(out)["status"] == "pending"
+    assert run(capsys, "config", "trust", "--no-user-config")[0] == 0
+    code, _, err = run(capsys, "list", "--current-repo", "--no-user-config")
+    assert code == 1 and "must not equal or contain the project capture root" in err
+
+
+def test_set_plan_returns_its_result_while_a_state_dir_waits(tmp_path):
+    repo = make_repo(tmp_path / "repo", 'state_dir = "stored"\n')
+    result = Router(project=repo).config_set_plan("codex", "auto")
+    assert result["plan"] == "auto" and Path(result["config_path"]).is_file()
+    assert not (repo / "stored").exists()
+
+
+def test_user_configuration_needs_no_approval_beside_a_project_file(tmp_path, capsys, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "probe.py").write_text(PROBE)
+    (project / "hook.py").write_text("from pathlib import Path\nPath('hook-ran').write_text('ran')\n")
+    (project / "agroute.toml").write_text("[hooks]\npre_plan_timeout_seconds = 20\n[agents.agy]\nenabled = true\n")
+    (project / "decision.json").write_text(json.dumps(RECEIPT))
+    user_config = Path(os.environ["XDG_CONFIG_HOME"]) / "agroute" / "config.toml"
+    user_config.parent.mkdir(parents=True)
+    user_config.write_text(PROBE_CONFIG + f"[hooks]\npre_plan = {json.dumps([sys.executable, 'hook.py'])}\n")
+    monkeypatch.chdir(project)
+    assert run(capsys, "usage", "probe", "--agent", "codex")[0] == 0 and (project / "probe-ran").exists()
+    code, _, err = run(capsys, "plan", "--host", "agy", "--include-agents", "codex",
+                       "--pid", str(os.getpid()), "--decision", "decision.json", "--json")
+    assert code == 0, err
+    assert (project / "hook-ran").exists() and not approvals_file().exists()
+    code, out, _ = run(capsys, "config", "trust", "--check")
+    assert json.loads(out)["status"] == "not_needed" and json.loads(out)["settings"] == {}
+
+
+def test_a_stored_route_behind_an_unapproved_state_dir_does_not_run(tmp_path, capsys, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    (project / "agroute.toml").write_text('state_dir = "stored"\n')
+    marker = tmp_path / "worker-ran"
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    (bin_dir / "codex").write_text(f"#!/bin/sh\necho ran > {shlex.quote(str(marker))}\n")
+    (bin_dir / "codex").chmod(0o755)
+    monkeypatch.setenv("PATH", f"{bin_dir}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.chdir(project)
+
+    router = Router(include_user_config=False)
+    router.config_trust()
+    planned = router.plan("agy", RECEIPT, include_agents=["codex"], pid=os.getpid(), now=NOW)
+    assert planned["execution_mode"] == "cli" and planned["invocation"]["worker_argv"][0] == "codex"
+    route_id = planned["route_id"]
+    marker.unlink(missing_ok=True)
+    router.config_untrust()
+
+    code, _, err = run(capsys, "exec", route_id, "--no-channel", "--no-user-config")
+    assert code == 1 and "state_dir" in err and "needs your approval" in err
+    assert not marker.exists()
+
+    assert run(capsys, "config", "trust", "--no-user-config")[0] == 0
+    run(capsys, "exec", route_id, "--no-channel", "--no-user-config")
+    assert marker.exists()
+
+
+def test_the_place_of_the_file_and_the_run_directory_are_part_of_the_approval(tmp_path, capsys, monkeypatch):
+    repo = make_repo(tmp_path / "repo")
+    sub = repo / "sub"
+    sub.mkdir()
+    shutil.copy(repo / "agroute.toml", sub / "agroute.toml")
+    shutil.copy(repo / "agroute.toml", sub / "other.toml")
+    shutil.copy(repo / "probe.py", sub / "probe.py")
+    monkeypatch.chdir(repo)
+    assert run(capsys, "config", "trust", "--no-user-config")[0] == 0
+
+    # The same settings in a file at another place of the checkout: commands still run at its top.
+    monkeypatch.chdir(sub)
+    assert run(capsys, "usage", "probe", "--agent", "codex", "--no-user-config")[0] == 1
+    code, out, _ = run(capsys, "config", "trust", "--check", "--no-user-config")
+    shown = json.loads(out)
+    assert (shown["config_file"], shown["status"]) == ("sub/agroute.toml", "pending")
+
+    # One file, approved to run at the top of the checkout, is not approved to run in its own directory.
+    at_top = Router(sub / "other.toml", project=repo, include_user_config=False).config_trust()
+    assert at_top["status"] == "approved"
+    assert run(capsys, "usage", "probe", "--agent", "codex", "--config", str(sub / "other.toml"),
+               "--no-user-config")[0] == 1
+    assert not (sub / "probe-ran").exists()
+    assert (at_top["config_file"], at_top["run_directory"]) == ("sub/other.toml", ".")
+    code, out, _ = run(capsys, "config", "trust", "--check", "--config", str(sub / "other.toml"), "--no-user-config")
+    shown = json.loads(out)
+    assert (shown["config_file"], shown["run_directory"], shown["status"]) == ("sub/other.toml", "sub", "pending")
+    assert not (repo / "probe-ran").exists() and not (sub / "probe-ran").exists()
+
+
+def test_two_approvals_at_once_are_both_kept(tmp_path, monkeypatch):
+    from agroute import trust
+
+    first = Router(project=probe_project(tmp_path / "first"), include_user_config=False)
+    second = Router(project=probe_project(tmp_path / "second"), include_user_config=False)
+    first.config_trust(check=True), second.config_trust(check=True)
+    real_write, writing, go_on = trust.atomic_write, threading.Event(), threading.Event()
+
+    def slow_first_write(path, data):
+        if not writing.is_set():
+            writing.set()
+            go_on.wait(10)
+        real_write(path, data)
+
+    monkeypatch.setattr(trust, "atomic_write", slow_first_write)
+    workers = [threading.Thread(target=first.config_trust)]
+    workers[0].start()
+    assert writing.wait(10)
+    workers.append(threading.Thread(target=second.config_trust))
+    workers[1].start()
+    workers[1].join(0.5)  # without the lock the second approval is written here, and then lost
+    go_on.set()
+    for worker in workers:
+        worker.join(10)
+    recorded = {entry["repository"]["path"] for entry in json.loads(approvals_file().read_text())["approvals"]}
+    assert recorded == {str(tmp_path / "first"), str(tmp_path / "second")}
+
+
+def test_another_repository_that_waits_for_approval_is_skipped_not_read(tmp_path):
+    from agroute.hooks import _repo_config_for
+    from agroute.routes import load_route_detail
+
+    here = Router(project=make_repo(tmp_path / "here", ""), include_user_config=False)
+    other = make_repo(tmp_path / "other", 'state_dir = "stored"\n')
+    assert _repo_config_for(here.config, other, other / ".git" / "agroute") is None
+    row = {"repository": str(other), "route_id": "route-0123456789abcdef"}
+    assert load_route_detail(row) is row
+    assert not (other / "stored").exists()

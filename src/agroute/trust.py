@@ -11,7 +11,9 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import stat
+import sys
 
 from .files import atomic_write
 from .state import git_path
@@ -48,6 +50,36 @@ def covered_settings(override: dict) -> dict:
     if "state_dir" in override:
         settings["state_dir"] = override["state_dir"]
     return settings
+
+
+def _printable(text: str) -> str:
+    """`text` with control and other unprintable characters escaped, safe to print on a terminal."""
+    return "".join(ch if ch.isprintable() else ch.encode("unicode_escape").decode("ascii") for ch in text)
+
+
+def _shell_word(text: str) -> str:
+    """One shell argument: quoted, and without raw control characters when the path holds any."""
+    if text.isprintable():
+        return shlex.quote(text)
+    escaped = "".join(
+        "\\" + ch if ch in "\\'" else ch if ch.isprintable() else "".join(f"\\x{b:02x}" for b in ch.encode("utf-8"))
+        for ch in text
+    )
+    return f"$'{escaped}'"
+
+
+def approve_command(directory: Path, selected: Path | None, project: Path | None) -> str:
+    """The shell command that approves the file as this run selected it.
+
+    `selected` is the `--config` path before symbolic links are resolved, and `directory` is where
+    a project file was looked up. With both a file and a project, only the Python API can name them.
+    """
+    if selected is None:
+        return f"cd {_shell_word(str(directory))} && agr config trust"
+    if project is None:
+        return f"agr config trust --config {_shell_word(str(selected))}"
+    code = "import sys; from agroute import Router; print(Router(sys.argv[1], project=sys.argv[2]).config_trust())"
+    return " ".join(_shell_word(word) for word in (sys.executable, "-c", code, str(selected), str(project)))
 
 
 def _repository(capture_root: Path) -> tuple[dict, Path, Path | None]:
@@ -124,11 +156,11 @@ class ConfigApproval:
     The values checked, shown, recorded and run are these in-memory values. The file is not read again.
     """
 
-    def __init__(self, config_path: Path, capture_root: Path, settings: dict, *, explicit: bool):
+    def __init__(self, config_path: Path, capture_root: Path, settings: dict, *, command: str):
         self.config_path = config_path
         self.capture_root = capture_root
         self.settings = settings
-        self.explicit = explicit
+        self.command = command
         self._subject = None
         self._guarded = ()
         self._approved = False
@@ -153,8 +185,14 @@ class ConfigApproval:
     def _store(self) -> tuple[Path, list[dict]]:
         self.subject()
         path = approvals_path()
-        if any(path.is_relative_to(root) for root in self._guarded):
-            raise AgRouteError(f"the approval file {path} cannot be used: it is inside the project")
+        inside = next((root for root in self._guarded if path.is_relative_to(root)), None)
+        if inside is not None:
+            raise AgRouteError(
+                f"the approval file {path} cannot be used: it is inside the project ({inside}). "
+                "Keep it outside: if the project is a plain directory of a larger Git checkout, run "
+                "`git init` in the project directory to make it its own repository, "
+                "or set XDG_CONFIG_HOME to a directory outside the project"
+            )
         try:
             return path, _read_store(path)
         except AgRouteError as exc:
@@ -186,15 +224,15 @@ class ConfigApproval:
             self._approved = True
             return
         waiting = "; ".join(f"{key} = {json.dumps(value)}" for key, value in self.settings.items())
-        command = (
-            f"`agr config trust --config {self.config_path}`" if self.explicit
-            else f"`agr config trust` in {self.config_path.parent}"
-        )
         store_note = f" Note: {report['approvals_error']}." if "approvals_error" in report else ""
+        # Paths and values come from the repository: print none of their control characters, and
+        # quote the command so that it can be pasted.
         raise ConfigApprovalError(
-            f"config: {self.config_path} sets {name}, which needs your approval before agr uses it "
-            f"in {report['repository']['path']}. Settings waiting for approval: {waiting}. "
-            f"Review them, then run {command}.{store_note}",
+            _printable(
+                f"config: {self.config_path} sets {name}, which needs your approval before agr uses it "
+                f"in {report['repository']['path']}. Settings waiting for approval: {waiting}.{store_note} "
+                f"Review them, then run: {self.command}"
+            ),
             report,
         )
 
@@ -202,15 +240,15 @@ class ConfigApproval:
         """Record the approval of exactly the settings this object holds."""
         if not self.settings:
             return self.report()
-        self.subject()
-        path = approvals_path()
-        if any(path.is_relative_to(root) for root in self._guarded):
-            raise AgRouteError(f"config trust: the approval file {path} cannot be used: it is inside the project")
+        try:
+            path, _ = self._store()  # before the lock, which would create the directory
+        except AgRouteError as exc:
+            raise AgRouteError(f"config trust: {exc}") from exc
         with _store_locked(path):
             try:
                 _, entries = self._store()
             except AgRouteError as exc:
-                raise AgRouteError(f"config trust: {exc}; repair or remove it, then approve again") from exc
+                raise AgRouteError(f"config trust: {exc}") from exc
             digest = self.digest()
             if not any(entry["digest"] == digest for entry in entries):
                 approved_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -229,7 +267,7 @@ class ConfigApproval:
                 try:
                     _, entries = self._store()
                 except AgRouteError as exc:
-                    raise AgRouteError(f"config untrust: {exc}; repair or remove it") from exc
+                    raise AgRouteError(f"config untrust: {exc}") from exc
                 kept = [
                     entry for entry in entries
                     if (entry.get("repository"), entry.get("config_file"))

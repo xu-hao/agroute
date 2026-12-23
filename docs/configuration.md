@@ -15,8 +15,9 @@ A project file comes with its repository. Three of its settings can run a comman
 - `[hooks] pre_plan`
 - `[agents.<agent>] usage_probe_cmd`
 - `state_dir`, the state directory. `agr exec` runs the worker command stored there. A relative
-  value is resolved from the directory of the file. `--state-dir`, then `AGROUTE_STATE_DIR`,
-  replace it.
+  value is resolved from the directory of the file. `--state-dir` or `AGROUTE_STATE_DIR`
+  replaces it. A `state_dir` in your user configuration needs no approval and wins over
+  `AGROUTE_STATE_DIR`.
 
 Until then, a command that needs one of them stops and names the file, the settings and the
 command to run. The same holds for a `--config` file. Your user configuration never needs

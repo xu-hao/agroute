@@ -367,6 +367,7 @@ class Router:
         state_directory=None,
         include_user_config=True,
     ):
+        self._state_directory = state_directory
         self.config = load_config(
             config_path,
             project=project,
@@ -1855,7 +1856,7 @@ class Router:
         self.config = load_config(
             self.config.config_path,
             project=self.config.capture_root,
-            state_directory=self.config.state_root if self.config.explicit_state else None,
+            state_directory=self._state_directory,
             include_user_config=True,
         )
         return res

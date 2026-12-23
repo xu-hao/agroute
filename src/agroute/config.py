@@ -11,8 +11,8 @@ import tomllib
 from .adapters import CLAUDE_PERMISSION_MODES, get_adapter
 from .files import atomic_write
 from .pricing import RATE_CATEGORIES
-from .state import roots
-from .trust import ConfigApproval, covered_settings
+from .state import roots, validate_selected_store
+from .trust import ConfigApproval, approve_command, covered_settings
 from .validation import (
     AgRouteError,
     agent_id,
@@ -131,20 +131,25 @@ class Config:
 
 
 class _ProjectStateConfig(Config):
-    """A configuration whose state directory comes from the project file.
+    """A configuration whose state directory comes from the `state_dir` of the project file.
 
-    Every use of `state_root` first needs the user's approval of that file, so no command can
-    read or run stored routes from a place the repository chose, or fall back to another store.
+    Every use of `state_root` first needs the user's approval of that file. Until then no command
+    looks into that directory or falls back to another store. This does not cover a store that a
+    directory ships in the default location.
     """
 
     @property
     def state_root(self):
         self.approval.require("state_dir")
+        if not self._state_checked:
+            validate_selected_store(self.capture_root, self._state_root)
+            self._state_checked = True
         return self._state_root
 
     @state_root.setter
     def state_root(self, value):
         self._state_root = value
+        self._state_checked = False
 
     def selected_state_root(self) -> Path:
         return self._state_root
@@ -728,20 +733,25 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
 
     default_host, epsilon, separator, agents = _validate_merged(merged)
 
-    # `--state-dir`, then `AGROUTE_STATE_DIR`, then the configured `state_dir`. A choice the user
-    # makes for one run replaces the project's value, which then needs no approval.
+    # `--state-dir` first. Then a `state_dir` from the user configuration, then `AGROUTE_STATE_DIR`,
+    # then a `state_dir` from the project or `--config` file: the user's choice for one run replaces
+    # the value a repository ships, which then needs no approval.
     cfg_state_dir = state_directory
-    project_state = False
-    if cfg_state_dir is None and not os.environ.get("AGROUTE_STATE_DIR") and "state_dir" in merged:
+    project_state = "state_dir" in override
+    if cfg_state_dir is None and "state_dir" in merged and not (
+        project_state and os.environ.get("AGROUTE_STATE_DIR")
+    ):
         raw_state = Path(merged["state_dir"]).expanduser()
         anchor = config_path.parent if config_path is not None else base_dir
         cfg_state_dir = (anchor / raw_state).resolve() if not raw_state.is_absolute() else raw_state.resolve()
-        project_state = "state_dir" in override
+    else:
+        project_state = False
 
     capture_root, state_root, identity_path, project_identity = roots(
         base_dir,
         explicit=explicit and project is None,
         state_directory=cfg_state_dir,
+        validate=not project_state,  # checked on first use, after the approval
     )
     return (_ProjectStateConfig if project_state else Config)(
         capture_root=capture_root,
@@ -759,7 +769,14 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
         explicit_state=bool(cfg_state_dir is not None or os.environ.get("AGROUTE_STATE_DIR")),
         include_user_config=include_user_config,
         approval=(
-            ConfigApproval(config_path, capture_root, covered_settings(override), explicit=explicit)
+            ConfigApproval(
+                config_path, capture_root, covered_settings(override),
+                command=approve_command(
+                    base_dir,
+                    Path(os.path.abspath(Path(path).expanduser())) if explicit else None,
+                    Path(os.path.abspath(project)) if project is not None else None,
+                ),
+            )
             if config_path is not None
             else None
         ),

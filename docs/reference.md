@@ -1213,6 +1213,10 @@ anyone who runs `agr` in that checkout:
   `"acceptEdits"` lets it change files.
 - Claude Code reads the checkout's own `.claude/settings.json`, which can hold allow rules that
   `agroute` does not see.
+- A copied or unpacked directory can come with a state directory in the default place
+  (`.agroute`, or `agroute` in its Git directory). `agr exec` and resumed turns run the worker
+  command of a route stored there. The approval covers only a `state_dir` setting, not this
+  (#317).
 
 Read these files before you run `agr` in a checkout you do not trust.
 
@@ -1417,8 +1421,8 @@ Settings loaded from your user configuration never need approval. An empty comma
 (`pre_plan = []`, `usage_probe_cmd = []`) runs nothing and needs no approval. In a project file it
 still switches off a command from your user configuration, as before.
 
-**Approving.** Run `agr config trust` in the directory of the project file, or
-`agr config trust --config PATH`. It prints the file, the repository and the exact settings, and
+**Approving.** Run `agr config trust` in the directory where you run `agr`, or
+`agr config trust --config PATH` with the path you pass to `agr`. It prints the file, the repository and the exact settings, and
 records your approval of them. It asks no question. `agr config trust --check` prints the same and
 records nothing. `agr config untrust` withdraws every approval of that file in that repository.
 The three commands print one JSON object:
@@ -1440,7 +1444,11 @@ The Python API has `Router.config_trust(check=False)` and `Router.config_untrust
 results.
 
 **Until you approve.** A command that needs one of these settings stops with exit status 1. The
-error names the file, the waiting settings with their values, and the command to run. With
+error names the file, the waiting settings with their values, and ends with the command to run.
+That command names the directory or the `--config` path that this run selected, before symbolic
+links are resolved, and is quoted for a shell, so it can be pasted as printed. Control characters
+in paths and values are shown escaped. For a `Router` built with both a configuration file and a
+`project`, which the command line cannot express, the command is a Python call. With
 `--json`, standard output also carries the object above under `config_approval`. `agr` never
 waits for an answer, never skips the setting, and never uses another state directory in its place.
 Commands that do not need the setting keep working:
@@ -1451,9 +1459,15 @@ Commands that do not need the setting keep working:
   you pass `--no-probe`.
 - `state_dir` is needed by every command that reads or writes state. Only `agr paths` and
   `agr config trust`, `untrust` and `set-plan` work without it. `agr paths` reports the
-  configured `state_root` and `"config_approval": "pending"`.
-- `--state-dir` or `AGROUTE_STATE_DIR` replaces the configured `state_dir` for that run, in this
-  order, and the project value then needs no approval.
+  configured `state_root` and `"config_approval": "pending"`. `agr` does not look into the
+  directory before the approval, so a value that cannot be used, such as `state_dir = "."`, is
+  still shown by `agr config trust --check` and is refused on first use after the approval.
+- The state directory is chosen in this order: `--state-dir`; a `state_dir` in your user
+  configuration; `AGROUTE_STATE_DIR`; a `state_dir` in the project or `--config` file. So
+  `--state-dir` or `AGROUTE_STATE_DIR` replaces the project value for that run, which then
+  needs no approval. Before this rule existed, a project `state_dir` won over
+  `AGROUTE_STATE_DIR`. A `state_dir` in your user configuration wins over the variable, as
+  before.
 - `agr hook` stays fail-open: for a project that waits for approval it prints `{}`, exits 0 and
   records nothing. A hook or a listing that looks at another repository skips one that waits.
 
@@ -1470,7 +1484,9 @@ calls. Approvals are kept, so going back to an approved value needs no new one.
   to its top, so a relative command or `state_dir` means the same place in each worktree.
 - A directory outside Git is identified by its own path. So is a checkout whose Git metadata
   cannot be verified: a `.git` symbolic link, a submodule, or a `.git` file that the repository
-  does not list as a linked worktree.
+  does not list as a linked worktree. The main checkout of a clone made with
+  `--separate-git-dir` is such a case: it has its own approval and does not share it with the
+  linked worktrees of that repository, which share one among themselves.
 - A `--config` file outside the checkout is identified by its absolute path, with symbolic links
   resolved. The same file used for another project, or from another run directory, needs its own
   approval.
@@ -1481,6 +1497,10 @@ It counts only when it is a regular file that you own, that your group and other
 that parses, and that is not inside the project it approves, also not through a symbolic link or
 `XDG_CONFIG_HOME`. Otherwise nothing is approved, the error says why, and `agr config trust`
 refuses to write over it. You may read the file, and delete entries of repositories that are gone.
+A project in a plain subdirectory of a larger Git checkout that also holds your configuration
+directory, such as a home directory under Git, meets this rule. The error names two ways out: run
+`git init` in the project directory so that it is its own repository, or point `XDG_CONFIG_HOME`
+at a directory outside the checkout.
 
 **Limits.** The approval records your consent to settings that a repository ships. It is not a
 protection against a program that already runs as you, which can write the file itself. `agr`
