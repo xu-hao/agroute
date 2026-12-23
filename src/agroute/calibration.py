@@ -724,11 +724,36 @@ def _collect_telemetry_sources(config) -> tuple[dict[str, dict], list[dict], lis
                     "credit_usd": rec["credit_usd"],
                 }
 
+    # A receipt corrected by linked raw feedback is the same execution observed twice. When every
+    # route of a decision is linked to another observation, nothing ran as that receipt says:
+    # leave it out, after moving its credit to a linked observation that measured none. A route
+    # without a link (or linked to the receipt itself) is a run of its own and keeps the receipt.
+    routes_by_decision: dict[str, list[dict]] = {}
+    for rec in routes_by_id.values():
+        if rec.get("decision_id"):
+            routes_by_decision.setdefault(rec["decision_id"], []).append(rec)
+    superseded: list[dict] = []
+    for decision_id, recs in routes_by_decision.items():
+        receipt = obs_by_decision.get(decision_id)
+        if receipt is None:
+            continue
+        linked = [obs_by_id.get(rec.get("linked_execution_id") or "") for rec in recs]
+        if any(obs is None or obs is receipt for obs in linked):
+            continue
+        if receipt.get("credit_usd") is not None and receipt["credit_usd"] > 0.0:
+            unpriced = [obs for obs in linked if obs.get("credit_usd") is None or obs["credit_usd"] <= 0.0]
+            if unpriced:
+                unpriced[0]["credit_usd"] = float(receipt["credit_usd"])
+        superseded.append(receipt)
+
     # Stores can reuse a human-readable execution ID, but decision IDs are unique: an execution
     # that lost the ID slot stays an observation, so credit reconciled onto it still counts.
     # It goes first, so indexing the list by ID agrees with `obs_by_id`.
     shadowed = [obs for obs in obs_by_decision.values() if obs_by_id[obs["id"]] is not obs]
-    return obs_by_decision, shadowed + list(obs_by_id.values()), list(routes_by_id.values())
+    observations = [
+        obs for obs in shadowed + list(obs_by_id.values()) if not any(obs is gone for gone in superseded)
+    ]
+    return obs_by_decision, observations, list(routes_by_id.values())
 
 
 def _canonical_pool_group_for_window(
@@ -1063,9 +1088,10 @@ def _record_usage_calibration_snapshot_unlocked(
             r_created = route["created_dt"]
             if r_created > t_curr:
                 continue
-            r_obs = obs_by_decision.get(route["decision_id"]) if route["decision_id"] else None
-            if r_obs is None and route.get("linked_execution_id"):
-                r_obs = obs_by_exec_id.get(route["linked_execution_id"])
+            # The linked observation is the route's own run; a receipt it corrects is not counted.
+            r_obs = obs_by_exec_id.get(route["linked_execution_id"]) if route.get("linked_execution_id") else None
+            if r_obs is None and route["decision_id"]:
+                r_obs = obs_by_decision.get(route["decision_id"])
             if r_obs is not None:
                 end_dt = r_obs["observed_dt"]
             elif route.get("closed_dt") is not None:

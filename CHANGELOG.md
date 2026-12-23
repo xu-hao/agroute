@@ -18,7 +18,8 @@
   launched model instead of the matched receipt (also as a `feedback` object on that route).
   An outcome recorded with the plan's receipt on such a route is flagged
   (`outcome_source = "mismatched_receipt"`, `clean!` in `agr list` and the TUI) until raw feedback
-  is linked. Versions compare as numbers, ids without a recognized version are left alone, and a
+  is linked; quota calibration then counts that run once, leaving the corrected receipt's
+  observation out. Versions compare as numbers, ids without a recognized version are left alone, and a
   long-context `[1m]` id is replaced only by a newer `[1m]` id. `agr prices pending` asks for the
   same narrowed set. Routes stored earlier load unchanged with `actual_model = null`.
   Visible on a Claude host: the family has no native cell when the alias's version is not

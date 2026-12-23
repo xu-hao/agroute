@@ -630,7 +630,7 @@ def main(argv=None):
                         repo_lbl = tui._repository_label(r["repository"])[:12]
                         ag_lbl = tui._agent_label(r)[:11]
                         rt_lbl = tui._row_route_label(r)[:8]
-                        out_lbl = tui._outcome_cell_label(r)[:11]
+                        out_lbl = tui._outcome_cell_label(r, 11)
                         eff_lbl = tui._effort_label(r["effort"])[:7]
                         lines.append(
                             f"{rt_lbl:<8} {out_lbl:<11} {r['execution_mode']:<6} {repo_lbl:<12} {ag_lbl:<11} "

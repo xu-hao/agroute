@@ -421,6 +421,20 @@ def test_a_matched_receipt_on_a_mismatched_route_is_flagged_until_corrected(plan
     assert "clean!" not in _list_text(capsys, planned) and "which did not run" not in _show(capsys, planned)
 
 
+def test_every_flagged_outcome_keeps_its_mark_in_the_list_column(planned, monkeypatch, capsys):
+    from agroute.tui import _outcome_cell_label
+
+    _launch(monkeypatch, capsys, planned, "claude-opus-5-6")
+    _observe(planned, id="by-receipt", decision_id=DECISION, model="claude/claude-opus-5-5", outcome="interrupted")
+    listed = _list_text(capsys, planned)
+    (line,) = [ln for ln in listed.splitlines() if planned[3] in ln]
+    column = line[9:20]  # ROUTE is 8 wide, then one space, then OUTCOME is 11 wide
+    assert column.rstrip().endswith("!") and column.startswith("interrupt"), line
+    assert line[20] == " " and line[21:].startswith("native")
+    row = planned[2].show_route(planned[3], all_repos=False)
+    assert _outcome_cell_label(row) == "interrupted!"  # the TUI table sizes its column to the cell
+
+
 def test_a_matched_receipt_on_a_matching_route_is_unchanged(planned, monkeypatch, capsys):
     _launch(monkeypatch, capsys, planned, "claude-opus-5-5")
     _observe(planned, id="by-receipt", decision_id=DECISION, model="claude/claude-opus-5-5")

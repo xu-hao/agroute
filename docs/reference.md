@@ -99,8 +99,11 @@ written. `agr models` still lists every discovered model.
   provider selections are not detected, and a variable set only inside the Claude Code session
   and not exported to the process running `agr` is not seen. `CLAUDE_CODE_SUBAGENT_MODEL` is
   not read: by Claude Code's documentation the `model` passed on an `Agent` call ranks above
-  it, unless `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` is on, in which case every subagent runs that
-  one model whatever the plan says. The launch report below catches what these miss.
+  it, unless `CLAUDE_CODE_SUBAGENT_MODEL_FORCE` is on, in which case Claude Code ignores the
+  passed `model` and runs the subagent on that one model whatever the plan says. The same
+  documentation names two exceptions, which still use the parent conversation's model: a fork,
+  and a skill running in a subagent with `model: inherit`. The launch report below catches
+  what these miss.
 - **`agr prices pending`** evaluates no quota, so it applies the narrowing to the discovered
   list itself: it asks for the alias's version only on the native surface, and for the newest
   discovered version of each family and variant. `agr candidates` can additionally ask for an
@@ -1865,12 +1868,18 @@ snapshot; `agr list` and the `agr tui` table show the outcome with a `!` (`clean
 planned model, which did not run. To correct it, record the raw native feedback that
 `feedback` gives and link it with `agr close ROUTE_ID --obs EXECUTION_ID`: the route then shows
 that observation with `outcome_source = "linked_raw"`. The receipt's observation stays in
-`howhard`; agroute does not remove it. Its measured credit still counts for quota calibration
-and its reservation is released as usual, because the use was real whichever version ran.
+`howhard`; agroute does not remove it, and the route's reservation is released as usual.
+Quota calibration counts the run once: while every route planned from that decision is linked
+to another observation, the receipt's observation is left out, and its measured credit is used
+only when the linked observation (and, with several routes, the first of them) carries none. A
+route of the same decision that has no link is a run of its own, so the receipt still counts.
 
 The route learns the model when the `PostToolUse` `Agent` hook runs: at launch for a background
 agent, and only when the agent returns for a foreground one, whose route ends in the same hook
-call whatever model it reports. Without that hook the report is not linked to the route.
+call whatever model it reports. Without that hook the report is not linked to the route. The
+hook reads only a launch that returned `async_launched` or `completed`: a foreground launch that
+fails or is interrupted reports no model to it, so that route keeps `actual_model = null` and
+is not compared.
 Codex and Antigravity routes are not compared and keep `actual_model = null`.
 
 `SubagentStop` and `TaskStop` carry no route token, so `ended` goes to each candidate repository whose store recorded `started` for that agent id. A `started` with no route token (for example `SubagentStart`) goes to the hook's configured repository and to the one resolved from `cwd`, which can be two stores when they differ. Hooks ignore `SubagentStop` and `TaskStop` for agent ids never seen launched in the store and

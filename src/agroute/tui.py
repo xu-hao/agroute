@@ -229,10 +229,15 @@ def _row_outcome_label(row: dict) -> str:
     return "—"
 
 
-def _outcome_cell_label(row: dict) -> str:
-    """The outcome as shown in a table: `!` marks one recorded for a model that did not run."""
+def _outcome_cell_label(row: dict, width: int | None = None) -> str:
+    """The outcome as shown in a table: `!` marks one recorded for a model that did not run.
+
+    Within `width` the label is cut and the mark kept.
+    """
     label = _row_outcome_label(row)
-    return f"{label}!" if row.get("outcome_source") == "mismatched_receipt" else label
+    if row.get("outcome_source") != "mismatched_receipt":
+        return label if width is None else label[:width]
+    return f"{label}!" if width is None else f"{label[: width - 1]}!"
 
 
 def _run_label(row: dict) -> str:
