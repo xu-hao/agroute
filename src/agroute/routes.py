@@ -252,6 +252,19 @@ def wrap_cli_exec_argv(config, route_id, worker_argv):
     return [*argv, route_id, "--", *worker_argv]
 
 
+def build_worker_cli_invocation(
+    config, agent: str, model: str, effort: str | None, *, prompt: str | None = None
+) -> dict:
+    """Build `agent`'s CLI worker command with the permissions configured under `[agents.<agent>]`."""
+    spec = config.agents[agent]
+    permissions = {
+        name: spec[key]
+        for name, key in (("permission_mode", "cli_permission_mode"), ("allowed_tools", "cli_allowed_tools"))
+        if spec.get(key)
+    }
+    return get_adapter(agent).build_cli_invocation(model, effort, prompt=prompt, **permissions)
+
+
 def build_continuation_invocation(
     config,
     route_id: str,
@@ -269,7 +282,7 @@ def build_continuation_invocation(
         adapter = get_adapter(host_agent)
         invocation = adapter.build_native_invocation(model, invocation_effort, role=role)
         adapter.tag_native_invocation(invocation, route_id)
-        cli_res = get_adapter(target_agent).build_cli_invocation(model, invocation_effort)
+        cli_res = build_worker_cli_invocation(config, target_agent, model, invocation_effort)
         fallback = {
             "kind": "cli_command",
             "argv": wrap_cli_exec_argv(config, route_id, cli_res["argv"]),
@@ -278,7 +291,7 @@ def build_continuation_invocation(
             "output_capture_adapter": cli_res["capture_adapter"],
         }
         return invocation, fallback
-    cli_res = get_adapter(target_agent).build_cli_invocation(model, invocation_effort)
+    cli_res = build_worker_cli_invocation(config, target_agent, model, invocation_effort)
     return {
         "kind": "cli_command",
         "argv": wrap_cli_exec_argv(config, route_id, cli_res["argv"]),
