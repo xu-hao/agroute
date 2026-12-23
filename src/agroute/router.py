@@ -29,6 +29,7 @@ from .routes import (
     ROUTE_CLOSE_FORMAT,
     attach_plan_route,
     build_snapshot,
+    build_worker_cli_invocation,
     close_plan_route,
     load_repository_routes,
     mint_route_id,
@@ -1286,10 +1287,8 @@ class Router:
             launch_warning = adapter.native_launch_warning(target_model)
             if launch_warning is not None:
                 warnings.append(f"plan: {launch_warning}")
-            cli_res = adapter.build_cli_invocation(
-                target_model,
-                invocation_effort,
-                prompt=prompt,
+            cli_res = build_worker_cli_invocation(
+                self.config, target_agent, target_model, invocation_effort, prompt=prompt
             )
             fallback = {
                 "kind": "cli_command",
@@ -1299,11 +1298,8 @@ class Router:
                 "output_capture_adapter": cli_res["capture_adapter"],
             }
         else:
-            adapter = get_adapter(target_agent)
-            cli_res = adapter.build_cli_invocation(
-                target_model,
-                invocation_effort,
-                prompt=prompt,
+            cli_res = build_worker_cli_invocation(
+                self.config, target_agent, target_model, invocation_effort, prompt=prompt
             )
             invocation = {
                 "kind": "cli_command",

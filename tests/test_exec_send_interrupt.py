@@ -237,6 +237,43 @@ def test_claude_send_lands_mid_turn_then_worker_closes_and_send_resumes(harness,
     assert rc == 1 and "already closed" in err
 
 
+def test_claude_worker_keeps_its_launch_permissions_through_interrupt_resume_and_send(harness, monkeypatch):
+    user = harness.tmp / "user.toml"
+    monkeypatch.setenv("AGROUTE_USER_CONFIG", str(user))
+    harness.flags = ["--config", str(harness.cfg)]
+
+    def configure(settings: str) -> None:
+        user.write_text(f"[agents.claude]\n{settings}\n", encoding="utf-8")
+        harness.router = Router(harness.cfg, project=harness.repo)
+
+    configure('cli_permission_mode = "acceptEdits"\ncli_allowed_tools = ["Bash(git *)", "Edit"]')
+    monkeypatch.setenv("FAKE_STEPS", "60")
+    rid = harness.plan("claude", "claude-opus-5-5", "high")
+    proc = harness.exec(rid, "--output-file", str(harness.tmp / "claude.out"))
+    _wait(lambda: harness.entries("turn_started") == ["first task"], what="first turn")
+    launched = harness.entries("argv")[0]
+    permissions = ["--permission-mode", "acceptEdits", "--allowedTools", "Bash(git *),Edit", "--model"]
+    assert launched[4:9] == permissions
+    assert "first task" not in launched
+
+    rc, stopped, err = harness.cli("interrupt", rid)
+    assert rc == 0 and stopped["mode"] == "live", err
+    assert proc.wait(timeout=20) == 1
+
+    # The resumed turn reruns the launch argv, not what the configuration says by then.
+    configure('cli_permission_mode = "auto"\ncli_allowed_tools = ["Bash"]')
+    rc, resumed, err = harness.cli("send", rid, "follow-up question")
+    assert rc == 0 and resumed["mode"] == "resumed", err
+    _wait(lambda: harness.entries("turn_started") == ["first task", "follow-up question"], what="resumed turn")
+    rc, sent, err = harness.cli("send", rid, "change of plan")
+    assert rc == 0 and sent["mode"] == "live", err
+    harness.wait_resumed(rid, resumed, 2)
+    resume_argv = harness.entries("argv")[-1]
+    assert resume_argv[resume_argv.index("--resume") + 1] == resumed["session_id"]
+    assert resume_argv[4:9] == permissions
+    assert resume_argv.count("--permission-mode") == resume_argv.count("--allowedTools") == 1
+
+
 def test_claude_interrupt_stops_the_running_turn(harness, monkeypatch):
     monkeypatch.setenv("FAKE_STEPS", "60")
     rid = harness.plan("claude", "claude-opus-5-5", "high")
