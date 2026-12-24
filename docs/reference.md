@@ -1255,7 +1255,8 @@ inherited stdin, and the route takes no messages.
 when that path is too long for `AF_UNIX`); the directory is `0700` and the socket `0600`. `agr send` and
 `agr interrupt` compute this path and never connect to the one stored in the file below. When the path
 depends on `XDG_RUNTIME_DIR` and the running `agr exec` was started with another value, they stop at once
-with an error that names the value to set.
+with an error that names the value to set. They name it only when the recorded process still runs, with
+the recorded start time, and you own that directory.
 `<state_root>/exec/<route_id>.json` (`agroute-exec-channel-v1`) records the host, the worker
 argv, working directory, output files, socket path, the worker's session id once the event
 stream reports it, and the `agr exec` process identity. A second `agr exec` on a route whose
@@ -1729,11 +1730,12 @@ never be read, such as a symbolic link that leads back to itself, stops the comm
 that names the path. So does a missing permission for a file or directory that the command needs.
 Hooks then do nothing. When the `.agroute` of a project outside Git links back to itself or to a missing
 directory, commands that write fail also with `--state-dir`, because the identity of the project is
-stored there; the error names the link. Two cases are left out without a message: a registered repository without
-permission, in lists and in the calibration, and an agent directory from `AGROUTE_CODEX_STATE_DIR` or
-`AGROUTE_AGY_STATE_DIR`, where no agents are then found.
-A registered repository with a damaged route database is another case: lists leave it out and name it on
-standard error.
+stored there; the error names the link. The same holds when `.agroute` is a file.
+
+Two cases are left out without a message: a registered repository without permission, in lists and in
+the calibration, and an agent directory from `AGROUTE_CODEX_STATE_DIR` or `AGROUTE_AGY_STATE_DIR`, where
+no agents are then found. Lists also leave out a registered repository whose route database is damaged,
+or whose `.agroute` is a file or links back to itself, but they name it on standard error with the reason.
 
 **Options for every command.** `--config`, `--state-dir`, `--no-user-config`, `--now` and `--json` have
 the same effect before the command, between a command and its subcommand, and after them. If an
@@ -2617,8 +2619,8 @@ python scripts/migrate-routes.py --directory /path/to/repo --json
 python scripts/migrate-routes.py --all-registered --json
 ```
 
-With `--all-registered`, the script leaves out five kinds of state directory, migrates all others, and
-then exits 3. It names them on standard error, also with `--json`. The first three kinds get one line
+With `--all-registered`, the script leaves out six kinds of state directory, migrates all others, and
+then exits 3. It names them on standard error, also with `--json`. The first four kinds get one line
 each, with the number and the paths. The others get one line for each project or state directory:
 
 - One that waits for {ref}`your approval <default-store-approval>`. Run the command that the line prints.
@@ -2629,6 +2631,7 @@ each, with the number and the paths. The others get one line for each project or
   `GIT_WORK_TREE=. python /path/to/agroute/scripts/migrate-routes.py` there.
 - One whose path is not ASCII, when Python reads file names in another encoding than UTF-8. Start the script
   with `python -X utf8`.
+- One without permission, or whose project directory has none. Change the permissions.
 - One of a project whose `agroute.toml` or identity file cannot be used. Correct the file that the
   line names.
 - One that is damaged or that `agr` refuses, for example a `store.json` or database that cannot be read. The

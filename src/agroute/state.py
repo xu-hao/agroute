@@ -244,6 +244,10 @@ def identity_locked(config):
                 f"state: {place} is a symbolic link to a missing directory, and agr stores the identity of the "
                 "project there; create that directory or delete the link"
             ) from exc
+        if place.exists() and not place.is_dir():
+            raise StoreWriteError(
+                f"state: {place} is not a directory, and agr stores the identity of the project there; move it away"
+            ) from exc
         raise store_write_error(config, path, exc) from exc
     with handle, locked(handle, path):
         check(config)

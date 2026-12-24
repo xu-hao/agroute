@@ -446,6 +446,14 @@ def registered_store_usable(capture_root, state_root) -> bool:
     return place == path and not guarded
 
 
+def store_fault(path) -> str | None:
+    """Why nothing can be a state directory at `path`, such as a link to itself or a plain file, or `None`."""
+    try:
+        return None if stat.S_ISDIR(os.stat(path).st_mode) else f"{path} is not a directory"
+    except OSError as exc:
+        return f"{path}: {exc.strerror}"
+
+
 def waiting_stores_note(paths, what="not shown") -> str:
     """One line that names the stores a list leaves out, and how to approve them."""
     names = ", ".join(json.dumps(str(path)) for path in paths)

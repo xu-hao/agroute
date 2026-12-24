@@ -271,6 +271,39 @@ def test_a_project_directory_that_links_to_nothing_is_named(tmp_path, project, o
     assert agr(project, *write).returncode == 0
 
 
+def test_a_file_in_the_place_of_the_project_directory_is_named_with_another_state_directory(tmp_path, project):
+    (project / ".agroute").touch()
+    done = agr(project, "usage", "set", "--agent", "codex", "--session-used-pct", "5", "--state-dir", tmp_path / "store")
+    assert done.returncode == 1 and f"state: {project / '.agroute'} is not a directory" in done.stderr
+    assert "--state-dir" not in done.stderr
+
+
+@pytest.mark.parametrize("what", ["link", "file"])
+def test_a_list_says_what_is_wrong_with_a_registered_state_directory(tmp_path, project, what):
+    other = tmp_path / "other"
+    other.mkdir()
+    assert agr(other, "usage", "set", "--agent", "codex", "--session-used-pct", "5").returncode == 0
+    assert agr(other, "list").returncode == 0  # registers the project
+    place = other / ".agroute"
+    shutil.rmtree(place)
+    place.symlink_to(place) if what == "link" else place.touch()
+    done = agr(project, "list")
+    assert done.returncode == 0 and "Delete" not in done.stderr and "approve" not in done.stderr
+    [line] = done.stderr.splitlines()
+    reason = f"{place}: Too many levels of symbolic links" if what == "link" else f"{place} is not a directory"
+    assert "1 state directory not shown" in line and reason in line
+    assert agr(project, "list", "--current-repo").stderr == ""
+
+
+def test_set_plan_changes_the_target_of_a_linked_project_file(tmp_path, project):
+    target = tmp_path / "shared.toml"
+    target.write_text("# shared\n")
+    (project / "agroute.toml").symlink_to(target)
+    assert agr(project, "config", "set-plan", "codex", "pro-200", "--project").returncode == 0
+    assert (project / "agroute.toml").readlink() == target
+    assert target.read_text().startswith("# shared\n") and 'plan = "pro-200"' in target.read_text()
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root can read every directory")
 def test_a_router_for_a_project_below_a_closed_directory_gives_a_clear_error(tmp_path):
     work = tmp_path / "shut/wd"

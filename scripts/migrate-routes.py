@@ -202,6 +202,29 @@ def _other_encoding_note(paths) -> str:
     )
 
 
+def _is_closed(path, mode) -> bool:
+    """Whether a permission is missing for `path` or for a directory above it."""
+    try:
+        os.stat(path)
+    except PermissionError:
+        return True
+    except OSError:
+        return False
+    return not os.access(path, mode)
+
+
+def _closed_note(places) -> str:
+    """`places`: state directory -> the directory without permission."""
+    names = ", ".join(
+        json.dumps(store) + (f" (project directory {json.dumps(place)})" if place != store else "")
+        for store, place in sorted(places.items())
+    )
+    return (
+        f"agroute: {len(places)} state director{'ies' if len(places) != 1 else 'y'} not migrated, because you have no "
+        f"permission to use {'them' if len(places) != 1 else 'it'}: {names}. Change the permissions and migrate again."
+    )
+
+
 def _broken_store_note(root, exc) -> str:
     return (
         f"agroute: state directory {json.dumps(str(root))} not migrated, because it cannot be used: {json.dumps(str(exc))}. "
@@ -219,7 +242,7 @@ def _broken_project_note(project, exc) -> str:
 
 def main(argv=None) -> int:
     args = parser().parse_args(argv)
-    waiting, lost, unreadable = set(), set(), set()
+    waiting, lost, unreadable, closed = set(), set(), set(), {}
     try:
         targets: list[tuple[Path, Path | str | None]] = [(args.directory, args.state_dir or None)]
         if args.all_registered and not args.state_dir:
@@ -238,6 +261,10 @@ def main(argv=None) -> int:
                         if not same_name_in_utf8(sr + cr):
                             if os.path.isdir(sr.encode("utf-8", "surrogateescape")):
                                 unreadable.add(sr)
+                        elif _is_closed(sr, os.R_OK | os.X_OK):
+                            closed[sr] = sr
+                        elif os.path.isdir(sr) and _is_closed(cr, os.X_OK):
+                            closed[sr] = cr
                         elif sr not in seen and Path(sr).is_dir():
                             seen.add(sr)
                             if not Path(cr).is_dir():
@@ -247,7 +274,7 @@ def main(argv=None) -> int:
                                 waiting.add(sr)
                             else:
                                 targets.append((Path(cr), Path(sr)))
-                    if not (targets or waiting or lost or unreadable):
+                    if not (targets or waiting or lost or unreadable or closed):
                         targets = [(args.directory, None)]
 
         user_config = not args.no_user_config
@@ -281,6 +308,8 @@ def main(argv=None) -> int:
             print(_lost_checkouts_note(sorted(lost)), file=sys.stderr)
         if unreadable:
             print(_other_encoding_note(sorted(unreadable)), file=sys.stderr)
+        if closed:
+            print(_closed_note(closed), file=sys.stderr)
         summaries = []
         for cfg in configs:
             try:
@@ -300,7 +329,7 @@ def main(argv=None) -> int:
                     f"Migrated {s['store']}: plans_files={s['plans_files']} "
                     f"routes_files={s['routes_files']} lines={s['lines']} raw_bytes={s['raw_bytes']}"
                 )
-        return SKIPPED if waiting or lost or unreadable or broken else 0
+        return SKIPPED if waiting or lost or unreadable or closed or broken else 0
     except KeyboardInterrupt:
         print("migrate-routes: interrupted", file=sys.stderr)
         return 130

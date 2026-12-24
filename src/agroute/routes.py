@@ -63,7 +63,7 @@ from .route_store import (
 )
 from .source_reads import SourceReads, appended_rows, db_change_stamp
 from .state import StoreWriteError, check, claim, git_path, store_write_error
-from .trust import ConfigApprovalError, registered_store_usable
+from .trust import ConfigApprovalError, registered_store_usable, store_fault
 from .usage import _now_utc, _usage_locked, reconcile_reservation_on_close_locked
 from .validation import AgRouteError, effort_id, format_timestamp, number, registered_agents, text
 
@@ -241,6 +241,11 @@ def registered_repositories(config) -> list[dict]:
 
 def waiting_stores(config) -> list[str]:
     """The registered stores that `registered_repositories` leaves out until the user approves them."""
+    return _stores_without_record(config, faulty=False)
+
+
+def _stores_without_record(config, *, faulty: bool) -> list[str]:
+    """Only those with a `store_fault`, or only those without one."""
     spool = None if getattr(config, "explicit_state", False) else _spool_dir()
     data = _read_cached_json(spool / "repositories.json") if spool is not None else None
     items = data.get("repositories") if data else None
@@ -250,6 +255,7 @@ def waiting_stores(config) -> list[str]:
         if isinstance(item, dict) and isinstance(item.get("state_root"), str) and isinstance(item.get("capture_root"), str)
         and item["state_root"] != str(config.state_root)
         and same_name_in_utf8(item["state_root"] + item["capture_root"])
+        and (store_fault(item["state_root"]) is not None) == faulty
         and repository_is_open(item["capture_root"], item["state_root"])
         and not registered_store_usable(item["capture_root"], item["state_root"])
     }
@@ -2716,7 +2722,8 @@ def _skipping_unreadable(router, all_repos: bool, read):
 
     `router.unreadable_stores` then names them with the error of each.
     """
-    router.unreadable_stores = {}
+    faulty = _stores_without_record(router.config, faulty=True) if all_repos else []
+    router.unreadable_stores = {path: store_fault(path) or path for path in faulty}
     while True:
         try:
             return read(_repositories(router, all_repos))

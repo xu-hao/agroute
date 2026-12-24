@@ -1037,8 +1037,12 @@ def exec_meta_alive(meta: dict | None) -> bool:
 
 def _other_runtime(state_root: Path, route_id: str, meta: dict, socket_path: Path | None) -> str | None:
     """The `XDG_RUNTIME_DIR` with which a live `agr exec` serves another socket than `socket_path`, or `None`."""
-    stored = meta.get("socket")
+    stored, process = meta.get("socket"), meta.get("exec_process")
     if not isinstance(stored, str) or not exec_meta_alive(meta):
+        return None
+    # The file can come from someone else. A number alone, without its start, can be any process.
+    live = capture_process_identity(process["pid"])
+    if live is None or not live["start_token"] or process.get("start_token") != live["start_token"]:
         return None
     place = Path(stored)  # RUNTIME/agroute/DIGEST/ROUTE.sock
     if not place.is_absolute() or len(place.parents) < 3:
@@ -1046,7 +1050,11 @@ def _other_runtime(state_root: Path, route_id: str, meta: dict, socket_path: Pat
     if socket_path is not None and place == socket_path.absolute():
         return None
     runtime = str(place.parents[2])
-    return runtime if channel_paths(state_root, route_id, runtime=runtime)[1] == place else None
+    try:
+        own = os.stat(runtime).st_uid == os.geteuid()
+        return runtime if own and channel_paths(state_root, route_id, runtime=runtime)[1] == place else None
+    except (OSError, ValueError):  # also a name that no file can have
+        return None
 
 
 def new_channel_meta(route_id: str, host: str, worker_argv: list[str], *, cwd, output_file, stderr_file,

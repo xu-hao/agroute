@@ -8,8 +8,10 @@
   route ID that is not text. `agr config trust --without-review` also prints why the stored commands could
   not be shown, and `--check` no longer prints a negative number of unreadable records while another
   process writes. Lists no longer name a project outside Git whose `.agroute` has no permission. When that
-  directory links back to itself or to a missing directory, a command that has to write now names the link,
-  also with `--state-dir`. A `Router` for a project below a closed directory raises `AgRouteError`, not
+  directory links back to itself or to a missing directory, or is a file, a command that has to write now names it,
+  also with `--state-dir`. Lists say what is wrong with such a link to itself or file of another project
+  instead of asking for an approval. `scripts/migrate-routes.py --all-registered` names a state directory or
+  project without permission, exits 3 and migrates the others; it stopped with exit status 2. A `Router` for a project below a closed directory raises `AgRouteError`, not
   `PermissionError`. The credit calibration also uses the state directory of a repository whose last used
   checkout is gone, such as a removed worktree, as the lists do.
 
@@ -21,9 +23,9 @@
   configuration, prompt or usage file that is not valid UTF-8, for a configuration, state, shared or
   client directory whose symbolic link leads back to itself, and for a directory without permission.
   It now stops with an error that names the path. Hooks still never fail. A registered repository
-  without permission is left out without a message and no longer stops commands in the others. `agr exec` starts no
-  worker when it cannot write to the state directory, and returns the exit code of the worker when
-  the directory becomes closed later. A project `agroute.toml` that links to itself was ignored
+  without permission is left out without a message and no longer stops commands in the others.
+  `agr exec` starts no worker when it cannot write to the state directory, and returns the exit code of
+  the worker when the directory becomes closed later. A project `agroute.toml` that links to itself was ignored
   without a message and is now an error.
 - **Handle repository paths that are not UTF-8 and paths that start with a tilde (#320).**
   `agr` ended with a traceback in a Git repository whose path is not valid UTF-8. Commands, hooks,

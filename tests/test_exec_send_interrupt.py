@@ -423,10 +423,23 @@ def test_a_shell_with_another_runtime_directory_is_told_which_one_to_set(harness
     rc, _, err = harness.cli("interrupt", rid)
     assert rc == 1 and "has no live agr exec worker" in err
     meta = {**load_channel_meta(store, rid), "exec_process": capture_process_identity(os.getpid())}
-    for stored in (str(channel_paths(store, rid)[1]), str(place.relative_to(runtime)), "/x.sock", None, 5):
-        write_channel_meta(store, rid, {**meta, "socket": stored})
+    unowned = str(channel_paths(store, rid, runtime="/")[1])
+    cases = [{"socket": stored} for stored in (
+        str(channel_paths(store, rid)[1]), str(place.relative_to(runtime)), "/x.sock", None, 5,
+        f"/a{chr(0xD800)}/agroute/d/{rid}.sock", *([unowned] if os.geteuid() else []),
+        str(channel_paths(store, rid, runtime=f"{short}/missing")[1]),
+    )]
+    # A process that is known only by its number can be any process.
+    cases += [{"socket": str(place), "exec_process": process} for process in (
+        {"pid": os.getpid()}, {**meta["exec_process"], "start_token": None}, {**meta["exec_process"], "start_token": 5},
+    )]
+    record = channel_paths(store, rid)[0]
+    for change in cases:
+        record.write_text(json.dumps({**meta, **change}))
         rc, _, err = harness.cli("interrupt", rid)
-        assert rc == 1 and "has no live agr exec worker" in err
+        assert rc == 1 and "has no live agr exec worker" in err, change
+    record.write_text(json.dumps({**meta, "socket": str(place)}))
+    assert "set XDG_RUNTIME_DIR=" in harness.cli("interrupt", rid)[2]
 
 
 def test_send_reads_message_from_stdin(harness, monkeypatch):

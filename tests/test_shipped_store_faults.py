@@ -235,6 +235,38 @@ def test_the_migration_names_a_damaged_store_and_goes_on(tmp_path, monkeypatch, 
     assert [(store / "plans.jsonl").exists() for store in stores] == [False, True, False]
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read every directory")
+@pytest.mark.parametrize("closed", ["b/.agroute", "b", "c/.git/agroute", "c/.git", "c", "outside", "b/.agroute read"])
+def test_the_migration_names_a_closed_place_and_goes_on(tmp_path, monkeypatch, closed):
+    stores = {}
+    for name in ("a", "b", "c", "d"):
+        project = tmp_path / name
+        project.mkdir() if name == "b" else make_repo(project)
+        plan_route(project)
+        stores[name] = project / (".agroute" if name == "b" else ".git/agroute")
+        (stores[name] / "plans.jsonl").write_text(LINE)
+    forget_repositories()
+    if closed == "outside":  # the checkout is closed, and its state directory is somewhere else
+        git(tmp_path / "c", "worktree", "add", str(tmp_path / "linked"))
+    for name, store in stores.items():
+        register(tmp_path / ("linked" if closed == "outside" and name == "c" else name), store)
+    monkeypatch.chdir(make_repo(tmp_path / "elsewhere"))
+    left_out = stores["b" if closed.startswith("b") else "c"]
+    place = tmp_path / ("linked" if closed == "outside" else closed.removesuffix(" read"))
+    place.chmod(0o300 if closed.endswith("read") else 0)
+    try:
+        done = migrate("--all-registered")
+    finally:
+        place.chmod(0o700)
+    assert done.returncode == 3 and "Traceback" not in done.stderr, done.stderr
+    [line] = done.stderr.splitlines()
+    assert "no permission" in line and json.dumps(str(left_out)) in line and "Delete" not in line
+    assert (json.dumps(str(place)) in line) == (closed == "outside" or place == left_out)
+    assert [entry["store"] for entry in json.loads(done.stdout)["stores"]] == [
+        str(store) for store in stores.values() if store != left_out
+    ]
+
+
 # What a printed command approves
 
 
