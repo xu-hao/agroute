@@ -99,7 +99,10 @@ class AgentAdapter(abc.ABC):
 
     @abc.abstractmethod
     def discover_live_usage_patch(self) -> dict:
-        """Discover live usage/rate-limit patch from local session/log files or probe cache."""
+        """Discover live usage/rate-limit patch from local session/log files or probe cache.
+
+        With an optional `now` parameter it can leave out what is dated later than that time.
+        """
         ...
 
     @abc.abstractmethod
@@ -1030,9 +1033,9 @@ class ClaudeAdapter(AgentAdapter):
 
         return build_channel(ClaudeChannel, argv, prompt=prompt, resume_session=resume_session)
 
-    def discover_live_usage_patch(self) -> dict:
+    def discover_live_usage_patch(self, now=None) -> dict:
         from .usage import _discover_claude_live_patch, _read_shared_probe_cache
-        patch = _discover_claude_live_patch()
+        patch = _discover_claude_live_patch(now)
         if patch:
             return patch
         return _read_shared_probe_cache(self.name)
@@ -1433,9 +1436,9 @@ class CodexAdapter(AgentAdapter):
 
         return build_channel(CodexChannel, argv, prompt=prompt, resume_session=resume_session)
 
-    def discover_live_usage_patch(self) -> dict:
+    def discover_live_usage_patch(self, now=None) -> dict:
         from .usage import _discover_codex_live_patch, _read_shared_probe_cache
-        patch = _discover_codex_live_patch()
+        patch = _discover_codex_live_patch(now)
         if patch:
             return patch
         return _read_shared_probe_cache(self.name)

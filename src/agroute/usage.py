@@ -326,13 +326,22 @@ def _usage_locked(config):
             yield
 
 
-def _discover_codex_live_patch() -> dict:
+def _newest_first(paths, now_dt):
+    """`(late, current)` paths, newest first. A clock change can leave files that were written later than now."""
+    found = sorted(((path.stat().st_mtime, path) for path in paths), key=lambda item: item[0], reverse=True)
+    late = [path for modified, path in found if modified > now_dt.timestamp()]
+    return late, [path for _, path in found[len(late):]]
+
+
+def _discover_codex_live_patch(now_dt=None) -> dict:
     """Discover latest rate_limits from ${CODEX_HOME:-~/.codex}/sessions rollout JSONL files."""
+    now_dt = now_dt or _now_utc()
     sessions_dir = _codex_home() / "sessions"
     if not sessions_dir.is_dir():
         return {}
     try:
         candidates: list[Path] = []
+        late: list[Path] = []
         # Walk newest year/month/day directories first for speed
         for year_dir in sorted(sessions_dir.iterdir(), reverse=True):
             if not year_dir.is_dir():
@@ -343,11 +352,8 @@ def _discover_codex_live_patch() -> dict:
                 for day_dir in sorted(month_dir.iterdir(), reverse=True):
                     if not day_dir.is_dir():
                         continue
-                    files = sorted(
-                        day_dir.glob("*.jsonl"),
-                        key=lambda p: p.stat().st_mtime_ns,
-                        reverse=True,
-                    )
+                    ahead, files = _newest_first(day_dir.glob("*.jsonl"), now_dt)
+                    late.extend(ahead)
                     candidates.extend(files[:3])
                     if len(candidates) >= 3:
                         break
@@ -355,16 +361,13 @@ def _discover_codex_live_patch() -> dict:
                     break
             if len(candidates) >= 3:
                 break
-        if not candidates:
-            candidates = sorted(
-                sessions_dir.rglob("*.jsonl"),
-                key=lambda p: p.stat().st_mtime_ns,
-                reverse=True,
-            )[:3]
+        if not candidates and not late:
+            late, candidates = _newest_first(sessions_dir.rglob("*.jsonl"), now_dt)
     except OSError:
         return {}
 
-    for path in candidates:
+    found = []
+    for path in late[:3] + candidates[:3]:
         try:
             with path.open("rb") as f:
                 f.seek(0, os.SEEK_END)
@@ -374,24 +377,33 @@ def _discover_codex_live_patch() -> dict:
                 tail = f.read().decode("utf-8", errors="replace")
         except OSError:
             continue
+        skipped = False
         for line in reversed(tail.splitlines()):
             if '"rate_limits"' not in line:
                 continue
             patch: dict = {}
+            observed = None
             if _parse_json_events(line, patch) and patch:
                 # File touches do not refresh an old quota measurement.
                 try:
-                    observed = json.loads(line).get("timestamp")
-                    if observed is not None:
-                        observed = format_timestamp(parse_timestamp(observed, "codex event timestamp"))
+                    stamp = json.loads(line).get("timestamp")
+                    if stamp is not None:
+                        observed = format_timestamp(parse_timestamp(stamp, "codex event timestamp"))
+                        if parse_timestamp(observed) > now_dt:
+                            skipped = True
+                            continue
                         for _, win in _patch_windows(patch):
                             win.setdefault("observed_at", observed)
                             if win.get("used_pct") is not None:
                                 win.setdefault("measured_at", observed)
                 except (ValueError, AgRouteError):
                     pass
-                return patch
-    return {}
+                found.append((observed or EPOCH_TIMESTAMP, patch))
+                break
+        if found and not skipped:
+            break
+    # After a file with skipped lines, a later file can hold the newer evidence.
+    return max(found, key=lambda item: parse_timestamp(item[0]))[1] if found else {}
 
 
 def _is_valid_claude_assistant_turn(obj: dict) -> bool:
@@ -407,22 +419,29 @@ def _is_valid_claude_assistant_turn(obj: dict) -> bool:
     return True
 
 
-def _discover_claude_live_patch() -> dict:
+def _discover_claude_live_patch(now_dt=None) -> dict:
     """Reconcile bounded recent transcript evidence by quota and event time."""
+    now_dt = now_dt or _now_utc()
     projects_dir = _claude_home() / "projects"
     if not projects_dir.is_dir():
         return {}
-    files = _newest_transcripts(projects_dir, 5)
+    files = _newest_transcripts(projects_dir, 5, now_dt)
     if files is None:
         return {}
     stamps = tuple((str(path), file_stamp(path)) for path in files)
     stamp = None if any(s is None for _, s in stamps) else stamps
     # The result follows from the newest transcripts alone, so it is kept while they are unchanged.
-    return deepcopy(kept(("claude-live-patch", str(projects_dir)), stamp, lambda: _claude_live_patch(files)))
+    patch, latest = kept(("claude-live-patch", str(projects_dir)), stamp, lambda: _claude_live_patch(files))
+    if latest is not None and latest > now_dt:  # rare, and the result then depends on the time too
+        patch, _ = _claude_live_patch(files, now_dt)
+    return deepcopy(patch)
 
 
-def _newest_transcripts(projects_dir: Path, count: int) -> list[Path] | None:
-    """The `count` most recently modified `*.jsonl` files below `projects_dir`, newest first; `None` if unreadable."""
+def _newest_transcripts(projects_dir: Path, count: int, now_dt) -> list[Path] | None:
+    """The `count` most recently modified `*.jsonl` files below `projects_dir`, newest first; `None` if unreadable.
+
+    Files that were modified later than now, after a clock change, come first and have their own `count`.
+    """
     found: list[tuple[int, str]] = []
     pending = [str(projects_dir)]
     try:
@@ -436,11 +455,14 @@ def _newest_transcripts(projects_dir: Path, count: int) -> list[Path] | None:
     except OSError:
         return None
     found.sort(reverse=True)
-    return [Path(path) for _, path in found[:count]]
+    late = sum(modified > now_dt.timestamp() * 1e9 for modified, _ in found)
+    return [Path(path) for _, path in found[:min(late, count)] + found[late:late + count]]
 
 
-def _claude_live_patch(files: list[Path]) -> dict:
+def _claude_live_patch(files: list[Path], now_dt=None) -> tuple[dict, datetime | None]:
+    """The evidence of the lines up to `now_dt`, or of all lines, and the time of the latest line."""
     patch = {}
+    latest = None
     latest_explicit_valid_ts: str | None = None
     auth_explicit_ts = False
     for path in reversed(files):
@@ -485,6 +507,13 @@ def _claude_live_patch(files: list[Path]) -> dict:
                         obj = parsed
                 except ValueError:
                     pass
+            try:
+                line_time = parse_timestamp((obj or {}).get("timestamp") or fallback_time)
+            except AgRouteError:
+                line_time = parse_timestamp(fallback_time)
+            latest = max(latest or line_time, line_time)
+            if now_dt is not None and line_time > now_dt:
+                continue
             event_patch = {}
             if _parse_json_events(line, event_patch, agent="claude"):
                 ev_id = hashlib.sha256(f"{path}:{line_offset}:{line}".encode()).hexdigest()
@@ -562,7 +591,7 @@ def _claude_live_patch(files: list[Path]) -> dict:
                             auth_explicit_ts = False
                     except AgRouteError:
                         pass
-    return patch
+    return patch, latest
 
 
 def _live_usage_cache_file() -> Path | None:
@@ -591,6 +620,15 @@ def _read_shared_probe_cache(agent_name: str) -> dict:
         return {}
     if isinstance(entry.get("scope_availability"), dict):
         entry["scope_availability"].pop(PLAN_REPORT, None)  # an older release copies it from the store
+    try:
+        for key, win in _patch_windows(entry):
+            _validate_window(win, key)
+        for part in _dated_parts(entry):
+            _future_keys(part, _now_utc())
+        if entry.get("cooldown_until") is not None:
+            parse_timestamp(entry["cooldown_until"], "cooldown_until")
+    except (ValueError, TypeError, AttributeError, OverflowError, OSError):
+        return {}  # it is only a cache
     return entry
 
 
@@ -634,11 +672,12 @@ def _clear_shared_probe_cache(agent_names) -> None:
     atomic_write(cache_path, json.dumps(existing, indent=2, sort_keys=True) + "\n")
 
 
-def discover_live_usage_patch(agent_name: str) -> dict:
+def discover_live_usage_patch(agent_name: str, now_dt=None) -> dict:
     from .adapters import get_adapter
 
     try:
-        return get_adapter(agent_name).discover_live_usage_patch()
+        fn = get_adapter(agent_name).discover_live_usage_patch
+        return fn(now=now_dt) if "now" in inspect.signature(fn).parameters else fn()
     except Exception:
         return _read_shared_probe_cache(agent_name)
 
@@ -683,16 +722,14 @@ def _dated_parts(state):
 
 
 def _future_keys(part, now_dt):
-    if not isinstance(part, dict):  # the shared cache is validated later
-        return []
     keys = ("observed_at", "measured_at", "updated_at", "plan_reported_at", "attempted_at", "succeeded_at", "failed_at")
     return [key for key in keys if part.get(key) and parse_timestamp(part[key]) > now_dt]
 
 
-def _limit_times(state, now_dt):
-    """No stored time is later than now, so data from before a clock change cannot win against a new report."""
+def _age_future_data(state, now_dt):
+    """After a clock change, stored data from the future counts as the oldest: it loses against every report."""
     for part in _dated_parts(state):
-        part.update(dict.fromkeys(_future_keys(part, now_dt), format_timestamp(now_dt)))
+        part.update(dict.fromkeys(_future_keys(part, now_dt), EPOCH_TIMESTAMP))
 
 
 def _without_future(patch, now_dt):
@@ -763,7 +800,7 @@ def _read_reconciled_store(config, raw_store=None, *, now_dt=None):
     for name in registered_agents():
         ag = store["agents"][name]
         if name == "claude":
-            patch = _without_future(_discover_claude_live_patch(), now_dt)
+            patch = _discover_claude_live_patch(now_dt)
             cached = _without_future(_read_shared_probe_cache(name), now_dt)
             # A cache is fallback data, never a new successful probe.
             if ag["updated_at"] is None and not patch:
@@ -829,7 +866,7 @@ def _read_reconciled_store(config, raw_store=None, *, now_dt=None):
         # Passive evidence has its own window clocks and never represents a
         # local probe attempt. Reconcile both sources independently, allowing
         # passive windows to advance only strictly newer local windows.
-        for patch in (_read_shared_probe_cache(name), discover_live_usage_patch(name)):
+        for patch in (_read_shared_probe_cache(name), discover_live_usage_patch(name, now_dt)):
             patch = _without_future(patch, now_dt)
             if name == "codex":
                 _migrate_codex_limit(patch)
@@ -1493,7 +1530,7 @@ def _usage_update(config, now_dt, pending_refresh, *, probed=None):
     with nullcontext() if pending_refresh is not None else _usage_locked(config):
         store = _read_store_locked(config, now_dt) if pending_refresh is None else pending_refresh.store
         if probed is not None:
-            _limit_times(store["agents"][probed], now_dt)
+            _age_future_data(store["agents"][probed], now_dt)
         yield store
 
 
