@@ -1816,3 +1816,49 @@ def test_a_control_request_without_an_answer_gives_a_clear_error(tmp_path):
         server.listen(1)
         with pytest.raises(AgRouteError, match="agr exec did not answer"):
             exec_channel.control_request(tmp_path / "s", {"op": "ping"}, timeout=0.1)
+
+
+@pytest.mark.parametrize("unanswered", ["the start of the thread", "turn/steer", "turn/start"])
+def test_one_limit_holds_for_all_answers_that_a_message_needs(monkeypatch, unanswered):
+    monkeypatch.setattr(exec_channel, "_SEND_TIMEOUT_S", 0.3)  # the limit of one answer stays 15 seconds
+    channel = exec_channel.CodexChannel([], "first")
+    channel.ready, channel.thread_id, channel.active_turn = unanswered != "the start of the thread", "thread", "turn-1"
+
+    def write(data):
+        request = json.loads(data)
+        if request["method"] != unanswered:
+            channel.handle_line(json.dumps({"id": request["id"], "error": "no active turn"}).encode() + b"\n")
+
+    channel.bind(write)
+    start = time.monotonic()
+    with pytest.raises(AgRouteError, match="did not answer"):
+        channel.send("hello")
+    assert time.monotonic() - start < 5
+
+
+def test_send_does_not_ask_a_closing_exec_again(harness, monkeypatch):
+    rid = _finished_route(harness, monkeypatch)
+    other, asked, real = subprocess.Popen(["sleep", "60"]), [], exec_channel.control_request
+
+    def request(path, message, **kwargs):
+        if message["op"] != "send":
+            return real(path, message, **kwargs)
+        asked.append(message)
+        return {"ok": False, "closing": True}
+
+    def end_worker(number):
+        if number == 4:
+            other.kill()
+            other.wait()
+
+    try:
+        assert harness.cli("attach", rid, "--worker-pid", str(other.pid))[0] == 0
+        monkeypatch.setattr(exec_channel, "control_request", request)
+        taken = _at_each_lock(monkeypatch, end_worker)
+        rc, resumed, err = harness.cli("send", rid, "hello")
+        assert rc == 0 and resumed["mode"] == "resumed", err
+        assert len(taken) == 4 and len(asked) == 2  # once before the lock and once under it
+        harness.wait_resumed(rid, resumed, 2)
+    finally:
+        other.kill()
+        other.wait()
