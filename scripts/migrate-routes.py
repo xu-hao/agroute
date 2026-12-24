@@ -11,10 +11,10 @@ import sys
 import tempfile
 
 from agroute.config import load_config
-from agroute.files import same_name_in_utf8
+from agroute.files import parse_json, same_name_in_utf8
 from agroute.routes import _read_cached_json, _spool_dir
-from agroute.state import check
-from agroute.trust import registered_store_usable, waiting_stores_note
+from agroute.state import check, git_path
+from agroute.trust import registered_store_usable, store_fault, unreadable_stores_note, waiting_stores_note
 from agroute.usage import _usage_locked
 from agroute.validation import AgRouteError
 
@@ -101,7 +101,10 @@ def migrate_store(config) -> dict:
                 "raw_bytes": 0,
             }
 
-        db = sqlite3.connect(config.state_root / DATABASE, timeout=30, isolation_level=None)
+        try:
+            db = sqlite3.connect(config.state_root / DATABASE, timeout=30, isolation_level=None)
+        except sqlite3.Error as exc:
+            raise AgRouteError(f"route migration {config.state_root / DATABASE}: {exc}") from exc
         try:
             db.execute("PRAGMA busy_timeout = 30000")
             db.execute("BEGIN IMMEDIATE")
@@ -177,10 +180,18 @@ def migrate_store(config) -> dict:
 
 def _is_of_another_project(config) -> bool:
     try:
-        claimed = json.loads((config.state_root / "store.json").read_bytes())["project"]
+        claimed = parse_json((config.state_root / "store.json").read_bytes())["project"]
     except (OSError, ValueError, KeyError, TypeError):
         return False  # damaged: the migration says so
     return claimed != config.project_identity
+
+
+def _git_fault(state_root) -> str | None:
+    """Why Git cannot tell whose state directory this is, when its Git directory is damaged."""
+    common = Path(state_root).parent
+    if Path(state_root).name != "agroute" or git_path(common, "--git-common-dir", environment=False) == common:
+        return None
+    return f"{state_root}: Git cannot use the repository {common}"
 
 
 def _lost_checkouts_note(paths) -> str:
@@ -212,14 +223,14 @@ def _broken_store_note(root, exc) -> str:
 def _broken_project_note(project, exc) -> str:
     path = project / "agroute.toml"
     return (
-        f"agroute: {json.dumps(str(path if path.is_file() else project))} cannot be used, so the state directory of "
+        f"agroute: {json.dumps(str(path if os.path.isfile(path) else project))} cannot be used, so the state directory of "
         f"this project is not migrated: {json.dumps(str(exc))}. Correct it and migrate again."
     )
 
 
 def main(argv=None) -> int:
     args = parser().parse_args(argv)
-    waiting, lost, unreadable = set(), set(), set()
+    waiting, lost, unreadable, faults = set(), set(), set(), {}
     try:
         targets: list[tuple[Path, Path | str | None]] = [(args.directory, args.state_dir or None)]
         if args.all_registered and not args.state_dir:
@@ -238,16 +249,21 @@ def main(argv=None) -> int:
                         if not same_name_in_utf8(sr + cr):
                             if os.path.isdir(sr.encode("utf-8", "surrogateescape")):
                                 unreadable.add(sr)
+                        elif (fault := store_fault(cr, sr)) is not None:
+                            faults[sr] = fault
                         elif sr not in seen and Path(sr).is_dir():
                             seen.add(sr)
                             if not Path(cr).is_dir():
                                 if (Path(sr) / "store.json").is_file():
                                     lost.add(sr)
                             elif not registered_store_usable(cr, sr):
-                                waiting.add(sr)
+                                if (fault := _git_fault(sr)) is not None:
+                                    faults[sr] = fault
+                                else:
+                                    waiting.add(sr)
                             else:
                                 targets.append((Path(cr), Path(sr)))
-                    if not (targets or waiting or lost or unreadable):
+                    if not (targets or waiting or lost or unreadable or faults):
                         targets = [(args.directory, None)]
 
         user_config = not args.no_user_config
@@ -262,16 +278,20 @@ def main(argv=None) -> int:
         for proj_dir, st_dir in targets:
             try:
                 cfg = load_config(args.config, project=proj_dir, state_directory=st_dir, include_user_config=user_config)
-            except AgRouteError as exc:
+            except (AgRouteError, OSError) as exc:
                 if not args.all_registered:
                     raise
                 broken = True
                 print(_broken_project_note(proj_dir, exc), file=sys.stderr)
                 continue
-            if not (cfg.state_root / "store.json").is_file() and args.all_registered:
+            marker = cfg.state_root / "store.json"
+            if args.all_registered and not marker.is_file() and not os.path.lexists(marker):
                 continue
             if args.all_registered and st_dir is not None and _is_of_another_project(cfg):
-                lost.add(str(st_dir))
+                if (fault := _git_fault(st_dir)) is not None:
+                    faults[str(st_dir)] = fault
+                else:
+                    lost.add(str(st_dir))
                 continue
             configs.append(cfg)
         # Before the migration, which can stop with an error of its own.
@@ -281,6 +301,8 @@ def main(argv=None) -> int:
             print(_lost_checkouts_note(sorted(lost)), file=sys.stderr)
         if unreadable:
             print(_other_encoding_note(sorted(unreadable)), file=sys.stderr)
+        if faults:
+            print(unreadable_stores_note(faults, "not migrated"), file=sys.stderr)
         summaries = []
         for cfg in configs:
             try:
@@ -300,7 +322,7 @@ def main(argv=None) -> int:
                     f"Migrated {s['store']}: plans_files={s['plans_files']} "
                     f"routes_files={s['routes_files']} lines={s['lines']} raw_bytes={s['raw_bytes']}"
                 )
-        return SKIPPED if waiting or lost or unreadable or broken else 0
+        return SKIPPED if waiting or lost or unreadable or faults or broken else 0
     except KeyboardInterrupt:
         print("migrate-routes: interrupted", file=sys.stderr)
         return 130

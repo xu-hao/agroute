@@ -16,7 +16,7 @@ from .price_store import (
 )
 from .router import Router
 from . import tui
-from .routes import waiting_stores
+from .routes import stores_without_record
 from .trust import require_approval, shown_path, unreadable_stores_note, waiting_stores_note
 from .validation import AgRouteError, displayable
 
@@ -395,7 +395,8 @@ def _parse_plan_meta(items):
 def _note_waiting_stores(router, args) -> None:
     """Say on standard error which stores of other repositories the list leaves out."""
     if not args.current_repo:
-        waiting = waiting_stores(router.config)
+        router.stores_without_record = stores_without_record(router.config)
+        waiting = sorted(path for path, fault in router.stores_without_record.items() if fault is None)
         if waiting:
             print(waiting_stores_note(waiting), file=sys.stderr)
 

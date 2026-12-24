@@ -3,8 +3,11 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from datetime import datetime, timedelta
+from email.utils import parsedate
 import os
 from pathlib import Path
+import re
 import subprocess
 
 from .adapters import get_adapter
@@ -171,6 +174,11 @@ def _parse_proc_entry(proc: Path, pid: int, boot_id: str | None, *, identity_onl
     }
 
 
+_ENGLISH_DATE = re.compile(
+    r"(Mon|Tue|Wed|Thu|Fri|Sat|Sun) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{1,2} \d\d:\d\d:\d\d \d{4}", re.ASCII)
+_PS_ZONE = " UTC"  # ends every start token from `ps`; earlier versions stored local time without a zone
+
+
 def _parse_ps_entry(pid: int) -> dict | None:
     try:
         os.kill(pid, 0)
@@ -178,7 +186,7 @@ def _parse_ps_entry(pid: int) -> dict | None:
         return None
     except PermissionError:
         pass
-    except OSError:
+    except (OSError, OverflowError):  # a stored number can be too large for any process
         return None
     try:
         res = subprocess.run(
@@ -187,6 +195,7 @@ def _parse_ps_entry(pid: int) -> dict | None:
             text=True, encoding="utf-8", errors="replace",
             timeout=2,
             check=False,
+            env={**os.environ, "TZ": "UTC0", "LC_ALL": "C"},  # the same text wherever it is read
         )
     except (OSError, subprocess.SubprocessError):
         return {"pid": pid, "ppid": 0, "state": "S", "start_token": None, "boot_id": None, "comm": "", "argv": []}
@@ -204,7 +213,7 @@ def _parse_ps_entry(pid: int) -> dict | None:
     state = parts[1]
     if state.startswith(("Z", "X")):
         return None
-    start_token = " ".join(parts[2:7])
+    start_token = " ".join(parts[2:7]) + _PS_ZONE
     comm = " ".join(parts[7:]) if len(parts) > 7 else ""
     argv: list[str] = []
     try:
@@ -254,6 +263,20 @@ def capture_process_identity(pid: int, *, proc_root: Path | None = None) -> dict
     return _to_identity(entry) if entry is not None else None
 
 
+def _may_be_local_time_of(stored: str, live: str) -> bool:
+    """Whether a start token without a zone, of an earlier version, can be the time `live` in some time zone."""
+    if stored.endswith(_PS_ZONE) or stored.isdigit():
+        return False
+    live = live.removesuffix(_PS_ZONE)
+    if not (_ENGLISH_DATE.fullmatch(stored) and _ENGLISH_DATE.fullmatch(live)):
+        return True  # written in another language, which does not show that the process ended
+    try:
+        distance = datetime(*parsedate(stored)[:6]) - datetime(*parsedate(live)[:6])
+    except ValueError:  # no such day or time
+        return True
+    return abs(distance) <= timedelta(hours=14)  # no zone is further from UTC
+
+
 def is_process_alive(owner_process: dict | None, *, proc_root: Path | None = None) -> bool:
     """Return `True` when `owner_process` is absent (legacy record) or still matches a live process."""
     if owner_process is None or not isinstance(owner_process, dict):
@@ -267,9 +290,9 @@ def is_process_alive(owner_process: dict | None, *, proc_root: Path | None = Non
     rec_boot = owner_process.get("boot_id")
     if isinstance(rec_boot, str) and rec_boot and live.get("boot_id") and rec_boot != live["boot_id"]:
         return False
-    rec_start = owner_process.get("start_token")
-    if isinstance(rec_start, str) and rec_start and live.get("start_token") and rec_start != live["start_token"]:
-        return False
+    rec_start, live_start = owner_process.get("start_token"), live.get("start_token")
+    if isinstance(rec_start, str) and rec_start and live_start and rec_start != live_start:
+        return live_start.endswith(_PS_ZONE) and _may_be_local_time_of(rec_start, live_start)
     return True
 
 
@@ -511,6 +534,16 @@ def _is_descendant_of(pid: int, ancestor_pid: int, inspect: Callable[[int], dict
             return False
         cur = int(entry.get("ppid") or 0)
     return False
+
+
+def is_same_process(identity: dict) -> bool:
+    """`is_process_alive`, but `False` without a start token: another process may have got the same number."""
+    token = identity.get("start_token")
+    return isinstance(token, str) and token != "" and is_process_alive(identity)
+
+
+def is_this_process_or_ancestor(identity: dict) -> bool:
+    return _is_descendant_of(os.getpid(), identity["pid"], _inspect_pid)
 
 
 def capture_cli_attach_process(pid: int, *, owner_process: dict | None = None) -> tuple[dict | None, bool]:

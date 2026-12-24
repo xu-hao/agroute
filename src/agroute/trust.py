@@ -289,7 +289,8 @@ class DefaultStore:
         content and time, as two names of one file or when unpacked together. The path tells these
         apart, so a store in a renamed directory needs the user's approval again. The inode number does
         it when one directory was moved to the place of another. The device number is left out: it can
-        change with every start of the system, and an exchange across devices is a copy with a new time.
+        change with every start of the system. A move across devices is a copy with a new time, but a
+        mount can put another store with the same path, inode number, content and time in this place.
         """
         marker = self.path / "store.json"
         try:
@@ -434,6 +435,11 @@ def registered_store_usable(capture_root, state_root) -> bool:
     The list also names stores that were only looked at, so it is no evidence of who made them.
     """
     path = Path(state_root)
+    try:
+        if b"\0" in os.fsencode(f"{capture_root}{state_root}"):
+            return False
+    except UnicodeEncodeError:  # no file can have this name either
+        return False
     if path.name == "agroute" and path.parent.name == ".git":
         return True
     if DefaultStore(path).usable():
@@ -443,6 +449,56 @@ def registered_store_usable(capture_root, state_root) -> bool:
     project = Path(os.path.realpath(capture_root))
     place, _, guarded = default_state_directory(project, git_path(project, "--git-common-dir", environment=False))
     return place == path and not guarded
+
+
+def _is_closed(path) -> bool:
+    """Whether a permission is missing to read the file or to enter the directory `path`."""
+    try:
+        return not os.access(path, os.X_OK if stat.S_ISDIR(os.stat(path).st_mode) else os.R_OK)
+    except PermissionError:
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _closed_git_place(checkout: Path, common: Path) -> Path | None:
+    """The first place that Git has to read for `checkout` and cannot for want of a permission."""
+    git_dir = common
+    for place in (checkout, *checkout.parents):  # as Git does, which looks no further than a Git directory
+        if os.path.lexists(place / ".git"):
+            git_dir = place / ".git"
+            break
+        if place == common:
+            break
+    if _is_closed(git_dir):
+        return git_dir
+    if git_dir.is_file():
+        named = os.fsdecode(read_regular(git_dir)).removeprefix("gitdir:").strip()
+        git_dir = git_dir.parent / named
+    places = (git_dir / "HEAD", git_dir / "commondir", common / "config", common / "objects", common / "refs")
+    return next((place for place in places if _is_closed(place)), None)
+
+
+def store_fault(capture_root, state_root) -> str | None:
+    """Why `agr` cannot read a registered store or its checkout: a missing permission, a link to itself or
+    a plain file in its place, or a `store.json` that is no regular file. `None` when it can, or when nothing is there."""
+    checkout, path = Path(capture_root), Path(state_root)
+    try:
+        if not stat.S_ISDIR(os.stat(path).st_mode):
+            return f"{path} is not a directory"
+    except (FileNotFoundError, ValueError):
+        return None
+    except OSError as exc:
+        return f"{path}: {exc.strerror}"
+    if not os.access(path, os.R_OK):  # the next line sees when it cannot be entered
+        return f"{path}: Permission denied"
+    closed = next((place for place in (path / "store.json", path / "routes.sqlite3", checkout) if _is_closed(place)), None)
+    if closed is None and path.name == "agroute":
+        closed = _closed_git_place(checkout, path.parent)
+    if closed is not None:
+        return f"{path}: Permission denied for {closed}"
+    marker = path / "store.json"
+    return f"{marker} is not a regular file" if marker.exists() and not marker.is_file() else None
 
 
 def waiting_stores_note(paths, what="not shown") -> str:
@@ -458,10 +514,10 @@ def waiting_stores_note(paths, what="not shown") -> str:
     )
 
 
-def unreadable_stores_note(stores: dict[str, str]) -> str:
+def unreadable_stores_note(stores: dict[str, str], what="not shown") -> str:
     """One line that names the stores a list leaves out because they cannot be read. `{path: error}`."""
     return _printable(
-        f"agroute: {len(stores)} state director{'ies' if len(stores) != 1 else 'y'} not shown, because agr cannot "
+        f"agroute: {len(stores)} state director{'ies' if len(stores) != 1 else 'y'} {what}, because agr cannot "
         f"read {'them' if len(stores) != 1 else 'it'}: {'; '.join(stores[path] for path in sorted(stores))}"
     )
 
@@ -629,7 +685,8 @@ class ConfigApproval:
     def approve(self, *, store_only: bool = False, without_review: bool = False) -> dict:
         """Record the approval of exactly the settings this object holds, and of its default store.
 
-        A store whose commands `report` cannot all show is approved only `without_review`.
+        A store whose commands `report` cannot all show is approved only `without_review`. The result
+        then has the reason in `commands_error`.
         """
         store = self._selected_store(store_only)
         store_waits = store is not None and store.report()["status"] == "pending"
@@ -638,8 +695,8 @@ class ConfigApproval:
             return self.report(store_only=store_only)
         if store_waits:
             store.with_approval([])  # one that nothing can approve gives that reason first
-        hidden = store.commands().get("commands_error") if store_waits and not without_review else None
-        if hidden is not None:
+        hidden = store.commands().get("commands_error") if store_waits else None
+        if hidden is not None and not without_review:
             raise AgRouteError(_printable(
                 f"config trust: agr cannot show every command stored in {store.path}: {hidden}. Nothing was approved. "
                 "If you know who made this state directory, add --without-review to approve it all the same. "
@@ -654,7 +711,10 @@ class ConfigApproval:
             if kept != entries:
                 _write_store(path, kept)
         self._approved = self._approved or settings
-        return self.report(store_only=store_only)
+        report = self.report(store_only=store_only)
+        if hidden is not None:
+            report["state_directory"]["commands_error"] = hidden
+        return report
 
     def withdraw(self, *, store_only: bool = False) -> dict:
         """Remove every approval recorded for this file in this repository, and that of its default

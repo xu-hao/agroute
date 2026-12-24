@@ -1,7 +1,8 @@
 """State directories after a killed command, with damaged or shipped parts, and with busy locks (#317)."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 import fcntl
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -16,12 +17,13 @@ import time
 
 import pytest
 
-from agroute import AgRouteError, files, route_store, state
+from agroute import AgRouteError, ConfigApprovalError, Router, files, route_store, routes, state, trust
 from agroute.cli import main
+from agroute.liveness import capture_process_identity
 from agroute.route_store import append_route_records
 from test_path_edge_cases import agr, agr_ok, git, make_repo, own_programs, script  # own_programs: a clean PATH
 from test_shipped_route_store import (
-    USAGE_SET, approvals_file, database, forget_repositories, migrate, plan_route, register, resumable, ship, snapshot,
+    MIGRATE_SCRIPT, USAGE_SET, approvals_file, database, forget_repositories, migrate, plan_route, register, resumable, ship, snapshot,
     stored_plan, time_limit,
 )
 from test_shipped_store_paths import entries, marker, paste, shipped
@@ -107,6 +109,30 @@ def test_a_journal_that_arrives_during_a_review_is_left_alone(tmp_path, monkeypa
     with pytest.raises(AgRouteError):
         route_store.review_route_records(store)
     assert (store / "routes.sqlite3-journal").stat().st_size
+
+
+def test_a_review_counts_and_reads_the_same_records(tmp_path, monkeypatch):
+    _, store, route = shipped(tmp_path, "plain")
+    real = route_store._connect
+
+    @contextmanager
+    def connect_before_a_write(*args, **kwargs):
+        with real(*args, **kwargs) as db:
+            yield db
+        with closing(database(store)) as other:
+            other.execute("INSERT INTO route_events(payload) VALUES ('{}')")
+
+    monkeypatch.setattr(route_store, "_connect", connect_before_a_write)
+    records, unreadable = route_store.review_route_records(store)
+    assert [record["route_id"] for record in records] == [route] and unreadable == 0
+
+
+def test_a_review_reads_no_record_through_a_linked_database(tmp_path):
+    _, store, _ = shipped(tmp_path, "plain")
+    path = store / "routes.sqlite3"
+    path.rename(tmp_path / "elsewhere.sqlite3")
+    path.symlink_to(tmp_path / "elsewhere.sqlite3")
+    assert route_store.review_route_records(store) == ([], 1)
 
 
 def test_a_store_that_waits_is_never_opened_for_writing(tmp_path, marker):
@@ -210,6 +236,303 @@ def test_the_migration_names_a_damaged_store_and_goes_on(tmp_path, monkeypatch, 
     assert [(store / "plans.jsonl").exists() for store in stores] == [False, True, False]
 
 
+def four_stores(tmp_path, monkeypatch):
+    """Four registered stores to migrate, of which `b` is outside Git and `c` was last used in a linked worktree."""
+    stores = {}
+    for name in ("a", "b", "c", "d"):
+        project = tmp_path / name
+        project.mkdir() if name == "b" else make_repo(project)
+        plan_route(project)
+        stores[name] = project / (".agroute" if name == "b" else ".git/agroute")
+        (stores[name] / "plans.jsonl").write_text(LINE)
+    git(tmp_path / "c", "worktree", "add", str(tmp_path / "linked"))
+    forget_repositories()
+    for name, store in stores.items():
+        register(tmp_path / ("linked" if name == "c" else name), store)
+    monkeypatch.chdir(make_repo(tmp_path / "elsewhere"))
+    return stores
+
+
+def migrated_all_but(done, stores, name):
+    """The one line about the store that was left out."""
+    assert done.returncode == 3 and "Traceback" not in done.stderr, done.stderr
+    assert [entry["store"] for entry in json.loads(done.stdout)["stores"]] == [
+        str(store) for key, store in stores.items() if key != name
+    ]
+    [line] = done.stderr.splitlines()
+    assert "Delete" not in line
+    return line
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read every directory")
+@pytest.mark.parametrize("closed, mode", [
+    ("b/.agroute", 0), ("b/.agroute", 0o300), ("b/.agroute", 0o600), ("b", 0), ("b/.agroute/store.json", 0),
+    ("b/.agroute/routes.sqlite3", 0), ("c/.git/agroute", 0), ("c/.git/agroute/routes.sqlite3", 0), ("c/.git", 0),
+    ("c", 0), ("linked", 0), ("linked/.git", 0), ("c/.git/worktrees", 0),
+])
+def test_the_migration_names_a_closed_place_and_goes_on(tmp_path, monkeypatch, closed, mode):
+    stores = four_stores(tmp_path, monkeypatch)
+    place, name = tmp_path / closed, "b" if closed.startswith("b") else "c"
+    before = place.stat().st_mode
+    place.chmod(mode)
+    try:
+        done = migrate("--all-registered")
+    finally:
+        place.chmod(before)
+    line = migrated_all_but(done, stores, name)
+    assert f"not migrated, because agr cannot read it: {stores[name]}: Permission denied" in line
+    assert stores[name].is_relative_to(place) or str(place) in line
+
+
+@pytest.mark.parametrize("name, what", [("b", "link"), ("b", "file"), ("c", "link"), ("c", "file")])
+def test_the_migration_says_what_is_wrong_in_the_place_of_a_state_directory(tmp_path, monkeypatch, name, what):
+    stores = four_stores(tmp_path, monkeypatch)
+    place = stores[name]
+    shutil.rmtree(place)
+    place.symlink_to(place) if what == "link" else place.touch()
+    line = migrated_all_but(migrate("--all-registered"), stores, name)
+    assert (f"{place}: Too many levels of symbolic links" if what == "link" else f"{place} is not a directory") in line
+
+
+@pytest.mark.parametrize("problem", [
+    "closed plans.jsonl", "closed usage.lock", "closed identity", "closed agroute.toml", "agroute.toml in a closed directory",
+    "directory routes.sqlite3", "directory plans.jsonl", "deep store.json",
+])
+def test_no_error_of_one_store_stops_the_migration_of_the_others(tmp_path, monkeypatch, problem):
+    if problem.startswith(("closed", "agroute")) and os.geteuid() == 0:
+        pytest.skip("root can read every file")
+    stores = four_stores(tmp_path, monkeypatch)
+    how, _, name = problem.partition(" ")
+    place = {"identity": tmp_path / "b/.agroute/project.json", "agroute.toml": tmp_path / "b/agroute.toml"}.get(
+        name, stores["b"] / name)
+    shut = tmp_path / "shut"
+    shut.mkdir()
+    if how == "agroute.toml":
+        (tmp_path / "b/agroute.toml").symlink_to(shut / "agroute.toml")
+        shut.chmod(0)
+    elif how == "closed":
+        place.touch()
+        place.chmod(0)
+    elif how == "deep":
+        place.write_text("[" * 100_000)
+        entry = trust.DefaultStore(stores["b"]).with_approval(entries())
+        approvals_file().write_text(json.dumps({"format": trust.STORE_FORMAT, "approvals": entry}))
+    else:
+        place.unlink()
+        place.mkdir()
+    try:
+        done = migrate("--all-registered")
+    finally:
+        shut.chmod(0o700)
+    assert str(tmp_path / "b") in migrated_all_but(done, stores, "b")
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read every directory")
+def test_the_migration_of_registered_stores_takes_no_other_one_when_it_can_use_none(tmp_path, monkeypatch):
+    stores = four_stores(tmp_path, monkeypatch)
+    forget_repositories()
+    register(tmp_path / "b", stores["b"])
+    monkeypatch.chdir(tmp_path / "a")
+    stores["b"].chmod(0)
+    try:
+        done = migrate("--all-registered")
+    finally:
+        stores["b"].chmod(0o700)
+    assert done.returncode == 3 and json.loads(done.stdout) == {"stores": []} and (stores["a"] / "plans.jsonl").exists()
+    # Only a Git directory has to have readable `config`, `objects` and `refs`.
+    (tmp_path / "b/config").mkdir(mode=0)
+    done = migrate("--all-registered")
+    (tmp_path / "b/config").chmod(0o700)
+    assert done.returncode == 0 and done.stderr == ""
+    # A state directory that is gone needs no message, whatever its checkout is.
+    forget_repositories()
+    register(tmp_path / "a", stores["a"])
+    register(tmp_path / "b", tmp_path / "gone/agroute")
+    register(tmp_path / "b", tmp_path / "null\0character")
+    (tmp_path / "b").chmod(0)
+    try:
+        done = migrate("--all-registered")
+    finally:
+        (tmp_path / "b").chmod(0o700)
+    assert done.returncode == 0 and done.stderr == "" and not (stores["a"] / "plans.jsonl").exists()
+
+
+def test_an_unexpected_error_of_one_project_stops_no_other(tmp_path, monkeypatch, capsys):
+    stores = four_stores(tmp_path, monkeypatch)
+    spec = importlib.util.spec_from_file_location("migrate_routes", MIGRATE_SCRIPT)
+    script_module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(script_module)
+    real = script_module.load_config
+
+    def disk_error(path, *, project, **options):
+        if Path(project) == tmp_path / "b":
+            raise OSError(5, "Input/output error")
+        return real(path, project=project, **options)
+
+    monkeypatch.setattr(script_module, "load_config", disk_error)
+    code = script_module.main(["--all-registered", "--json", "--no-user-config"])
+    done = subprocess.CompletedProcess([], code, *capsys.readouterr())
+    line = migrated_all_but(done, stores, "b")
+    assert "Input/output error" in line and str(tmp_path / "b") in line
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read every directory")
+def test_a_missing_permission_is_found_from_a_subdirectory_and_a_broken_link_file_is_none(tmp_path):
+    repo, linked = make_repo(tmp_path / "repo"), tmp_path / "linked"
+    git(repo, "worktree", "add", str(linked))
+    store = repo / ".git/agroute"
+    for path in (store, linked / "sub"):
+        path.mkdir()
+    (linked / ".git").chmod(0)
+    assert trust.store_fault(linked / "sub", store) == f"{store}: Permission denied for {linked / '.git'}"
+    (linked / ".git").chmod(0o600)
+    (linked / ".git").write_text("gitdir: null\0character")
+    assert trust.store_fault(linked / "sub", store) is None
+    (linked / ".git").unlink()
+    (linked / ".git").symlink_to(tmp_path / "shut/git")
+    (tmp_path / "shut").mkdir(mode=0)
+    assert trust.store_fault(linked, store) == f"{store}: Permission denied for {linked / '.git'}"
+    (tmp_path / "shut").chmod(0o700)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read every directory")
+def test_a_list_names_a_missing_permission_and_advises_no_deletion(tmp_path):
+    bare, linked = tmp_path / "bare.git", tmp_path / "linked"
+    git(tmp_path, "init", "--bare", str(bare))
+    git(make_repo(tmp_path / "source"), "push", str(bare), "main")
+    git(bare, "worktree", "add", str(linked), "main")
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    plan_route(linked)
+    approvals_file().unlink()  # as for a state directory of an earlier version
+    plan_route(outside)
+    elsewhere = make_repo(tmp_path / "elsewhere")
+    assert agr(elsewhere, "list").stderr == b""
+    [admin] = (bare / "worktrees").iterdir()
+    for store, places in {
+        bare / "agroute": [(place, 0) for place in (
+            linked / ".git", bare / "worktrees", admin / "HEAD", admin / "commondir", bare / "config", bare / "objects",
+            bare / "refs",
+        )],
+        # The last one, because a change of the permissions of `store.json` also ends its record.
+        outside / ".agroute": [(outside / ".agroute", 0o300), (outside / ".agroute/store.json", 0)],
+    }.items():
+        for place, mode in places:
+            before = place.stat().st_mode
+            place.chmod(mode)
+            try:
+                done = agr(elsewhere, "list")
+            finally:
+                place.chmod(before)
+            assert done.returncode == 0 and len(done.stderr.splitlines()) == 1, place
+            line = done.stderr.decode()
+            assert f"cannot read it: {store}: Permission denied" in line, place
+            assert "Delete" not in line and (place == store or str(place) in line), place
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read every directory")
+@pytest.mark.parametrize("above", ["directory", "file"])
+def test_a_closed_repository_around_another_one_does_not_stop_its_migration(tmp_path, monkeypatch, above):
+    out = make_repo(tmp_path / "out")
+    if above == "file":
+        shutil.rmtree(out / ".git")
+        (out / ".git").write_text("gitdir: elsewhere\n")
+    bare = out / "x.git"
+    git(tmp_path, "init", "--bare", str(bare))
+    stores = [bare / "agroute", make_repo(out / "inner") / ".git/agroute"]
+    for project, store in zip((bare, out / "inner"), stores):
+        plan_route(project)
+        (store / "plans.jsonl").write_text(LINE)
+    monkeypatch.chdir(make_repo(tmp_path / "elsewhere"))
+    (out / ".git").chmod(0)
+    try:
+        done = migrate("--all-registered")
+        inside = trust.store_fault(bare / "refs", bare / "agroute")
+    finally:
+        (out / ".git").chmod(0o700)
+    assert done.returncode == 0 and done.stderr == "" and inside is None
+    assert not any((store / "plans.jsonl").exists() for store in stores)
+
+
+def test_a_list_looks_up_each_state_directory_without_a_record_once(tmp_path, monkeypatch, capsys):
+    for name in ("b", "c"):
+        (tmp_path / name).mkdir()
+        plan_route(tmp_path / name)
+    approvals_file().unlink()
+    monkeypatch.chdir(make_repo(tmp_path / "elsewhere"))
+    looked, real = [], routes.store_fault
+    monkeypatch.setattr(routes, "store_fault", lambda checkout, store: looked.append(store) or real(checkout, store))
+    assert main(["list", "--no-user-config"]) == 0
+    stores = [str(tmp_path / name / ".agroute") for name in ("b", "c")]
+    assert sorted(looked) == stores and "2 state directories not shown" in capsys.readouterr().err
+    # A `Router` that lists again looks again.
+    router = Router(include_user_config=False)
+    router.list_routes(all_repos=True)
+    router.list_routes(all_repos=True)
+    assert sorted(looked) == sorted(stores * 3)
+
+
+@pytest.mark.parametrize("character", [0, 0xD800], ids=["null", "surrogate"])
+def test_a_list_leaves_out_a_path_that_no_file_can_have(tmp_path, character):
+    repo = make_repo(tmp_path / "repo")
+    route = plan_route(repo)
+    odd = "/x" + chr(character)
+    register(odd, repo / ".git/other/agroute")
+    register(repo, odd + "/agroute")
+    register(odd, odd + "/agroute")
+    register(odd, odd + "/.git/agroute")
+    done = agr(make_repo(tmp_path / "elsewhere"), "list")
+    assert done.returncode == 0 and done.stderr == b"" and route.encode() in done.stdout
+
+
+@pytest.mark.parametrize("name", ["b", "c"])
+@pytest.mark.parametrize("what", ["directory", "pipe"])
+def test_the_migration_names_a_store_json_that_is_no_file(tmp_path, monkeypatch, name, what):
+    stores = four_stores(tmp_path, monkeypatch)
+    place = stores[name] / "store.json"
+    place.unlink()
+    place.mkdir() if what == "directory" else os.mkfifo(place)
+    assert f"{place} is not a regular file" in migrated_all_but(migrate("--all-registered"), stores, name)
+    # Without a list of repositories, the script takes the project of the working directory.
+    forget_repositories()
+    monkeypatch.chdir(tmp_path / name)
+    done = migrate("--all-registered")
+    if name == "c":  # the other one asks for an approval, as before
+        assert done.returncode == 3 and "not a regular file" in done.stderr
+
+
+def test_the_migration_keeps_quiet_about_an_empty_state_directory_and_names_one_that_waits(tmp_path, monkeypatch):
+    stores = four_stores(tmp_path, monkeypatch)
+    shutil.rmtree(stores["c"])
+    stores["c"].mkdir()
+    done = migrate("--all-registered")
+    assert done.returncode == 0 and done.stderr == ""
+    approvals_file().unlink()
+    done = migrate("--all-registered")
+    assert done.returncode == 3 and "has no record" in done.stderr and "Git cannot use" not in done.stderr
+
+
+@pytest.mark.parametrize("kind", ["checkout", "linked worktree", "bare", "in another repository"])
+def test_the_migration_says_when_git_cannot_use_a_repository(tmp_path, monkeypatch, kind):
+    stores = four_stores(tmp_path, monkeypatch)
+    name = {"checkout": "a", "linked worktree": "c", "bare": "x.git", "in another repository": "a/inner"}[kind]
+    if name not in stores:
+        project = tmp_path / name
+        git(tmp_path, "init", "--bare", str(project)) if kind == "bare" else make_repo(project)
+        plan_route(project)
+        approvals_file().unlink()  # as for a state directory of an earlier version
+        forget_repositories()
+        stores = {"a": stores["a"], name: project / ("agroute" if kind == "bare" else ".git/agroute")}
+        for key, store in stores.items():
+            register(tmp_path / key, store)
+    if kind == "in another repository":
+        (stores[name].parent / "HEAD").unlink()
+    else:
+        (stores[name].parent / "config").write_text("[[[")
+    line = migrated_all_but(migrate("--all-registered"), stores, name)
+    assert f"{stores[name]}: Git cannot use the repository {stores[name].parent}" in line
+
+
 # What a printed command approves
 
 
@@ -289,6 +612,16 @@ def test_the_printed_commands_work_elsewhere_with_a_relative_git_directory(tmp_p
         shown = json.loads(paste(tmp_path, line, {}).stdout)["state_directory"]
         assert shown["path"] == str(store)
     assert shown["status"] == "approved"
+
+
+def test_a_printed_command_keeps_a_relative_git_directory_of_a_router_elsewhere(tmp_path, monkeypatch):
+    project, store, _ = shipped(tmp_path, "shipped.git", "bare")
+    monkeypatch.setenv("GIT_DIR", project.name)
+    with pytest.raises(ConfigApprovalError) as error:
+        Router(project=project.parent).list_routes()
+    monkeypatch.delenv("GIT_DIR")
+    shown = json.loads(paste(tmp_path, str(error.value).splitlines()[-1], {}).stdout)["state_directory"]
+    assert (shown["path"], shown["status"]) == (str(store), "approved")
 
 
 # What a record covers
@@ -381,18 +714,22 @@ def test_an_index_that_names_the_event_of_another_route_is_not_followed(tmp_path
     agr_ok(project, "list")
 
 
+@pytest.mark.parametrize("index", ["kept", "rebuilt"])
 @pytest.mark.parametrize("number", [5, True, ["x"], {}])
-def test_a_route_id_that_is_no_text_gives_an_error(tmp_path, marker, number):
+def test_a_route_id_that_is_no_text_gives_an_error(tmp_path, marker, number, index):
     project, store, _ = shipped(tmp_path, "plain")
     plan = stored_plan(store)
     plan["route_id"] = number
     with closing(database(store)) as db:
         db.execute("UPDATE route_events SET payload = ?", (json.dumps(plan).encode(),))
+    if index == "rebuilt":
+        rebuild(store, "route_index", "SELECT 1")
     agr_ok(project, "config", "trust", "--check")
     agr_ok(project, "config", "trust", "--without-review")
     agr_ok(project, "list")
-    done = agr(project, "exec", str(number), "--no-channel")
-    assert done.returncode == 1 and b"unknown planned route" in done.stderr and not marker.exists()
+    for argv in (["exec", str(number), "--no-channel"], ["send", str(number), "x"], ["interrupt", str(number)]):
+        done = agr(project, *argv)
+        assert done.returncode == 1 and b"unknown planned route" in done.stderr and not marker.exists()
 
 
 def test_a_message_goes_only_to_the_socket_of_the_route(tmp_path):
@@ -408,6 +745,11 @@ def test_a_message_goes_only_to_the_socket_of_the_route(tmp_path):
             assert agr(project, *argv).returncode == 1
             with pytest.raises(TimeoutError):
                 server.accept()
+        # Also while the stored process runs, nobody is told to use the directory of that program.
+        resumable(store, route, ["codex", "exec", "--json", "--", "x"], socket=str(address.parent / "a/b/c" / address.name),
+                  exec_process=capture_process_identity(os.getpid()))
+        done = agr(project, "interrupt", route)
+        assert done.returncode == 1 and b"no live agr exec worker" in done.stderr
 
 
 @pytest.mark.parametrize("change, reason", [
@@ -498,7 +840,9 @@ def test_a_store_that_could_read_differently_later_is_approved_only_without_a_re
     done = agr(project, "config", "trust")
     assert done.returncode == 1 and reason.encode() in done.stderr and b"--without-review" in done.stderr
     assert snapshot(store) == before and entries() == []
-    assert json.loads(agr_ok(project, "config", "trust", "--without-review"))["status"] == "approved"
+    approved = json.loads(agr_ok(project, "config", "trust", "--without-review"))
+    assert approved["status"] == "approved" and reason in approved["state_directory"]["commands_error"]
+    assert "commands_error" not in json.loads(agr_ok(project, "config", "trust"))["state_directory"]
 
 
 def test_a_depth_limit_gives_every_reader_the_same_answer():
@@ -594,6 +938,25 @@ def test_a_worker_goes_on_when_nothing_can_be_stored(tmp_path, monkeypatch, capf
     monkeypatch.setattr(routes, "append_route_records", full)
     assert main(["exec", route, "--no-channel", "--no-user-config"]) == 0
     assert marker.exists() and "No space left on device" in capfd.readouterr().err
+
+
+def test_the_start_of_a_worker_is_stored_later_when_the_store_was_busy(tmp_path, monkeypatch, capfd, marker):
+    repo = make_repo(tmp_path / "repo")
+    route = plan_route(repo)
+    monkeypatch.chdir(repo)
+    real, calls = append_route_records, []
+
+    def busy_once(root, records, **kwargs):
+        calls.append(records)
+        if len(calls) == 1:
+            raise AgRouteError("database is locked")
+        return real(root, records, **kwargs)
+
+    monkeypatch.setattr(routes, "append_route_records", busy_once)
+    assert main(["exec", route, "--no-channel", "--no-user-config"]) == 0
+    assert marker.exists() and "database is locked" in capfd.readouterr().err
+    stored = route_store.read_route_records(repo / ".git" / "agroute")
+    assert [record["format"] for record in stored[-2:]] == ["agroute-route-attach-v1", "agroute-route-ended-v1"]
 
 
 @pytest.mark.parametrize("busy", ["project lock", "usage.lock", "shared directory", "database"])

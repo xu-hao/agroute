@@ -2,6 +2,37 @@
 
 ## Unreleased
 
+- **Clearer errors around state directories (#327).** `agr send` and `agr interrupt` waited or said that
+  there is no live worker when the worker was started with another `XDG_RUNTIME_DIR`. They now stop at
+  once and name the value to set. `agr exec` and `agr send` no longer end with a traceback for a stored
+  route ID that is not text. `agr config trust --without-review` also prints why the stored commands could
+  not be shown, and `--check` no longer prints a negative number of unreadable records while another
+  process writes. Lists no longer name a project outside Git whose `.agroute` has no permission. When
+  that directory links back to itself or to a missing directory, or is a file, a command that has to
+  write now names it, also with `--state-dir`. When `agr` cannot read a state directory of another
+  project or its Git metadata, lists give the reason, and no longer advise to approve or delete it.
+  `scripts/migrate-routes.py --all-registered` stopped at a state directory or project without
+  permission. It now names it, migrates the others and exits 3. It also does so when `store.json` is not
+  a regular file, which it left out without a message, and when Git cannot use the repository, for which
+  it said that the checkout is gone. Lists no longer end with a traceback for a registered path that no
+  file can have. A `Router` for a project below a closed directory raises `AgRouteError`, not
+  `PermissionError`. The credit calibration also uses the state directory of a repository whose last used
+  checkout is gone, such as a removed worktree, as the lists do.
+- **Escape worker text in errors and wait for a worker that is ending (#335).** `agr interrupt`
+  printed the error of a worker as it was, with control characters and at any length. `agr interrupt`
+  and `agr send` now escape such text and show at most 500 characters. `agr send` waits up to 5 seconds
+  for a worker that is ending before it refuses. Without `/proc`, an old start time in another language
+  could make a running process look ended.
+  When Codex refused a message, `agr send` reported success and the message was lost. It now waits for
+  the answer and reports the refusal, or that no answer came.
+- **Run only one worker on a route (#328).** Several `agr exec` commands started at once on one route
+  all ran the worker. Now one runs it. The others stop with an error that names the process number of
+  the running worker, and leave its output files alone. If `agr exec` was killed and its worker still
+  runs, the route can be run again when that worker has ended. A worker that an earlier version started,
+  or that only `agr hook` found, does not block the route.
+  `agr send` names such a worker too. With the same file for `--output-file` and
+  `--stderr-file`, one stream overwrote the other; the file now gets both. On systems without `/proc`,
+  a running process looked ended when `agr` ran with another time zone.
 - **Do not offer an agent on a free plan (#329).** After a paid subscription ended, `agr` ignored the
   report of a free plan and kept the last paid one, so Codex still showed `pro-100` and `OK`, and
   `agr candidates` still offered it with the credit of that plan. A report of a free plan now
@@ -27,9 +58,9 @@
   configuration, prompt or usage file that is not valid UTF-8, for a configuration, state, shared or
   client directory whose symbolic link leads back to itself, and for a directory without permission.
   It now stops with an error that names the path. Hooks still never fail. A registered repository
-  without permission is left out and no longer stops commands in the others. `agr exec` starts no
-  worker when it cannot write to the state directory, and returns the exit code of the worker when
-  the directory becomes closed later. A project `agroute.toml` that links to itself was ignored
+  without permission is left out without a message and no longer stops commands in the others.
+  `agr exec` starts no worker when it cannot write to the state directory, and returns the exit code of
+  the worker when the directory becomes closed later. A project `agroute.toml` that links to itself was ignored
   without a message and is now an error.
 - **Handle repository paths that are not UTF-8 and paths that start with a tilde (#320).**
   `agr` ended with a traceback in a Git repository whose path is not valid UTF-8. Commands, hooks,
@@ -133,8 +164,9 @@
   Before, they made commands hang or stop with a traceback. A `codex` that ends at once while `agr`
   reads its quota gives the error "ended without a quota response", no longer sometimes "Broken pipe".
 
-- **Damaged stores and busy locks stop less (#317).** `agr list`, `agr show` and `agr tui` leave out a
-  state directory of another repository that cannot be read, and name it. `agr exec` never stops a worker, or
+- **Damaged stores and busy locks stop less (#317).** `agr list`, `agr show` and `agr tui` leave out
+  another repository whose route database is damaged, and name it. One without permission is left
+  out without a message (#324). `agr exec` never stops a worker, or
   changes its exit code, because it could not store something. `agr hook` waits at most four seconds for
   locks. `agr send` uses only the socket path that it computes, and a stored route is found only under its
   own route ID.

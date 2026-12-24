@@ -1112,8 +1112,7 @@ def set_agent_plan_in_config(
         if config_path is not None:
             target_path = resolve_path(expand_path(config_path, "config set-plan"), "config set-plan")
         else:
-            base_dir = resolve_path(project if project is not None else ".", "config set-plan")
-            target_path = resolve_path(base_dir / "agroute.toml", "config set-plan")
+            target_path = resolve_path(Path(project if project is not None else ".") / "agroute.toml", "config set-plan")
     else:
         if config_path is not None:
             target_path = resolve_path(expand_path(config_path, "config set-plan"), "config set-plan")
