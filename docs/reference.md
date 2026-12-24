@@ -1154,6 +1154,18 @@ code. It writes `agroute-route-attach-v1` with the child's process identity at l
 Another `agr exec` turn on an unclosed route reattaches a new worker and restores its
 active status until that turn ends. Unknown and closed routes are refused.
 
+A route has one running worker at a time. While one runs, another `agr exec` on the route stops with
+an error that names its process number, and changes nothing. Wait until the worker ends, or stop it.
+This also holds after the `agr exec` of that worker was killed, for a worker recorded with `agr attach`,
+and for a worker that runs `agr exec` on its own route. A worker that has ended does not block the route.
+Records of `agr exec` and `agr attach` with a `worker_process` have `recorded_by` set to `exec` or
+`attach`. A record without it does not block: `agr hook` finds its worker by agent and model and can be
+wrong, and earlier versions wrote no `recorded_by`. A process recorded with `agr attach` does not block
+the commands that it starts itself, such as the shell that runs `agr exec`.
+
+`--output-file` and `--stderr-file` can name the same file. It then gets both streams in the order in
+which they are written.
+
 (claude-cli-permissions)=
 ### Permissions of Claude CLI workers
 
@@ -1320,10 +1332,18 @@ outside the project). Without recorded output files the
 resumed turn writes its stream to `<state_root>/exec/<route_id>.resume.log` and its stderr to
 `<state_root>/exec/<route_id>.resume.stderr.log`, so the stream stays collectable by
 `howhard usage collect`.
+If a worker of the route still runs but takes no messages, for example because it is ending or its
+`agr exec` was killed, `agr send` waits up to 5 seconds for it to end. Then it stops with an error
+and resumes nothing.
+`agr send` waits for Codex to accept the message, at most 25 seconds. If Codex refuses it or gives no
+answer, the command stops with an error and does not send it again. Without an answer, the worker may
+still have the message.
 
 **`agr interrupt <route_id>`** stops the current turn of the route's live `agr exec` worker
 and prints the same shape with `"action": "interrupt"`. The worker reports the interrupted
 turn as its result; unless a message is queued, the channel then closes and the worker exits.
+If a worker refuses a message or an interrupt, the error shows its answer with control characters escaped and at
+most 500 characters long.
 
 Both commands (and `agr exec`) enforce store project identity before acting on a route, and
 are refused (exit 1) for unknown or closed routes, for routes no `agr exec` has run, for
@@ -2060,6 +2080,9 @@ verified and model-reported counts:
     route's live `owner_process`; a worker from another session is never bound. With no known
     owner, or no descendant, nothing is bound and the hook records the synchronous
     `cli_exit` ended event as before.
+    On systems without `/proc`, start times stored by earlier versions have no time zone. A process with
+    the same number that started within 14 hours of such a time counts as the recorded one, so its route
+    can stay open; close it with `agr close`.
     `invoke_subagent` binds its returned `conversationId` as `subagent_id` for targeted kills,
     on the route its `Prompt` token names or the one open matching route; a synchronous
     `Agent` completion or `close_agent` ends a route only when exactly one resolves.

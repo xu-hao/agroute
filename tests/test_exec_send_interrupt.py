@@ -6,12 +6,15 @@ protocol (tests/fixtures/fake_host_worker.py); no real CLI, network or user dire
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -20,11 +23,11 @@ import time
 
 import pytest
 
-from agroute import AgRouteError, Router, routes
+from agroute import AgRouteError, Router, exec_channel, liveness, routes
 from agroute.cli import main
 from agroute.exec_channel import EXEC_CHANNEL_FORMAT, channel_paths, load_channel_meta, write_channel_meta
-from agroute.liveness import is_process_alive
-from agroute.route_store import ROUTE_ATTACH_FORMAT, read_route_records
+from agroute.liveness import capture_process_identity, is_process_alive
+from agroute.route_store import ROUTE_ATTACH_FORMAT, append_route_records, read_route_records
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -1379,3 +1382,483 @@ def test_resume_with_text_that_is_not_utf8_gives_a_clear_error(harness):
     )
     assert done.returncode == 1 and b"unable to read the standard input" in done.stderr
     assert b"Traceback" not in done.stderr
+
+
+def _workers(harness, rid) -> list[dict]:
+    return [row["worker_process"] for row in read_route_records(harness.router.config.state_root)
+            if row["route_id"] == rid and "worker_process" in row]
+
+
+def _waiting_worker(harness, tmp_path) -> list[str]:
+    """A worker without a message channel that runs until `tmp_path/ready` exists."""
+    return ["--", "sh", "-c", f"echo $$ >> '{tmp_path}/started'; echo output; "
+            f"while [ ! -e '{tmp_path}/ready' ]; do sleep 0.05; done"]
+
+
+@pytest.mark.parametrize("with_channel", [True, False])
+def test_one_of_several_execs_started_at_once_runs_the_worker(harness, monkeypatch, tmp_path, with_channel):
+    monkeypatch.setenv("FAKE_STEPS", "20")
+    rid = harness.plan("claude", "claude-opus-5-5", "high")
+    outputs = [tmp_path / f"{number}.out" for number in range(3)]
+    for path in outputs[:2]:  # the third does not exist yet
+        path.write_text("earlier\n", encoding="utf-8")
+    command = [] if with_channel else _waiting_worker(harness, tmp_path)
+    procs = [harness.exec(rid, "--output-file", str(path), *command) for path in outputs]
+    _wait(lambda: sum(proc.poll() is not None for proc in procs) == 2, timeout=30, what="two refusals")
+    [winner] = [number for number, proc in enumerate(procs) if proc.poll() is None]
+    [worker] = _workers(harness, rid)
+    for number, proc in enumerate(procs):
+        if number != winner:
+            assert proc.returncode == 1
+            assert f"already has a running worker (process {worker['pid']})" in proc.stderr.read().decode()
+            assert (outputs[number].read_text(encoding="utf-8") == "earlier\n") if number < 2 else (
+                not outputs[number].exists())
+    assert load_channel_meta(harness.router.config.state_root, rid)["exec_process"]["pid"] == procs[winner].pid
+    (tmp_path / "ready").touch()
+    assert procs[winner].wait(timeout=30) == 0
+    assert "earlier" not in outputs[winner].read_text(encoding="utf-8")
+    started = harness.entries("argv") if with_channel else (tmp_path / "started").read_text().split()
+    assert len(started) == 1 and harness.ended(rid) == [0]
+
+
+def test_a_refused_exec_changes_nothing_and_a_killed_exec_leaves_its_worker_protected(harness, tmp_path):
+    rid = harness.plan("codex", "gpt-6.2-sol", "high")
+    out, pipe = tmp_path / "worker.out", tmp_path / "pipe"
+    os.mkfifo(pipe)
+    first = harness.exec(rid, "--output-file", str(out), *_waiting_worker(harness, tmp_path))
+    _wait(lambda: out.exists() and out.read_text() == "output\n" and _workers(harness, rid), what="worker")
+    [worker] = _workers(harness, rid)
+    folder = harness.router.config.state_root
+
+    def state():
+        return read_route_records(folder), {path.name: path.read_bytes() for path in (folder / "exec").iterdir()}
+
+    before = state()
+    for killed in (False, True):
+        if killed:
+            first.kill()
+            first.wait(timeout=10)
+        # The worker is a known host CLI here, so this command would also make a socket.
+        for target in (out, tmp_path / "new" / "file", pipe):  # nobody reads the pipe
+            second = harness.exec(rid, "--output-file", str(target), "--", "codex", "exec", "--json", "task")
+            assert second.wait(timeout=20) == 1
+            assert f"already has a running worker (process {worker['pid']})" in second.stderr.read().decode()
+        assert state() == before and out.read_text() == "output\n" and not (tmp_path / "new").exists()
+    (tmp_path / "ready").touch()
+    _wait(lambda: not is_process_alive(worker), what="worker to end")
+    again = harness.exec(rid, "--output-file", str(out), "--", "sh", "-c", "echo again")
+    assert again.wait(timeout=20) == 0 and out.read_text() == "again\n"
+
+
+def test_only_a_live_worker_of_another_command_blocks_exec(harness):
+    rid = harness.plan("codex", "gpt-6.2-sol", "high")
+    other = subprocess.Popen(["sleep", "60"])
+    try:
+        live, ancestor = (capture_process_identity(pid) for pid in (other.pid, os.getpid()))
+
+        def run(identity, **mark) -> int:
+            append_route_records(harness.router.config.state_root, [{
+                "format": ROUTE_ATTACH_FORMAT, "route_id": rid, "attached_at": "2026-12-01T00:00:00Z",
+                "worker_process": identity, **mark}])
+            return harness.exec(rid, "--", "true").wait(timeout=20)
+
+        assert run({**live, "start_token": "1"}, recorded_by="exec") == 0  # the process number was used again
+        assert run({**live, "start_token": None}, recorded_by="exec") == 0
+        assert run({**live, "boot_id": "an earlier start"}, recorded_by="exec") == 0
+        assert run(live) == 0  # of the hook, which guesses, or of an earlier version
+        # The shell that runs `agr exec` can be recorded as the worker.
+        assert harness.cli("attach", rid, "--worker-pid", str(os.getpid()))[0] == 0
+        assert harness.exec(rid, "--", "true").wait(timeout=20) == 0
+        assert harness.cli("attach", rid, "--worker-pid", str(other.pid))[0] == 0
+        assert harness.exec(rid, "--", "true").wait(timeout=20) == 1
+        assert run(ancestor) == 1  # a later record does not hide the worker
+    finally:
+        other.kill()
+        other.wait()
+    assert harness.exec(rid, "--", "true").wait(timeout=20) == 0
+
+
+def test_a_worker_cannot_start_a_second_worker_on_its_own_route(harness, tmp_path):
+    rid = harness.plan("codex", "gpt-6.2-sol", "high")
+    # The shortened route ID passes the check of the command for recursion.
+    command = [sys.executable, "-m", "agroute", "exec", rid[:-1], *harness.flags, "--", "touch", str(tmp_path / "inner")]
+    script = tmp_path / "worker.sh"
+    script.write_text(shlex.join(command) + "\necho code $?\n", encoding="utf-8")
+    out, err = harness.exec(rid, "--", "sh", str(script)).communicate(timeout=30)
+    assert out == b"code 1\n" and b"already has a running worker" in err and b"wait until it ends or stop it" in err
+    assert not (tmp_path / "inner").exists() and len(_workers(harness, rid)) == 1
+
+
+def test_a_worker_that_the_hook_guessed_does_not_block_exec(harness, monkeypatch):
+    for name in ("AGROUTE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CLAUDE_SESSION_ID"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "conversation")
+    codex = harness.bin / "codex"
+    codex.write_text(f"#!{sys.executable}\nprint('up', flush=True)\nimport time\ntime.sleep(60)\n", encoding="utf-8")
+    first, second = (harness.router.plan("agy", {
+        "decision_id": digit * 64, "chosen": {"model": "codex/gpt-6.2-sol", "effort": "high"},
+    }, prompt="x", pid=os.getpid(), session_id="conversation", now=f"2026-12-01T00:0{digit}:00Z")["route_id"]
+        for digit in "12")
+    out = harness.tmp / "first.out"
+    harness.exec(first, "--output-file", str(out), "--", "timeout", "60", "codex", "exec", "--model", "gpt-6.2-sol", "x")
+    _wait(lambda: out.exists() and out.read_text() == "up\n", what="wrapped worker")
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({
+        "conversationId": "conversation", "workspacePaths": [str(harness.repo)], "cwd": str(harness.repo),
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "codex exec --model gpt-6.2-sol question"}}})))
+    assert harness.cli("hook", "post-tool", "--host", "agy")[0] == 0
+    [guess] = _workers(harness, second)
+    assert is_process_alive(guess)
+    assert harness.exec(second, "--", "sh", "-c", "exit 7").wait(timeout=20) == 7
+
+
+def test_exec_waits_for_the_reader_of_a_pipe_without_the_lock(harness, monkeypatch, tmp_path):
+    rid = harness.plan("codex", "gpt-6.2-sol", "high")
+    pipe, connected, seen, real = tmp_path / "pipe", threading.Event(), [], routes._usage_locked
+    os.mkfifo(pipe)
+
+    def read():
+        with pipe.open("rb") as handle:
+            connected.set()
+            seen.append(handle.read())
+
+    @contextlib.contextmanager
+    def locked_store(config):
+        seen.append(connected.wait(3))
+        with real(config):
+            yield
+
+    monkeypatch.setattr(routes, "_usage_locked", locked_store)
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    assert routes.exec_plan_route(harness.router.config, rid, ["echo", "text"], output_file=pipe,
+                                  stdin=subprocess.DEVNULL) == 0
+    reader.join(timeout=10)
+    assert seen[0] is True and b"text\n" in seen
+
+
+def test_send_shows_why_the_resumed_command_was_refused(harness, monkeypatch):
+    monkeypatch.setenv("FAKE_STEPS", "1")
+    rid = harness.plan("claude", "claude-opus-5-5", "high")
+    assert harness.exec(rid, "--output-file", str(harness.tmp / "out")).wait(timeout=30) == 0
+    other = subprocess.Popen(["sleep", "60"])
+    monkeypatch.setattr(exec_channel, "_ENDING_WAIT_S", 0.3, raising=False)
+    try:
+        assert harness.cli("attach", rid, "--worker-pid", str(other.pid))[0] == 0
+        rc, _, err = harness.cli("send", rid, "hello")
+        assert rc == 1 and f"send: route '{rid}' already has a running worker (process {other.pid})" in err
+        assert not list((harness.router.config.state_root / "exec").glob("*.resume.*"))  # nothing was started
+    finally:
+        other.kill()
+        other.wait()
+
+
+def test_send_does_not_repeat_the_text_of_a_worker_as_a_reason(harness, monkeypatch):
+    monkeypatch.setenv("FAKE_STEPS", "1")
+    rid = harness.plan("claude", "claude-opus-5-5", "high")
+    assert harness.exec(rid).wait(timeout=30) == 0
+    log_file = channel_paths(harness.router.config.state_root, rid)[0].with_suffix(".resume.stderr.log")
+    log_file.write_text("agroute: error: earlier\n", encoding="utf-8")
+    (harness.bin / "claude").write_text("#!/bin/sh\nprintf 'agroute: error: \\033[31mfake\\n' >&2\nexit 3\n")
+    monkeypatch.setattr(exec_channel, "control_request", lambda *args, **kwargs: None)  # sees only the end
+    rc, _, err = harness.cli("send", rid, "hello")
+    assert "\x1b[31mfake" in log_file.read_text(encoding="utf-8")
+    assert rc == 1 and err == f"agroute: error: send: resumed agr exec exited with code 3; see {log_file}\n"
+
+
+@pytest.mark.parametrize("with_channel", [True, False])
+def test_both_outputs_can_share_one_file(harness, monkeypatch, tmp_path, with_channel):
+    monkeypatch.setenv("FAKE_STEPS", "1")
+    rid = harness.plan("claude", "claude-opus-5-5", "high")
+    both, link = tmp_path / "both", tmp_path / "link"
+    link.symlink_to(both)
+    if with_channel:
+        claude = harness.bin / "claude"
+        claude.write_text(claude.read_text().replace("import sys\n", "import sys\nprint('error text', file=sys.stderr)\n", 1))
+        command = []
+    else:
+        command = ["--", "sh", "-c", "echo error text >&2; echo result; echo more >&2"]
+    proc = harness.exec(rid, "--output-file", str(both), "--stderr-file", str(link), *command)
+    assert proc.wait(timeout=30) == 0
+    lines = both.read_text(encoding="utf-8").splitlines()
+    assert lines[0] == "error text"
+    assert [json.loads(line) for line in lines[1:]] if with_channel else lines[1:] == ["result", "more"]
+
+
+def test_the_start_time_of_ps_does_not_depend_on_the_time_zone(monkeypatch, tmp_path):
+    ps = tmp_path / "ps"
+    ps.write_text("#!/bin/sh\necho \"1 S $(date -d @1764540000 '+%a %b %e %T %Y') program\"\n", encoding="utf-8")
+    ps.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(liveness, "_inspect_pid", lambda pid, **_: liveness._parse_ps_entry(pid))  # as without /proc
+    monkeypatch.setenv("TZ", "UTC0")
+    identity = capture_process_identity(os.getpid())
+    monkeypatch.setenv("TZ", "JST-9")
+    assert capture_process_identity(os.getpid()) == identity and is_process_alive(identity)
+    assert not is_process_alive({**identity, "start_token": "Sun Nov 30 10:00:00 2025 UTC"})
+    # An earlier version stored local time without its zone. No zone is more than 14 hours from UTC.
+    for stored, alive in (("Sun Nov 30 08:00:00 2025", True), ("Mon Dec  1 12:00:00 2025", True),
+                          ("Sun Nov 30 07:59:59 2025", False), ("Mon Dec  1 12:00:01 2025", False),
+                          ("Sun Aug 30 22:00:00 2025", False), ("1764540000", False),  # the last is from /proc
+                          ("Mar 2 Dic 12:00:00 2025", True), ("Tue Dec 99 99:99:99 2025", True),
+                          ("30. Nov. 22:00:00 2025", True), ("Sun Nov 30 22:00:00 99999", True)):
+        assert is_process_alive({**identity, "start_token": " ".join(stored.split())}) is alive, stored
+
+
+@pytest.mark.parametrize(("host", "model"), [("claude", "claude-opus-5-5"), ("codex", "gpt-6.2-sol")])
+def test_interrupt_escapes_and_shortens_the_error_of_a_worker(harness, monkeypatch, host, model):
+    monkeypatch.setenv("FAKE_STEPS", "60")
+    worker = harness.bin / host
+    worker.write_text(worker.read_text().replace("import fake_host_worker\n", """import fake_host_worker
+plain = fake_host_worker.out
+def out(message):
+    if message.get("type") == "control_response":
+        message["response"].update(subtype="error", error=text)
+    elif message.get("id") and message.get("result") == {}:
+        message = {"id": message["id"], "error": text}
+    plain(message)
+text = "\\x1b[31mred\\x07\\nagroute: error: false\\x9b" + "x" * 100000
+fake_host_worker.out = out
+"""))
+    rid = harness.plan(host, model, "high")
+    harness.exec(rid)
+    _wait(lambda: harness.entries("turn_started"), what="first turn")
+    rc, _, err = harness.cli("interrupt", rid)
+    assert rc == 1 and f"{host} refused" in err and "\\x1b[31mred\\x07\\nagroute: error: false\\x9bxxx" in err
+    assert err.endswith("...\n") and err[:-1].isprintable() and len(err) < 700
+
+
+def test_send_waits_for_a_worker_that_is_ending(harness, monkeypatch):
+    monkeypatch.setenv("FAKE_STEPS", "1")
+    rid = harness.plan("claude", "claude-opus-5-5", "high")
+    assert harness.exec(rid).wait(timeout=30) == 0
+    claude = harness.bin / "claude"
+    claude.write_text(claude.read_text().replace(
+        "raise SystemExit(fake_host_worker.main('claude'))",
+        "code = fake_host_worker.main('claude')\nimport time\ntime.sleep(1)\nraise SystemExit(code)"))
+    real, started = exec_channel._route_lock, []
+
+    @contextlib.contextmanager
+    def lock(*args):  # another command resumes the route first, and its worker is ending when this one goes on
+        if not started:
+            ends = len(harness.entries("stdin_eof"))
+            started.append(harness.exec(rid))
+            _wait(lambda: len(harness.entries("stdin_eof")) > ends, what="worker to end")
+        with real(*args):
+            yield
+
+    monkeypatch.setattr(exec_channel, "_route_lock", lock)
+    rc, resumed, err = harness.cli("send", rid, "hello")
+    assert rc == 0 and resumed["mode"] == "resumed", err
+    assert started[0].wait(timeout=20) == 0
+    harness.wait_resumed(rid, resumed, 3)
+    assert harness.entries("turn_started") == ["first task", "first task", "hello"]
+
+
+def test_send_waits_for_a_worker_whose_exec_is_gone(harness, monkeypatch):
+    monkeypatch.setenv("FAKE_STEPS", "1")
+    rid = harness.plan("claude", "claude-opus-5-5", "high")
+    assert harness.exec(rid).wait(timeout=30) == 0
+    other = subprocess.Popen(["sleep", "1.5"])
+    try:
+        assert harness.cli("attach", rid, "--worker-pid", str(other.pid))[0] == 0
+        rc, resumed, err = harness.cli("send", rid, "hello")
+        assert rc == 0 and resumed["mode"] == "resumed", err
+        harness.wait_resumed(rid, resumed, 2)
+    finally:
+        other.kill()
+        other.wait()
+
+
+def test_send_reports_the_error_of_a_live_worker_and_does_not_send_twice(harness, monkeypatch):
+    monkeypatch.setenv("FAKE_STEPS", "1")
+    rid = harness.plan("claude", "claude-opus-5-5", "high")
+    assert harness.exec(rid).wait(timeout=30) == 0
+    replies = [None, {"ok": False, "error": "no answer\x1b[31m"}]
+    monkeypatch.setattr(exec_channel, "control_request", lambda *args, **kwargs: replies.pop(0))
+    rc, _, err = harness.cli("send", rid, "hello")
+    assert rc == 1 and err == "agroute: error: send: no answer\\x1b[31m\n"
+    assert harness.entries("turn_started") == ["first task"]
+
+
+def _finished_route(harness, monkeypatch) -> str:
+    monkeypatch.setenv("FAKE_STEPS", "1")
+    rid = harness.plan("claude", "claude-opus-5-5", "high")
+    assert harness.exec(rid).wait(timeout=30) == 0
+    return rid
+
+
+def _at_each_lock(monkeypatch, action) -> list:
+    """Call `action(number)` before each time that `agr send` takes the lock of the route."""
+    real, taken = exec_channel._route_lock, []
+
+    @contextlib.contextmanager
+    def lock(*args):
+        taken.append(args)
+        action(len(taken))
+        with real(*args):
+            yield
+
+    monkeypatch.setattr(exec_channel, "_route_lock", lock)
+    return taken
+
+
+def test_sends_that_wait_for_the_same_worker_do_not_wait_for_each_other(harness, monkeypatch):
+    rid = _finished_route(harness, monkeypatch)
+    monkeypatch.setattr(exec_channel, "_ENDING_WAIT_S", 1.0)
+    other, refused = subprocess.Popen(["sleep", "60"]), []
+
+    def send():
+        with pytest.raises(AgRouteError, match="already has a running worker"):
+            harness.router.send_route(rid, "hello")
+        refused.append(time.monotonic() - start)
+
+    try:
+        assert harness.cli("attach", rid, "--worker-pid", str(other.pid))[0] == 0
+        threads = [threading.Thread(target=send) for _ in range(5)]
+        start = time.monotonic()
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        assert len(refused) == 5 and min(refused) >= 1 and max(refused) < 3
+    finally:
+        other.kill()
+        other.wait()
+
+
+def test_send_reaches_a_worker_that_starts_while_it_waits(harness, monkeypatch):
+    rid = _finished_route(harness, monkeypatch)
+    monkeypatch.setenv("FAKE_STEPS", "40")
+    other = subprocess.Popen(["sleep", "60"])
+
+    def start_worker(number):
+        if number == 2:
+            other.kill()
+            other.wait()
+            harness.exec(rid)
+            _wait(lambda: len(harness.entries("turn_started")) == 2, what="new worker")
+
+    try:
+        assert harness.cli("attach", rid, "--worker-pid", str(other.pid))[0] == 0
+        _at_each_lock(monkeypatch, start_worker)
+        rc, sent, err = harness.cli("send", rid, "hello")
+        assert rc == 0 and sent["mode"] == "live", err
+    finally:
+        other.kill()
+        other.wait()
+
+
+def test_send_waits_for_an_exec_whose_worker_has_ended(harness, monkeypatch):
+    rid = _finished_route(harness, monkeypatch)
+    folder = harness.router.config.state_root
+    other = subprocess.Popen(["sleep", "60"])
+
+    def change(number):
+        if number == 1:
+            write_channel_meta(folder, rid, {**load_channel_meta(folder, rid),
+                                             "exec_process": capture_process_identity(other.pid)})
+        elif number == 3:
+            other.kill()
+            other.wait()
+
+    try:
+        taken = _at_each_lock(monkeypatch, change)
+        rc, resumed, err = harness.cli("send", rid, "hello")
+        assert rc == 0 and resumed["mode"] == "resumed" and len(taken) == 3, err
+        harness.wait_resumed(rid, resumed, 2)
+    finally:
+        other.kill()
+        other.wait()
+
+
+def test_send_escapes_the_stored_reason(harness):
+    rid = harness.plan("claude", "claude-opus-5-5", "high")
+    write_channel_meta(harness.router.config.state_root, rid, {
+        "format": EXEC_CHANNEL_FORMAT, "steerable": False, "reason": "\x1b[31mred" + "x" * 1000})
+    rc, _, err = harness.cli("send", rid, "hello")
+    assert rc == 1 and "without an input channel (\\x1b[31mredxxx" in err
+    assert err.endswith("...)\n") and err[:-1].isprintable() and len(err) < 700
+
+
+def test_send_reports_that_codex_refused_the_message(harness, monkeypatch):
+    monkeypatch.setenv("FAKE_STEPS", "20")
+    codex = harness.bin / "codex"
+    codex.write_text(codex.read_text().replace("import fake_host_worker\n", """import fake_host_worker
+plain = fake_host_worker.out
+def out(message):
+    result = message.get("result") or {}
+    if "turnId" in result or (result.get("turn") or {}).get("id") == "turn-2":
+        message = {"id": message["id"], "error": {"message": "x"} if "turnId" in result else "no\\x1b[31m"}
+    plain(message)
+fake_host_worker.out = out
+"""))
+    rid = harness.plan("codex", "gpt-6.2-sol", "high")
+    harness.exec(rid)
+    _wait(lambda: harness.entries("turn_started"), what="first turn")
+    rc, _, err = harness.cli("send", rid, "hello")
+    assert rc == 1 and err == "agroute: error: send: codex refused turn/start: no\\x1b[31m\n"
+    assert [entry["method"] for entry in harness.entries("stdin")][-2:] == ["turn/steer", "turn/start"]
+
+
+def test_codex_send_without_an_answer_claims_nothing_and_sends_once(monkeypatch):
+    monkeypatch.setattr(exec_channel, "_RESPONSE_TIMEOUT_S", 0.2)
+    channel, written = exec_channel.CodexChannel([], "first"), []
+    channel.bind(written.append)
+    channel.ready, channel.thread_id = True, "thread"
+    with pytest.raises(AgRouteError, match="did not answer turn/start") as error:
+        channel.send("hello")
+    assert "refused" not in str(error.value) and len(written) == 1
+
+
+def test_a_control_request_without_an_answer_gives_a_clear_error(tmp_path):
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(str(tmp_path / "s"))
+        server.listen(1)
+        with pytest.raises(AgRouteError, match="agr exec did not answer"):
+            exec_channel.control_request(tmp_path / "s", {"op": "ping"}, timeout=0.1)
+
+
+@pytest.mark.parametrize("unanswered", ["the start of the thread", "turn/steer", "turn/start"])
+def test_one_limit_holds_for_all_answers_that_a_message_needs(monkeypatch, unanswered):
+    monkeypatch.setattr(exec_channel, "_SEND_TIMEOUT_S", 0.3)  # the limit of one answer stays 15 seconds
+    channel = exec_channel.CodexChannel([], "first")
+    channel.ready, channel.thread_id, channel.active_turn = unanswered != "the start of the thread", "thread", "turn-1"
+
+    def write(data):
+        request = json.loads(data)
+        if request["method"] != unanswered:
+            channel.handle_line(json.dumps({"id": request["id"], "error": "no active turn"}).encode() + b"\n")
+
+    channel.bind(write)
+    start = time.monotonic()
+    with pytest.raises(AgRouteError, match="did not answer"):
+        channel.send("hello")
+    assert time.monotonic() - start < 5
+
+
+def test_send_does_not_ask_a_closing_exec_again(harness, monkeypatch):
+    rid = _finished_route(harness, monkeypatch)
+    other, asked, real = subprocess.Popen(["sleep", "60"]), [], exec_channel.control_request
+
+    def request(path, message, **kwargs):
+        if message["op"] != "send":
+            return real(path, message, **kwargs)
+        asked.append(message)
+        return {"ok": False, "closing": True}
+
+    def end_worker(number):
+        if number == 4:
+            other.kill()
+            other.wait()
+
+    try:
+        assert harness.cli("attach", rid, "--worker-pid", str(other.pid))[0] == 0
+        monkeypatch.setattr(exec_channel, "control_request", request)
+        taken = _at_each_lock(monkeypatch, end_worker)
+        rc, resumed, err = harness.cli("send", rid, "hello")
+        assert rc == 0 and resumed["mode"] == "resumed", err
+        assert len(taken) == 4 and len(asked) == 2  # once before the lock and once under it
+        harness.wait_resumed(rid, resumed, 2)
+    finally:
+        other.kill()
+        other.wait()
