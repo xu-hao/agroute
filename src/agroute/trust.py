@@ -15,9 +15,9 @@ import shlex
 import stat
 import sys
 
-from .files import TEMPORARY_NAME, atomic_write, locked, read_regular
+from .files import TEMPORARY_NAME, atomic_write, expand_path, locked, read_regular
 from .state import StoreWriteError, default_state_directory, git_path, named_git_places
-from .validation import AgRouteError
+from .validation import AgRouteError, displayable
 
 APPROVAL_FORMAT = "agroute-config-approval-v1"
 STORE_FORMAT = "agroute-config-approvals-v1"
@@ -36,10 +36,14 @@ class ConfigApprovalError(AgRouteError):
         self.details = {"config_approval": report}
 
 
+def config_home() -> Path:
+    base = os.environ.get("XDG_CONFIG_HOME")
+    return expand_path(base, "XDG_CONFIG_HOME") if base else Path.home() / ".config"
+
+
 def approvals_path() -> Path:
     """The per-user approval file. It sits beside the user configuration, never in a repository."""
-    base = os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
-    return (Path(base).expanduser() / "agroute" / "approvals.json").resolve()
+    return (config_home() / "agroute" / "approvals.json").resolve()
 
 
 def covered_settings(override: dict) -> dict:
@@ -65,14 +69,34 @@ def _printable(text: str) -> str:
 def _shell_word(path) -> str:
     """One shell argument: quoted, and without a raw control character or undecodable byte."""
     text = os.fspath(path)
-    if text.isprintable():
+    # Commands are printed on standard error. A character that it does not have is escaped too.
+    encoding = getattr(sys.stderr, "encoding", None) or "utf-8"
+
+    def plain(part):
+        return part.isprintable() and part.encode(encoding, "ignore").decode(encoding) == part
+
+    if plain(text):
         return shlex.quote(text)
     # The `$'...'` form of bash, zsh and ksh. A path that is not valid UTF-8 gives its bytes back.
     escaped = "".join(
-        "\\" + ch if ch in "\\'" else ch if ch.isprintable() else "".join(f"\\x{b:02x}" for b in os.fsencode(ch))
+        "\\" + ch if ch in "\\'" else ch if plain(ch) else "".join(f"\\x{b:02x}" for b in os.fsencode(ch))
         for ch in text
     )
     return f"$'{escaped}'"
+
+
+def shell_quote(text: str) -> str:
+    """`shlex.quote`, also for a path that is not valid UTF-8."""
+    return shlex.quote(text) if displayable(text) == text else _shell_word(text)
+
+
+def shown_path(path: str) -> str:
+    """A repository path or name for text output.
+
+    One that is not valid UTF-8 is shown as a shell word, `$'caf\\xe9'`, so it differs from a
+    directory whose name holds the text of an escape.
+    """
+    return shell_quote(path) if path.startswith("$'") or displayable(path) != path else path
 
 
 def approve_command(
@@ -100,7 +124,9 @@ def approve_command(
         "import sys; from agroute import Router; "
         f"print(Router(sys.argv[1], project=sys.argv[2]{router}).config_trust({options}))"
     )
-    words = (sys.executable, "-P", "-c", code, selected, project)
+    # A path that is not ASCII needs UTF-8 mode in a locale without UTF-8, and this process may have it.
+    utf8 = ("-X", "utf8") if sys.flags.utf8_mode else ()
+    words = (sys.executable, "-P", *utf8, "-c", code, selected, project)
     return " ".join([*places, *(_shell_word(word) for word in words)])
 
 
@@ -122,8 +148,9 @@ def _repository(capture_root: Path) -> tuple[dict, Path, Path | None]:
             if dot_git.is_file() and git_dir.parent == common / "worktrees":
                 # The repository records where each linked worktree is. A checkout cannot write that.
                 try:
-                    back = (git_dir / (git_dir / "gitdir").read_text(encoding="utf-8").strip()).resolve()
-                except (OSError, UnicodeError):
+                    listed = os.fsdecode((git_dir / "gitdir").read_bytes().removesuffix(b"\n"))
+                    back = (git_dir / listed).resolve()
+                except (OSError, ValueError):
                     back = None
                 if back == dot_git:
                     return {"kind": "git", "path": str(common)}, top, common
@@ -176,17 +203,17 @@ def _store_locked(path: Path):
         yield
 
 
-def _cannot_write(exc: OSError) -> str:
-    return f"the approval file {approvals_path()} cannot be written ({exc}); make it and its directory writable"
+def _cannot_write(exc: OSError, path: Path) -> str:
+    return f"the approval file {path} cannot be written ({exc}); make it and its directory writable"
 
 
-def _open_store(guarded=()) -> tuple[Path, list[dict]]:
-    """The approval file and its entries.
+def _open_store(path: Path | None, guarded=()) -> tuple[Path, list[dict]]:
+    """The approval file and its entries. `path` is where it was found before, or None to look it up.
 
     For settings it is not believed inside one of the `guarded` directories, their project. A record of
     a store needs no such rule: files that come with a project cannot name the time in the record.
     """
-    path = approvals_path()
+    path = path or approvals_path()
     inside = next((root for root in guarded if path.is_relative_to(root)), None)
     if inside is not None:
         raise AgRouteError(
@@ -224,6 +251,12 @@ class DefaultStore:
 
     def __init__(self, path: Path):
         self.path = path
+        # Looked up once, so a later change of the working directory keeps the same file. A setting
+        # that names no directory gives its error when the file is needed.
+        try:
+            self.approvals = approvals_path()
+        except AgRouteError:
+            self.approvals = None
         self._usable = False
 
     def _holds_state(self) -> bool:
@@ -266,7 +299,7 @@ class DefaultStore:
     def _known(self) -> dict | None:
         mark = self._mark()
         digest = _digest(mark) if mark is not None else None
-        return next((entry for entry in _open_store()[1] if entry["digest"] == digest), None)
+        return next((entry for entry in _open_store(self.approvals)[1] if entry["digest"] == digest), None)
 
     def report(self) -> dict:
         """`status` is `absent`, `created` (by agroute), `approved` (by the user) or `pending`."""
@@ -343,9 +376,9 @@ class DefaultStore:
         with ExitStack() as stack:
             failure = None
             try:
-                path, _ = _open_store()  # before the lock, which would create the directory
+                path, _ = _open_store(self.approvals)  # before the lock, which would create the directory
                 stack.enter_context(_store_locked(path))
-                _, entries = _open_store()
+                _, entries = _open_store(path)
                 if not os.access(path.parent, os.W_OK):
                     raise PermissionError(f"{path.parent} is not writable")
             except (OSError, AgRouteError) as exc:
@@ -377,7 +410,7 @@ class DefaultStore:
             ))
 
     def _not_recorded(self, exc) -> StoreWriteError:
-        cause = str(exc) if isinstance(exc, AgRouteError) else _cannot_write(exc)
+        cause = str(exc) if isinstance(exc, AgRouteError) else _cannot_write(exc, self.approvals or approvals_path())
         return StoreWriteError(_printable(
             f"state: cannot create a store in {self.path}, because agr has to record that it made it: {cause}. "
             "Or select a store with --state-dir PATH (or AGROUTE_STATE_DIR), which needs no record"
@@ -433,6 +466,8 @@ class ConfigApproval:
         self.selection = selection  # the arguments of `approve_command`, used only for an error
         self.store = store  # only a default store that this run uses and that needs a record
         self.user_config = user_config
+        # Looked up once, so a later change of the working directory keeps the same file.
+        self.path = approvals_path() if settings else store.approvals if store is not None else None
         self._subject = None
         self._guarded = ()
         self._approved = False
@@ -455,7 +490,7 @@ class ConfigApproval:
 
     def _store(self) -> tuple[Path, list[dict]]:
         self.subject()
-        return _open_store(self._guarded)
+        return _open_store(self.path, self._guarded)
 
     def report(self, *, commands: bool = False) -> dict:
         """What is approved or waiting, for display. Never raises for an unusable approval file.
@@ -470,15 +505,21 @@ class ConfigApproval:
             store.update(self.store.commands())
         return {**report, "status": status, "state_directory": store}
 
+    def _shown_path(self) -> str | None:
+        try:
+            return str(self.path or approvals_path())
+        except AgRouteError:
+            return None  # its error is in `approvals_error` when the file is needed
+
     def _settings_report(self) -> dict:
         if self.config_path is None:
             return {"format": APPROVAL_FORMAT, "status": "not_needed", "config_path": None, "settings": {},
-                    "approvals_path": str(approvals_path())}
+                    "approvals_path": self._shown_path()}
         report = {
             **self.subject(),
             "config_path": str(self.config_path),
             "digest": self.digest(),
-            "approvals_path": str(approvals_path()),
+            "approvals_path": self._shown_path(),
         }
         if not self.settings:
             return {**report, "status": "not_needed"}
@@ -544,21 +585,21 @@ class ConfigApproval:
     @contextmanager
     def _entries_locked(self, action: str, *, for_settings: bool):
         """The approval file and its entries under its lock, with every failure as a clear error."""
-        read = self._store if for_settings else _open_store
+        read = self._store if for_settings else lambda: _open_store(self.path)
         try:
             try:
                 path, _ = read()  # before the lock, which would create the directory
             except AgRouteError as exc:
                 if not for_settings or self.store is None:
                     raise
-                _open_store()  # fails for a file that also a state directory cannot use
+                _open_store(self.path)  # fails for a file that also a state directory cannot use
                 raise AgRouteError(f"{exc}. To {action} only the state directory, add --store-only") from exc
             with _store_locked(path):
                 yield read()
         except AgRouteError as exc:
             raise AgRouteError(_printable(f"config {action}: {exc}")) from exc
         except OSError as exc:
-            raise AgRouteError(_printable(f"config {action}: {_cannot_write(exc)}")) from exc
+            raise AgRouteError(_printable(f"config {action}: {_cannot_write(exc, self.path or approvals_path())}")) from exc
 
     def approve(self, *, store_only: bool = False) -> dict:
         """Record the approval of exactly the settings this object holds, and of its default store."""
@@ -581,7 +622,7 @@ class ConfigApproval:
         """Remove every approval recorded for this file in this repository, and that of its default
         store. A store that agroute created stays usable."""
         settings = self.config_path is not None and not store_only
-        path = approvals_path()
+        path = self.path or approvals_path()
         removed = 0
         if (settings or self.store is not None) and (path.exists() or path.is_symlink()):
             with self._entries_locked("untrust", for_settings=settings) as (path, entries):

@@ -22,7 +22,7 @@ from typing import NamedTuple
 
 from .adapters import get_adapter
 from .config import load_config
-from .files import atomic_write, locked, parse_json, read_regular
+from .files import atomic_write, locked, parse_json, read_regular, same_name_in_utf8, spool_root
 from .liveness import (
     capture_cli_attach_process,
     capture_process_identity,
@@ -160,11 +160,7 @@ def _normalize_iso_utc(raw: str | None) -> str:
 def _spool_dir() -> Path | None:
     if os.environ.get("AGROUTE_DISABLE_SPOOL"):
         return None
-    env = os.environ.get("AGROUTE_SPOOL_DIR")
-    if env:
-        return Path(env).expanduser().resolve()
-    xdg = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
-    return (xdg / "agroute").resolve()
+    return spool_root()
 
 
 def register_repository(config) -> None:
@@ -229,10 +225,9 @@ def registered_repositories(config) -> list[dict]:
             continue
         sr = item.get("state_root")
         cr = item.get("capture_root")
-        if (
-            isinstance(sr, str) and isinstance(cr, str) and (Path(cr).exists() or Path(sr).exists())
-            and registered_store_usable(cr, sr)
-        ):
+        if not (isinstance(sr, str) and isinstance(cr, str) and same_name_in_utf8(sr + cr)):
+            continue
+        if (Path(cr).exists() or Path(sr).exists()) and registered_store_usable(cr, sr):
             by_state[sr] = {
                 "capture_root": cr,
                 "state_root": sr,
@@ -251,6 +246,7 @@ def waiting_stores(config) -> list[str]:
         for item in (items if isinstance(items, list) else [])
         if isinstance(item, dict) and isinstance(item.get("state_root"), str) and isinstance(item.get("capture_root"), str)
         and item["state_root"] != str(config.state_root)
+        and same_name_in_utf8(item["state_root"] + item["capture_root"])
         and not registered_store_usable(item["capture_root"], item["state_root"])
     }
     return sorted(found)

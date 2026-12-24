@@ -1452,8 +1452,9 @@ error names the file and the waiting settings with their values. The command to 
 on the last line. Paths and values are shown with control characters escaped, so a value cannot
 start a line of its own or pass for the command. The command names the directory or the
 `--config` path that this run selected, before symbolic links are resolved, and is quoted for a
-shell, so it can be pasted as printed. A path with control characters, or one that is not valid
-UTF-8, is printed in the `$'...'` form, which needs bash, zsh or ksh. For a `Router` built with
+shell, so it can be pasted as printed. A path with control characters, one that is not valid UTF-8, or
+one with characters that the terminal does not have is printed in the `$'...'` form, which needs bash,
+zsh or ksh. For a `Router` built with
 both a configuration file and a `project`, which the command line cannot express, the command is
 a Python call. It runs with `-P`, so it imports nothing from the directory you paste it in. With
 `--json`, standard output also carries the object above under `config_approval`. `agr` never
@@ -1487,7 +1488,8 @@ Commands that do not need the setting keep working:
   the same directory as before.
 - A relative `state_dir` in your user configuration starts at the directory this run selected:
   the working directory, the `project` of a `Router`, or the directory of the `--config` path
-  as you typed it. A project file that is a symbolic link no longer moves it. A relative
+  as you typed it. When that path has `..` after a symbolic link, the directory is the one that
+  holds the file `agr` reads. A project file that is a symbolic link no longer moves it. A relative
   `state_dir` in a project file starts at the directory of that file.
 - `agr hook` stays fail-open: for a project that waits for approval it prints `{}`, exits 0 and
   records nothing. A hook or a listing that looks at another repository skips one that waits.
@@ -1651,6 +1653,50 @@ it created or that you approved (see {ref}`the record <default-store-approval>`)
 `agroute-store-v1` identity checks so another project's store is refused. Without an explicit
 store, quota-credit calibration lives in the user spool instead of `state_root`; see the
 {ref}`calibration store contract <credit-calibration-store>`.
+
+**Reload after `Router.config_set_plan`.** The call saves the plan in a file and reads the
+configuration again. The router keeps the configuration files, project directory and state directory
+it was built with, also after a change of the working directory. It uses the new plan only when it
+reads the file that the plan was saved in. There are two cases where it does not:
+
+- With `include_user_config=False` the router does not read your user configuration, so a plan saved
+  there has no effect on it.
+- With `scope="project"` and no `config_path` the plan is saved in `agroute.toml` at the top of the
+  checkout. A router built for a subdirectory does not read that file, so the plan has no effect on
+  it. Pass `config_path` to choose another file.
+
+**Paths that are not valid UTF-8.** All commands and hooks work in a repository with such a path.
+JSON output, the route store and the repository registry keep each byte that is not UTF-8 as an
+escape from `\udc80` to `\udcff`. In Python, `os.fsencode` turns the text back into the path.
+`agr list`, `agr show` and `agr tui` show such a repository as a shell word, for example
+`$'caf\xe9'`. In bash, zsh and ksh you can paste it as the value of `--repo`. The commands that a
+`stop` hook prints use the same form, so they run as printed. Error messages, and the invocation
+that `agr show` prints as JSON, use the escapes. White space at the start or end of a repository path
+is part of the path, also in `--repo`.
+
+**Locales.** Names are always stored as UTF-8. When Python would read file names in another
+encoding, for example with `LC_ALL=C` and `PYTHONUTF8=0`, `agr` and `python -m agroute` start
+themselves again in the UTF-8 mode of Python. Text output keeps the encoding of the terminal: a
+character that it does not have is replaced, for example a long dash by `-`. `agr tui` then draws its
+lines with `-`, `|` and `+`, and shows `?` for other characters.
+
+A Python program that uses `agroute.Router` or calls `agroute.cli.main` is never started again. In
+such a locale it works as long as the paths that agroute stores are ASCII: the project, state and
+shared data directories and the configuration files. Otherwise it gets an `AgRouteError`; start it
+with `python -X utf8`. Other registered repositories whose path is not ASCII are left out of its
+results there. Their entries in the registry are kept. `scripts/migrate-routes.py --all-registered` names
+them, exits 3 and migrates the others; start it with `python -X utf8` too. An approval or a record made in
+one locale holds in every other one.
+
+(paths-that-start-with-a-tilde)=
+**Paths that start with `~`.** `~` and `~name` stand for a home directory. When `~name` is not a
+user, it is the file or directory of that name, if it exists. Otherwise the command stops with an
+error that names the setting. `./~name` always means the file or directory. This rule holds for
+`--config`, `--state-dir`, `state_dir`, `AGROUTE_USER_CONFIG`, `AGROUTE_STATE_DIR`,
+`AGROUTE_SPOOL_DIR`, `AGROUTE_CODEX_STATE_DIR`, `AGROUTE_AGY_STATE_DIR`, `CODEX_HOME`,
+`CLAUDE_CONFIG_DIR`, `HOWHARD_STATE_DIR`, `XDG_CONFIG_HOME` and `XDG_DATA_HOME`. In Python, pass text
+and not a `Path`, because `Path` drops the `./`. An empty `XDG_CONFIG_HOME` or `XDG_DATA_HOME` counts
+as not set.
 
 (agent-adapters-and-dynamic-dispatch)=
 ## Agent adapters and dynamic dispatch

@@ -268,8 +268,18 @@ def _text(value) -> str | None:
     return value if isinstance(value, str) and value else None
 
 
+def _json_text(value: dict, **options) -> str:
+    """JSON that UTF-8 can hold. A record with a path that is not valid UTF-8 keeps it as an escape."""
+    text = json.dumps(value, ensure_ascii=False, **options)
+    try:
+        text.encode("utf-8")
+    except UnicodeEncodeError:
+        return json.dumps(value, **options)
+    return text
+
+
 def _compact_json(value: dict) -> str:
-    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+    return _json_text(value, separators=(",", ":"))
 
 
 def _event_summary_text(kind: str, record: dict | None) -> str | None:
@@ -643,7 +653,7 @@ def append_route_records(
             top_seq, count, crc = _ensure_valid_main_index(db)
             marks = ",".join("?" for _ in _INDEX_COL_TUPLE)
             for record in records:
-                payload = json.dumps(record, ensure_ascii=False).encode("utf-8")
+                payload = _json_text(record).encode("utf-8")
                 sequence = db.execute("INSERT INTO route_events(payload) VALUES (?)", (payload,)).lastrowid
                 decoded = _event_record(payload)
                 row = index_row(sequence, decoded)

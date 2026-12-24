@@ -2,23 +2,50 @@
 
 from __future__ import annotations
 
+import codecs
 from datetime import datetime, timezone
 import json
 import shlex
+import sys
 import threading
 import time
 from typing import Any, Callable
+import unicodedata
 
 from . import frame
 from .adapters import get_adapter
 from .decision_trace import build_decision_trace, render_decision_inputs, render_decision_trace
 from .message_log import read_agent_messages
 from .routes import DETAIL_FIELDS, OBSERVED_STATUSES, load_route_detail
-from .validation import AgRouteError, registered_agents
+from .trust import shell_quote, shown_path
+from .validation import AgRouteError, displayable, registered_agents
 
 App = None
 Text = None  # type: ignore[assignment,misc]
 _KeyedText = None  # type: ignore[assignment,misc]
+
+
+def plain_char(ch: str) -> str | None:
+    """An ASCII character of the same width for a line or sign of the text output, else `None`."""
+    sign = {"—": "-", "–": "-", "…": ".", "·": "-", "→": ">"}.get(ch)
+    if sign is not None:
+        return sign
+    name = unicodedata.name(ch, "")
+    if name.startswith("BOX DRAWINGS "):
+        return "+" if " AND " in name else "|" if name.endswith("VERTICAL") else "-"
+    if name.endswith(" BLOCK"):
+        return "|" if name.startswith(("LEFT ", "RIGHT ")) else "_" if "EIGHTH" in name else "#"
+    return None
+
+
+def _plain_cells(error: UnicodeError) -> tuple[str, int]:
+    """Encoding error handler that keeps the width of each character, so the screen stays aligned."""
+    if not isinstance(error, UnicodeEncodeError):
+        raise error
+    from rich.cells import cell_len
+
+    text = error.object[error.start:error.end]
+    return "".join(plain_char(ch) or "?" * cell_len(ch) for ch in text), error.end
 
 
 def _load_textual() -> bool:
@@ -296,7 +323,7 @@ def _row_matches_state(row: dict, needle: str) -> bool:
 
 def _compact_cell(value: object, style: str | None = None, *, route_id: str = "") -> Text:
     """Render one fixed-width table value with an explicit overflow marker."""
-    cell = _KeyedText(str(value), style=style, no_wrap=True, overflow="ellipsis")
+    cell = _KeyedText(displayable(str(value)), style=style, no_wrap=True, overflow="ellipsis")
     cell.route_id = route_id
     return cell
 
@@ -314,7 +341,7 @@ def _cell_equal(a: object, b: object) -> bool:
 
 
 def _repository_label(repository: object) -> str:
-    identity = str(repository or "").strip().rstrip("/")
+    identity = str(repository or "").rstrip("/")
     if identity.endswith("/.git"):
         identity = identity[:-5].rstrip("/")
     elif identity.endswith(".git"):
@@ -364,7 +391,7 @@ def _invocation_summary(invocation: dict | None, *, mode: str | None = None, loa
         shown = list(argv[:10])
         if len(argv) > 10:
             shown.append("…")
-        return f"cli_command {shlex.join(str(a) for a in shown)}"
+        return f"cli_command {' '.join(shell_quote(str(a)) for a in shown)}"
     return json.dumps(invocation, sort_keys=True)
 
 
@@ -431,10 +458,10 @@ def _detail_text(row: dict) -> str:
     worker_suffix = f" · worker_pid: {worker_txt}" if worker_txt else ""
     eff_suffix = f" ({row['effort'] if row.get('effort') is not None else '—'})"
     launched = f" · launched as {row['actual_model']} (not as planned)" if row.get("model_mismatch") else ""
-    return (
+    return displayable(
         f"run state: {_run_detail(row)}\n"
         f"{row['route_id']} · route={route_lbl} · {row['execution_mode']} "
-        f"({row['host_agent']} → {row['target_agent']}) · {_repository_label(row['repository'])}\n"
+        f"({row['host_agent']} → {row['target_agent']}) · {shown_path(_repository_label(row['repository']))}\n"
         f"target: {row['qualified_model']}{eff_suffix}{launched} · type: {row['task_type']} · "
         f"risk: {risk} · cap_met: {cap}{review}{affinity}\n"
         f"invocation: {_invocation_summary(row.get('invocation'), mode=row.get('execution_mode'), loaded='invocation' in row)}\n"
@@ -474,7 +501,7 @@ def _modal_detail(row: dict) -> str:
         f"Cap met: {row.get('cap_met') if row.get('cap_met') is not None else '—'}",
         f"Needs review: {'yes' if row.get('needs_review') else 'no'}",
         f"Host affinity applied: {'yes' if row.get('host_affinity_applied') else 'no'}",
-        f"Repository: {row['repository']} ({row['repository_id']})",
+        f"Repository: {shown_path(row['repository'])} ({row['repository_id']})",
         f"Label: {row['label']}",
         f"Routed at: {row['created_at']}",
         f"Observed at: {row.get('observed_at') or '—'}",
@@ -550,7 +577,7 @@ def _modal_detail(row: dict) -> str:
         lines.append(f"\nTask prompt excerpt:\n{row['task_text']}")
     if row.get("decision_id"):
         lines.append("\nDecision trace & full context/inputs: press d (then c) from the routes view.")
-    return "\n".join(lines)
+    return displayable("\n".join(lines))
 
 
 def _is_num(value: object) -> bool:
@@ -1971,7 +1998,7 @@ def build_app(
                         style=_OUTCOME_STYLES.get(out_lbl),
                     ),
                     _compact_cell(row["execution_mode"]),
-                    _compact_cell(_repository_label(row["repository"])),
+                    _compact_cell(shown_path(_repository_label(row["repository"]))),
                     _compact_cell(_agent_label(row)),
                     _compact_cell(row["model"]),
                     _compact_cell(_effort_label(row["effort"])),
@@ -2157,7 +2184,7 @@ def build_app(
                         f"MACHINE │ AGROUTE │ [ROUTES] · quotas (u) │ "
                         f"{routed_count} routed · {running_verified} running · {running_reported} reported · "
                         f"{waiting} waiting · {need_outcome} need outcome · {observed_count} observed · "
-                        f"{repository} · {agent} · {model} · {state} · observed {history}"
+                        f"{shown_path(repository)} · {agent} · {model} · {state} · observed {history}"
                     )
             agent_summary = _agent_status_summary(snapshot.get("agents") or {})
             self._message = (
@@ -2367,9 +2394,9 @@ def build_app(
                 for entry in _repository_memberships(row):
                     repo_id = str(entry.get("repository_id") or "")
                     repository = str(entry.get("repository") or "—")
-                    seen.setdefault(repo_id, f"{_repository_label(repository)} · {repository}")
+                    seen.setdefault(repo_id, f"{shown_path(_repository_label(repository))} · {shown_path(repository)}")
             if self._repository_filter is not None:
-                seen.setdefault(self._repository_filter, self._repository_filter)
+                seen.setdefault(self._repository_filter, shown_path(self._repository_filter))
             choices = sorted(seen.items(), key=lambda item: item[1].lower())
             self.push_screen(
                 FilterPicker(
@@ -2567,6 +2594,9 @@ def run(
     if not _load_textual():  # pragma: no cover
         print(_MISSING)
         return 2
+    if hasattr(sys.__stderr__, "reconfigure"):  # where Textual draws the screen
+        codecs.register_error("agroute-plain-cells", _plain_cells)
+        sys.__stderr__.reconfigure(errors="agroute-plain-cells")
     build_app(
         snapshot_factory,
         decision_loader=decision_loader,

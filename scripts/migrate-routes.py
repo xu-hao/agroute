@@ -11,6 +11,7 @@ import sys
 import tempfile
 
 from agroute.config import load_config
+from agroute.files import same_name_in_utf8
 from agroute.routes import _read_cached_json, _spool_dir
 from agroute.state import check
 from agroute.trust import registered_store_usable, waiting_stores_note
@@ -193,6 +194,14 @@ def _lost_checkouts_note(paths) -> str:
     )
 
 
+def _other_encoding_note(paths) -> str:
+    return (
+        f"agroute: {len(paths)} state director{'ies' if len(paths) != 1 else 'y'} not migrated, because Python reads file "
+        f"names as {sys.getfilesystemencoding()} here: {', '.join(json.dumps(path) for path in paths)}. "
+        "Run this script with `python -X utf8`."
+    )
+
+
 def _broken_project_note(project, exc) -> str:
     path = project / "agroute.toml"
     return (
@@ -203,9 +212,9 @@ def _broken_project_note(project, exc) -> str:
 
 def main(argv=None) -> int:
     args = parser().parse_args(argv)
-    waiting, lost = set(), set()
+    waiting, lost, unreadable = set(), set(), set()
     try:
-        targets: list[tuple[Path, Path | None]] = [(args.directory, Path(args.state_dir) if args.state_dir else None)]
+        targets: list[tuple[Path, Path | str | None]] = [(args.directory, args.state_dir or None)]
         if args.all_registered and not args.state_dir:
             spool = _spool_dir()
             if spool is not None:
@@ -217,7 +226,12 @@ def main(argv=None) -> int:
                         if not isinstance(item, dict):
                             continue
                         cr, sr = item.get("capture_root"), item.get("state_root")
-                        if isinstance(cr, str) and isinstance(sr, str) and sr not in seen and Path(sr).is_dir():
+                        if not (isinstance(cr, str) and isinstance(sr, str)):
+                            continue
+                        if not same_name_in_utf8(sr + cr):
+                            if os.path.isdir(sr.encode("utf-8", "surrogateescape")):
+                                unreadable.add(sr)
+                        elif sr not in seen and Path(sr).is_dir():
                             seen.add(sr)
                             if not Path(cr).is_dir():
                                 if (Path(sr) / "store.json").is_file():
@@ -226,7 +240,7 @@ def main(argv=None) -> int:
                                 waiting.add(sr)
                             else:
                                 targets.append((Path(cr), Path(sr)))
-                    if not (targets or waiting or lost):
+                    if not (targets or waiting or lost or unreadable):
                         targets = [(args.directory, None)]
 
         user_config = not args.no_user_config
@@ -258,6 +272,8 @@ def main(argv=None) -> int:
             print(waiting_stores_note(sorted(waiting), "not migrated"), file=sys.stderr)
         if lost:
             print(_lost_checkouts_note(sorted(lost)), file=sys.stderr)
+        if unreadable:
+            print(_other_encoding_note(sorted(unreadable)), file=sys.stderr)
         summaries = [migrate_store(cfg) for cfg in configs]
 
         payload = summaries[0] if len(summaries) == 1 and not args.all_registered else {"stores": summaries}
@@ -269,7 +285,7 @@ def main(argv=None) -> int:
                     f"Migrated {s['store']}: plans_files={s['plans_files']} "
                     f"routes_files={s['routes_files']} lines={s['lines']} raw_bytes={s['raw_bytes']}"
                 )
-        return SKIPPED if waiting or lost or broken else 0
+        return SKIPPED if waiting or lost or unreadable or broken else 0
     except KeyboardInterrupt:
         print("migrate-routes: interrupted", file=sys.stderr)
         return 130
@@ -282,4 +298,5 @@ def main(argv=None) -> int:
 
 
 if __name__ == "__main__":
+    sys.stdout.reconfigure(errors="backslashreplace")  # a path can hold characters that the terminal does not have
     raise SystemExit(main())

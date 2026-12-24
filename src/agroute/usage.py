@@ -16,7 +16,7 @@ import time
 
 from .adapters import get_adapter
 from .discovery import _claude_home, _codex_home
-from .files import atomic_write, locked
+from .files import atomic_write, locked, spool_root
 from .source_reads import file_stamp, kept
 from .route_store import append_route_records, read_reservation_snapshot
 from .state import StoreWriteError, _is_writable_dir, check, claim, identity_locked, store_write_error
@@ -558,15 +558,9 @@ def _claude_live_patch(files: list[Path]) -> dict:
 def _live_usage_cache_file() -> Path | None:
     if os.environ.get("AGROUTE_DISABLE_SPOOL"):
         return None
-    env = os.environ.get("AGROUTE_SPOOL_DIR")
-    if env:
-        return Path(env).expanduser().resolve() / "live_usage_cache.json"
-    if os.environ.get("AGROUTE_STATE_DIR"):
+    if os.environ.get("AGROUTE_STATE_DIR") and not os.environ.get("AGROUTE_SPOOL_DIR"):
         return None
-    base = (
-        Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "agroute"
-    ).resolve()
-    return base / "live_usage_cache.json"
+    return spool_root() / "live_usage_cache.json"
 
 
 def _read_shared_probe_cache(agent_name: str) -> dict:
@@ -3593,7 +3587,10 @@ def probe_usage(config, agent=None, *, now=None, pending_refresh=None, contained
                     raise AgRouteError(f"usage probe: agents.{name}.usage_probe_cmd is not configured and no live telemetry found")
             else:
                 try:
-                    proc = subprocess.run(cmd, cwd=config.capture_root, capture_output=True, text=True, timeout=PROBE_TIMEOUT_SECONDS, check=False)
+                    proc = subprocess.run(
+                        cmd, cwd=config.capture_root, capture_output=True, text=True, encoding="utf-8", errors="replace",
+                        timeout=PROBE_TIMEOUT_SECONDS, check=False,
+                    )
                 except (OSError, subprocess.TimeoutExpired) as exc:
                     raise AgRouteError(f"usage probe: failed to run probe command for '{name}': {exc}") from exc
                 combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()

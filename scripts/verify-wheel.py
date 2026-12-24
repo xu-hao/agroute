@@ -225,7 +225,7 @@ def main() -> None:
         entrypoints = configparser.ConfigParser(delimiters=("=",), interpolation=None)
         entrypoints.optionxform = str
         entrypoints.read_string(archive.read(f"agroute-{expected}.dist-info/entry_points.txt").decode())
-        assert {group: dict(entrypoints[group]) for group in entrypoints.sections()} == {"console_scripts": {"agr": "agroute.cli:main"}}
+        assert {group: dict(entrypoints[group]) for group in entrypoints.sections()} == {"console_scripts": {"agr": "agroute.cli:console_main"}}
 
     sdist = Path("dist") / f"agroute-{expected}.tar.gz"
     check_modes(sdist)

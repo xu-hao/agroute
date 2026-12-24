@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import time
 
-from .files import atomic_write
+from .files import atomic_write, expand_path, spool_root
 
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\r")
 _MODEL_SLUG = re.compile(r"^[a-z0-9][a-z0-9._-]{1,120}$")
@@ -25,29 +25,23 @@ _MEM_CACHE: dict[str, tuple[float, list[dict]]] = {}
 def _codex_home() -> Path:
     env = os.environ.get("CODEX_HOME")
     if env:
-        return Path(env).expanduser().resolve()
+        return expand_path(env, "CODEX_HOME").resolve()
     return (Path.home() / ".codex").resolve()
 
 
 def _claude_home() -> Path:
     env = os.environ.get("CLAUDE_CONFIG_DIR")
     if env:
-        return Path(env).expanduser().resolve()
+        return expand_path(env, "CLAUDE_CONFIG_DIR").resolve()
     return (Path.home() / ".claude").resolve()
 
 
 def _agy_cache_file() -> Path | None:
     if os.environ.get("AGROUTE_DISABLE_SPOOL"):
         return None
-    env = os.environ.get("AGROUTE_SPOOL_DIR")
-    if env:
-        return Path(env).expanduser().resolve() / "agy_models_cache.json"
-    if os.environ.get("AGROUTE_STATE_DIR"):
+    if os.environ.get("AGROUTE_STATE_DIR") and not os.environ.get("AGROUTE_SPOOL_DIR"):
         return None
-    base = (
-        Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "agroute"
-    ).resolve()
-    return base / "agy_models_cache.json"
+    return spool_root() / "agy_models_cache.json"
 
 
 def _ordered_efforts(
@@ -345,7 +339,7 @@ def discover_agy_cli_candidates(*, refresh: bool = False, timeout: float = 15.0)
         proc = subprocess.run(
             ["agy", "models"],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=timeout,
             check=False,
         )

@@ -33,6 +33,7 @@ import sqlite3
 import stat
 from typing import Iterable
 
+from .files import expand_path
 from .proc_locks import ProcLocksSnapshot, lock_held, read_proc_locks
 from .routes import AGENT_EVENT_FORMAT, ScanTime
 from .source_reads import SourceReads, db_change_stamp, file_stamp, kept
@@ -67,7 +68,7 @@ def default_state_dir() -> Path:
     """The Antigravity CLI state directory (`$AGROUTE_AGY_STATE_DIR`, else `~/.gemini/antigravity-cli`)."""
     override = os.environ.get(STATE_DIR_ENV)
     if override:
-        return Path(override)
+        return expand_path(override, STATE_DIR_ENV)
     return Path.home() / ".gemini" / "antigravity-cli"
 
 

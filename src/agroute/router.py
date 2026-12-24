@@ -6,13 +6,21 @@ from fnmatch import fnmatchcase
 import json
 import math
 import os
+from pathlib import Path
 import re
 import subprocess
 
 from .adapters import get_adapter
 from .calibration import build_agent_calibration_summary, read_calibration_store
-from .config import load_config, resolve_effective_plan_credit, resolve_plan_monthly_cost, set_agent_plan_in_config
+from .config import (
+    load_config,
+    resolve_effective_plan_credit,
+    resolve_plan_monthly_cost,
+    resolve_user_config_path,
+    set_agent_plan_in_config,
+)
 from .discovery import discover_agent_candidates
+from .files import expand_path
 from .liveness import capture_process_identity, discover_owner_process, discover_owner_session
 from .price_store import (
     PENDING_FORMAT,
@@ -367,10 +375,18 @@ class Router:
         state_directory=None,
         include_user_config=True,
     ):
-        self._state_directory = state_directory
+        # What this router was built for, as absolute paths, so that a reload reads the same project.
+        self._selection = {
+            "path": None if config_path is None else expand_path(config_path, "config").absolute(),
+            "project": None if project is None and config_path is not None else Path(project or ".").resolve(),
+        }
+        try:
+            self._selection["user_config_file"] = resolve_user_config_path()
+        except AgRouteError:
+            if include_user_config:
+                raise
         self.config = load_config(
-            config_path,
-            project=project,
+            **self._selection,
             state_directory=state_directory,
             include_user_config=include_user_config,
         )
@@ -1740,11 +1756,12 @@ class Router:
         snap = self.snapshot(all_repos=all_repos, now=now, limit=None if filtered else limit)
         routes = list(snap["routes"])
         if repo is not None:
-            needle = text(repo, "repo").strip()
+            if not isinstance(repo, str) or not repo.strip():
+                raise AgRouteError("repo: expected a non-empty string")
             routes = [
                 r
                 for r in routes
-                if needle in (r["repository_id"], r["repository"], r["repository"].rsplit("/", 1)[-1])
+                if repo in (r["repository_id"], r["repository"], r["repository"].rsplit("/", 1)[-1])
             ]
         if agent is not None:
             ag = agent_id(agent, "agent")
@@ -1841,6 +1858,8 @@ class Router:
         }
 
     def config_set_plan(self, agent, plan, *, scope="user", config_path=None):
+        if config_path is None and scope == "user":
+            config_path = self._selection.get("user_config_file")
         res = set_agent_plan_in_config(
             agent,
             plan,
@@ -1848,15 +1867,17 @@ class Router:
             project=self.config.capture_root,
             scope=scope,
         )
-        # Keep the state directory this router had. One that comes from the project file is not
-        # passed on, so that it still needs its approval.
-        keep_state = self._state_directory
-        if keep_state is None and self.config.explicit_state and not self.config.state_needs_approval:
-            keep_state = self.config.state_root
+        # Only the plan changes. Keep the state directory this router had. One that comes from the
+        # project file is not passed on, so that it still needs its approval.
+        before = self.config
         self.config = load_config(
-            self.config.config_path,
-            project=self.config.capture_root,
-            state_directory=keep_state,
-            include_user_config=True,
+            **self._selection,
+            state_directory=None if before.state_needs_approval else before.state_root,
+            include_user_config=before.include_user_config,
         )
+        self.config.explicit_state = before.explicit_state
+        if before.approval is not None and self.config.approval is not None:
+            self.config.approval.path = before.approval.path
+        if before.default_store is not None and self.config.default_store is not None:
+            self.config.default_store.approvals = before.default_store.approvals
         return res
