@@ -1004,7 +1004,7 @@ def test_untimed_null_report_cannot_be_superseded_in_any_stream_order(tmp_path, 
         router.usage_ingest("claude", "\n".join(json.dumps(events[i]) for i in order), now=T2)
 
 
-def test_unscoped_rejection_without_error_is_cleared_by_full_probe_or_accepted_turn(tmp_path):
+def test_unscoped_rejection_without_error_is_cleared_by_full_probe_or_allowed_event(tmp_path):
     # 1. A full probe reporting both shared windows clears an unscoped rejection without error,
     #    unless the probe itself still reports a rejection.
     router, script = setup(tmp_path, usage([limit("session", 5), limit("weekly_all", 10)]))
@@ -1024,254 +1024,233 @@ def test_unscoped_rejection_without_error_is_cleared_by_full_probe_or_accepted_t
     state = router.usage_show("claude", now=recovered_at)["agents"]["claude"]
     assert state["eligible_as_target"] and state["availability"].get("status") != "rejected"
 
-    # 2. A newer accepted turn in a transcript clears both transcript and stored rejections without error,
-    #    while an older turn or synthetic error turn leaves the rejection intact.
-    older_turn = {
-        "type": "assistant", "timestamp": T0,
-        "message": {"role": "assistant", "model": "claude-sonnet-4-6", "content": [{"type": "text", "text": "old"}]},
-    }
-    synthetic_turn = {
-        "type": "assistant", "timestamp": T2, "isApiErrorMessage": True,
-        "message": {"role": "assistant", "model": "<synthetic>", "content": [{"type": "text", "text": "err"}]},
-    }
-    accepted_turn = {
-        "type": "assistant", "timestamp": recovered_at,
-        "message": {"role": "assistant", "model": "claude-sonnet-4-6", "content": [{"type": "text", "text": "ok"}]},
-    }
-
+    # 2. Separate partial reports for both shared windows newer than the rejection clear it too,
+    #    while a single-window partial report or an accepted assistant turn alone does not.
     (tmp_path / "r2").mkdir()
-    router2, _ = setup(tmp_path / "r2", usage([limit("session", 5), limit("weekly_all", 10)]))
-    path = transcript(event(kind=None, timestamp=T1))
-    path.write_text(path.read_text() + json.dumps(older_turn) + "\n" + json.dumps(synthetic_turn) + "\n")
-    assert not router2.usage_show("claude", now=T2)["agents"]["claude"]["eligible_as_target"]
-    path.write_text(path.read_text() + json.dumps(accepted_turn) + "\n")
-    assert router2.usage_show("claude", now=recovered_at)["agents"]["claude"]["eligible_as_target"]
-    # Touching the transcript after clearing must not replay the old rejection.
-    path.write_text(path.read_text() + json.dumps({"type": "assistant", "message": "fixture"}) + "\n")
-    assert router2.usage_show("claude", now=recovered_at)["agents"]["claude"]["eligible_as_target"]
-
-    # Stored rejection via ingest cleared by a later accepted turn in a transcript.
-    (tmp_path / "r3").mkdir()
-    router3, _ = setup(tmp_path / "r3", usage([limit("session", 5), limit("weekly_all", 10)]))
-    path.unlink()
-    router3.usage_ingest("claude", json.dumps(event(kind=None, timestamp=T1)), now=T1)
-    assert not router3.usage_show("claude", now=T1)["agents"]["claude"]["eligible_as_target"]
-    transcript(accepted_turn)
-    assert router3.usage_show("claude", now=recovered_at)["agents"]["claude"]["eligible_as_target"]
-
-
-def test_stored_rejection_recovers_after_later_accepted_turn_in_same_transcript(tmp_path):
-    later = "2026-11-09T12:25:00Z"
-    turn = {
-        "type": "assistant",
-        "timestamp": later,
-        "message": {"role": "assistant", "model": "claude-sonnet-4-6", "content": [{"type": "text", "text": "ok"}]},
-    }
-
-    # Case 9: stored rejection originated from the same transcript that later gets an accepted turn.
-    (tmp_path / "r1").mkdir()
-    router1, _ = setup(tmp_path / "r1", usage([limit("weekly_all", 10)]))
-    path = transcript(event(kind=None, timestamp=T0))
-    t0_ts = datetime.fromisoformat(T0).timestamp()
-    os.utime(path, (t0_ts, t0_ts))
-    router1.usage_probe("claude", now=T1)
-    assert not router1.usage_show("claude", now=T1)["agents"]["claude"]["eligible_as_target"]
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(turn) + "\n")
-    t2_ts = datetime.fromisoformat(later).timestamp()
-    os.utime(path, (t2_ts, t2_ts))
-    recovered1 = router1.usage_show("claude", now=later)["agents"]["claude"]
-    assert recovered1["eligible_as_target"] and recovered1["availability"].get("status") != "rejected"
-
-    # Case 10: stored rejection at T1 while the same transcript has an older rejection (T0) and later turn (T2).
-    (tmp_path / "r2").mkdir()
-    router2, _ = setup(tmp_path / "r2", usage([limit("weekly_all", 10)]))
-    path.unlink()
-    router2.usage_ingest("claude", json.dumps(event(kind=None, timestamp=T1)), now=T1)
-    path = transcript(event(kind=None, timestamp=T0))
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(turn) + "\n")
-    os.utime(path, (t2_ts, t2_ts))
-    recovered2 = router2.usage_show("claude", now=later)["agents"]["claude"]
-    assert recovered2["eligible_as_target"] and recovered2["availability"].get("status") != "rejected"
-
-
-def test_accepted_turn_does_not_clear_error_refusal_or_null_rate_limits(tmp_path):
-    later = "2026-11-09T12:25:00Z"
-    turn = {
-        "type": "assistant",
-        "timestamp": later,
-        "message": {"role": "assistant", "model": "claude-sonnet-4-6", "content": [{"type": "text", "text": "ok"}]},
-    }
-    t1_ts = datetime.fromisoformat(T1).timestamp()
-    t2_ts = datetime.fromisoformat(later).timestamp()
-
-    # 1. Billing refusal in transcript followed by a later accepted turn stays rejected.
-    (tmp_path / "r1").mkdir()
-    router1, _ = setup(tmp_path / "r1")
-    billing_transcript = dict(past_due_assistant(), timestamp=T1)
-    path = transcript(billing_transcript)
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(turn) + "\n")
-    os.utime(path, (t2_ts, t2_ts))
-    s1 = router1.usage_show("claude", now=later)["agents"]["claude"]
-    assert not s1["eligible_as_target"] and s1["availability"]["status"] == "rejected"
-
-    # 2. Stored billing refusal stays rejected across a later accepted turn in transcript.
-    (tmp_path / "r2").mkdir()
-    router2, _ = setup(tmp_path / "r2")
-    path.unlink()
-    router2.usage_ingest("claude", PAST_DUE, now=T1)
-    path = transcript(turn)
-    os.utime(path, (t2_ts, t2_ts))
-    s2 = router2.usage_show("claude", now=later)["agents"]["claude"]
-    assert not s2["eligible_as_target"] and s2["availability"]["status"] == "rejected"
-
-    # 3. Billing refusal + later accepted turn in a single usage_ingest stream stays rejected.
-    (tmp_path / "r3").mkdir()
-    router3, _ = setup(tmp_path / "r3")
-    path.unlink()
-    router3.usage_ingest("claude", json.dumps(billing_transcript) + "\n" + json.dumps(turn), now=later)
-    s3 = router3.usage_show("claude", now=later)["agents"]["claude"]
-    assert not s3["eligible_as_target"] and s3["availability"]["status"] == "rejected"
-
-    # 4. rate_limits: null (status invalid) followed by a later accepted turn stays invalid.
-    (tmp_path / "r4").mkdir()
-    router4, _ = setup(tmp_path / "r4")
-    null_report = {**json.loads(stopped_usage_stream().splitlines()[-1]), "timestamp": T1}
-    path = transcript(null_report)
-    os.utime(path, (t1_ts, t1_ts))
-    assert router4.usage_show("claude", now=T1)["agents"]["claude"]["availability"]["status"] == "invalid"
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(turn) + "\n")
-    os.utime(path, (t2_ts, t2_ts))
-    s4 = router4.usage_show("claude", now=later)["agents"]["claude"]
-    assert not s4["eligible_as_target"] and s4["availability"]["status"] == "invalid"
-
-
-def test_accepted_turn_recovery_requires_own_strictly_later_ordinary_turn(tmp_path):
-    later = "2026-11-09T12:25:00Z"
-    t1_ts = datetime.fromisoformat(T1).timestamp()
-    t2_ts = datetime.fromisoformat(later).timestamp()
-
-    def base_turn(**overrides):
-        turn = {
-            "type": "assistant",
-            "timestamp": later,
+    spool2 = tmp_path / "spool2"
+    spool2.mkdir()
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("AGROUTE_SPOOL_DIR", str(spool2))
+        router2, script2 = setup(tmp_path / "r2", usage([limit("session", 5)]))
+        path = transcript(event(kind=None, timestamp=T1))
+        t1_ts = datetime.fromisoformat(T1).timestamp()
+        t2_ts = datetime.fromisoformat(T2).timestamp()
+        t3_ts = datetime.fromisoformat(recovered_at).timestamp()
+        accepted_turn = {
+            "type": "assistant", "timestamp": recovered_at,
             "message": {"role": "assistant", "model": "claude-sonnet-4-6", "content": [{"type": "text", "text": "ok"}]},
         }
-        for key, value in overrides.items():
-            if value is None:
-                turn.pop(key, None)
-            else:
-                turn[key] = value
-        return turn
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(accepted_turn) + "\n")
+        os.utime(path, (t3_ts, t3_ts))
+        assert not router2.usage_show("claude", now=recovered_at)["agents"]["claude"]["eligible_as_target"]
 
-    # 1. Same-second turn does not clear (same file, separate file, stored, or ingest).
-    (tmp_path / "r1").mkdir()
-    router1, _ = setup(tmp_path / "r1")
-    path = transcript(event(kind=None, timestamp=T1))
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(base_turn(timestamp=T1)) + "\n")
-    os.utime(path, (t1_ts, t1_ts))
-    assert not router1.usage_show("claude", now=T1)["agents"]["claude"]["eligible_as_target"]
+        router2.usage_probe("claude", now=T2)
+        assert not router2.usage_show("claude", now=T2)["agents"]["claude"]["eligible_as_target"]
+        script2.write_text("print(" + repr(json.dumps(usage([limit("weekly_all", 10)]))) + ")\n")
+        router2.usage_probe("claude", now=recovered_at)
+        assert router2.usage_show("claude", now=recovered_at)["agents"]["claude"]["eligible_as_target"]
+        # Touching the transcript after clearing must not replay the old rejection.
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({"type": "assistant", "message": "fixture"}) + "\n")
+        os.utime(path, (t3_ts, t3_ts))
+        assert router2.usage_show("claude", now=recovered_at)["agents"]["claude"]["eligible_as_target"]
 
-    other_path = path.with_name("other.jsonl")
-    other_path.write_text(json.dumps(base_turn(timestamp=T1)) + "\n")
-    os.utime(other_path, (t1_ts, t1_ts))
-    assert not router1.usage_show("claude", now=T1)["agents"]["claude"]["eligible_as_target"]
-
-    (tmp_path / "r1_ingest").mkdir()
-    router1b, _ = setup(tmp_path / "r1_ingest")
+    # 3. An unwindowed allowed event clears a rejection without error.
     path.unlink()
-    other_path.unlink()
-    router1b.usage_ingest(
-        "claude", json.dumps(event(kind=None, timestamp=T1)) + "\n" + json.dumps(base_turn(timestamp=T1)), now=T1
-    )
-    assert not router1b.usage_show("claude", now=T1)["agents"]["claude"]["eligible_as_target"]
+    (tmp_path / "r3").mkdir()
+    spool3 = tmp_path / "spool3"
+    spool3.mkdir()
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("AGROUTE_SPOOL_DIR", str(spool3))
+        router3, _ = setup(tmp_path / "r3", usage([limit("session", 5), limit("weekly_all", 10)]))
+        router3.usage_ingest("claude", json.dumps(event(kind=None, timestamp=T1)), now=T1)
+        assert not router3.usage_show("claude", now=T1)["agents"]["claude"]["eligible_as_target"]
+        router3.usage_ingest("claude", json.dumps(event("allowed", kind=None, timestamp=T2)), now=T2)
+        assert router3.usage_show("claude", now=T2)["agents"]["claude"]["eligible_as_target"]
+        assert t1_ts <= t2_ts <= t3_ts
 
-    # 2. Untimed turns never clear (against timed or untimed rejections), nor does a stored rejection without observed_at.
-    (tmp_path / "r2").mkdir()
-    router2, _ = setup(tmp_path / "r2")
-    untimed_rej = {"type": "rate_limit_event", "rate_limit_info": {"status": "rejected", "resetsAt": RESET}}
-    path = transcript(untimed_rej)
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(base_turn(timestamp=None)) + "\n")
-    os.utime(path, (t1_ts, t1_ts))
-    assert not router2.usage_show("claude", now=later)["agents"]["claude"]["eligible_as_target"]
 
-    (tmp_path / "r2b").mkdir()
-    router2b, _ = setup(tmp_path / "r2b")
-    path.unlink()
-    router2b.usage_ingest("claude", json.dumps(event(kind=None, timestamp=T1)), now=T1)
-    state_file = Path(router2b.paths()["state_root"]) / "usage.json"
-    raw = json.loads(state_file.read_text())
-    raw["agents"]["claude"]["availability"]["observed_at"] = None
-    state_file.write_text(json.dumps(raw))
-    path = transcript(base_turn(timestamp=later))
-    os.utime(path, (t2_ts, t2_ts))
-    assert not router2b.usage_show("claude", now=later)["agents"]["claude"]["eligible_as_target"]
+def test_candidates_probes_unscoped_rejection_without_error_once_stale(tmp_path):
+    later_fresh = "2026-11-09T12:20:00Z"
+    stale_at = "2026-11-09T12:45:00Z"
+    far_reset = "2026-11-10T21:00:00Z"
+    marker = tmp_path / "probe-ran"
 
-    # 3. Single-window allowed event, subagent file, sidechain turn, parent_tool_use_id, and stop_reason error do not clear.
-    for idx, setup_case in enumerate([
-        lambda root: (root / "run.jsonl").write_text(
-            json.dumps(event(kind=None, timestamp=T1)) + "\n"
-            + json.dumps(event("allowed", kind="five_hour", timestamp=later)) + "\n"
-        ),
-        lambda root: (
-            (root / "run.jsonl").write_text(json.dumps(event(kind=None, timestamp=T1)) + "\n"),
-            (root / "sess" / "subagents").mkdir(parents=True, exist_ok=True),
-            (root / "sess" / "subagents" / "agent-1.jsonl").write_text(json.dumps(base_turn()) + "\n"),
-        ),
-        lambda root: (root / "run.jsonl").write_text(
-            json.dumps(event(kind=None, timestamp=T1)) + "\n" + json.dumps(base_turn(isSidechain=True)) + "\n"
-        ),
-        lambda root: (root / "run.jsonl").write_text(
-            json.dumps(event(kind=None, timestamp=T1)) + "\n" + json.dumps(base_turn(parent_tool_use_id="toolu_1")) + "\n"
-        ),
-        lambda root: (root / "run.jsonl").write_text(
-            json.dumps(event(kind=None, timestamp=T1))
-            + "\n"
-            + json.dumps({
-                "type": "assistant",
-                "timestamp": later,
-                "message": {
-                    "role": "assistant",
-                    "model": "claude-sonnet-4-6",
-                    "stop_reason": "error",
-                    "content": [{"type": "text", "text": "failed"}],
-                },
-            })
-            + "\n"
-        ),
-    ]):
-        sub_proj = tmp_path / f"case_{idx}"
-        sub_proj.mkdir()
-        path.unlink(missing_ok=True)
+    for idx, from_transcript in enumerate((False, True)):
+        proj = tmp_path / f"r_{idx}"
+        proj.mkdir()
+        spool = tmp_path / f"spool_{idx}"
+        spool.mkdir()
+        marker.unlink(missing_ok=True)
         for leftover in Path(os.environ["CLAUDE_CONFIG_DIR"]).rglob("*.jsonl"):
             leftover.unlink()
-        router_c, _ = setup(sub_proj)
+        with pytest.MonkeyPatch.context() as env:
+            env.setenv("AGROUTE_SPOOL_DIR", str(spool))
+            router, script = setup(proj)
+            script.write_text(
+                "from pathlib import Path\n"
+                f"Path({str(marker)!r}).write_text('probed\\n')\n"
+                f"print({repr(json.dumps(usage([limit('session', 5), limit('weekly_all', 10)])))})\n"
+            )
+            rej = {
+                "type": "rate_limit_event",
+                "timestamp": T0,
+                "rate_limit_info": {"status": "rejected", "resetsAt": far_reset},
+            }
+            if from_transcript:
+                path = transcript(rej)
+                t0_ts = datetime.fromisoformat(T0).timestamp()
+                os.utime(path, (t0_ts, t0_ts))
+            else:
+                router.usage_ingest("claude", json.dumps(rej), now=T0)
+
+            with pytest.raises(AgRouteError, match="claude access rejected"):
+                router.candidates("claude", include_agents=["claude"], now=later_fresh)
+            assert not marker.exists()
+
+            result = router.candidates("claude", include_agents=["claude"], now=stale_at)
+            assert marker.exists()
+            assert any(c["agent"] == "claude" for c in result["candidates"])
+
+
+def test_clearing_rejection_never_advances_updated_at_past_quota_evidence(tmp_path, monkeypatch):
+    # 1. Empty store + rejection (T1) + unwindowed allowed (T2): updated_at remains None and candidates still probes.
+    (tmp_path / "r1").mkdir()
+    router1, _ = setup(tmp_path / "r1", usage([limit("session", 5), limit("weekly_all", 10)]))
+    path = transcript(event(kind=None, timestamp=T1))
+    with path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps(event("allowed", kind=None, timestamp=T2)) + "\n")
+    t2_ts = datetime.fromisoformat(T2).timestamp()
+    os.utime(path, (t2_ts, t2_ts))
+    show1 = router1.usage_show("claude", now=T2)["agents"]["claude"]
+    assert show1["availability"].get("status") != "rejected"
+    assert show1["updated_at"] is None
+    result1 = router1.candidates("claude", include_agents=["claude"], now=T2)
+    assert any(c["agent"] == "claude" for c in result1["candidates"])
+    assert router1.usage_show("claude", now=T2)["agents"]["claude"]["probe"]["succeeded_at"] == T2
+
+    # Ingesting unwindowed allowed (T2) after quota evidence (T0) keeps updated_at at T0.
+    path.unlink()
+    (tmp_path / "r1b").mkdir()
+    router1b, _ = setup(tmp_path / "r1b", usage([limit("session", 5), limit("weekly_all", 10)]))
+    router1b.usage_probe("claude", now=T0)
+    router1b.usage_ingest("claude", json.dumps(event(kind=None, timestamp=T1)), now=T1)
+    router1b.usage_ingest("claude", json.dumps(event("allowed", kind=None, timestamp=T2)), now=T2)
+    show1b = router1b.usage_show("claude", now=T2)["agents"]["claude"]
+    assert show1b["availability"].get("status") != "rejected"
+    assert show1b["updated_at"] == T0
+
+    # 2. Shared cache at 100% (T0) + empty store with rej (T1) and unwindowed allowed (T2) keeps 100% and T0.
+    spool = tmp_path / "spool_100"
+    spool.mkdir()
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("AGROUTE_SPOOL_DIR", str(spool))
+        (tmp_path / "writer_100").mkdir()
+        w100, _ = setup(tmp_path / "writer_100", usage([limit("session", 100), limit("weekly_all", 10)]))
+        w100.usage_probe("claude", now=T0)
+        path = transcript(event(kind=None, timestamp=T1))
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(event("allowed", kind=None, timestamp=T2)) + "\n")
+        os.utime(path, (t2_ts, t2_ts))
+        (tmp_path / "r2").mkdir()
+        r2, script2 = setup(tmp_path / "r2", usage([limit("session", 5), limit("weekly_all", 10)]))
+        ran = tmp_path / "ran_100"
+        script2.write_text(
+            f"from pathlib import Path; Path({str(ran)!r}).write_text('x')\n"
+            f"print({repr(json.dumps(usage([limit('session', 5), limit('weekly_all', 10)])))})\n"
+        )
+        show2 = r2.usage_show("claude", now=T2)["agents"]["claude"]
+        assert show2["updated_at"] == T0
+        assert show2["session_5h"]["used_pct"] == 100 and not show2["eligible_as_target"]
+        with pytest.raises(AgRouteError, match="session_5h"):
+            r2.candidates("claude", include_agents=["claude"], now=T2)
+        assert not ran.exists()
+
+    # 3. Shared cache logged out (T0) + empty store with rej (T1) and unwindowed allowed (T2) keeps logged_out.
+    path.unlink()
+    spool_out = tmp_path / "spool_logged_out"
+    spool_out.mkdir()
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("AGROUTE_SPOOL_DIR", str(spool_out))
+        (tmp_path / "writer_out").mkdir()
+        w_out, script_out = setup(tmp_path / "writer_out")
+        script_out.write_text("import json; print(json.dumps({'loggedIn': False, 'authMethod': 'none'}))\n")
+        with pytest.raises(AgRouteAuthError):
+            w_out.usage_probe("claude", now=T0)
+        path = transcript(event(kind=None, timestamp=T1))
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(event("allowed", kind=None, timestamp=T2)) + "\n")
+        os.utime(path, (t2_ts, t2_ts))
+        (tmp_path / "r3").mkdir()
+        r3, script3 = setup(tmp_path / "r3")
+        script3.write_text("import json; print(json.dumps({'loggedIn': False, 'authMethod': 'none'}))\n")
+        show3 = r3.usage_show("claude", now=T2)["agents"]["claude"]
+        assert show3["auth"]["status"] == "logged_out" and not show3["eligible_as_target"]
+        assert show3["updated_at"] is None
+        with pytest.raises(AgRouteError, match="logged in"):
+            r3.candidates("claude", include_agents=["claude"], now=T2)
+
+
+def test_error_assistant_turns_do_not_clear_failed_login(tmp_path):
+    t2_ts = datetime.fromisoformat(T2).timestamp()
+    auth_fail = {
+        "type": "assistant",
+        "timestamp": T1,
+        "error": "authentication_failed",
+        "isApiErrorMessage": True,
+        "message": {
+            "role": "assistant",
+            "model": "<synthetic>",
+            "content": [{"type": "text", "text": "Failed to authenticate: login expired. Run claude auth login"}],
+        },
+    }
+
+    def turn(**extra):
+        msg = {"role": "assistant", "model": "claude-sonnet-4-6", "content": [{"type": "text", "text": "ok"}]}
+        if "stop_reason" in extra:
+            msg["stop_reason"] = extra.pop("stop_reason")
+        return {"type": "assistant", "timestamp": T2, "message": msg, **extra}
+
+    # Error turns (message.stop_reason == "error" and top-level api_error_status) must not clear failed login.
+    for idx, bad_turn in enumerate((turn(stop_reason="error"), turn(api_error_status=401))):
+        proj = tmp_path / f"bad_{idx}"
+        proj.mkdir()
+        for leftover in Path(os.environ["CLAUDE_CONFIG_DIR"]).rglob("*.jsonl"):
+            leftover.unlink()
+        router, _ = setup(proj, usage([limit("session", 5), limit("weekly_all", 10)]))
+        router.usage_probe("claude", now=T0)
+        path = transcript(auth_fail)
+        with path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(bad_turn) + "\n")
+        os.utime(path, (t2_ts, t2_ts))
+        state = router.usage_show("claude", now=T2)["agents"]["claude"]
+        assert not state["eligible_as_target"] and state["auth"]["status"] == "expired"
+
+    # Sidechain and subagent valid assistant turns follow origin/main rules and still clear a failed login.
+    for idx, write_recovery in enumerate((
+        lambda root: (root / "run.jsonl").write_text(
+            json.dumps(auth_fail) + "\n" + json.dumps(turn(isSidechain=True)) + "\n"
+        ),
+        lambda root: (
+            (root / "run.jsonl").write_text(json.dumps(auth_fail) + "\n"),
+            (root / "sess" / "subagents").mkdir(parents=True, exist_ok=True),
+            (root / "sess" / "subagents" / "agent-1.jsonl").write_text(json.dumps(turn()) + "\n"),
+        ),
+    )):
+        proj = tmp_path / f"ok_{idx}"
+        proj.mkdir()
+        for leftover in Path(os.environ["CLAUDE_CONFIG_DIR"]).rglob("*.jsonl"):
+            leftover.unlink()
+        router, _ = setup(proj, usage([limit("session", 5), limit("weekly_all", 10)]))
+        router.usage_probe("claude", now=T0)
         projects_root = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / "owned-fixture"
         projects_root.mkdir(parents=True, exist_ok=True)
-        setup_case(projects_root)
-        assert not router_c.usage_show("claude", now=later)["agents"]["claude"]["eligible_as_target"], f"case {idx} cleared"
-
-    # 4. An ordinary accepted turn in another session of the same account DOES clear.
-    for leftover in Path(os.environ["CLAUDE_CONFIG_DIR"]).rglob("*.jsonl"):
-        leftover.unlink()
-    (tmp_path / "r_other").mkdir()
-    router_other, _ = setup(tmp_path / "r_other")
-    p1 = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / "proj-a" / "s1.jsonl"
-    p2 = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / "proj-b" / "s2.jsonl"
-    p1.parent.mkdir(parents=True, exist_ok=True)
-    p2.parent.mkdir(parents=True, exist_ok=True)
-    p1.write_text(json.dumps(event(kind=None, timestamp=T1)) + "\n")
-    p2.write_text(json.dumps({
-        "type": "assistant",
-        "timestamp": later,
-        "message": {"role": "assistant", "model": "claude-haiku-4-5-20251001", "content": [{"type": "text", "text": "hi"}]},
-    }) + "\n")
-    assert router_other.usage_show("claude", now=later)["agents"]["claude"]["eligible_as_target"]
+        write_recovery(projects_root)
+        for jf in projects_root.rglob("*.jsonl"):
+            os.utime(jf, (t2_ts, t2_ts))
+        state = router.usage_show("claude", now=T2)["agents"]["claude"]
+        assert state["eligible_as_target"] and not state["auth"].get("status")
 
 
 @pytest.mark.parametrize("kind", ["rejection", "login"])

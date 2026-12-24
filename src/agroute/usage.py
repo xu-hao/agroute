@@ -423,15 +423,7 @@ def _discover_codex_live_patch(now_dt=None) -> dict:
 def _is_valid_claude_assistant_turn(obj: dict) -> bool:
     if obj.get("type") != "assistant":
         return False
-    if (
-        obj.get("error")
-        or obj.get("isApiErrorMessage")
-        or obj.get("is_error")
-        or obj.get("isSidechain")
-        or obj.get("parent_tool_use_id")
-        or obj.get("api_error_status")
-        or obj.get("stop_reason") == "error"
-    ):
+    if obj.get("error") or obj.get("isApiErrorMessage") or obj.get("is_error") or obj.get("api_error_status"):
         return False
     msg = obj.get("message")
     if not isinstance(msg, dict):
@@ -439,17 +431,6 @@ def _is_valid_claude_assistant_turn(obj: dict) -> bool:
     if msg.get("model") == "<synthetic>" or msg.get("error") or msg.get("stop_reason") == "error":
         return False
     return True
-
-
-def _is_claude_subagent_file(path: Path, projects_dir: Path | None) -> bool:
-    if projects_dir is not None:
-        try:
-            parts = path.relative_to(projects_dir).parts
-        except ValueError:
-            parts = path.parts
-    else:
-        parts = path.parts
-    return "subagents" in parts
 
 
 def _discover_claude_live_patch(now_dt=None) -> dict:
@@ -464,11 +445,9 @@ def _discover_claude_live_patch(now_dt=None) -> dict:
     stamps = tuple((str(path), file_stamp(path)) for path in files)
     stamp = None if any(s is None for _, s in stamps) else stamps
     # The result follows from the newest transcripts alone, so it is kept while they are unchanged.
-    patch, latest = kept(
-        ("claude-live-patch", str(projects_dir)), stamp, lambda: _claude_live_patch(files, projects_dir=projects_dir)
-    )
+    patch, latest = kept(("claude-live-patch", str(projects_dir)), stamp, lambda: _claude_live_patch(files))
     if latest is not None and latest > now_dt:  # rare, and the result then depends on the time too
-        patch = {**_claude_live_patch(files, now_dt, projects_dir=projects_dir)[0], "_late": patch}
+        patch = {**_claude_live_patch(files, now_dt)[0], "_late": patch}
     return deepcopy(patch)
 
 
@@ -494,15 +473,13 @@ def _newest_transcripts(projects_dir: Path, count: int, now_dt) -> list[Path] | 
     return [Path(path) for _, path in found[:min(late, count)] + found[late:late + count]]
 
 
-def _claude_live_patch(files: list[Path], now_dt=None, *, projects_dir: Path | None = None) -> tuple[dict, datetime | None]:
+def _claude_live_patch(files: list[Path], now_dt=None) -> tuple[dict, datetime | None]:
     """The evidence of the lines up to `now_dt`, or of all lines, and the time of the latest line."""
     patch = {}
     latest = None
     latest_explicit_valid_ts: str | None = None
-    latest_accepted_turn: str | None = None
     auth_explicit_ts = False
     for path in reversed(files):
-        is_subagent = _is_claude_subagent_file(path, projects_dir)
         try:
             with path.open("rb") as handle:
                 handle.seek(0, os.SEEK_END)
@@ -612,14 +589,13 @@ def _claude_live_patch(files: list[Path], now_dt=None, *, projects_dir: Path | N
                                     auth_explicit_ts = False
                             except AgRouteError:
                                 pass
-            elif not is_subagent and isinstance(obj, dict) and _is_valid_claude_assistant_turn(obj):
+            elif isinstance(obj, dict) and _is_valid_claude_assistant_turn(obj):
                 valid_obs = obj.get("timestamp") or fallback_time
                 if obj.get("timestamp") is not None:
                     try:
                         ts_norm = format_timestamp(parse_timestamp(obj["timestamp"], "claude event timestamp"))
                         if latest_explicit_valid_ts is None or parse_timestamp(ts_norm) >= parse_timestamp(latest_explicit_valid_ts):
                             latest_explicit_valid_ts = ts_norm
-                        latest_accepted_turn = _latest(latest_accepted_turn, ts_norm)
                     except AgRouteError:
                         pass
                 if isinstance(patch.get("auth"), dict):
@@ -630,8 +606,6 @@ def _claude_live_patch(files: list[Path], now_dt=None, *, projects_dir: Path | N
                             auth_explicit_ts = False
                     except AgRouteError:
                         pass
-    if latest_accepted_turn is not None:
-        patch["_accepted_turn_at"] = latest_accepted_turn
     return patch, latest
 
 
@@ -666,9 +640,7 @@ def _read_shared_probe_cache(agent_name: str) -> dict:
         for key, win in _patch_windows(entry):
             _validate_window(win, key)
         for part in _dated_parts(entry):
-            for key in OBSERVATION_TIMES:
-                if part.get(key):
-                    parse_timestamp(part[key], f"cache.{key}")
+            _future_keys(part, _now_utc())
         if entry.get("cooldown_until") is not None:
             parse_timestamp(entry["cooldown_until"], "cooldown_until")
     except INVALID_TIME_ERRORS:
@@ -817,7 +789,7 @@ def _with_retired_events(part, known):
     return {**part, "superseded_events": events} if events else part
 
 
-def _keep_late_limits(name, state, patch, cfg, now_dt):
+def _keep_late_limits(name, state, patch, cfg, now_dt, *, apply=True):
     """Take over limits that are dated later than now, as aged data. After a clock change they are the last known state.
 
     One successful probe settles them: `seen_until` then covers their time.
@@ -840,7 +812,7 @@ def _keep_late_limits(name, state, patch, cfg, now_dt):
         known = _get_window(state, key)
         if _at_limit(win, cfg, now_dt) and counts(win.get("observed_at"), win.get("event_id"), known):
             state["late_until"] = _latest(state.get("late_until"), win.get("observed_at"))
-            if not _at_limit(known, cfg, now_dt):
+            if apply and not _at_limit(known, cfg, now_dt):
                 win = _validate_window(win, f"late.{name}.{key}")
                 win["observed_at"] = EPOCH_TIMESTAMP
                 if win.get("used_pct") is not None:
@@ -848,11 +820,12 @@ def _keep_late_limits(name, state, patch, cfg, now_dt):
                 _put_window(state, key, _with_retired_events(win, known))
     if patch.get("detected_plan") == FREE_PLAN != state["detected_plan"] and counts(patch.get("plan_reported_at")):
         state["late_until"] = _latest(state.get("late_until"), patch.get("plan_reported_at"))
-        state["detected_plan"], state["plan_reported_at"] = FREE_PLAN, EPOCH_TIMESTAMP
+        if apply:
+            state["detected_plan"], state["plan_reported_at"] = FREE_PLAN, EPOCH_TIMESTAMP
     auth, known = patch.get("auth") or {}, state.get("auth") or {}
     if auth.get("status") and counts(auth.get("observed_at"), auth.get("event_id"), known):
         state["late_until"] = _latest(state.get("late_until"), auth.get("observed_at"))
-        if not known.get("status"):
+        if apply and not known.get("status"):
             auth = {**_validate_auth(auth, f"late.{name}.auth"), "observed_at": EPOCH_TIMESTAMP}
             state["auth"] = _with_retired_events(auth, known)
 
@@ -942,11 +915,11 @@ def _read_reconciled_store(config, raw_store=None, *, now_dt=None):
         if name == "claude":
             patch = _discover_claude_live_patch(now_dt)
             late = [patch.pop("_late", {}), _read_shared_probe_cache(name)]
-            accepted_turn_at = patch.pop("_accepted_turn_at", None)
             patch = _without_replaced(ag, patch, cfg, now_dt)
             cached = _without_future(late[1], now_dt)
+            has_patch_quota = any(key != "availability" for key, _ in _patch_windows(patch))
             # A cache is fallback data, never a new successful probe.
-            if ag["updated_at"] is None and not patch:
+            if ag["updated_at"] is None and not has_patch_quota and not patch.get("auth"):
                 if cached:
                     cached_auth = _validate_auth(cached.get("auth", {}), "cached.claude.auth")
                     local_auth = ag.get("auth") or {}
@@ -999,16 +972,18 @@ def _read_reconciled_store(config, raw_store=None, *, now_dt=None):
                     ag["auth"] = merged_auth
             _take_passive_plan(ag, cached)
             for late_patch in late:
-                _keep_late_limits(name, ag, late_patch, cfg, now_dt)
-            _reconcile_claude_access(ag, accepted_turn_at=accepted_turn_at)
+                _keep_late_limits(name, ag, late_patch, cfg, now_dt, apply=False)
+            _reconcile_claude_access(ag)
             times = [
-                win["observed_at"] for _, win in _patch_windows(ag)
-                if win.get("observed_at") and (win["observed_at"] != EPOCH_TIMESTAMP or ag["updated_at"] == EPOCH_TIMESTAMP)
+                win["observed_at"] for key, win in _patch_windows(ag)
+                if key != "availability" and win.get("observed_at")
             ]
             if times:
                 ag["updated_at"] = max(times + ([ag["updated_at"]] if ag["updated_at"] else []), key=parse_timestamp)
             if patch and list(_patch_windows(patch)):
                 ag["source"] = "discovered" if ag["updated_at"] is None else ag["source"]
+            for late_patch in late:
+                _keep_late_limits(name, ag, late_patch, cfg, now_dt)
             _clear_superseded_scoped_refresh_warning(name, ag)
             continue
         # Passive evidence has its own window clocks and never represents a
@@ -1147,13 +1122,6 @@ def _merge_window(previous, incoming):
     return result
 
 
-def _cleared_availability(avail, observed_at):
-    """Retain a refusal's identity without creating a separate quota freshness obligation."""
-    recovered = _merge_window(avail, {**_empty_window(), "status": "allowed", "observed_at": observed_at})
-    recovered.pop("status")
-    return recovered
-
-
 def _claude_window_valid_at(win):
     """Return the timestamp of `win` if it shows valid, unexpired quota or allowance evidence."""
     status = win.get("status")
@@ -1168,11 +1136,11 @@ def _claude_window_valid_at(win):
     return None
 
 
-def _reconcile_claude_access(state, probed=None, *, accepted_turn_at=None):
-    """Supersede account-wide rejections and probe failures with newer evidence.
+def _reconcile_claude_access(state, probed=None):
+    """Supersede account-wide subscription failures with newer quota or allowance evidence.
 
     `probed` holds the windows of a direct probe. Against an aged failure only they or later evidence count.
-    An availability rejection without an error text is cleared only by an accepted turn or both shared windows.
+    An availability rejection without an error text is cleared only by newer evidence of both shared windows.
     """
     availability = state["availability"]
     probe = state["probe"]
@@ -1183,6 +1151,8 @@ def _reconcile_claude_access(state, probed=None, *, accepted_turn_at=None):
     if not avail_blocked and not failed_at:
         return
     valid_at = _claude_access_evidence_time(state)
+    if not valid_at:
+        return
     refusal_at = availability.get("observed_at")
     probed_at = _claude_access_evidence_time(probed) if probed is not None else None
     order_at = _order_time(state, refusal_at)
@@ -1204,21 +1174,22 @@ def _reconcile_claude_access(state, probed=None, *, accepted_turn_at=None):
         )
 
     clear_at = None
-    if avail_blocked and not state.get("rate_limited"):
+    if avail_blocked:
         if has_error and newer_than_refusal(valid_at, from_probe=probed_at is not None):
             clear_at = valid_at
         elif avail_status == "rejected" and not has_error:
-            if refusal_at and newer_than_refusal(accepted_turn_at):
-                clear_at = accepted_turn_at
             s5_at = _claude_window_valid_at(state["session_5h"])
             w7_at = _claude_window_valid_at(state["weekly_7d"])
             s5_probed = bool(probed is not None and _claude_window_valid_at(probed.get("session_5h", {})))
             w7_probed = bool(probed is not None and _claude_window_valid_at(probed.get("weekly_7d", {})))
             if newer_than_refusal(s5_at, from_probe=s5_probed) and newer_than_refusal(w7_at, from_probe=w7_probed):
-                clear_at = _latest(clear_at, s5_at, w7_at)
+                clear_at = _latest(s5_at, w7_at)
     if clear_at is not None:
-        state["availability"] = _cleared_availability(availability, clear_at)
-    if failed_at and valid_at and parse_timestamp(valid_at) > parse_timestamp(failed_at):
+        # Retain the refusal's identity without creating a separate quota freshness obligation.
+        recovered = _merge_window(availability, {**_empty_window(), "status": "allowed", "observed_at": clear_at})
+        recovered.pop("status")
+        state["availability"] = recovered
+    if failed_at and parse_timestamp(valid_at) > parse_timestamp(failed_at):
         probe.pop("failed_at")
         probe.pop("error", None)
 
@@ -1473,8 +1444,8 @@ def _agent_wide_freshness_reason(agent_name, state, cfg, now_dt, *, is_host=Fals
     if avail_issue:
         return avail_issue
     found_valid = any(
-        _window_has_evidence(win) and win.get("status") != "invalid"
-        for _, win in _patch_windows(state)
+        key != "availability" and _window_has_evidence(win) and win.get("status") != "invalid"
+        for key, win in _patch_windows(state)
     )
     if state.get("rate_limited") or state.get("cooldown_until") or not found_valid:
         observed = state.get("updated_at")
@@ -3132,7 +3103,6 @@ def _parse_json_events(raw_text, patch, *, agent=None, now_dt=None, claude_logge
     last_observed = None
     has_untimed_null = False
     latest_timed_null = None
-    latest_accepted_turn = None
 
     for obj in parsed_objects:
         report = obj.get("usage_report")
@@ -3230,8 +3200,6 @@ def _parse_json_events(raw_text, patch, *, agent=None, now_dt=None, claude_logge
             patch.setdefault("warnings", []).extend(event_patch["warnings"])
         if event_patch.get(COMPLETE_REPORT):
             patch[COMPLETE_REPORT] = True
-        if agent == "claude" and not recognized and _is_valid_claude_assistant_turn(obj) and obj.get("timestamp") is not None:
-            latest_accepted_turn = _latest(latest_accepted_turn, observed)
 
     if agent == "claude" and not patch.get("availability", {}).get("error"):
         refusal = _claude_billing_refusal("\n".join(plain_lines))
@@ -3272,8 +3240,6 @@ def _parse_json_events(raw_text, patch, *, agent=None, now_dt=None, claude_logge
             auth_entry["observed_at"] = last_observed
         patch["auth"] = auth_entry
         changed = True
-    if changed and latest_accepted_turn is not None:
-        patch["_accepted_turn_at"] = latest_accepted_turn
     return changed
 
 
@@ -3716,7 +3682,7 @@ def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pendin
             if probed is not None:
                 for key, _ in _patch_windows(patch):
                     _put_window(probed, key, _get_window(current, key))
-            _reconcile_claude_access(current, probed, accepted_turn_at=patch.get("_accepted_turn_at"))
+            _reconcile_claude_access(current, probed)
         if "rate_limited" in patch and patch["rate_limited"] is not None:
             current["rate_limited"] = boolean(patch["rate_limited"], "rate_limited")
             if not current["rate_limited"] and "cooldown_until" not in patch:
@@ -3784,11 +3750,15 @@ def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pendin
                 superseded.extend(patch.get("_superseded_auth_events", []))
                 superseded = list(dict.fromkeys(superseded))[-256:]
                 current["auth"] = {"superseded_events": superseded} if superseded else {}
-        has_quota_update = bool(list(_patch_windows(patch))) or "rate_limited" in patch or "cooldown_until" in patch
+        quota_windows = [key for key, _ in _patch_windows(patch) if key != "availability" or agent != "claude"]
+        has_quota_update = bool(quota_windows) or "rate_limited" in patch or "cooldown_until" in patch
         # Snapshot time describes quota evidence; failures never refresh it.
         if source in ("ingest", "probe", "set"):
-            if has_quota_update or "auth" not in patch:
-                times = [win["observed_at"] for _, win in _patch_windows(current) if win.get("observed_at")]
+            if has_quota_update or ("availability" not in patch and "auth" not in patch):
+                times = [
+                    win["observed_at"] for key, win in _patch_windows(current)
+                    if (key != "availability" or agent != "claude") and win.get("observed_at")
+                ]
                 if current["updated_at"]:
                     times.append(current["updated_at"])
                 if "rate_limited" in patch or "cooldown_until" in patch:
@@ -3796,7 +3766,7 @@ def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pendin
                 current["updated_at"] = max(times, key=parse_timestamp) if times else format_timestamp(now_dt)
         else:
             current["updated_at"] = format_timestamp(now_dt)
-        if has_quota_update or "auth" not in patch or current["source"] is None:
+        if has_quota_update or "availability" in patch or "auth" not in patch or current["source"] is None:
             current["source"] = source
         if source == "probe":
             current["probe"].update(attempted_at=format_timestamp(now_dt), succeeded_at=format_timestamp(now_dt),

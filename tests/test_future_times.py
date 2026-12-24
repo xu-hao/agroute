@@ -648,3 +648,20 @@ def test_aged_refusal_keeps_blocking_when_probe_returns_tiers_or_late_until_is_s
     ingested = router2.usage_ingest("claude", full_quota, now=at(2))["usage"]
     assert ingested["availability"]["status"] == "rejected"
     assert shown(router2, at(2), "claude")["availability"]["status"] == "rejected"
+
+    # 3. `order_at != EPOCH_TIMESTAMP`: even if late.jsonl leaves the 5 newest transcripts after ingest
+    #    persisted an aged refusal with no probe attempt, pre-existing EARLY quota must not clear it.
+    (tmp_path / "r3").mkdir()
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("AGROUTE_DISABLE_SPOOL", "1")
+        router3 = Router(project=tmp_path / "r3")
+        late_file.unlink()
+        router3.usage_ingest("claude", full_quota, now=EARLY)
+        late_file.write_text(refusal + "\n", encoding="utf-8")
+        os.utime(late_file, (t60, t60))
+        router3.usage_ingest("claude", json.dumps({
+            "timestamp": EARLY, "type": "rate_limit_event",
+            "rate_limit_info": {"status": "allowed", "rateLimitType": "five_hour", "scope": "sonnet"},
+        }), now=at(1))
+        late_file.unlink()
+        assert shown(router3, at(1), "claude")["availability"]["status"] == "rejected"
