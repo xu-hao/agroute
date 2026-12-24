@@ -1629,7 +1629,7 @@ temporary store. A successful plan includes its resolved `state_root` so the cal
 identify the store holding the route.
 
 Plain folders use local `.agroute`. There, and inside a bare repository, `agr` uses only a store that
-it created or that you approved (see {ref}`default-store-approval`). A previous worktree-local `.agroute` store used with
+it created or that you approved (see {ref}`the record <default-store-approval>`). A previous worktree-local `.agroute` store used with
 `--config PATH` can be inspected or selected with `--state-dir <worktree>/.agroute`.
 `--state-dir PATH`
 (or `AGROUTE_STATE_DIR`) selects an intentional store and enforces `agroute-project-v1` and

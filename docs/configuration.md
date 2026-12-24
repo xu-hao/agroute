@@ -21,7 +21,7 @@ A project file comes with its repository. Three of its settings can run a comman
 
 The same approval covers a default state directory that may have come with the files: `.agroute` in a
 directory outside Git, or `agroute` in a bare repository, unless `agr` created it itself. See
-{ref}`default-store-approval`.
+{ref}`the rules for this directory <default-store-approval>`.
 
 Until then, a command that needs one of them stops and names the file, the settings and the
 command to run. The same holds for a `--config` file. Your user configuration never needs
