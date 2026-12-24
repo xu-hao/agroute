@@ -26,7 +26,7 @@ import threading
 
 from .adapters import get_adapter
 from .config import resolve_plan_credit_sources, resolve_plan_monthly_cost
-from .files import atomic_write
+from .files import atomic_write, expand_path, same_name_in_utf8
 from . import observations
 from .source_reads import appended_rows, file_stamp, kept
 from .state import check, claim
@@ -650,7 +650,9 @@ def _collect_telemetry_sources(config) -> tuple[dict[str, dict], list[dict], lis
                     if not isinstance(item, dict):
                         continue
                     sr, cr = item.get("state_root"), item.get("capture_root")
-                    if isinstance(sr, str) and isinstance(cr, str) and sr not in seen_states and Path(cr).exists():
+                    if not (isinstance(sr, str) and isinstance(cr, str) and same_name_in_utf8(sr + cr)):
+                        continue
+                    if sr not in seen_states and Path(cr).exists():
                         seen_states.add(sr)
                         repos.append({"capture_root": cr, "state_root": sr})
 
@@ -658,7 +660,7 @@ def _collect_telemetry_sources(config) -> tuple[dict[str, dict], list[dict], lis
     seen_hh: set[str] = set()
     env_hh = os.environ.get("HOWHARD_STATE_DIR")
     if env_hh:
-        p = Path(env_hh).expanduser().resolve()
+        p = expand_path(env_hh, "HOWHARD_STATE_DIR").resolve()
         if p.is_dir():
             seen_hh.add(str(p))
             hh_roots.append(p)

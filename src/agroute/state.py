@@ -9,7 +9,7 @@ import re
 import secrets
 import subprocess
 
-from .files import atomic_write
+from .files import atomic_write, expand_path
 from .validation import AgRouteError
 
 KNOWN_STORE_ENTRIES = {
@@ -39,10 +39,11 @@ def git_path(root, option):
         result = subprocess.run(
             ["git", "--no-optional-locks", "-C", str(root), "rev-parse", option],
             capture_output=True,
-            text=True,
             timeout=5,
         )
-        return (root / result.stdout.strip()).resolve() if result.returncode == 0 else None
+        # A path is bytes. Only the line end that git adds is not part of it.
+        path = os.fsdecode(result.stdout.removesuffix(b"\n"))
+        return (root / path).resolve() if result.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired):
         return None
 
@@ -118,9 +119,10 @@ def roots(project, *, explicit=False, state_directory=None, validate=True):
             project = checkout
     identity_path = common / "agroute-project.json" if common else project / ".agroute/project.json"
     env_state = os.environ.get("AGROUTE_STATE_DIR")
-    chosen_state = state_directory if state_directory is not None else env_state
-    if chosen_state is not None:
-        store = Path(chosen_state).expanduser().resolve()
+    if state_directory is not None:
+        store = expand_path(state_directory, "--state-dir").resolve()
+    elif env_state is not None:
+        store = expand_path(env_state, "AGROUTE_STATE_DIR").resolve()
     else:
         store = common / "agroute" if common else project / ".agroute"
     store = store.resolve()

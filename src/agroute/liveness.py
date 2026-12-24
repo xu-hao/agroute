@@ -184,7 +184,7 @@ def _parse_ps_entry(pid: int) -> dict | None:
         res = subprocess.run(
             ["ps", "-p", str(pid), "-o", "ppid=,stat=,lstart=,comm="],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=2,
             check=False,
         )
@@ -211,7 +211,7 @@ def _parse_ps_entry(pid: int) -> dict | None:
         args_res = subprocess.run(
             ["ps", "-p", str(pid), "-o", "args="],
             capture_output=True,
-            text=True,
+            text=True, encoding="utf-8", errors="replace",
             timeout=2,
             check=False,
         )

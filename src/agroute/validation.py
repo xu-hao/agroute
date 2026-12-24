@@ -32,6 +32,11 @@ class AgRouteAuthError(AgRouteError):
         self.auth_reason = auth_reason or message
 
 
+def displayable(text: str) -> str:
+    """`text` for a terminal: each byte of a path that is not valid UTF-8 is shown as an escape."""
+    return text.encode("utf-8", "backslashreplace").decode("utf-8")
+
+
 def table(value, where):
     if not isinstance(value, dict):
         raise AgRouteError(f"{where}: expected a table/object")

@@ -16,8 +16,8 @@ from .price_store import (
 )
 from .router import Router
 from . import tui
-from .trust import require_approval
-from .validation import AgRouteError
+from .trust import require_approval, shown_path
+from .validation import AgRouteError, displayable
 
 
 def _add_common_flags(parser):
@@ -362,8 +362,65 @@ def _parse_include_agents(raw):
     return [part.strip() for part in raw.split(",") if part.strip()]
 
 
+def _encodable(text, encoding):
+    """`text` with every character that `encoding` does not have replaced, so printing never fails."""
+    try:
+        text.encode(encoding)
+        return text
+    except UnicodeEncodeError:
+        pass
+    plain = "".join(ch if ch.encode(encoding, "ignore") else tui.plain_char(ch) or ch for ch in text)
+    return plain.encode(encoding, "backslashreplace").decode(encoding)
+
+
+def _started_as_agr():
+    """Whether this process was started as the `agr` script or as `python -m agroute`, so that it can start again."""
+    program, arguments = Path(sys.argv[0]), sys.argv[1:]
+    started = sys.orig_argv[:len(sys.orig_argv) - len(arguments)]
+    if len(started) < 2 or [*started, *arguments] != sys.orig_argv:
+        return False
+    if program == Path(__file__).with_name("__main__.py"):
+        return started[-1].endswith("agroute")
+    return program.name == "agr" and started[-1] == sys.argv[0]
+
+
+def _process_name(name=None):
+    """The name of this process, as `liveness` reads it, or after setting it to `name`. Linux only."""
+    try:
+        with open("/proc/self/comm", "r+b", buffering=0) as handle:
+            if name is not None:
+                handle.write(os.fsencode(name))
+            return os.fsdecode(handle.read()).removesuffix("\n")
+    except OSError:
+        return ""
+
+
+def console_main():
+    """The `agr` program. Another program calls `main`, which never replaces the running process.
+
+    Where the locale gives Python another encoding for file names, start again with UTF-8. The same
+    path would otherwise be read, stored and compared under a second name. The output keeps the
+    encoding of the terminal, and the process keeps its name.
+    """
+    restarted = sys._xoptions.get("agroute_restart")
+    if isinstance(restarted, str):
+        encoding, _, name = restarted.partition(",")
+        for stream in filter(None, (sys.stdout, sys.stderr)):
+            stream.reconfigure(encoding=encoding, errors="backslashreplace")
+        _process_name(name)
+    elif sys.getfilesystemencoding().lower() != "utf-8" and sys.executable and _started_as_agr():
+        encoding = next((s.encoding for s in (sys.stdout, sys.stderr) if s is not None), "ascii")
+        options = ["-X", "utf8", "-X", f"agroute_restart={encoding},{_process_name()}"]
+        try:
+            os.execv(sys.executable, [sys.executable, *options, *sys.orig_argv[1:]])
+        except OSError:
+            pass  # names that are not ASCII then stop with a clear error
+    return main()
+
+
 def _emit(payload, *, as_json=True):
     if isinstance(payload, str) and not as_json:
+        payload = _encodable(displayable(payload), getattr(sys.stdout, "encoding", None) or "utf-8")
         sys.stdout.write(payload if payload.endswith("\n") else payload + "\n")
     else:
         sys.stdout.write(json.dumps(payload, indent=2, sort_keys=False) + "\n")
@@ -386,6 +443,8 @@ def main(argv=None):
         if args.command == "hook":
             from .hooks import run_hook
 
+            if hasattr(sys.stdin, "reconfigure"):
+                sys.stdin.reconfigure(errors="surrogateescape")  # a payload can hold a path that is not UTF-8
             raw_in = sys.stdin.read()
             try:
                 router = Router(
@@ -646,7 +705,7 @@ def main(argv=None):
                         f"{'ROUTE':<8} {'OUTCOME':<11} {'MODE':<6} {'REPO':<12} {'AGENT':<11} {'MODEL':<22} {'EFFORT':<7} {'RUN':<8} {'ID':<18} LABEL"
                     )
                     for r in routes:
-                        repo_lbl = tui._repository_label(r["repository"])[:12]
+                        repo_lbl = shown_path(tui._repository_label(r["repository"]))[:12]
                         ag_lbl = tui._agent_label(r)[:11]
                         rt_lbl = tui._row_route_label(r)[:8]
                         out_lbl = tui._outcome_cell_label(r, 11)

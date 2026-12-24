@@ -15,9 +15,9 @@ import shlex
 import stat
 import sys
 
-from .files import atomic_write
+from .files import atomic_write, expand_path
 from .state import git_path
-from .validation import AgRouteError
+from .validation import AgRouteError, displayable
 
 APPROVAL_FORMAT = "agroute-config-approval-v1"
 STORE_FORMAT = "agroute-config-approvals-v1"
@@ -31,10 +31,14 @@ class ConfigApprovalError(AgRouteError):
         self.details = {"config_approval": report}
 
 
+def config_home() -> Path:
+    base = os.environ.get("XDG_CONFIG_HOME")
+    return expand_path(base, "XDG_CONFIG_HOME") if base else Path.home() / ".config"
+
+
 def approvals_path() -> Path:
     """The per-user approval file. It sits beside the user configuration, never in a repository."""
-    base = os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
-    return (Path(base).expanduser() / "agroute" / "approvals.json").resolve()
+    return (config_home() / "agroute" / "approvals.json").resolve()
 
 
 def covered_settings(override: dict) -> dict:
@@ -70,6 +74,20 @@ def _shell_word(path) -> str:
     return f"$'{escaped}'"
 
 
+def shell_quote(text: str) -> str:
+    """`shlex.quote`, also for a path that is not valid UTF-8."""
+    return shlex.quote(text) if displayable(text) == text else _shell_word(text)
+
+
+def shown_path(path: str) -> str:
+    """A repository path or name for text output.
+
+    One that is not valid UTF-8 is shown as a shell word, `$'caf\\xe9'`, so it differs from a
+    directory whose name holds the text of an escape.
+    """
+    return shell_quote(path) if path.startswith("$'") or displayable(path) != path else path
+
+
 def approve_command(directory: Path, selected: Path | None, project: Path | None) -> str:
     """The shell command that approves the file as this run selected it.
 
@@ -103,8 +121,9 @@ def _repository(capture_root: Path) -> tuple[dict, Path, Path | None]:
             if dot_git.is_file() and git_dir.parent == common / "worktrees":
                 # The repository records where each linked worktree is. A checkout cannot write that.
                 try:
-                    back = (git_dir / (git_dir / "gitdir").read_text(encoding="utf-8").strip()).resolve()
-                except (OSError, UnicodeError):
+                    listed = os.fsdecode((git_dir / "gitdir").read_bytes().removesuffix(b"\n"))
+                    back = (git_dir / listed).resolve()
+                except (OSError, ValueError):
                     back = None
                 if back == dot_git:
                     return {"kind": "git", "path": str(common)}, top, common
@@ -164,6 +183,8 @@ class ConfigApproval:
         self.capture_root = capture_root
         self.settings = settings
         self.selection = selection  # the arguments of `approve_command`, used only for an error
+        # Looked up once, so a later change of the working directory keeps the same file.
+        self.path = approvals_path() if settings else None
         self._subject = None
         self._guarded = ()
         self._approved = False
@@ -187,7 +208,7 @@ class ConfigApproval:
 
     def _store(self) -> tuple[Path, list[dict]]:
         self.subject()
-        path = approvals_path()
+        path = self.path or approvals_path()
         inside = next((root for root in self._guarded if path.is_relative_to(root)), None)
         if inside is not None:
             raise AgRouteError(
@@ -207,7 +228,7 @@ class ConfigApproval:
             **self.subject(),
             "config_path": str(self.config_path),
             "digest": self.digest(),
-            "approvals_path": str(approvals_path()),
+            "approvals_path": str(self.path or approvals_path()),
         }
         if not self.settings:
             return {**report, "status": "not_needed"}
@@ -248,23 +269,26 @@ class ConfigApproval:
             path, _ = self._store()  # before the lock, which would create the directory
         except AgRouteError as exc:
             raise AgRouteError(_printable(f"config trust: {exc}")) from exc
-        with _store_locked(path):
-            try:
-                _, entries = self._store()
-            except AgRouteError as exc:
-                raise AgRouteError(_printable(f"config trust: {exc}")) from exc
-            digest = self.digest()
-            if not any(entry["digest"] == digest for entry in entries):
-                approved_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                entries.append({**self.subject(), "digest": digest, "approved_at": approved_at})
-                atomic_write(path, json.dumps({"format": STORE_FORMAT, "approvals": entries}, indent=2) + "\n")
+        try:
+            with _store_locked(path):
+                try:
+                    _, entries = self._store()
+                except AgRouteError as exc:
+                    raise AgRouteError(_printable(f"config trust: {exc}")) from exc
+                digest = self.digest()
+                if not any(entry["digest"] == digest for entry in entries):
+                    approved_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    entries.append({**self.subject(), "digest": digest, "approved_at": approved_at})
+                    atomic_write(path, json.dumps({"format": STORE_FORMAT, "approvals": entries}, indent=2) + "\n")
+        except OSError as exc:
+            raise AgRouteError(_printable(f"config trust: unable to write {path}: {exc}")) from exc
         self._approved = True
         return self.report()
 
     def withdraw(self) -> dict:
         """Remove every approval recorded for this file in this repository."""
         subject = self.subject()
-        path = approvals_path()
+        path = self.path or approvals_path()
         removed = 0
         if path.exists() or path.is_symlink():
             with _store_locked(path):

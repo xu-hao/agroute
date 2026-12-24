@@ -6,13 +6,14 @@ from importlib.resources import files
 import os
 from pathlib import Path
 import re
+import sys
 import tomllib
 
 from .adapters import CLAUDE_PERMISSION_MODES, get_adapter
-from .files import atomic_write
+from .files import atomic_write, expand_path, names_are_utf8, spool_root
 from .pricing import RATE_CATEGORIES
 from .state import roots, validate_selected_store
-from .trust import ConfigApproval, covered_settings
+from .trust import ConfigApproval, config_home, covered_settings
 from .validation import (
     AgRouteError,
     agent_id,
@@ -674,22 +675,17 @@ def _load_default_config_dict() -> dict:
     return merged
 
 
-def load_config(path=None, *, project=None, state_directory=None, include_user_config=True):
+def load_config(path=None, *, project=None, state_directory=None, include_user_config=True, user_config_file=None):
+    """Read the configuration. `user_config_file` replaces the place where the user configuration is looked up."""
     merged = _load_default_config_dict()
 
     user_cfg_path = None
     if include_user_config:
-        env_user = os.environ.get("AGROUTE_USER_CONFIG")
-        if env_user:
-            candidate = Path(env_user).expanduser().resolve()
-            if not candidate.is_file():
-                raise AgRouteError(f"user config: file not found at {candidate}")
+        candidate = user_config_file or resolve_user_config_path()
+        if candidate.is_file():
             user_cfg_path = candidate
-        else:
-            xdg = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
-            candidate = (xdg / "agroute" / "config.toml").resolve()
-            if candidate.is_file():
-                user_cfg_path = candidate
+        elif os.environ.get("AGROUTE_USER_CONFIG"):
+            raise AgRouteError(f"user config: file not found at {candidate}")
         if user_cfg_path is not None:
             merged = _merge_config(merged, _read_toml(user_cfg_path, "user config"), "user config")
     user_state = "state_dir" in merged
@@ -699,16 +695,17 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
     # The directory this run selected, before a symbolic link of the project file is followed.
     selected = None
     if explicit:
-        selected = Path(os.path.abspath(Path(path).expanduser()))
-        # Shortening `link/../file` drops the link and can name another file than the one that is
-        # read. Keep the resolved path then.
-        if selected.resolve() != Path(path).expanduser().resolve():
-            selected = Path(path).expanduser().resolve()
+        path = expand_path(path, "config")
+        selected = Path(os.path.abspath(path))
+        # Shortening `link/../file` drops the link and can name another directory than the one that
+        # is read. Resolve the directory then, and keep the name of the file, which can be a link.
+        if selected.parent.resolve() != path.parent.resolve():
+            selected = path.parent.resolve() / path.name
     selected_dir = selected.parent if explicit and project is None else base_dir
     config_path = None
     override = {}
     if explicit:
-        config_path = Path(path).expanduser().resolve()
+        config_path = path.resolve()
         if not config_path.is_file():
             raise AgRouteError(f"config: file not found at {config_path}")
         if project is None:
@@ -730,7 +727,7 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
             user_only = "cli_allowed_tools"
         if user_only is not None:
             layer = "a file passed with --config, which follows the project rule" if explicit else "a project file"
-            user_path = _resolve_default_user_config_path()
+            user_path = user_config_file or resolve_user_config_path()
             if not include_user_config:
                 remedy = (
                     f"It is allowed only in your user configuration ({user_path}), "
@@ -757,11 +754,11 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
         and (user_state or not os.environ.get("AGROUTE_STATE_DIR"))
     )
     if cfg_state_dir is None and (project_state or (user_state and "state_dir" not in override)):
-        raw_state = Path(merged["state_dir"]).expanduser()
         # The user's relative value starts at the directory this run selected, the project's at
         # the directory of its file. A project file must not choose where the user's value points.
         anchor = config_path.parent if project_state else selected_dir
-        cfg_state_dir = (anchor / raw_state).resolve() if not raw_state.is_absolute() else raw_state.resolve()
+        source = config_path if project_state else user_cfg_path
+        cfg_state_dir = (anchor / expand_path(merged["state_dir"], f"{source}: state_dir", base=anchor)).resolve()
 
     capture_root, state_root, identity_path, project_identity = roots(
         base_dir,
@@ -769,6 +766,12 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
         state_directory=cfg_state_dir,
         validate=not project_state,  # checked on first use, after the approval
     )
+    explicit_state = bool(cfg_state_dir is not None or os.environ.get("AGROUTE_STATE_DIR"))
+    if not names_are_utf8():
+        shared = not explicit_state and not os.environ.get("AGROUTE_DISABLE_SPOOL")
+        _require_ascii_names(
+            capture_root, state_root, identity_path, config_path, user_cfg_path, spool_root() if shared else None
+        )
     return (_ProjectStateConfig if project_state else Config)(
         capture_root=capture_root,
         state_root=state_root,
@@ -782,7 +785,7 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
         agents=agents,
         hooks=_validate_hooks(merged["hooks"], "hooks"),
         profiles=_validate_profiles(merged.get("profiles", {})),
-        explicit_state=bool(cfg_state_dir is not None or os.environ.get("AGROUTE_STATE_DIR")),
+        explicit_state=explicit_state,
         include_user_config=include_user_config,
         approval=(
             ConfigApproval(
@@ -797,12 +800,21 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
     )
 
 
-def _resolve_default_user_config_path() -> Path:
+def resolve_user_config_path() -> Path:
     env_user = os.environ.get("AGROUTE_USER_CONFIG")
     if env_user:
-        return Path(env_user).expanduser().resolve()
-    xdg = Path(os.environ.get("XDG_CONFIG_HOME", Path.home() / ".config"))
-    return (xdg / "agroute" / "config.toml").resolve()
+        return expand_path(env_user, "AGROUTE_USER_CONFIG").resolve()
+    return (config_home() / "agroute" / "config.toml").resolve()
+
+
+def _require_ascii_names(*paths) -> None:
+    """Stop where Python would store and compare a path under another name than in a UTF-8 locale."""
+    for path in paths:
+        if path is not None and not str(path).isascii():
+            raise AgRouteError(
+                f"Python reads file names as {sys.getfilesystemencoding()} here, but agroute stores them as UTF-8, "
+                f"and this path is not ASCII: {path}. Start Python with -X utf8 or use a UTF-8 locale"
+            )
 
 
 def _scan_toml_string(source: str, pos: int) -> int:
@@ -1040,22 +1052,22 @@ def set_agent_plan_in_config(
 
     if scope == "project":
         if config_path is not None:
-            target_path = Path(config_path).expanduser().resolve()
+            target_path = expand_path(config_path, "config set-plan").resolve()
         else:
             base_dir = Path(project).resolve() if project is not None else Path.cwd().resolve()
             target_path = (base_dir / "agroute.toml").resolve()
     else:
         if config_path is not None:
-            target_path = Path(config_path).expanduser().resolve()
+            target_path = expand_path(config_path, "config set-plan").resolve()
         else:
-            target_path = _resolve_default_user_config_path()
+            target_path = resolve_user_config_path()
 
-    existing_text = ""
-    if target_path.exists():
-        try:
-            existing_text = target_path.read_text(encoding="utf-8")
-        except OSError as exc:
-            raise AgRouteError(f"config set-plan: unable to read {target_path}: {exc}") from exc
+    try:
+        existing_text = target_path.read_text(encoding="utf-8")
+    except (FileNotFoundError, NotADirectoryError):
+        existing_text = ""
+    except (OSError, UnicodeError) as exc:
+        raise AgRouteError(f"config set-plan: unable to read {target_path}: {exc}") from exc
 
     new_text = _update_agent_plan_toml_text(existing_text, agent, canonical_plan)
     try:
@@ -1066,7 +1078,10 @@ def set_agent_plan_in_config(
     merged = _merge_config(_load_default_config_dict(), parsed, str(target_path))
     _, _, _, validated_agents = _validate_merged(merged)
 
-    atomic_write(target_path, new_text)
+    try:
+        atomic_write(target_path, new_text)
+    except OSError as exc:
+        raise AgRouteError(f"config set-plan: unable to write {target_path}: {exc}") from exc
     return {
         "agent": agent,
         "plan": canonical_plan,

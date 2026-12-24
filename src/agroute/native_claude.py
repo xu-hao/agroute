@@ -26,7 +26,7 @@ import tempfile
 import time
 from typing import BinaryIO
 
-from .files import atomic_write
+from .files import atomic_write, expand_path
 from .liveness import _binary_base, _list_live_entries, process_start_time
 from .routes import AGENT_EVENT_FORMAT, _spool_dir
 from .source_reads import SourceReads, file_stamp, kept, listing
@@ -91,7 +91,7 @@ def agent_event(
 
 def default_projects_dir() -> Path:
     base = os.environ.get("CLAUDE_CONFIG_DIR")
-    return (Path(base) if base else Path.home() / ".claude") / "projects"
+    return (expand_path(base, "CLAUDE_CONFIG_DIR") if base else Path.home() / ".claude") / "projects"
 
 
 def default_state_root() -> Path | None:
@@ -100,7 +100,7 @@ def default_state_root() -> Path | None:
         return None
     isolated = os.environ.get("AGROUTE_STATE_DIR")
     if isolated and not os.environ.get("AGROUTE_SPOOL_DIR"):
-        return Path(isolated).expanduser().resolve()
+        return expand_path(isolated, "AGROUTE_STATE_DIR").resolve()
     return _spool_dir()
 
 

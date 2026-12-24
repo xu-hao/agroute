@@ -737,7 +737,7 @@ def channel_paths(state_root: Path, route_id: str) -> tuple[Path, Path | None]:
         return meta, sock
     runtime = os.environ.get("XDG_RUNTIME_DIR")
     if runtime:
-        digest = hashlib.sha256(str(Path(state_root).resolve()).encode("utf-8")).hexdigest()[:16]
+        digest = hashlib.sha256(os.fsencode(Path(state_root).resolve())).hexdigest()[:16]
         alt = Path(runtime) / "agroute" / digest / f"{route_id}.sock"
         if len(os.fsencode(str(alt))) < _SOCKET_PATH_LIMIT:
             return meta, alt
