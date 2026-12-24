@@ -509,19 +509,19 @@ def store_fault(capture_root, state_root) -> str | None:
 
 
 def _is_git_dir(path: Path) -> bool:
-    """Whether `path` looks like a Git directory, also when it has lost its `HEAD`."""
-    return (path / "HEAD").is_file() or ((path / "objects").is_dir() and (path / "refs").is_dir())
+    """Whether `path` looks like a Git directory, also when it has lost one of its parts."""
+    return sum(((path / "HEAD").is_file(), (path / "objects").is_dir(), (path / "refs").is_dir())) >= 2
 
 
 def git_fault(state_root) -> str | None:
-    """Why Git cannot tell whose state directory this is, when its Git directory is damaged."""
+    """Why Git cannot tell whose state directory this is, when Git cannot use its Git directory."""
     path = Path(state_root)
     common = path.parent
     if path.name != "agroute" or not _is_git_dir(common):
         return None
     if git_path(common, "--git-common-dir", environment=False) == Path(os.path.realpath(common)):
         return None
-    return f"{state_root}: Git cannot use the repository {common}"
+    return f"{state_root}: Git cannot use the repository {common} (run `git -C {_shell_word(common)} status` to see why)"
 
 
 def waiting_stores_note(paths, what="not shown") -> str:

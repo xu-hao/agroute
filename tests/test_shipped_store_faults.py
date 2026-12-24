@@ -512,14 +512,14 @@ def test_the_migration_keeps_quiet_about_an_empty_state_directory_and_names_one_
     assert done.returncode == 3 and "has no record" in done.stderr and "Git cannot use" not in done.stderr
 
 
-@pytest.mark.parametrize("kind", ["checkout", "linked worktree", "bare", "bare without HEAD", "in another repository"])
+@pytest.mark.parametrize("kind", [
+    "checkout", "linked worktree", "bare", "bare without HEAD", "bare without objects", "bare without refs",
+    "in another repository",
+])
 def test_the_migration_says_when_git_cannot_use_a_repository(tmp_path, monkeypatch, kind):
     stores = four_stores(tmp_path, monkeypatch)
-    bare = kind in ("bare", "bare without HEAD")
-    name = {
-        "checkout": "a", "linked worktree": "c", "bare": "x.git", "bare without HEAD": "x.git",
-        "in another repository": "a/inner",
-    }[kind]
+    bare = kind.startswith("bare")
+    name = "x.git" if bare else {"checkout": "a", "linked worktree": "c", "in another repository": "a/inner"}[kind]
     if name not in stores:
         project = tmp_path / name
         git(tmp_path, "init", "--bare", str(project)) if bare else make_repo(project)
@@ -531,6 +531,10 @@ def test_the_migration_says_when_git_cannot_use_a_repository(tmp_path, monkeypat
             register(tmp_path / key, store)
     if kind in ("in another repository", "bare without HEAD"):
         (stores[name].parent / "HEAD").unlink()
+    elif kind == "bare without objects":
+        shutil.rmtree(stores[name].parent / "objects")
+    elif kind == "bare without refs":
+        shutil.rmtree(stores[name].parent / "refs")
     else:
         (stores[name].parent / "config").write_text("[[[")
     line = migrated_all_but(migrate("--all-registered"), stores, name)
@@ -654,6 +658,101 @@ def test_git_dir_in_the_environment_does_not_make_another_repository_look_damage
     assert done.returncode == 0
     [line] = done.stderr.decode().splitlines()
     assert "has no record" in line and "Git cannot use" not in line
+
+
+@pytest.mark.parametrize("beside", ["HEAD", "objects", "refs"])
+def test_a_linked_store_beside_one_git_name_still_asks_for_approval(tmp_path, monkeypatch, beside):
+    holder = tmp_path / "real"
+    target = holder / "agroute"
+    target.mkdir(parents=True)
+    if beside == "HEAD":
+        (holder / "HEAD").write_text("title\n")
+    else:
+        (holder / beside).mkdir()
+    project = tmp_path / "outside"
+    project.mkdir()
+    (project / ".agroute").symlink_to(target)
+    plan_route(project)
+    (target / "plans.jsonl").write_text(LINE)
+    approvals_file().unlink()
+    forget_repositories()
+    register(project, target)
+    elsewhere = make_repo(tmp_path / "elsewhere")
+    monkeypatch.chdir(elsewhere)
+    done = agr(elsewhere, "list")
+    assert done.returncode == 0
+    [line] = done.stderr.decode().splitlines()
+    assert "has no record" in line and f"--state-dir {target}" in line and "Git cannot use" not in line
+    done = migrate("--all-registered")
+    assert done.returncode == 3
+    [line] = done.stderr.splitlines()
+    assert "has no record" in line and f"--state-dir {target}" in line and "Git cannot use" not in line
+
+
+def test_git_fault_gives_a_safe_status_command_to_paste(tmp_path, monkeypatch):
+    bare = tmp_path / "it's a bare.git"
+    git(tmp_path, "init", "--bare", str(bare))
+    plan_route(bare)
+    (bare / "agroute/plans.jsonl").write_text(LINE)
+    approvals_file().unlink()
+    forget_repositories()
+    register(bare, bare / "agroute")
+    (bare / "config").write_text("[[[")
+    elsewhere = make_repo(tmp_path / "elsewhere")
+    monkeypatch.chdir(elsewhere)
+    for done, expected_rc in ((agr(elsewhere, "list"), 0), (migrate("--all-registered"), 3)):
+        assert done.returncode == expected_rc
+        stderr = done.stderr.decode() if isinstance(done.stderr, bytes) else done.stderr
+        [line] = stderr.splitlines()
+        assert f"{bare / 'agroute'}: Git cannot use the repository {bare}" in line
+        assert "status` to see why)" in line
+        command = line.split("`")[1]
+        assert command.startswith("git -C ") and command.endswith(" status")
+        ran = paste(tmp_path, command.encode(), {})
+        assert ran.returncode != 0 and b"bad config line" in ran.stderr
+    odd = tmp_path / os.fsdecode(b"caf\xe9.git")
+    git(tmp_path, "init", "--bare", str(odd))
+    (odd / "agroute").mkdir()
+    (odd / "config").write_text("[[[")
+    fault = trust.git_fault(odd / "agroute")
+    assert fault is not None and "status` to see why)" in fault
+    command = fault.split("`")[1]
+    assert "$'" in command
+    ran = paste(tmp_path, command.encode(), {})
+    assert ran.returncode != 0 and b"bad config line" in ran.stderr
+
+
+def test_a_store_named_dot_agroute_beside_git_parts_and_a_linked_bare_repo(tmp_path, monkeypatch):
+    project = tmp_path / "archive"
+    project.mkdir()
+    (project / "HEAD").write_text("not a ref\n")
+    (project / "objects").mkdir()
+    (project / "refs").mkdir()
+    plan_route(project)
+    (project / ".agroute/plans.jsonl").write_text(LINE)
+    approvals_file().unlink()
+    forget_repositories()
+    register(project, project / ".agroute")
+    elsewhere = make_repo(tmp_path / "elsewhere")
+    monkeypatch.chdir(elsewhere)
+    for done, expected_rc in ((agr(elsewhere, "list"), 0), (migrate("--all-registered"), 3)):
+        assert done.returncode == expected_rc
+        stderr = done.stderr.decode() if isinstance(done.stderr, bytes) else done.stderr
+        [line] = stderr.splitlines()
+        assert "has no record" in line and "Git cannot use" not in line
+    real, link = tmp_path / "real.git", tmp_path / "link.git"
+    git(tmp_path, "init", "--bare", str(real))
+    plan_route(real)
+    (real / "agroute/plans.jsonl").write_text(LINE)
+    approvals_file().unlink()
+    link.symlink_to(real)
+    forget_repositories()
+    register(link, link / "agroute")
+    for done, expected_rc in ((agr(elsewhere, "list"), 0), (migrate("--all-registered"), 3)):
+        assert done.returncode == expected_rc
+        stderr = done.stderr.decode() if isinstance(done.stderr, bytes) else done.stderr
+        [line] = stderr.splitlines()
+        assert "has no record" in line and "Git cannot use" not in line
 
 
 # What a printed command approves
