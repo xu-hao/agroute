@@ -12,13 +12,20 @@
   A setting such as `--config`, `--state-dir`, `state_dir` or `CODEX_HOME` whose value starts with
   `~name` ended with a traceback when no user has that name. It now means the file or directory of
   that name, or the command stops with an error that names the setting. `./~name` is never a home
-  directory. `~` is now also expanded in `XDG_CONFIG_HOME` for the user configuration, and in
-  `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `AGROUTE_CODEX_STATE_DIR` and `AGROUTE_AGY_STATE_DIR` for agent
-  tracking. An empty `XDG_CONFIG_HOME` now means `~/.config`.
+  directory. `~` is now also expanded in `XDG_CONFIG_HOME` for the user configuration, in
+  `XDG_DATA_HOME`, and in `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `AGROUTE_CODEX_STATE_DIR` and
+  `AGROUTE_AGY_STATE_DIR` for agent tracking.
+  With an empty `XDG_CONFIG_HOME`, `agr` read `agroute/config.toml` in the working directory, so a
+  file of a repository, as your user configuration, without an approval. With an empty
+  `XDG_DATA_HOME` it wrote its shared data to `agroute/` in the working directory. An empty value now
+  counts as not set.
+  `agr config set-plan` and `agr config trust` stop with a clear error when they cannot write their
+  file, for example because `XDG_CONFIG_HOME` names a file.
   In a locale without UTF-8, the same repository was stored under a second name, and `agr list` and
   `agr show` ended with a traceback. `agr` now always reads file names as UTF-8, and prints only
-  characters that the terminal has. `agroute.Router` raises an error when Python itself reads file
-  names in another encoding; start Python with `-X utf8`.
+  characters that the terminal has. `agr tui` draws its lines with `-`, `|` and `+` on such a
+  terminal. A Python program that uses `agroute.Router` gets an error when Python itself reads file
+  names in another encoding and a path to store is not ASCII; start Python with `-X utf8`.
   With `--config link/../agroute.toml`, where that file is itself a symbolic link, a relative
   `state_dir` in your user configuration now starts at the directory that holds the selected file,
   not at the directory of the link's target.

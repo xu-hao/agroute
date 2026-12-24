@@ -437,18 +437,6 @@ def _safe_file_within(path: Path, root: Path) -> bool:
         return False
 
 
-def _cwd_matches_project(cwd_str: str, project_root: Path) -> bool:
-    """Return True when `cwd_str` resolves canonically inside or equal to `project_root`."""
-    if not os.path.isabs(cwd_str):
-        return False
-    try:
-        proj_real = Path(os.path.realpath(project_root))
-        cwd_real = Path(os.path.realpath(cwd_str))
-        return cwd_real.is_relative_to(proj_real)
-    except (OSError, ValueError):
-        return False
-
-
 def _is_injected_workspace_block(text: str) -> bool:
     """Return True for Codex runtime-injected AGENTS.md / environment_context user blocks."""
     stripped = text.lstrip()
@@ -741,7 +729,7 @@ class _RealPaths:
         return self._real[key]
 
     def inside(self, cwd: str, project_root: Path) -> bool:
-        """Whether `cwd` resolves canonically inside or equal to `project_root` (as `_cwd_matches_project`)."""
+        """Whether `cwd` resolves canonically inside or equal to `project_root`."""
         where = self(cwd)
         if where is None:
             return False
@@ -854,19 +842,6 @@ class CodexNativeTracker:
             seen.add(parent_id)
             current = parent_id
         return None, False
-
-    def _discover_project_threads(
-        self, project_root: Path, threads: dict[str, dict], cwd_by_tid: dict[str, str]
-    ) -> list[str]:
-        """Discover spawned threads whose effective canonical `cwd` lies inside `project_root`."""
-        matched: list[str] = []
-        for tid in sorted(threads):
-            eff_cwd, valid_depth = self._effective_cwd(
-                tid, threads, cwd_by_tid, include_root=True
-            )
-            if valid_depth and eff_cwd is not None and _cwd_matches_project(eff_cwd, project_root):
-                matched.append(tid)
-        return matched
 
     def _resolve_child_rollout_path(self, raw_path: str) -> Path | None:
         if not raw_path:

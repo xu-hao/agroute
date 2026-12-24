@@ -1,21 +1,27 @@
 """Repository and configuration paths that need care: not valid UTF-8, a leading tilde, dots after a link (#320)."""
 
 import asyncio
+import fcntl
 import io
 import json
 import os
 from pathlib import Path
+import pty
+import select
 import shlex
 import shutil
 import sqlite3
+import struct
 import subprocess
 import sys
+import termios
 import time
+import tomllib
 
 import pytest
 
 import agroute
-from agroute import Router
+from agroute import AgRouteError, Router
 from agroute.cli import main
 
 RECEIPT = {"decision_id": "a" * 64, "chosen": {"model": "codex/gpt-5.4", "effort": "high"},
@@ -32,9 +38,16 @@ QUOTA = "5h limit: 10% used (resets 2099-01-01T00:00:00Z)"
 def own_programs(tmp_path_factory, monkeypatch):
     """A PATH and a home without the real host programs. Returns the directory for stand-ins."""
     programs = tmp_path_factory.mktemp("programs")
-    for name in ("git", "sh", "bash", "cat", "true", "printf"):
+    for name in ("git", "sh", "bash", "cat", "mv", "true", "printf"):
         (programs / name).symlink_to(shutil.which(name))
-    script(programs / "agr", f'exec {shlex.quote(sys.executable)} -m agroute "$@"')
+    # The script that an installer writes for the entry point of the package.
+    entry = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())["project"]["scripts"]["agr"]
+    module, function = entry.split(":")
+    (programs / "agr").write_text(
+        f"#!{sys.executable}\nimport sys\nfrom {module} import {function}\n"
+        f"if __name__ == '__main__':\n    sys.exit({function}())\n"
+    )
+    (programs / "agr").chmod(0o755)
     monkeypatch.setenv("PATH", str(programs))
     monkeypatch.setenv("HOME", str(tmp_path_factory.mktemp("home")))
     source = Path(agroute.__file__).parents[1]
@@ -304,7 +317,7 @@ NOBODY = "~agroute-no-such-user"
 
 @pytest.mark.parametrize("setting", [
     "--state-dir", "AGROUTE_STATE_DIR", "AGROUTE_USER_CONFIG", "AGROUTE_SPOOL_DIR", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
-    "XDG_CONFIG_HOME", "user state_dir", "project state_dir",
+    "XDG_CONFIG_HOME", "XDG_DATA_HOME", "user state_dir", "project state_dir",
 ])
 def test_a_setting_that_starts_with_a_tilde_and_no_user_is_a_name_or_a_clear_error(tmp_path, setting):
     project = tmp_path / "project"
@@ -322,6 +335,8 @@ def test_a_setting_that_starts_with_a_tilde_and_no_user_is_a_name_or_a_clear_err
         name = "state_dir"
     else:
         env = {setting: NOBODY}
+    if setting == "XDG_DATA_HOME":
+        env["AGROUTE_SPOOL_DIR"] = ""
     command = ["candidates", "--host", "agy", "--include-agents", "codex,claude"]
     commands = [command, ["config", "trust"]] if name == "state_dir" else [command]
     for words in commands:
@@ -346,6 +361,42 @@ def test_a_setting_that_starts_with_a_tilde_and_no_user_is_a_name_or_a_clear_err
     if "state" in setting.lower():
         assert shown["state_root"] == str(project / NOBODY)
         assert (project / NOBODY / "store.json").is_file()
+
+
+def test_a_relative_state_dir_that_starts_with_a_tilde_is_found_beside_its_file(tmp_path):
+    project = tmp_path / "project"
+    (project / NOBODY).mkdir(parents=True)
+    (project / "a.toml").write_text(f'state_dir = "{NOBODY}"\n')
+    (tmp_path / "elsewhere").mkdir()
+    argv = ["--config", project / "a.toml"]
+    agr_ok(tmp_path / "elsewhere", "config", "trust", *argv)
+    assert json.loads(agr_ok(tmp_path / "elsewhere", "paths", *argv))["state_root"] == str(project / NOBODY)
+
+
+def test_a_router_without_the_user_configuration_ignores_its_setting(tmp_path, monkeypatch):
+    monkeypatch.setenv("AGROUTE_USER_CONFIG", NOBODY)
+    assert Router(include_user_config=False).config.user_config_path is None
+    with pytest.raises(AgRouteError, match="AGROUTE_USER_CONFIG"):
+        Router()
+
+
+def test_the_directories_of_other_programs_follow_the_same_rule(tmp_path, monkeypatch):
+    from agroute import calibration, native_claude
+
+    config = Router().config
+    monkeypatch.delenv("AGROUTE_SPOOL_DIR")
+    for setting, read in (
+        ("CLAUDE_CONFIG_DIR", native_claude.default_projects_dir),
+        ("AGROUTE_STATE_DIR", native_claude.default_state_root),
+        ("HOWHARD_STATE_DIR", lambda: calibration._collect_telemetry_sources(config)),
+    ):
+        with monkeypatch.context() as patch:
+            patch.setenv(setting, NOBODY)
+            with pytest.raises(AgRouteError, match=setting):
+                read()
+            (Path.cwd() / NOBODY).mkdir()
+            read()
+            (Path.cwd() / NOBODY).rmdir()
 
 
 @pytest.mark.parametrize("env", [{}, ASCII], ids=["", "ASCII locale"])
@@ -446,6 +497,8 @@ def test_the_finished_command_of_a_stop_hook_names_the_repository(tmp_path, caps
     printed = next(line for line in reason.splitlines() if "finished: " in line).split("finished: ", 1)[1]
     # A route that howhard did not decide ends with `agr close`, which names the state directory too.
     route = {"route_id": "route-0123456789ab", "decision_id": None, "qualified_model": "codex/m", "effort": None}
+    reason.encode("utf-8")
+    _finished_command(route, repo, repo / ".git" / "agroute").encode("utf-8")
     unmatched = f"(cd / && {_finished_command(route, repo, repo / '.git' / 'agroute')})"
     record = f"printf '%s\\n' \"$PWD\" \"$@\" >> {shlex.quote(str(tmp_path / 'ran'))}"
     script(own_programs / "howhard", record)
@@ -480,12 +533,230 @@ def test_a_path_has_one_stored_form_in_every_locale(tmp_path, first, second):
     assert [entry["capture_root"] for entry in registry["repositories"]] == [str(repo)]
 
 
-def test_a_python_program_that_reads_names_in_another_encoding_stops_before_it_stores_them(tmp_path):
+def python(cwd, code, *argv, env=ASCII, **kwargs):
+    """The output of a Python program that uses the package."""
+    kwargs.setdefault("stdin", subprocess.DEVNULL) if "input" not in kwargs else None
+    done = subprocess.run(
+        [sys.executable, "-c", code, *argv], cwd=cwd, env={**os.environ, **env}, capture_output=True, **kwargs
+    )
+    assert done.returncode == 0, done.stderr
+    return done.stdout.decode()
+
+
+@pytest.mark.parametrize("name", [
+    "project", "--state-dir", "AGROUTE_STATE_DIR", "AGROUTE_SPOOL_DIR", "XDG_DATA_HOME", "AGROUTE_USER_CONFIG", "config",
+])
+def test_a_python_program_that_reads_names_in_another_encoding_stops_before_it_stores_them(tmp_path, name):
+    repo = make_repo(tmp_path / (ACCENT if name == "project" else "plain"))
+    other = tmp_path / "other" / ACCENT
+    other.mkdir(parents=True)
+    (other / "a.toml").write_text("")
+    env, options = {}, ""
+    if name == "--state-dir":
+        options = f"state_directory={ascii(str(other / 'state'))}.encode().decode(sys.getfilesystemencoding(), 'surrogateescape')"
+    elif name == "config":
+        options = f"config_path={ascii(str(other / 'a.toml'))}.encode().decode(sys.getfilesystemencoding(), 'surrogateescape')"
+    elif name != "project":
+        env = {name: str(other / "a.toml" if name == "AGROUTE_USER_CONFIG" else other / "d")}
+    if name == "XDG_DATA_HOME":
+        env["AGROUTE_SPOOL_DIR"] = ""
+    code = (
+        "import sys\nfrom agroute import AgRouteError, Router\n"
+        f"try:\n    print(Router({options}).paths()['capture_root'])\nexcept AgRouteError as exc:\n    print(exc)\n"
+    )
+    assert "-X utf8" in python(repo, code, env={**ASCII, **env})
+    assert not (repo / ".git" / "agroute").exists() and [p.name for p in other.iterdir()] == ["a.toml"]
+    assert python(repo, code, env={**env, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}).strip() == (
+        str(repo) if name != "config" else str(other)
+    )
+
+
+def test_a_python_program_works_with_ascii_names_in_every_locale(tmp_path, capsys, monkeypatch):
+    names = ("plain", ACCENT, RAW)
+    routes = {}
+    for name in names:
+        monkeypatch.chdir(make_repo(tmp_path / name))
+        routes[name] = plan(capsys, tmp_path / "decision.json", "--meta", f"n={len(routes)}")
+    registry = Path(os.environ["AGROUTE_SPOOL_DIR"]) / "repositories.json"
+    before = registry.read_bytes()
+    code = "from agroute import Router\nprint(*sorted(r['route_id'] for r in Router().snapshot()['routes']))"
+    assert python(tmp_path / "plain", code, env={}).split() == sorted(routes.values())
+    # The other repositories have another name in this locale. They are left out, and their entries are kept.
+    assert python(tmp_path / "plain", code).split() == [routes["plain"]]
+    sources = (
+        "from agroute import Router\nfrom agroute.calibration import _collect_telemetry_sources\n"
+        "print(ascii(_collect_telemetry_sources(Router().config)))"
+    )
+    assert all(route in python(tmp_path / "plain", sources, env={}) for route in routes.values())
+    seen = python(tmp_path / "plain", sources)
+    assert [name for name in names if routes[name] in seen] == ["plain"]
+    made = make_repo(tmp_path / "new")
+    python(made, code)
+    after = json.loads(registry.read_text())["repositories"]
+    assert [e for e in after if e["capture_root"] != str(made)] == json.loads(before)["repositories"]
+    assert len(after) == 4
+
+
+@pytest.mark.parametrize("name", ["checkout", "main repository", "config of another project"])
+def test_one_name_that_is_not_ascii_is_enough_to_stop_a_python_program(tmp_path, name):
+    (tmp_path / ACCENT).mkdir()
+    main_repo = make_repo(tmp_path / (ACCENT if name == "main repository" else "plain") / "main")
+    linked = tmp_path / (ACCENT if name == "checkout" else "plain") / "linked"
+    git(main_repo, "worktree", "add", "-b", "other", str(linked))
+    (tmp_path / ACCENT / "a.toml").write_text("")
+    options = f"project='.', config_path={ACCENT!a}.encode().decode(sys.getfilesystemencoding(), 'surrogateescape')" \
+        " + '/a.toml'" if name == "config of another project" else ""
+    where = linked if not options else tmp_path
+    code = (
+        "import sys\nfrom agroute import AgRouteError, Router\n"
+        f"try:\n    Router({options})\n    print('works')\nexcept AgRouteError as exc:\n    print(exc)\n"
+    )
+    env = {"AGROUTE_STATE_DIR": str(tmp_path / "state")}
+    assert python(where, code, env=env).strip() == "works"
+    assert "-X utf8" in python(where, code, env={**ASCII, **env})
+
+
+CALL_MAIN = """
+import io, sys
+from agroute.cli import main
+print("started", file=sys.stderr, flush=True)
+sys.argv = ["agr", "paths"]
+if "captured" in ARGUMENTS:
+    sys.stdout = io.StringIO()
+code = main()
+if "captured" in ARGUMENTS:
+    text, sys.stdout = sys.stdout.getvalue(), sys.__stdout__
+    print(text)
+print("returned", code)
+"""
+
+
+@pytest.mark.parametrize("start", ["file", "stdin", "captured", "no arguments known", "entry point"])
+def test_a_program_that_calls_main_is_never_started_again(tmp_path, start):
+    repo = make_repo(tmp_path / "plain")
+    code = CALL_MAIN.replace("ARGUMENTS", repr([start]))
+    if start == "no arguments known":  # as in a program that embeds Python
+        code = "import sys\nsys.orig_argv = []\n" + code
+    if start == "entry point":
+        code = code.replace("cli import main", "cli import console_main as main")
+    (tmp_path / "program.py").write_text(code)
+    command = [sys.executable, "-"] if start == "stdin" else [sys.executable, str(tmp_path / "program.py")]
+    done = subprocess.run(command, cwd=repo, env={**os.environ, **ASCII}, input=code.encode(), capture_output=True)
+    assert done.returncode == 0, done.stderr
+    assert done.stderr == b"started\n"
+    assert json.loads(done.stdout[:done.stdout.index(b"returned")])["capture_root"] == str(repo)
+    assert done.stdout.endswith(b"returned 0\n")
+
+
+@pytest.mark.parametrize("options", [["-m"], ["-I", "-m"], ["-Pm"], ["-X", "utf8=0", "-m"]])
+def test_the_module_reads_utf8_names_in_every_locale(tmp_path, options):
     repo = make_repo(tmp_path / ACCENT)
-    code = "from agroute import AgRouteError, Router\ntry:\n    Router()\nexcept AgRouteError as exc:\n    print(exc)\n"
-    done = subprocess.run([sys.executable, "-c", code], cwd=repo, env={**os.environ, **ASCII}, capture_output=True)
-    assert done.returncode == 0 and b"-X utf8" in done.stdout, done.stderr
-    assert not (repo / ".git" / "agroute").exists()
+    if "-I" in options and subprocess.run([sys.executable, "-I", "-c", "import agroute"], capture_output=True).returncode:
+        pytest.skip("the package is not installed")
+    done = subprocess.run(
+        [sys.executable, *options, "agroute", "paths"], cwd=repo, env={**os.environ, **ASCII}, capture_output=True
+    )
+    assert done.returncode == 0 and json.loads(done.stdout)["capture_root"] == str(repo), done.stderr
+
+
+@pytest.mark.skipif(not Path("/proc/self/comm").exists(), reason="needs the process names of Linux")
+def test_agr_exec_is_never_the_owner_of_a_route_planned_inside_it(tmp_path, capsys, monkeypatch):
+    repo = make_repo(tmp_path / "plain")
+    monkeypatch.chdir(repo)
+    owners = []
+    for n, env in enumerate(({}, ASCII)):
+        route = plan(capsys, tmp_path / "decision.json", "--meta", f"n={n}")
+        out = tmp_path / f"out{n}"
+        inner = (
+            f"cat /proc/$PPID/comm > {out}.name; echo $PPID > {out}.pid; agr plan --host agy --include-agents codex "
+            f"--decision {tmp_path / 'decision.json'} --json --meta inner={n} > {out}.part; mv {out}.part {out}"
+        )
+        # The shell that starts `agr exec` ends at once, so no host program is among its parents.
+        command = f"(agr exec {route} -- sh -c {shlex.quote(inner)}) > {out}.log 2>&1 &"
+        subprocess.run(["sh", "-c", command], env={**os.environ, **env}, stdin=subprocess.DEVNULL, start_new_session=True)
+        deadline = time.monotonic() + 60
+        while not out.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        inner_route = json.loads(out.read_text())["route_id"]
+        assert Path(f"{out}.name").read_text() == "agr\n"
+        owner = json.loads(ok(capsys, "show", inner_route, "--json")).get("owner_process")
+        assert owner is None or owner["pid"] != int(Path(f"{out}.pid").read_text())
+        owners.append(owner)
+    assert owners[0] == owners[1]
+
+
+@pytest.mark.parametrize("env", [ASCII, {"PYTHONIOENCODING": "ascii"}, {}], ids=["ASCII locale", "ASCII output", "UTF-8"])
+def test_the_terminal_view_draws_lines_that_the_terminal_has(tmp_path, capsys, monkeypatch, env):
+    repo = make_repo(tmp_path / "plain")
+    monkeypatch.chdir(repo)
+    plan(capsys, tmp_path / "decision.json")
+    ours, theirs = pty.openpty()
+    fcntl.ioctl(theirs, termios.TIOCSWINSZ, struct.pack("HHHH", 40, 160, 0, 0))
+    view = subprocess.Popen(
+        ["agr", "tui", "--no-probe"], stdin=theirs, stdout=theirs, stderr=theirs, start_new_session=True,
+        env={**os.environ, "TERM": "xterm-256color", **env},
+    )
+    os.close(theirs)
+    screen, asked = b"", 0
+    try:
+        deadline = time.monotonic() + 60
+        while time.monotonic() < deadline:
+            if select.select([ours], [], [], 0.2)[0]:
+                try:
+                    screen += os.read(ours, 65536)
+                except OSError:  # the view has ended
+                    break
+            elif asked == 0 and b"route-" in screen:
+                os.write(ours, b"\r")  # the details, in a frame
+                asked = 1
+            elif asked == 1 and b"Route ID" in screen:
+                os.write(ours, b"q")
+                asked = 2
+            elif asked == 2:
+                os.write(ours, b"q")
+        assert view.wait(10) == 0
+    finally:
+        view.kill()
+        view.wait()
+        os.close(ours)
+    if env:
+        assert screen.isascii() and b"\\u" not in screen
+        assert b"------" in screen and b"|" in screen
+    else:
+        assert "\N{BOX DRAWINGS LIGHT HORIZONTAL}" in screen.decode()
+
+
+@pytest.mark.parametrize("empty", ["XDG_DATA_HOME", "XDG_CONFIG_HOME"])
+def test_an_empty_directory_variable_counts_as_not_set(tmp_path, own_programs, empty):
+    repo = make_repo(tmp_path / "plain")
+    (repo / "agroute").mkdir()
+    (repo / "agroute" / "config.toml").write_text('[routing]\ndefault_host = "claude"\n')
+    home = Path(os.environ["HOME"])
+    (home / ".config" / "agroute").mkdir(parents=True)
+    probe = json.dumps(["printf", QUOTA.replace("%", "%%")])
+    (home / ".config" / "agroute" / "config.toml").write_text(f"[agents.codex]\nusage_probe_cmd = {probe}\n")
+    (tmp_path / "decision.json").write_text(json.dumps(RECEIPT))
+    script(own_programs / "agy", "echo 'gemini-3-pro (High)'")
+    env = {"AGROUTE_SPOOL_DIR": "", "XDG_CONFIG_HOME": "", empty: ""}
+    agr_ok(repo, "plan", "--host", "agy", "--include-agents", "codex", "--decision", tmp_path / "decision.json", env=env)
+    agr_ok(repo, "models", "--refresh", env=env)
+    assert json.loads(agr_ok(repo, "paths", env=env))["user_config_path"] == str(home / ".config/agroute/config.toml")
+    assert sorted(p.name for p in repo.iterdir()) == [".git", "agroute"]
+    assert [p.name for p in (repo / "agroute").iterdir()] == ["config.toml"]
+    if empty == "XDG_DATA_HOME":
+        assert {"repositories.json", "agy_models_cache.json"} <= {
+            p.name for p in (home / ".local" / "share" / "agroute").iterdir()
+        }
+
+
+@pytest.mark.parametrize("argv", [["config", "set-plan", "codex", "auto"], ["config", "trust"]])
+def test_a_configuration_directory_that_is_a_file_gives_a_clear_error(tmp_path, argv):
+    repo = make_repo(tmp_path / "plain")
+    (repo / "agroute.toml").write_text('[agents.codex]\nusage_probe_cmd = ["true"]\n')
+    (tmp_path / "file").write_text("")
+    done = agr(repo, *argv, env={"XDG_CONFIG_HOME": str(tmp_path / "file")})
+    assert done.returncode == 1
+    assert " ".join(argv[:2]) in done.stderr.decode() and str(tmp_path / "file") in done.stderr.decode()
 
 
 @pytest.mark.parametrize("env", [ASCII, {"PYTHONIOENCODING": "ascii"}], ids=["ASCII locale", "ASCII output"])
@@ -525,3 +796,24 @@ def test_an_invalid_byte_and_the_text_of_its_escape_look_different(tmp_path, cap
         shown.append((table.split()[3], detail.split(" (")[0]))
     assert shown[0] == (SHOWN, "Repository: $'" + str(tmp_path) + r"/caf\xe9'")
     assert shown[1] == (ESCAPED, f"Repository: {tmp_path / ESCAPED}")
+
+
+def test_a_name_that_looks_like_a_quoted_name_is_quoted(tmp_path, capsys, monkeypatch):
+    monkeypatch.chdir(make_repo(tmp_path / "$'x'"))
+    plan(capsys, tmp_path / "decision.json")
+    assert shlex.quote("$'x'")[:12] in ok(capsys, "list", "--current-repo")
+
+
+def test_the_details_show_other_text_that_is_not_utf8(tmp_path, capsys, monkeypatch):
+    from agroute import tui
+
+    repo = make_repo(tmp_path / RAW)
+    (repo / "agroute.toml").write_text("")
+    monkeypatch.chdir(repo)
+    route = plan(capsys, tmp_path / "decision.json", "--prompt", RAW, "--config", str(repo / "agroute.toml"))
+    row = next(r for r in Router().snapshot()["routes"] if r["route_id"] == route)
+    row = {**row, "invocation": json.loads(ok(capsys, "show", route, "--json"))["invocation"]}
+    for text in (tui._detail_text(row), tui._modal_detail(row)):
+        text.encode("utf-8")
+        assert f"abel: {ESCAPED}" in text
+    assert f"--config $'{repo.parent}" + r"/caf\xe9/agroute.toml'" in tui._detail_text(row)

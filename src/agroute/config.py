@@ -10,7 +10,7 @@ import sys
 import tomllib
 
 from .adapters import CLAUDE_PERMISSION_MODES, get_adapter
-from .files import atomic_write, expand_path
+from .files import atomic_write, expand_path, names_are_utf8, spool_root
 from .pricing import RATE_CATEGORIES
 from .state import roots, validate_selected_store
 from .trust import ConfigApproval, config_home, covered_settings
@@ -677,7 +677,6 @@ def _load_default_config_dict() -> dict:
 
 def load_config(path=None, *, project=None, state_directory=None, include_user_config=True, user_config_file=None):
     """Read the configuration. `user_config_file` replaces the place where the user configuration is looked up."""
-    _require_utf8_paths()
     merged = _load_default_config_dict()
 
     user_cfg_path = None
@@ -767,6 +766,12 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
         state_directory=cfg_state_dir,
         validate=not project_state,  # checked on first use, after the approval
     )
+    explicit_state = bool(cfg_state_dir is not None or os.environ.get("AGROUTE_STATE_DIR"))
+    if not names_are_utf8():
+        shared = not explicit_state and not os.environ.get("AGROUTE_DISABLE_SPOOL")
+        _require_ascii_names(
+            capture_root, state_root, identity_path, config_path, user_cfg_path, spool_root() if shared else None
+        )
     return (_ProjectStateConfig if project_state else Config)(
         capture_root=capture_root,
         state_root=state_root,
@@ -780,7 +785,7 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
         agents=agents,
         hooks=_validate_hooks(merged["hooks"], "hooks"),
         profiles=_validate_profiles(merged.get("profiles", {})),
-        explicit_state=bool(cfg_state_dir is not None or os.environ.get("AGROUTE_STATE_DIR")),
+        explicit_state=explicit_state,
         include_user_config=include_user_config,
         approval=(
             ConfigApproval(
@@ -802,13 +807,14 @@ def resolve_user_config_path() -> Path:
     return (config_home() / "agroute" / "config.toml").resolve()
 
 
-def _require_utf8_paths() -> None:
-    """Stop where Python would read and store the same path under another name than elsewhere."""
-    if sys.getfilesystemencoding().lower().replace("-", "") != "utf8":
-        raise AgRouteError(
-            f"Python reads file names as {sys.getfilesystemencoding()} here, but agroute stores them as UTF-8: "
-            "start Python with -X utf8 or use a UTF-8 locale"
-        )
+def _require_ascii_names(*paths) -> None:
+    """Stop where Python would store and compare a path under another name than in a UTF-8 locale."""
+    for path in paths:
+        if path is not None and not str(path).isascii():
+            raise AgRouteError(
+                f"Python reads file names as {sys.getfilesystemencoding()} here, but agroute stores them as UTF-8, "
+                f"and this path is not ASCII: {path}. Start Python with -X utf8 or use a UTF-8 locale"
+            )
 
 
 def _scan_toml_string(source: str, pos: int) -> int:
@@ -1056,12 +1062,12 @@ def set_agent_plan_in_config(
         else:
             target_path = resolve_user_config_path()
 
-    existing_text = ""
-    if target_path.exists():
-        try:
-            existing_text = target_path.read_text(encoding="utf-8")
-        except OSError as exc:
-            raise AgRouteError(f"config set-plan: unable to read {target_path}: {exc}") from exc
+    try:
+        existing_text = target_path.read_text(encoding="utf-8")
+    except (FileNotFoundError, NotADirectoryError):
+        existing_text = ""
+    except (OSError, UnicodeError) as exc:
+        raise AgRouteError(f"config set-plan: unable to read {target_path}: {exc}") from exc
 
     new_text = _update_agent_plan_toml_text(existing_text, agent, canonical_plan)
     try:
@@ -1072,7 +1078,10 @@ def set_agent_plan_in_config(
     merged = _merge_config(_load_default_config_dict(), parsed, str(target_path))
     _, _, _, validated_agents = _validate_merged(merged)
 
-    atomic_write(target_path, new_text)
+    try:
+        atomic_write(target_path, new_text)
+    except OSError as exc:
+        raise AgRouteError(f"config set-plan: unable to write {target_path}: {exc}") from exc
     return {
         "agent": agent,
         "plan": canonical_plan,

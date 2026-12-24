@@ -46,7 +46,7 @@ test = [
 docs = ["sphinx>=8", "myst-parser>=4", "furo"]
 
 [project.scripts]
-agr = "agroute.cli:main"
+agr = "agroute.cli:console_main"
 
 [project.urls]
 Homepage = "https://github.com/xu-hao/agroute"

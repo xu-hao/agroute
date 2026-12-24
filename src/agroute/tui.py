@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import codecs
 from datetime import datetime, timezone
 import json
 import shlex
+import sys
 import threading
 import time
 from typing import Any, Callable
+import unicodedata
 
 from . import frame
 from .adapters import get_adapter
@@ -20,6 +23,29 @@ from .validation import AgRouteError, displayable, registered_agents
 App = None
 Text = None  # type: ignore[assignment,misc]
 _KeyedText = None  # type: ignore[assignment,misc]
+
+
+def plain_char(ch: str) -> str | None:
+    """An ASCII character of the same width for a line or sign of the text output, else `None`."""
+    sign = {"—": "-", "–": "-", "…": ".", "·": "-", "→": ">"}.get(ch)
+    if sign is not None:
+        return sign
+    name = unicodedata.name(ch, "")
+    if name.startswith("BOX DRAWINGS "):
+        return "+" if " AND " in name else "|" if name.endswith("VERTICAL") else "-"
+    if name.endswith(" BLOCK"):
+        return "|" if name.startswith(("LEFT ", "RIGHT ")) else "_" if "EIGHTH" in name else "#"
+    return None
+
+
+def _plain_cells(error: UnicodeError) -> tuple[str, int]:
+    """Encoding error handler that keeps the width of each character, so the screen stays aligned."""
+    if not isinstance(error, UnicodeEncodeError):
+        raise error
+    from rich.cells import cell_len
+
+    text = error.object[error.start:error.end]
+    return "".join(plain_char(ch) or "?" * cell_len(ch) for ch in text), error.end
 
 
 def _load_textual() -> bool:
@@ -2568,6 +2594,9 @@ def run(
     if not _load_textual():  # pragma: no cover
         print(_MISSING)
         return 2
+    if hasattr(sys.__stderr__, "reconfigure"):  # where Textual draws the screen
+        codecs.register_error("agroute-plain-cells", _plain_cells)
+        sys.__stderr__.reconfigure(errors="agroute-plain-cells")
     build_app(
         snapshot_factory,
         decision_loader=decision_loader,

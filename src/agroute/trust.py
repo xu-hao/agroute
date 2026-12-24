@@ -269,16 +269,19 @@ class ConfigApproval:
             path, _ = self._store()  # before the lock, which would create the directory
         except AgRouteError as exc:
             raise AgRouteError(_printable(f"config trust: {exc}")) from exc
-        with _store_locked(path):
-            try:
-                _, entries = self._store()
-            except AgRouteError as exc:
-                raise AgRouteError(_printable(f"config trust: {exc}")) from exc
-            digest = self.digest()
-            if not any(entry["digest"] == digest for entry in entries):
-                approved_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-                entries.append({**self.subject(), "digest": digest, "approved_at": approved_at})
-                atomic_write(path, json.dumps({"format": STORE_FORMAT, "approvals": entries}, indent=2) + "\n")
+        try:
+            with _store_locked(path):
+                try:
+                    _, entries = self._store()
+                except AgRouteError as exc:
+                    raise AgRouteError(_printable(f"config trust: {exc}")) from exc
+                digest = self.digest()
+                if not any(entry["digest"] == digest for entry in entries):
+                    approved_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+                    entries.append({**self.subject(), "digest": digest, "approved_at": approved_at})
+                    atomic_write(path, json.dumps({"format": STORE_FORMAT, "approvals": entries}, indent=2) + "\n")
+        except OSError as exc:
+            raise AgRouteError(_printable(f"config trust: unable to write {path}: {exc}")) from exc
         self._approved = True
         return self.report()
 

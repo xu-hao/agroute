@@ -22,7 +22,7 @@ from typing import NamedTuple
 
 from .adapters import get_adapter
 from .config import load_config
-from .files import atomic_write, expand_path
+from .files import atomic_write, same_name_in_utf8, spool_root
 from .liveness import (
     capture_cli_attach_process,
     capture_process_identity,
@@ -159,11 +159,7 @@ def _normalize_iso_utc(raw: str | None) -> str:
 def _spool_dir() -> Path | None:
     if os.environ.get("AGROUTE_DISABLE_SPOOL"):
         return None
-    env = os.environ.get("AGROUTE_SPOOL_DIR")
-    if env:
-        return expand_path(env, "AGROUTE_SPOOL_DIR").resolve()
-    xdg = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
-    return (xdg / "agroute").resolve()
+    return spool_root()
 
 
 def register_repository(config) -> None:
@@ -232,7 +228,9 @@ def registered_repositories(config) -> list[dict]:
             continue
         sr = item.get("state_root")
         cr = item.get("capture_root")
-        if isinstance(sr, str) and isinstance(cr, str) and (Path(cr).exists() or Path(sr).exists()):
+        if not (isinstance(sr, str) and isinstance(cr, str) and same_name_in_utf8(sr + cr)):
+            continue
+        if Path(cr).exists() or Path(sr).exists():
             by_state[sr] = {
                 "capture_root": cr,
                 "state_root": sr,

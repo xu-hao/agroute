@@ -15,7 +15,7 @@ from agroute.cli import _build_parser, main
 
 def test_console_script_is_agr():
     project = tomllib.loads((Path(__file__).parents[1] / "pyproject.toml").read_text())
-    assert project["project"]["scripts"] == {"agr": "agroute.cli:main"}
+    assert project["project"]["scripts"] == {"agr": "agroute.cli:console_main"}
 
 
 def test_cli_program_and_version(capsys):

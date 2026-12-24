@@ -1570,10 +1570,16 @@ that `agr show` prints as JSON, use the escapes. White space at the start or end
 is part of the path, also in `--repo`.
 
 **Locales.** Names are always stored as UTF-8. When Python would read file names in another
-encoding, for example with `LC_ALL=C` and `PYTHONUTF8=0`, `agr` starts itself again in the UTF-8
-mode of Python. Text output keeps the encoding of the terminal: a character that it does not have
-is replaced, for example a long dash by `-`. A Python program that uses `agroute.Router` in such a
-locale gets an `AgRouteError`; start it with `python -X utf8`.
+encoding, for example with `LC_ALL=C` and `PYTHONUTF8=0`, `agr` and `python -m agroute` start
+themselves again in the UTF-8 mode of Python. Text output keeps the encoding of the terminal: a
+character that it does not have is replaced, for example a long dash by `-`. `agr tui` then draws its
+lines with `-`, `|` and `+`, and shows `?` for other characters.
+
+A Python program that uses `agroute.Router` or calls `agroute.cli.main` is never started again. In
+such a locale it works as long as the paths that agroute stores are ASCII: the project, state and
+shared data directories and the configuration files. Otherwise it gets an `AgRouteError`; start it
+with `python -X utf8`. Other registered repositories whose path is not ASCII are left out of its
+results there. Their entries in the registry are kept.
 
 (paths-that-start-with-a-tilde)=
 **Paths that start with `~`.** `~` and `~name` stand for a home directory. When `~name` is not a
@@ -1581,8 +1587,9 @@ user, it is the file or directory of that name, if it exists. Otherwise the comm
 error that names the setting. `./~name` always means the file or directory. This rule holds for
 `--config`, `--state-dir`, `state_dir`, `AGROUTE_USER_CONFIG`, `AGROUTE_STATE_DIR`,
 `AGROUTE_SPOOL_DIR`, `AGROUTE_CODEX_STATE_DIR`, `AGROUTE_AGY_STATE_DIR`, `CODEX_HOME`,
-`CLAUDE_CONFIG_DIR`, `HOWHARD_STATE_DIR` and `XDG_CONFIG_HOME`. In Python, pass text and not a
-`Path`, because `Path` drops the `./`.
+`CLAUDE_CONFIG_DIR`, `HOWHARD_STATE_DIR`, `XDG_CONFIG_HOME` and `XDG_DATA_HOME`. In Python, pass text
+and not a `Path`, because `Path` drops the `./`. An empty `XDG_CONFIG_HOME` or `XDG_DATA_HOME` counts
+as not set.
 
 (agent-adapters-and-dynamic-dispatch)=
 ## Agent adapters and dynamic dispatch

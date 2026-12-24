@@ -17,7 +17,7 @@ import time
 
 from .adapters import get_adapter
 from .discovery import _claude_home, _codex_home
-from .files import atomic_write, expand_path
+from .files import atomic_write, spool_root
 from .source_reads import file_stamp, kept
 from .route_store import append_route_records, read_reservation_snapshot
 from .state import StoreWriteError, _is_writable_dir, check, claim, identity_locked, store_write_error
@@ -563,15 +563,9 @@ def _claude_live_patch(files: list[Path]) -> dict:
 def _live_usage_cache_file() -> Path | None:
     if os.environ.get("AGROUTE_DISABLE_SPOOL"):
         return None
-    env = os.environ.get("AGROUTE_SPOOL_DIR")
-    if env:
-        return expand_path(env, "AGROUTE_SPOOL_DIR").resolve() / "live_usage_cache.json"
-    if os.environ.get("AGROUTE_STATE_DIR"):
+    if os.environ.get("AGROUTE_STATE_DIR") and not os.environ.get("AGROUTE_SPOOL_DIR"):
         return None
-    base = (
-        Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share")) / "agroute"
-    ).resolve()
-    return base / "live_usage_cache.json"
+    return spool_root() / "live_usage_cache.json"
 
 
 def _read_shared_probe_cache(agent_name: str) -> dict:
@@ -3462,7 +3456,7 @@ def _probe_codex_app_server(cwd: Path) -> dict | None:
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
-            text=True, encoding="utf-8", errors="replace",
+            text=True,
         )
         assert proc.stdin is not None and proc.stdout is not None
         for msg in (

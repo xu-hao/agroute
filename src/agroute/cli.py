@@ -19,9 +19,6 @@ from . import tui
 from .trust import require_approval, shown_path
 from .validation import AgRouteError, displayable
 
-# What a terminal shows for a character that its encoding does not have.
-_PLAIN = {"—": "-", "–": "-", "…": ".", "·": "-", "→": ">"}
-
 
 def _add_common_flags(parser):
     parser.add_argument("--config", default=None, help="Path to agroute.toml configuration file")
@@ -372,27 +369,53 @@ def _encodable(text, encoding):
         return text
     except UnicodeEncodeError:
         pass
-    plain = "".join(ch if ch.encode(encoding, "ignore") else _PLAIN.get(ch, ch) for ch in text)
+    plain = "".join(ch if ch.encode(encoding, "ignore") else tui.plain_char(ch) or ch for ch in text)
     return plain.encode(encoding, "backslashreplace").decode(encoding)
 
 
-def _use_utf8_paths():
-    """Start again with UTF-8 file names where the locale gives Python another encoding.
+def _started_as_agr():
+    """Whether this process was started as the `agr` script or as `python -m agroute`, so that it can start again."""
+    program, arguments = Path(sys.argv[0]), sys.argv[1:]
+    started = sys.orig_argv[:len(sys.orig_argv) - len(arguments)]
+    if len(started) < 2 or [*started, *arguments] != sys.orig_argv:
+        return False
+    if program == Path(__file__).with_name("__main__.py"):
+        return started[-1].endswith("agroute")
+    return program.name == "agr" and started[-1] == sys.argv[0]
 
-    The same path would otherwise be read, stored and compared under a second name. Output keeps
-    the encoding of the terminal.
+
+def _process_name(name=None):
+    """The name of this process, as `liveness` reads it, or after setting it to `name`. Linux only."""
+    try:
+        with open("/proc/self/comm", "r+b", buffering=0) as handle:
+            if name is not None:
+                handle.write(os.fsencode(name))
+            return os.fsdecode(handle.read()).removesuffix("\n")
+    except OSError:
+        return ""
+
+
+def console_main():
+    """The `agr` program. Another program calls `main`, which never replaces the running process.
+
+    Where the locale gives Python another encoding for file names, start again with UTF-8. The same
+    path would otherwise be read, stored and compared under a second name. The output keeps the
+    encoding of the terminal, and the process keeps its name.
     """
-    stdio = sys._xoptions.get("agroute_stdio")
-    if stdio is not None:
+    restarted = sys._xoptions.get("agroute_restart")
+    if isinstance(restarted, str):
+        encoding, _, name = restarted.partition(",")
         for stream in filter(None, (sys.stdout, sys.stderr)):
-            stream.reconfigure(encoding=stdio, errors="backslashreplace")
-    elif sys.getfilesystemencoding().lower() != "utf-8" and sys.executable and sys.stdout is not None:
-        options = ["-X", "utf8", "-X", f"agroute_stdio={sys.stdout.encoding}"]
-        sys.stdout.flush()
+            stream.reconfigure(encoding=encoding, errors="backslashreplace")
+        _process_name(name)
+    elif sys.getfilesystemencoding().lower() != "utf-8" and sys.executable and _started_as_agr():
+        encoding = next((s.encoding for s in (sys.stdout, sys.stderr) if s is not None), "ascii")
+        options = ["-X", "utf8", "-X", f"agroute_restart={encoding},{_process_name()}"]
         try:
             os.execv(sys.executable, [sys.executable, *options, *sys.orig_argv[1:]])
         except OSError:
-            pass  # reading the configuration then stops with a clear error
+            pass  # names that are not ASCII then stop with a clear error
+    return main()
 
 
 def _emit(payload, *, as_json=True):
@@ -404,8 +427,6 @@ def _emit(payload, *, as_json=True):
 
 
 def main(argv=None):
-    if argv is None:
-        _use_utf8_paths()
     parser = _build_parser()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     worker_argv = None
