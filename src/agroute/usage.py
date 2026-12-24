@@ -52,6 +52,7 @@ SEEN_UNTIL = "seen-until"
 # Evidence that is so much later than now is not from a clock change but from another process or computer.
 CLOCK_TOLERANCE_SECONDS = 5
 EPOCH_TIMESTAMP = "1970-01-01T00:00:00Z"
+LATEST_TIMESTAMP = "9999-12-31T23:59:59Z"
 INVALID_TIME_ERRORS = (ValueError, TypeError, AttributeError, OverflowError, OSError)
 
 
@@ -756,8 +757,8 @@ def _age_future_data(state, now_dt):
 
 
 def _order_time(state, value):
-    """The time that stored evidence has against passive evidence. Aged data was still known at the last probe."""
-    return state.get("probe", {}).get("attempted_at") or value if value == EPOCH_TIMESTAMP else value
+    """The time that stored evidence has against passive evidence; aged data holds until a probe runs."""
+    return state.get("probe", {}).get("attempted_at") or LATEST_TIMESTAMP if value == EPOCH_TIMESTAMP else value
 
 
 def _at_limit(win, cfg, now_dt):
@@ -1131,8 +1132,6 @@ def _reconcile_claude_access(state, probed=None):
     probed_at = _claude_access_evidence_time(probed) if probed is not None else None
     if refusal_at == EPOCH_TIMESTAMP and probed_at is None:
         refusal_at = _order_time(state, refusal_at) if probed is None else valid_at
-        if refusal_at == EPOCH_TIMESTAMP:
-            refusal_at = valid_at
     shared = [_claude_access_evidence_time({key: probed.get(key)}) for key in ("session_5h", "weekly_7d")] if probed else []
     evidence_at = (min(shared, key=parse_timestamp) if shared and all(shared) else None) if unscoped else valid_at
     if (unscoped or subscription_unavailable) and evidence_at and (not refusal_at or parse_timestamp(evidence_at) > parse_timestamp(refusal_at)):

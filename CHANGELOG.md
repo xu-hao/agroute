@@ -2,10 +2,11 @@
 
 ## Unreleased
 
-- **Keep an aged Claude refusal when no probe has run yet (#345).**
-  After the computer clock was moved back, a Claude refusal with an error message from a future
-  transcript could be cleared by an older or current passive quota report if no probe had run in
-  the store yet. Such a refusal now stays until a direct probe reports valid data.
+- **Keep the last known limit after a clock change until a probe has run (#345).**
+  After the computer clock was moved back, an older or current passive report could clear a limit,
+  free plan, failed login, or refusal from a future session or transcript when no probe had run in
+  the store yet. That aged state now holds against passive evidence until a probe has run, and
+  after a probe attempt only newer evidence or a successful probe replaces it.
 - **Offer all Claude effort levels when a badges file sits beside the model catalog (#339).**
   `agr candidates` could offer every Claude model at `medium` only after Claude Code wrote a
   companion `.badges.json` file alongside the catalog. `agr` now skips damaged or unreadable
