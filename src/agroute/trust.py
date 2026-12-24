@@ -435,6 +435,11 @@ def registered_store_usable(capture_root, state_root) -> bool:
     The list also names stores that were only looked at, so it is no evidence of who made them.
     """
     path = Path(state_root)
+    try:
+        if b"\0" in os.fsencode(f"{capture_root}{state_root}"):
+            return False
+    except UnicodeEncodeError:  # no file can have this name either
+        return False
     if path.name == "agroute" and path.parent.name == ".git":
         return True
     if DefaultStore(path).usable():
@@ -458,7 +463,13 @@ def _is_closed(path) -> bool:
 
 def _closed_git_place(checkout: Path, common: Path) -> Path | None:
     """The first place that Git has to read for `checkout` and cannot for want of a permission."""
-    git_dir = next((place / ".git" for place in (checkout, *checkout.parents) if os.path.lexists(place / ".git")), common)
+    git_dir = common
+    for place in (checkout, *checkout.parents):  # as Git does, which looks no further than a Git directory
+        if os.path.lexists(place / ".git"):
+            git_dir = place / ".git"
+            break
+        if place == common:
+            break
     if _is_closed(git_dir):
         return git_dir
     if git_dir.is_file():
@@ -469,8 +480,8 @@ def _closed_git_place(checkout: Path, common: Path) -> Path | None:
 
 
 def store_fault(capture_root, state_root) -> str | None:
-    """Why `agr` cannot read a registered store or its checkout: a missing permission, a link to itself,
-    or a plain file in its place. `None` when it can, or when nothing is there."""
+    """Why `agr` cannot read a registered store or its checkout: a missing permission, a link to itself or
+    a plain file in its place, or a `store.json` that is no regular file. `None` when it can, or when nothing is there."""
     checkout, path = Path(capture_root), Path(state_root)
     try:
         if not stat.S_ISDIR(os.stat(path).st_mode):
@@ -484,7 +495,10 @@ def store_fault(capture_root, state_root) -> str | None:
     closed = next((place for place in (path / "store.json", path / "routes.sqlite3", checkout) if _is_closed(place)), None)
     if closed is None and path.name == "agroute":
         closed = _closed_git_place(checkout, path.parent)
-    return f"{path}: Permission denied for {closed}" if closed is not None else None
+    if closed is not None:
+        return f"{path}: Permission denied for {closed}"
+    marker = path / "store.json"
+    return f"{marker} is not a regular file" if marker.exists() and not marker.is_file() else None
 
 
 def waiting_stores_note(paths, what="not shown") -> str:

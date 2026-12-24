@@ -188,7 +188,7 @@ def test_a_python_program_in_another_encoding_names_no_waiting_store_that_its_li
     project, store, _ = shipped(tmp_path, RAW)
     register(project, store)
     elsewhere = make_repo(tmp_path / "elsewhere")
-    code = "from agroute import Router\nfrom agroute.routes import waiting_stores\nprint(ascii(waiting_stores(Router().config)))"
+    code = "from agroute import Router\nfrom agroute.routes import stores_without_record\nprint(ascii([*stores_without_record(Router().config)]))"
     assert python(elsewhere, code).strip() == "[]"
     assert python(elsewhere, code, env=UTF8).strip() == ascii([str(store)])
 

@@ -12,9 +12,12 @@
   write now names it, also with `--state-dir`. When `agr` cannot read a state directory of another
   project or its Git metadata, lists give the reason, and no longer advise to approve or delete it.
   `scripts/migrate-routes.py --all-registered` stopped at a state directory or project without
-  permission. It now names it, migrates the others and exits 3. A `Router` for a project below a closed
-  directory raises `AgRouteError`, not `PermissionError`. The credit calibration also uses the state
-  directory of a repository whose last used checkout is gone, such as a removed worktree, as the lists do.
+  permission. It now names it, migrates the others and exits 3. It also does so when `store.json` is not
+  a regular file, which it left out without a message, and when Git cannot use the repository, for which
+  it said that the checkout is gone. Lists no longer end with a traceback for a registered path that no
+  file can have. A `Router` for a project below a closed directory raises `AgRouteError`, not
+  `PermissionError`. The credit calibration also uses the state directory of a repository whose last used
+  checkout is gone, such as a removed worktree, as the lists do.
 
 - **Honor options given before the command (#325).** `agr --state-dir DIR list` ignored the option
   without a message and used the default store; the same held for `--config`, `--no-user-config`,

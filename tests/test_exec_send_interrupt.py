@@ -431,7 +431,7 @@ def test_a_shell_with_another_runtime_directory_is_told_which_one_to_set(harness
     )]
     # A process that is known only by its number can be any process.
     cases += [{"socket": str(place), "exec_process": process} for process in (
-        {"pid": os.getpid()}, {**meta["exec_process"], "start_token": None}, {**meta["exec_process"], "start_token": 5},
+        {"pid": os.getpid()}, {**meta["exec_process"], "start_token": None}, {**meta["exec_process"], "start_token": 5}, None, [], "x",
     )]
     record = channel_paths(store, rid)[0]
     for change in cases:

@@ -430,6 +430,109 @@ def test_a_list_names_a_missing_permission_and_advises_no_deletion(tmp_path):
             assert "Delete" not in line and (place == store or str(place) in line), place
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read every directory")
+@pytest.mark.parametrize("above", ["directory", "file"])
+def test_a_closed_repository_around_another_one_does_not_stop_its_migration(tmp_path, monkeypatch, above):
+    out = make_repo(tmp_path / "out")
+    if above == "file":
+        shutil.rmtree(out / ".git")
+        (out / ".git").write_text("gitdir: elsewhere\n")
+    bare = out / "x.git"
+    git(tmp_path, "init", "--bare", str(bare))
+    stores = [bare / "agroute", make_repo(out / "inner") / ".git/agroute"]
+    for project, store in zip((bare, out / "inner"), stores):
+        plan_route(project)
+        (store / "plans.jsonl").write_text(LINE)
+    monkeypatch.chdir(make_repo(tmp_path / "elsewhere"))
+    (out / ".git").chmod(0)
+    try:
+        done = migrate("--all-registered")
+        inside = trust.store_fault(bare / "refs", bare / "agroute")
+    finally:
+        (out / ".git").chmod(0o700)
+    assert done.returncode == 0 and done.stderr == "" and inside is None
+    assert not any((store / "plans.jsonl").exists() for store in stores)
+
+
+def test_a_list_looks_up_each_state_directory_without_a_record_once(tmp_path, monkeypatch, capsys):
+    for name in ("b", "c"):
+        (tmp_path / name).mkdir()
+        plan_route(tmp_path / name)
+    approvals_file().unlink()
+    monkeypatch.chdir(make_repo(tmp_path / "elsewhere"))
+    looked, real = [], routes.store_fault
+    monkeypatch.setattr(routes, "store_fault", lambda checkout, store: looked.append(store) or real(checkout, store))
+    assert main(["list", "--no-user-config"]) == 0
+    stores = [str(tmp_path / name / ".agroute") for name in ("b", "c")]
+    assert sorted(looked) == stores and "2 state directories not shown" in capsys.readouterr().err
+    # A `Router` that lists again looks again.
+    router = Router(include_user_config=False)
+    router.list_routes(all_repos=True)
+    router.list_routes(all_repos=True)
+    assert sorted(looked) == sorted(stores * 3)
+
+
+@pytest.mark.parametrize("character", [0, 0xD800], ids=["null", "surrogate"])
+def test_a_list_leaves_out_a_path_that_no_file_can_have(tmp_path, character):
+    repo = make_repo(tmp_path / "repo")
+    route = plan_route(repo)
+    odd = "/x" + chr(character)
+    register(odd, repo / ".git/other/agroute")
+    register(repo, odd + "/agroute")
+    register(odd, odd + "/agroute")
+    register(odd, odd + "/.git/agroute")
+    done = agr(make_repo(tmp_path / "elsewhere"), "list")
+    assert done.returncode == 0 and done.stderr == b"" and route.encode() in done.stdout
+
+
+@pytest.mark.parametrize("name", ["b", "c"])
+@pytest.mark.parametrize("what", ["directory", "pipe"])
+def test_the_migration_names_a_store_json_that_is_no_file(tmp_path, monkeypatch, name, what):
+    stores = four_stores(tmp_path, monkeypatch)
+    place = stores[name] / "store.json"
+    place.unlink()
+    place.mkdir() if what == "directory" else os.mkfifo(place)
+    assert f"{place} is not a regular file" in migrated_all_but(migrate("--all-registered"), stores, name)
+    # Without a list of repositories, the script takes the project of the working directory.
+    forget_repositories()
+    monkeypatch.chdir(tmp_path / name)
+    done = migrate("--all-registered")
+    if name == "c":  # the other one asks for an approval, as before
+        assert done.returncode == 3 and "not a regular file" in done.stderr
+
+
+def test_the_migration_keeps_quiet_about_an_empty_state_directory_and_names_one_that_waits(tmp_path, monkeypatch):
+    stores = four_stores(tmp_path, monkeypatch)
+    shutil.rmtree(stores["c"])
+    stores["c"].mkdir()
+    done = migrate("--all-registered")
+    assert done.returncode == 0 and done.stderr == ""
+    approvals_file().unlink()
+    done = migrate("--all-registered")
+    assert done.returncode == 3 and "has no record" in done.stderr and "Git cannot use" not in done.stderr
+
+
+@pytest.mark.parametrize("kind", ["checkout", "linked worktree", "bare", "in another repository"])
+def test_the_migration_says_when_git_cannot_use_a_repository(tmp_path, monkeypatch, kind):
+    stores = four_stores(tmp_path, monkeypatch)
+    name = {"checkout": "a", "linked worktree": "c", "bare": "x.git", "in another repository": "a/inner"}[kind]
+    if name not in stores:
+        project = tmp_path / name
+        git(tmp_path, "init", "--bare", str(project)) if kind == "bare" else make_repo(project)
+        plan_route(project)
+        approvals_file().unlink()  # as for a state directory of an earlier version
+        forget_repositories()
+        stores = {"a": stores["a"], name: project / ("agroute" if kind == "bare" else ".git/agroute")}
+        for key, store in stores.items():
+            register(tmp_path / key, store)
+    if kind == "in another repository":
+        (stores[name].parent / "HEAD").unlink()
+    else:
+        (stores[name].parent / "config").write_text("[[[")
+    line = migrated_all_but(migrate("--all-registered"), stores, name)
+    assert f"{stores[name]}: Git cannot use the repository {stores[name].parent}" in line
+
+
 # What a printed command approves
 
 

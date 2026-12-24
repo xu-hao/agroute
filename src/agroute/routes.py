@@ -239,13 +239,9 @@ def registered_repositories(config) -> list[dict]:
     return list(by_state.values())
 
 
-def waiting_stores(config) -> list[str]:
-    """The registered stores that `registered_repositories` leaves out until the user approves them."""
-    return sorted(path for path, fault in _stores_without_record(config).items() if fault is None)
-
-
-def _stores_without_record(config) -> dict[str, str | None]:
-    """The registered stores that wait for an approval, each with its `store_fault`."""
+def stores_without_record(config) -> dict[str, str | None]:
+    """The registered stores that `registered_repositories` leaves out until the user approves them, each with
+    its `store_fault`."""
     spool = None if getattr(config, "explicit_state", False) else _spool_dir()
     data = _read_cached_json(spool / "repositories.json") if spool is not None else None
     items = data.get("repositories") if data else None
@@ -2720,7 +2716,9 @@ def _skipping_unreadable(router, all_repos: bool, read):
 
     `router.unreadable_stores` then names them with the error of each.
     """
-    others = _stores_without_record(router.config) if all_repos else {}
+    others = router.stores_without_record
+    if others is None:
+        others = stores_without_record(router.config) if all_repos else {}
     router.unreadable_stores = {path: fault for path, fault in others.items() if fault is not None}
     while True:
         try:
