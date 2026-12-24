@@ -1141,9 +1141,16 @@ Another `agr exec` turn on an unclosed route reattaches a new worker and restore
 active status until that turn ends. Unknown and closed routes are refused.
 
 A route has one running worker at a time. While one runs, another `agr exec` on the route stops with
-an error that names its process number, and changes nothing. This also holds after the `agr exec` of
-that worker was killed, and for a worker recorded with `agr attach`. A worker that has ended does not
-block the route.
+an error that names its process number, and changes nothing. Wait until the worker ends, or stop it.
+This also holds after the `agr exec` of that worker was killed, for a worker recorded with `agr attach`,
+and for a worker that runs `agr exec` on its own route. A worker that has ended does not block the route.
+Records of `agr exec` and `agr attach` with a `worker_process` have `recorded_by` set to `exec` or
+`attach`. A record without it does not block: `agr hook` finds its worker by agent and model and can be
+wrong, and earlier versions wrote no `recorded_by`. A process recorded with `agr attach` does not block
+the commands that it starts itself, such as the shell that runs `agr exec`.
+
+`--output-file` and `--stderr-file` can name the same file. It then gets both streams in the order in
+which they are written.
 
 (claude-cli-permissions)=
 ### Permissions of Claude CLI workers

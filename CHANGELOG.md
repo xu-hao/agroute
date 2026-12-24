@@ -5,7 +5,11 @@
 - **Run only one worker on a route (#328).** Several `agr exec` commands started at once on one route
   all ran the worker. Now one runs it. The others stop with an error that names the process number of
   the running worker, and leave its output files alone. If `agr exec` was killed and its worker still
-  runs, the route can be run again when that worker has ended.
+  runs, the route can be run again when that worker has ended. A worker that an earlier version started,
+  or that only `agr hook` found, does not block the route.
+  `agr send` now shows why the resumed command failed. With the same file for `--output-file` and
+  `--stderr-file`, one stream overwrote the other; the file now gets both. On systems without `/proc`,
+  a running process looked ended when `agr` ran with another time zone.
 - **Honor options given before the command (#325).** `agr --state-dir DIR list` ignored the option
   without a message and used the default store; the same held for `--config`, `--no-user-config`,
   `--now` and `--json`, and between `agr config` or `agr usage` and their subcommands. These options

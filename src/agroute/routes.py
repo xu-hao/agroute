@@ -31,7 +31,8 @@ from .liveness import (
     discover_owner_process,
     discover_owner_session,
     is_process_alive,
-    runs_as_other_process,
+    is_same_process,
+    is_this_process_or_ancestor,
 )
 from . import observations
 from .observations import first_line as _first_line, label_hint, resolve_label
@@ -612,7 +613,7 @@ def _resolve_plan_route_events(
 ) -> tuple[dict, dict | None, dict | None, dict | None, list[dict]]:
     """Locate one planned route by exact ID or unique prefix via `indexed_store` and decode only its events.
 
-    Returns its plan, close record, latest owner process and session, and every worker process ever attached.
+    Returns its plan, close record, latest owner process and session, and every attach record with a worker.
     """
     routes_path = state_root / DATABASE
     with indexed_store(state_root) as db:
@@ -667,7 +668,7 @@ def _resolve_plan_route_events(
             if isinstance(rec.get("owner_session"), dict):
                 owner_sess = rec["owner_session"]
             if isinstance(rec.get("worker_process"), dict):
-                workers.append(rec["worker_process"])
+                workers.append(rec)
         elif fmt not in (ROUTE_ENDED_FORMAT, ROUTE_STALE_FORMAT, AGENT_EVENT_FORMAT):
             target_rec = rec
     if target_rec is None:
@@ -695,10 +696,17 @@ def resolve_open_plan_route(state_root: Path, identifier: str, *, action: str) -
 
 
 def _refuse_second_worker(state_root: Path, route_id: str) -> None:
-    """Stop when a worker of the route still runs, also one whose `agr exec` was killed."""
-    for worker in _resolve_plan_route_events(state_root, route_id, action="exec")[4]:
-        if runs_as_other_process(worker):
-            raise AgRouteError(f"exec: route '{route_id}' already has a running worker (process {worker['pid']})")
+    """Stop when a worker of the route still runs, also one whose `agr exec` was killed.
+
+    Only `agr exec` and `agr attach` mark their records. The hook guesses its worker, and an unmarked record
+    of an earlier version can be such a guess. `agr attach` can name the shell that runs this command.
+    """
+    for record in _resolve_plan_route_events(state_root, route_id, action="exec")[4]:
+        worker, source = record["worker_process"], record.get("recorded_by")
+        if source in ("exec", "attach") and is_same_process(worker) and not (
+                source == "attach" and is_this_process_or_ancestor(worker)):
+            raise AgRouteError(f"exec: route '{route_id}' already has a running worker (process {worker['pid']}); "
+                               "wait until it ends or stop it")
 
 
 def _exec_adapter_host(command: list[str]) -> str | None:
@@ -879,6 +887,9 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
                         child_stdout = destination(output_file) if output_file is not None else stdout
                     if child_stderr is None:
                         child_stderr = destination(stderr_file) if stderr_file is not None else stderr
+                    if None not in (output_file, stderr_file) and os.path.sameopenfile(
+                            child_stdout.fileno(), child_stderr.fileno()):
+                        child_stderr = child_stdout  # one position in the file, so that neither overwrites the other
                     if supervisor is not None:
                         supervisor.output = child_stdout
                         proc = subprocess.Popen(channel.argv, cwd=cwd, stdin=subprocess.PIPE,
@@ -893,6 +904,7 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
                     "format": ROUTE_ATTACH_FORMAT,
                     "route_id": route_id,
                     "attached_at": format_timestamp(_now_utc(now)),
+                    "recorded_by": "exec",
                     "worker_process": capture_process_identity(proc.pid) or {
                         "pid": proc.pid, "start_token": None, "boot_id": None,
                     },
@@ -1014,6 +1026,8 @@ def attach_plan_route(
             if worker_identity is None:
                 raise AgRouteError(f"attach: worker pid {worker_pid} is not a running process")
             attach_record["worker_process"] = worker_identity
+        if "worker_process" in attach_record:
+            attach_record["recorded_by"] = "attach"
         if sess_obj is not None:
             attach_record["owner_session"] = sess_obj
         append_route_records(config.state_root, [attach_record])

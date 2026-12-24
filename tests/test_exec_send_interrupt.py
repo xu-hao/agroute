@@ -6,10 +6,12 @@ protocol (tests/fixtures/fake_host_worker.py); no real CLI, network or user dire
 
 from __future__ import annotations
 
+import contextlib
 import io
 import json
 import os
 from pathlib import Path
+import shlex
 import shutil
 import signal
 import stat
@@ -20,7 +22,7 @@ import time
 
 import pytest
 
-from agroute import AgRouteError, Router, routes
+from agroute import AgRouteError, Router, liveness, routes
 from agroute.cli import main
 from agroute.exec_channel import EXEC_CHANNEL_FORMAT, channel_paths, load_channel_meta, write_channel_meta
 from agroute.liveness import capture_process_identity, is_process_alive
@@ -1451,21 +1453,131 @@ def test_only_a_live_worker_of_another_command_blocks_exec(harness):
     rid = harness.plan("codex", "gpt-6.2-sol", "high")
     other = subprocess.Popen(["sleep", "60"])
     try:
-        live = capture_process_identity(other.pid)
+        live, ancestor = (capture_process_identity(pid) for pid in (other.pid, os.getpid()))
 
-        def run(identity) -> int:
+        def run(identity, **mark) -> int:
             append_route_records(harness.router.config.state_root, [{
                 "format": ROUTE_ATTACH_FORMAT, "route_id": rid, "attached_at": "2026-12-01T00:00:00Z",
-                "worker_process": identity}])
+                "worker_process": identity, **mark}])
             return harness.exec(rid, "--", "true").wait(timeout=20)
 
-        assert run({**live, "start_token": "1"}) == 0  # the process number was used again
-        assert run({**live, "start_token": None}) == 0
-        assert run({**live, "boot_id": "an earlier start"}) == 0
-        assert run(capture_process_identity(os.getpid())) == 0  # `agr attach --pid` of the shell that runs `agr exec`
-        assert run(live) == 1
-        assert run(capture_process_identity(os.getpid())) == 1  # a later record does not hide the worker
+        assert run({**live, "start_token": "1"}, recorded_by="exec") == 0  # the process number was used again
+        assert run({**live, "start_token": None}, recorded_by="exec") == 0
+        assert run({**live, "boot_id": "an earlier start"}, recorded_by="exec") == 0
+        assert run(live) == 0  # of the hook, which guesses, or of an earlier version
+        # The shell that runs `agr exec` can be recorded as the worker.
+        assert harness.cli("attach", rid, "--worker-pid", str(os.getpid()))[0] == 0
+        assert harness.exec(rid, "--", "true").wait(timeout=20) == 0
+        assert harness.cli("attach", rid, "--worker-pid", str(other.pid))[0] == 0
+        assert harness.exec(rid, "--", "true").wait(timeout=20) == 1
+        assert run(ancestor) == 1  # a later record does not hide the worker
     finally:
         other.kill()
         other.wait()
     assert harness.exec(rid, "--", "true").wait(timeout=20) == 0
+
+
+def test_a_worker_cannot_start_a_second_worker_on_its_own_route(harness, tmp_path):
+    rid = harness.plan("codex", "gpt-6.2-sol", "high")
+    # The shortened route ID passes the check of the command for recursion.
+    command = [sys.executable, "-m", "agroute", "exec", rid[:-1], *harness.flags, "--", "touch", str(tmp_path / "inner")]
+    script = tmp_path / "worker.sh"
+    script.write_text(shlex.join(command) + "\necho code $?\n", encoding="utf-8")
+    out, err = harness.exec(rid, "--", "sh", str(script)).communicate(timeout=30)
+    assert out == b"code 1\n" and b"already has a running worker" in err and b"wait until it ends or stop it" in err
+    assert not (tmp_path / "inner").exists() and len(_workers(harness, rid)) == 1
+
+
+def test_a_worker_that_the_hook_guessed_does_not_block_exec(harness, monkeypatch):
+    for name in ("AGROUTE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CLAUDE_SESSION_ID"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "conversation")
+    codex = harness.bin / "codex"
+    codex.write_text(f"#!{sys.executable}\nprint('up', flush=True)\nimport time\ntime.sleep(60)\n", encoding="utf-8")
+    first, second = (harness.router.plan("agy", {
+        "decision_id": digit * 64, "chosen": {"model": "codex/gpt-6.2-sol", "effort": "high"},
+    }, prompt="x", pid=os.getpid(), session_id="conversation", now=f"2026-12-01T00:0{digit}:00Z")["route_id"]
+        for digit in "12")
+    out = harness.tmp / "first.out"
+    harness.exec(first, "--output-file", str(out), "--", "timeout", "60", "codex", "exec", "--model", "gpt-6.2-sol", "x")
+    _wait(lambda: out.exists() and out.read_text() == "up\n", what="wrapped worker")
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({
+        "conversationId": "conversation", "workspacePaths": [str(harness.repo)], "cwd": str(harness.repo),
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "codex exec --model gpt-6.2-sol question"}}})))
+    assert harness.cli("hook", "post-tool", "--host", "agy")[0] == 0
+    [guess] = _workers(harness, second)
+    assert is_process_alive(guess)
+    assert harness.exec(second, "--", "sh", "-c", "exit 7").wait(timeout=20) == 7
+
+
+def test_exec_waits_for_the_reader_of_a_pipe_without_the_lock(harness, monkeypatch, tmp_path):
+    rid = harness.plan("codex", "gpt-6.2-sol", "high")
+    pipe, connected, seen, real = tmp_path / "pipe", threading.Event(), [], routes._usage_locked
+    os.mkfifo(pipe)
+
+    def read():
+        with pipe.open("rb") as handle:
+            connected.set()
+            seen.append(handle.read())
+
+    @contextlib.contextmanager
+    def locked_store(config):
+        seen.append(connected.wait(3))
+        with real(config):
+            yield
+
+    monkeypatch.setattr(routes, "_usage_locked", locked_store)
+    reader = threading.Thread(target=read, daemon=True)
+    reader.start()
+    assert routes.exec_plan_route(harness.router.config, rid, ["echo", "text"], output_file=pipe,
+                                  stdin=subprocess.DEVNULL) == 0
+    reader.join(timeout=10)
+    assert seen[0] is True and b"text\n" in seen
+
+
+def test_send_shows_why_the_resumed_command_was_refused(harness, monkeypatch):
+    monkeypatch.setenv("FAKE_STEPS", "1")
+    rid = harness.plan("claude", "claude-opus-5-5", "high")
+    assert harness.exec(rid, "--output-file", str(harness.tmp / "out")).wait(timeout=30) == 0
+    other = subprocess.Popen(["sleep", "60"])
+    try:
+        assert harness.cli("attach", rid, "--worker-pid", str(other.pid))[0] == 0
+        rc, _, err = harness.cli("send", rid, "hello")
+        assert rc == 1 and f"already has a running worker (process {other.pid})" in err and ".resume.stderr.log" in err
+    finally:
+        other.kill()
+        other.wait()
+
+
+@pytest.mark.parametrize("with_channel", [True, False])
+def test_both_outputs_can_share_one_file(harness, monkeypatch, tmp_path, with_channel):
+    monkeypatch.setenv("FAKE_STEPS", "1")
+    rid = harness.plan("claude", "claude-opus-5-5", "high")
+    both, link = tmp_path / "both", tmp_path / "link"
+    link.symlink_to(both)
+    if with_channel:
+        claude = harness.bin / "claude"
+        claude.write_text(claude.read_text().replace("import sys\n", "import sys\nprint('error text', file=sys.stderr)\n", 1))
+        command = []
+    else:
+        command = ["--", "sh", "-c", "echo error text >&2; echo result; echo more >&2"]
+    proc = harness.exec(rid, "--output-file", str(both), "--stderr-file", str(link), *command)
+    assert proc.wait(timeout=30) == 0
+    lines = both.read_text(encoding="utf-8").splitlines()
+    assert lines[0] == "error text"
+    assert [json.loads(line) for line in lines[1:]] if with_channel else lines[1:] == ["result", "more"]
+
+
+def test_the_start_time_of_ps_does_not_depend_on_the_time_zone(monkeypatch, tmp_path):
+    ps = tmp_path / "ps"
+    ps.write_text("#!/bin/sh\necho \"1 S $(date -d @1764540000 '+%a %b %e %T %Y') program\"\n", encoding="utf-8")
+    ps.chmod(0o755)
+    monkeypatch.setenv("PATH", f"{tmp_path}{os.pathsep}{os.environ['PATH']}")
+    monkeypatch.setattr(liveness, "_inspect_pid", lambda pid, **_: liveness._parse_ps_entry(pid))  # as without /proc
+    monkeypatch.setenv("TZ", "UTC0")
+    identity = capture_process_identity(os.getpid())
+    monkeypatch.setenv("TZ", "JST-9")
+    assert capture_process_identity(os.getpid()) == identity and is_process_alive(identity)
+    assert not is_process_alive({**identity, "start_token": "Sun Nov 30 10:00:00 2025 UTC"})
+    # An earlier version stored local time without its zone, which proves nothing about a live process.
+    assert is_process_alive({**identity, "start_token": "Sun Nov 30 10:00:00 2025"})
