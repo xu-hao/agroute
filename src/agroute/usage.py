@@ -565,7 +565,7 @@ def _live_usage_cache_file() -> Path | None:
 
 def _read_shared_probe_cache(agent_name: str) -> dict:
     cache_path = _live_usage_cache_file()
-    if cache_path is None or not cache_path.is_file():
+    if cache_path is None or not os.path.isfile(cache_path):
         return {}
     try:
         raw = json.loads(cache_path.read_text(encoding="utf-8"))

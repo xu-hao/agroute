@@ -15,7 +15,7 @@ import shlex
 import stat
 import sys
 
-from .files import TEMPORARY_NAME, atomic_write, expand_path, locked, read_regular
+from .files import TEMPORARY_NAME, atomic_write, expand_path, locked, read_regular, resolve_path
 from .state import StoreWriteError, default_state_directory, git_path, named_git_places
 from .validation import AgRouteError, displayable
 
@@ -43,7 +43,7 @@ def config_home() -> Path:
 
 def approvals_path() -> Path:
     """The per-user approval file. It sits beside the user configuration, never in a repository."""
-    return (config_home() / "agroute" / "approvals.json").resolve()
+    return resolve_path(config_home() / "agroute" / "approvals.json", "config approval", denied_ok=True)
 
 
 def covered_settings(override: dict) -> dict:
@@ -440,7 +440,7 @@ def registered_store_usable(capture_root, state_root) -> bool:
         return True
     if path.name == ".agroute":
         return False
-    project = Path(capture_root).resolve()
+    project = Path(os.path.realpath(capture_root))
     place, _, guarded = default_state_directory(project, git_path(project, "--git-common-dir", environment=False))
     return place == path and not guarded
 
