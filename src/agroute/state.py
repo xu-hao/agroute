@@ -1,6 +1,7 @@
 """Project capture and durable project state have independent roots."""
 
 from contextlib import contextmanager, nullcontext
+import errno
 import json
 import os
 from pathlib import Path
@@ -73,11 +74,14 @@ def validate_store(path):
 
 
 def read_identity(path):
-    if not path.exists():
-        return ""
     try:
         value = parse_json(read_regular(path))
     except (OSError, ValueError) as exc:
+        number = getattr(exc, "errno", None)
+        if number in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP):
+            return ""  # none yet
+        if isinstance(exc, PermissionError):
+            raise AgRouteError(f"state: unable to read {path}: {exc.strerror}") from exc
         raise AgRouteError(f"state: invalid project identity at {path} ({exc})") from exc
     if (
         not isinstance(value, dict)
@@ -229,10 +233,17 @@ def identity_locked(config):
             path.parent.mkdir(parents=True, exist_ok=True)
         handle = path.open("rb" if read_only_lock else "a+b")
     except OSError as exc:
+        # Another store does not help when the place of the identity cannot be used.
+        place = config.identity_path.parent
         try:
-            resolve_path(config.identity_path.parent, "state")
-        except AgRouteError as unreadable:  # such as a link to itself, where no other store helps
+            resolve_path(place, "state")
+        except AgRouteError as unreadable:  # such as a link to itself
             raise StoreWriteError(str(unreadable)) from exc
+        if place.is_symlink() and not place.exists():
+            raise StoreWriteError(
+                f"state: {place} is a symbolic link to a missing directory, and agr stores the identity of the "
+                "project there; create that directory or delete the link"
+            ) from exc
         raise store_write_error(config, path, exc) from exc
     with handle, locked(handle, path):
         check(config)

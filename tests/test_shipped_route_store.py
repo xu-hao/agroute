@@ -870,6 +870,32 @@ def test_calibration_uses_no_numbers_from_a_waiting_store(tmp_path, monkeypatch)
     assert pools and routes == [route]
 
 
+def test_calibration_counts_a_store_of_several_worktrees_once_also_when_the_last_one_is_gone(tmp_path, monkeypatch):
+    repo = tmp_path / "repo"
+    git(tmp_path, "init", str(repo))
+    git(repo, "commit", "--allow-empty", "-m", "init")
+    kept, gone = tmp_path / "kept", tmp_path / "gone"
+    for path in (kept, gone):
+        git(repo, "worktree", "add", str(path))
+    route = plan_route(repo)
+    (repo / ".git" / "howhard").mkdir()
+    (repo / ".git" / "howhard" / "outcomes.jsonl").write_text(json.dumps(
+        {"id": "run-1", "model": "codex/gpt-5.4", "outcome": "clean", "observed_at": NOW, "credit_usd": 1.0}
+    ) + "\n")
+
+    def counted(project):
+        _, observations, routes = _collect_telemetry_sources(Router(project=project, include_user_config=False).config)
+        return [item["id"] for item in observations], [item["route_id"] for item in routes]
+
+    other = elsewhere(tmp_path, monkeypatch)
+    for path in (repo, kept, gone):  # the last one is in the list of repositories
+        Router(project=path, include_user_config=False).list_routes()
+    before = [counted(project) for project in (other, repo, kept)]
+    assert before == [(["run-1"], [route])] * 3
+    shutil.rmtree(gone)
+    assert [counted(project) for project in (other, repo, kept)] == before
+
+
 def test_a_checkout_that_is_gone_or_links_to_itself(tmp_path, capsys, monkeypatch):
     repo = tmp_path / "repo"
     git(tmp_path, "init", str(repo))
@@ -880,11 +906,12 @@ def test_a_checkout_that_is_gone_or_links_to_itself(tmp_path, capsys, monkeypatc
     register(tmp_path / "gone", repo / ".git" / "agroute")
     register(tmp_path / "loop", waiting)
     elsewhere(tmp_path, monkeypatch)
-    # The list shows a store without its checkout. The calibration does not use it.
+    # The list and the calibration use a store without its checkout.
     code, out, err = run(capsys, "list", "--json")
     assert code == 0 and [row["route_id"] for row in json.loads(out)["routes"]] == [route]
     assert str(waiting) in err
-    assert _collect_telemetry_sources(Router(include_user_config=False).config)[2] == []
+    found = _collect_telemetry_sources(Router(include_user_config=False).config)[2]
+    assert [item["route_id"] for item in found] == [route]
 
 
 def test_a_store_in_the_home_directory_is_approved_without_its_settings(tmp_path, capsys, monkeypatch, marker):

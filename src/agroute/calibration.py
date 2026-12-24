@@ -654,10 +654,7 @@ def _collect_telemetry_sources(config) -> tuple[dict[str, dict], list[dict], lis
                     sr, cr = item.get("state_root"), item.get("capture_root")
                     if not (isinstance(sr, str) and isinstance(cr, str) and same_name_in_utf8(sr + cr)):
                         continue
-                    if (
-                        sr not in seen_states and os.path.exists(cr)
-                        and repository_is_open(cr, sr) and registered_store_usable(cr, sr)
-                    ):
+                    if sr not in seen_states and repository_is_open(cr, sr) and registered_store_usable(cr, sr):
                         seen_states.add(sr)
                         repos.append({"capture_root": cr, "state_root": sr})
 

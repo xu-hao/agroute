@@ -258,6 +258,32 @@ def test_a_router_below_a_closed_directory_reads_what_it_can_and_names_what_it_c
         (tmp_path / "shut").chmod(0o700)
 
 
+@pytest.mark.parametrize("options", [[], ["--state-dir", "../store"]], ids=["default", "--state-dir"])
+def test_a_project_directory_that_links_to_nothing_is_named(tmp_path, project, options):
+    link = project / ".agroute"
+    link.symlink_to("missing")
+    write = ["usage", "set", "--agent", "codex", "--session-used-pct", "5", *options]
+    done = agr(project, *write)
+    assert done.returncode == 1 and f"state: {link} is a symbolic link to a missing directory" in done.stderr
+    assert "--state-dir" not in done.stderr and link.is_symlink()
+    assert agr(project, "list", *options).returncode == 0
+    (project / "missing").mkdir()  # as the error says
+    assert agr(project, *write).returncode == 0
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read every directory")
+def test_a_router_for_a_project_below_a_closed_directory_gives_a_clear_error(tmp_path):
+    work = tmp_path / "shut/wd"
+    work.mkdir(parents=True)
+    (tmp_path / "x.toml").touch()
+    (tmp_path / "shut").chmod(0)
+    try:
+        with pytest.raises(agroute.AgRouteError, match=f"state: unable to read {work / '.agroute/project.json'}: "):
+            agroute.Router(tmp_path / "x.toml", project=work, state_directory=tmp_path / "s", include_user_config=False)
+    finally:
+        (tmp_path / "shut").chmod(0o700)
+
+
 @pytest.mark.skipif(os.geteuid() == 0, reason="root can read every directory")
 def test_a_closed_state_directory_outside_git_is_left_out_without_a_message(tmp_path, project):
     other = tmp_path / "other"
@@ -381,6 +407,9 @@ def test_a_project_directory_that_links_to_itself_is_named_with_another_state_di
     assert done.returncode == 1 and f"state: unable to read {project / '.agroute'}: " in done.stderr
     assert "--state-dir" not in done.stderr
     assert agr(project, "list", "--state-dir", tmp_path / "store").returncode == 0  # reading needs no identity
+    (project / ".agroute").unlink()
+    (project / ".agroute").touch()
+    assert agr(project, "list", "--state-dir", tmp_path / "store").returncode == 0
 
 
 def test_calibration_reports_its_own_setting_and_skips_a_project_link_that_leads_to_itself(project, monkeypatch):

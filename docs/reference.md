@@ -1727,9 +1727,9 @@ as not set.
 **Paths that cannot be read.** A configuration file that is not UTF-8, or a configured path that can
 never be read, such as a symbolic link that leads back to itself, stops the command with an error
 that names the path. So does a missing permission for a file or directory that the command needs.
-Hooks then do nothing. When the `.agroute` of a project outside Git links back to itself, commands that
-write fail also with `--state-dir`, because the identity of the project is stored there; the error names
-the link. Two cases are left out without a message: a registered repository without
+Hooks then do nothing. When the `.agroute` of a project outside Git links back to itself or to a missing
+directory, commands that write fail also with `--state-dir`, because the identity of the project is
+stored there; the error names the link. Two cases are left out without a message: a registered repository without
 permission, in lists and in the calibration, and an agent directory from `AGROUTE_CODEX_STATE_DIR` or
 `AGROUTE_AGY_STATE_DIR`, where no agents are then found.
 A registered repository with a damaged route database is another case: lists leave it out and name it on

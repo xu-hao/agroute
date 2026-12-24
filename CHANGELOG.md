@@ -8,7 +8,10 @@
   route ID that is not text. `agr config trust --without-review` also prints why the stored commands could
   not be shown, and `--check` no longer prints a negative number of unreadable records while another
   process writes. Lists no longer name a project outside Git whose `.agroute` has no permission. When that
-  directory links back to itself, a command with `--state-dir` that has to write now names the link.
+  directory links back to itself or to a missing directory, a command that has to write now names the link,
+  also with `--state-dir`. A `Router` for a project below a closed directory raises `AgRouteError`, not
+  `PermissionError`. The credit calibration also uses the state directory of a repository whose last used
+  checkout is gone, such as a removed worktree, as the lists do.
 
 - **Honor options given before the command (#325).** `agr --state-dir DIR list` ignored the option
   without a message and used the default store; the same held for `--config`, `--no-user-config`,
