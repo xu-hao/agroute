@@ -124,8 +124,8 @@
   Before, they made commands hang or stop with a traceback. A `codex` that ends at once while `agr`
   reads its quota gives the error "ended without a quota response", no longer sometimes "Broken pipe".
 
-- **Damaged stores and busy locks stop less (#317).** `agr list`, `agr show` and `agr tui` leave out a
-  damaged state directory or database of another repository, and name it. One without permission is left
+- **Damaged stores and busy locks stop less (#317).** `agr list`, `agr show` and `agr tui` leave out
+  another repository whose route database is damaged, and name it. One without permission is left
   out without a message (#324). `agr exec` never stops a worker, or
   changes its exit code, because it could not store something. `agr hook` waits at most four seconds for
   locks. `agr send` uses only the socket path that it computes, and a stored route is found only under its

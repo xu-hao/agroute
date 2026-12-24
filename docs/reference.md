@@ -1732,8 +1732,8 @@ write fail also with `--state-dir`, because the identity of the project is store
 the link. Two cases are left out without a message: a registered repository without
 permission, in lists and in the calibration, and an agent directory from `AGROUTE_CODEX_STATE_DIR` or
 `AGROUTE_AGY_STATE_DIR`, where no agents are then found.
-A damaged state directory or database of a registered repository is another case: lists leave it out and
-name it on standard error.
+A registered repository with a damaged route database is another case: lists leave it out and name it on
+standard error.
 
 **Options for every command.** `--config`, `--state-dir`, `--no-user-config`, `--now` and `--json` have
 the same effect before the command, between a command and its subcommand, and after them. If an

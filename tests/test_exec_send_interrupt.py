@@ -23,7 +23,7 @@ import pytest
 from agroute import AgRouteError, Router, routes
 from agroute.cli import main
 from agroute.exec_channel import EXEC_CHANNEL_FORMAT, channel_paths, load_channel_meta, write_channel_meta
-from agroute.liveness import is_process_alive
+from agroute.liveness import capture_process_identity, is_process_alive
 from agroute.route_store import ROUTE_ATTACH_FORMAT, read_route_records
 from agroute.trust import _shell_word
 
@@ -417,6 +417,16 @@ def test_a_shell_with_another_runtime_directory_is_told_which_one_to_set(harness
     rc, sent, err = harness.cli("interrupt", rid)
     assert rc == 0 and sent["mode"] == "live", err
     assert proc.wait(timeout=20) == 1
+    # Nobody has to set anything when the process has ended, or when another directory would not help.
+    place = channel_paths(store, rid)[1]
+    monkeypatch.setenv("XDG_RUNTIME_DIR", short)
+    rc, _, err = harness.cli("interrupt", rid)
+    assert rc == 1 and "has no live agr exec worker" in err
+    meta = {**load_channel_meta(store, rid), "exec_process": capture_process_identity(os.getpid())}
+    for stored in (str(channel_paths(store, rid)[1]), str(place.relative_to(runtime)), "/x.sock", None, 5):
+        write_channel_meta(store, rid, {**meta, "socket": stored})
+        rc, _, err = harness.cli("interrupt", rid)
+        assert rc == 1 and "has no live agr exec worker" in err
 
 
 def test_send_reads_message_from_stdin(harness, monkeypatch):
