@@ -2,7 +2,9 @@
 
 from __future__ import annotations
 
+from calendar import timegm
 from collections.abc import Callable, Mapping
+from email.utils import parsedate
 import os
 from pathlib import Path
 import subprocess
@@ -258,6 +260,17 @@ def capture_process_identity(pid: int, *, proc_root: Path | None = None) -> dict
     return _to_identity(entry) if entry is not None else None
 
 
+def _may_be_local_time_of(stored: str, live: str) -> bool:
+    """Whether a start token without a zone, of an earlier version, can be the time `live` in some time zone."""
+    if stored.endswith(_PS_ZONE) or stored.isdigit():
+        return False
+    try:
+        distance = timegm(parsedate(stored)) - timegm(parsedate(live.removesuffix(_PS_ZONE)))
+    except (TypeError, ValueError, OverflowError):  # `parsedate` gives `None` for a text that is no date
+        return True  # written in another language, which does not show that the process ended
+    return abs(distance) <= 14 * 3600  # no zone is further from UTC
+
+
 def is_process_alive(owner_process: dict | None, *, proc_root: Path | None = None) -> bool:
     """Return `True` when `owner_process` is absent (legacy record) or still matches a live process."""
     if owner_process is None or not isinstance(owner_process, dict):
@@ -273,8 +286,7 @@ def is_process_alive(owner_process: dict | None, *, proc_root: Path | None = Non
         return False
     rec_start, live_start = owner_process.get("start_token"), live.get("start_token")
     if isinstance(rec_start, str) and rec_start and live_start and rec_start != live_start:
-        # Local time of an unknown zone does not show that the process ended.
-        return live_start.endswith(_PS_ZONE) and not rec_start.endswith(_PS_ZONE) and not rec_start.isdigit()
+        return live_start.endswith(_PS_ZONE) and _may_be_local_time_of(rec_start, live_start)
     return True
 
 

@@ -22,7 +22,7 @@ import time
 
 import pytest
 
-from agroute import AgRouteError, Router, liveness, routes
+from agroute import AgRouteError, Router, exec_channel, liveness, routes
 from agroute.cli import main
 from agroute.exec_channel import EXEC_CHANNEL_FORMAT, channel_paths, load_channel_meta, write_channel_meta
 from agroute.liveness import capture_process_identity, is_process_alive
@@ -1543,10 +1543,24 @@ def test_send_shows_why_the_resumed_command_was_refused(harness, monkeypatch):
     try:
         assert harness.cli("attach", rid, "--worker-pid", str(other.pid))[0] == 0
         rc, _, err = harness.cli("send", rid, "hello")
-        assert rc == 1 and f"already has a running worker (process {other.pid})" in err and ".resume.stderr.log" in err
+        assert rc == 1 and f"send: route '{rid}' already has a running worker (process {other.pid})" in err
+        assert not list((harness.router.config.state_root / "exec").glob("*.resume.*"))  # nothing was started
     finally:
         other.kill()
         other.wait()
+
+
+def test_send_does_not_repeat_the_text_of_a_worker_as_a_reason(harness, monkeypatch):
+    monkeypatch.setenv("FAKE_STEPS", "1")
+    rid = harness.plan("claude", "claude-opus-5-5", "high")
+    assert harness.exec(rid).wait(timeout=30) == 0
+    log_file = channel_paths(harness.router.config.state_root, rid)[0].with_suffix(".resume.stderr.log")
+    log_file.write_text("agroute: error: earlier\n", encoding="utf-8")
+    (harness.bin / "claude").write_text("#!/bin/sh\nprintf 'agroute: error: \\033[31mfake\\n' >&2\nexit 3\n")
+    monkeypatch.setattr(exec_channel, "control_request", lambda *args, **kwargs: None)  # sees only the end
+    rc, _, err = harness.cli("send", rid, "hello")
+    assert "\x1b[31mfake" in log_file.read_text(encoding="utf-8")
+    assert rc == 1 and err == f"agroute: error: send: resumed agr exec exited with code 3; see {log_file}\n"
 
 
 @pytest.mark.parametrize("with_channel", [True, False])
@@ -1579,5 +1593,8 @@ def test_the_start_time_of_ps_does_not_depend_on_the_time_zone(monkeypatch, tmp_
     monkeypatch.setenv("TZ", "JST-9")
     assert capture_process_identity(os.getpid()) == identity and is_process_alive(identity)
     assert not is_process_alive({**identity, "start_token": "Sun Nov 30 10:00:00 2025 UTC"})
-    # An earlier version stored local time without its zone, which proves nothing about a live process.
-    assert is_process_alive({**identity, "start_token": "Sun Nov 30 10:00:00 2025"})
+    # An earlier version stored local time without its zone. No zone is more than 14 hours from UTC.
+    for stored, alive in (("Sun Nov 30 08:00:00 2025", True), ("Mon Dec  1 12:00:00 2025", True),
+                          ("Sun Nov 30 07:59:59 2025", False), ("Mon Dec  1 12:00:01 2025", False),
+                          ("Sun Aug 30 22:00:00 2025", False), ("30. Nov. 22:00:00 2025", True), ("Sun Nov 30 22:00:00 99999", True)):
+        assert is_process_alive({**identity, "start_token": " ".join(stored.split())}) is alive, stored

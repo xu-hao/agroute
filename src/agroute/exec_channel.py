@@ -1081,6 +1081,8 @@ def _resume_exec_args(config, exec_args) -> list[str]:
 def deliver(config, target: dict, op: str, message: str | None, *, exec_command: list[str],
             exec_args: list[str] = (), wait_s: float = 30.0) -> dict:
     """Deliver `send`/`interrupt` to a route's live `agr exec`, resuming a finished worker for `send`."""
+    from .routes import refuse_second_worker
+
     state_root = Path(config.state_root)
     route_id = target["route_id"]
     meta = load_channel_meta(state_root, route_id)
@@ -1115,6 +1117,7 @@ def deliver(config, target: dict, op: str, message: str | None, *, exec_command:
             return {"route_id": route_id, "action": op, "mode": "live", **{k: v for k, v in reply.items() if k != "ok"}}
         if not meta.get("session_id"):
             raise AgRouteError(f"send: route '{route_id}' worker reported no session id to resume")
+        refuse_second_worker(state_root, route_id, action="send")  # `agr exec` checks again, but only logs the reason
         # Start the resumed `agr exec` in the owning project so it validates the route's project
         # identity and store; `exec_plan_route(..., resume=True)` runs the worker in `meta["cwd"]`.
         project_cwd = str(config.capture_root) if getattr(config, "capture_root", None) else None
@@ -1122,7 +1125,6 @@ def deliver(config, target: dict, op: str, message: str | None, *, exec_command:
         meta_path = Path(meta_path_for(state_root, route_id))
         error_log = meta_path.with_suffix(".resume.stderr.log")
         with open(meta_path.with_suffix(".resume.log"), "ab") as log_handle, open(error_log, "ab") as error_handle:
-            log_start = error_handle.tell()
             child = subprocess.Popen(
                 [*exec_command, "exec", route_id, "--resume", "--state-dir", str(state_root), *resume_args],
                 stdin=subprocess.PIPE, stdout=log_handle, stderr=error_handle,
@@ -1141,12 +1143,8 @@ def deliver(config, target: dict, op: str, message: str | None, *, exec_command:
                 break
             time.sleep(0.05)
         if child.poll() is not None and child.returncode != 0:
-            with open(error_log, "rb") as handle:
-                handle.seek(log_start)
-                errors = [line for line in handle.read().decode("utf-8", "replace").splitlines()
-                          if line.startswith("agroute: error: ")]
-            reason = f": {errors[-1].removeprefix('agroute: error: ')}" if errors else ""
-            raise AgRouteError(f"send: resumed agr exec exited with code {child.returncode}{reason}; see {error_log}")
+            # The worker can write to this log too, so no line of it is known to be from `agr exec`.
+            raise AgRouteError(f"send: resumed agr exec exited with code {child.returncode}; see {error_log}")
     return {"route_id": route_id, "action": "send", "mode": "resumed", "host": meta.get("host"),
             "session_id": meta.get("session_id"), "exec_pid": child.pid}
 

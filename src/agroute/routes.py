@@ -695,17 +695,17 @@ def resolve_open_plan_route(state_root: Path, identifier: str, *, action: str) -
     return resolved
 
 
-def _refuse_second_worker(state_root: Path, route_id: str) -> None:
+def refuse_second_worker(state_root: Path, route_id: str, *, action: str = "exec") -> None:
     """Stop when a worker of the route still runs, also one whose `agr exec` was killed.
 
     Only `agr exec` and `agr attach` mark their records. The hook guesses its worker, and an unmarked record
     of an earlier version can be such a guess. `agr attach` can name the shell that runs this command.
     """
-    for record in _resolve_plan_route_events(state_root, route_id, action="exec")[4]:
+    for record in _resolve_plan_route_events(state_root, route_id, action=action)[4]:
         worker, source = record["worker_process"], record.get("recorded_by")
         if source in ("exec", "attach") and is_same_process(worker) and not (
                 source == "attach" and is_this_process_or_ancestor(worker)):
-            raise AgRouteError(f"exec: route '{route_id}' already has a running worker (process {worker['pid']}); "
+            raise AgRouteError(f"{action}: route '{route_id}' already has a running worker (process {worker['pid']}); "
                                "wait until it ends or stop it")
 
 
@@ -862,14 +862,14 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
         prior_handlers, unstored = {}, []
         started = time.monotonic()
         try:
-            _refuse_second_worker(config.state_root, route_id)  # before waiting for the reader of a pipe
+            refuse_second_worker(config.state_root, route_id)  # before waiting for the reader of a pipe
             try:  # not while the lock is held: opening a named pipe waits for its reader
                 child_stdout, child_stderr = destination_that_waits(output_file), destination_that_waits(stderr_file)
             except OSError as exc:
                 raise AgRouteError(f"exec: failed to launch {command[0]!r}: {exc}") from exc
             # The lock and the claim come first: when they fail, no worker has started.
             with _usage_locked(config):
-                _refuse_second_worker(config.state_root, route_id)  # again: one may have started since
+                refuse_second_worker(config.state_root, route_id)  # again: one may have started since
                 claim(config)
                 try:
                     # Written before the worker starts, so that no worker starts without one, but in its place only

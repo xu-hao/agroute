@@ -7,7 +7,7 @@
   the running worker, and leave its output files alone. If `agr exec` was killed and its worker still
   runs, the route can be run again when that worker has ended. A worker that an earlier version started,
   or that only `agr hook` found, does not block the route.
-  `agr send` now shows why the resumed command failed. With the same file for `--output-file` and
+  `agr send` names such a worker too. With the same file for `--output-file` and
   `--stderr-file`, one stream overwrote the other; the file now gets both. On systems without `/proc`,
   a running process looked ended when `agr` ran with another time zone.
 - **Honor options given before the command (#325).** `agr --state-dir DIR list` ignored the option

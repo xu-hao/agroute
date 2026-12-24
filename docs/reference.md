@@ -2058,6 +2058,9 @@ verified and model-reported counts:
     route's live `owner_process`; a worker from another session is never bound. With no known
     owner, or no descendant, nothing is bound and the hook records the synchronous
     `cli_exit` ended event as before.
+    On systems without `/proc`, start times stored by earlier versions have no time zone. A process with
+    the same number that started within 14 hours of such a time counts as the recorded one, so its route
+    can stay open; close it with `agr close`.
     `invoke_subagent` binds its returned `conversationId` as `subagent_id` for targeted kills,
     on the route its `Prompt` token names or the one open matching route; a synchronous
     `Agent` completion or `close_agent` ends a route only when exactly one resolves.
