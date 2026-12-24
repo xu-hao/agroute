@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Keep the last known limit after a clock change until a probe has run (#345).**
+  After the computer clock was moved back, an older or current passive report could clear a limit,
+  free plan, failed login, or refusal from a future session or transcript when no probe had run in
+  the store yet. That aged state now holds against passive evidence until a probe has run, and
+  after a probe attempt only newer evidence or a successful probe replaces it.
 - **Offer all Claude effort levels when a badges file sits beside the model catalog (#339).**
   `agr candidates` could offer every Claude model at `medium` only after Claude Code wrote a
   companion `.badges.json` file alongside the catalog. `agr` now skips damaged or unreadable
