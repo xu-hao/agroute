@@ -1550,21 +1550,39 @@ store, quota-credit calibration lives in the user spool instead of `state_root`;
 {ref}`calibration store contract <credit-calibration-store>`.
 
 **Reload after `Router.config_set_plan`.** The call saves the plan in a file and reads the
-configuration again. The router keeps the configuration file, project directory and state directory
+configuration again. The router keeps the configuration files, project directory and state directory
 it was built with, also after a change of the working directory. It uses the new plan only when it
-reads the file that the plan was saved in. With `include_user_config=False` it does not read your user
-configuration, so a plan saved there has no effect on that router.
+reads the file that the plan was saved in. There are two cases where it does not:
+
+- With `include_user_config=False` the router does not read your user configuration, so a plan saved
+  there has no effect on it.
+- With `scope="project"` and no `config_path` the plan is saved in `agroute.toml` at the top of the
+  checkout. A router built for a subdirectory does not read that file, so the plan has no effect on
+  it. Pass `config_path` to choose another file.
 
 **Paths that are not valid UTF-8.** All commands and hooks work in a repository with such a path.
 JSON output, the route store and the repository registry keep each byte that is not UTF-8 as an
 escape from `\udc80` to `\udcff`. In Python, `os.fsencode` turns the text back into the path.
-Tables, `agr show` and `agr tui` show the same escapes as plain text. The commands that a `stop`
-hook prints use the `$'...'` form of bash, zsh and ksh for such a path, so they run as printed.
-White space at the end of a repository path is part of the path.
+`agr list`, `agr show` and `agr tui` show such a repository as a shell word, for example
+`$'caf\xe9'`. In bash, zsh and ksh you can paste it as the value of `--repo`. The commands that a
+`stop` hook prints use the same form, so they run as printed. Error messages, and the invocation
+that `agr show` prints as JSON, use the escapes. White space at the start or end of a repository path
+is part of the path, also in `--repo`.
 
-**A `--config` name that starts with `~`.** `~` and `~name` stand for a home directory. When
-`~name` is not a user, it is the name of a file. If no such file exists, the command stops with an
-error. `./~name` always means the file.
+**Locales.** Names are always stored as UTF-8. When Python would read file names in another
+encoding, for example with `LC_ALL=C` and `PYTHONUTF8=0`, `agr` starts itself again in the UTF-8
+mode of Python. Text output keeps the encoding of the terminal: a character that it does not have
+is replaced, for example a long dash by `-`. A Python program that uses `agroute.Router` in such a
+locale gets an `AgRouteError`; start it with `python -X utf8`.
+
+(paths-that-start-with-a-tilde)=
+**Paths that start with `~`.** `~` and `~name` stand for a home directory. When `~name` is not a
+user, it is the file or directory of that name, if it exists. Otherwise the command stops with an
+error that names the setting. `./~name` always means the file or directory. This rule holds for
+`--config`, `--state-dir`, `state_dir`, `AGROUTE_USER_CONFIG`, `AGROUTE_STATE_DIR`,
+`AGROUTE_SPOOL_DIR`, `AGROUTE_CODEX_STATE_DIR`, `AGROUTE_AGY_STATE_DIR`, `CODEX_HOME`,
+`CLAUDE_CONFIG_DIR`, `HOWHARD_STATE_DIR` and `XDG_CONFIG_HOME`. In Python, pass text and not a
+`Path`, because `Path` drops the `./`.
 
 (agent-adapters-and-dynamic-dispatch)=
 ## Agent adapters and dynamic dispatch

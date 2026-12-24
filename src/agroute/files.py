@@ -5,6 +5,29 @@ import os
 from pathlib import Path
 import tempfile
 
+from .validation import AgRouteError
+
+
+def expand_path(path, setting: str, *, base=None) -> Path:
+    """The value of a path setting, with a leading `~` or `~user` expanded.
+
+    A `~name` that is no user is the file or directory of that name in `base`, the working directory
+    by default, when it exists. `./~name` always means that. Such a path is returned with `base`,
+    because `Path` drops the `./` and the name must not be expanded later.
+    """
+    raw = os.fspath(path)
+    literal = Path(raw)
+    if raw.startswith("~"):
+        try:
+            return literal.expanduser()
+        except RuntimeError as exc:
+            if not (Path(base or ".") / literal).exists():
+                raise AgRouteError(
+                    f"{setting}: {raw!r} not found: no file or directory has that name, "
+                    "and it names no known home directory"
+                ) from exc
+    return Path(base or os.getcwd()) / literal if str(literal).startswith("~") else literal
+
 
 def append_jsonl(path, item):
     path = Path(path)

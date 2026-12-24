@@ -9,7 +9,7 @@ import re
 import secrets
 import subprocess
 
-from .files import atomic_write
+from .files import atomic_write, expand_path
 from .validation import AgRouteError
 
 KNOWN_STORE_ENTRIES = {
@@ -119,9 +119,10 @@ def roots(project, *, explicit=False, state_directory=None, validate=True):
             project = checkout
     identity_path = common / "agroute-project.json" if common else project / ".agroute/project.json"
     env_state = os.environ.get("AGROUTE_STATE_DIR")
-    chosen_state = state_directory if state_directory is not None else env_state
-    if chosen_state is not None:
-        store = Path(chosen_state).expanduser().resolve()
+    if state_directory is not None:
+        store = expand_path(state_directory, "--state-dir").resolve()
+    elif env_state is not None:
+        store = expand_path(env_state, "AGROUTE_STATE_DIR").resolve()
     else:
         store = common / "agroute" if common else project / ".agroute"
     store = store.resolve()

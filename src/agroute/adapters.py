@@ -728,7 +728,7 @@ class AgyAdapter(AgentAdapter):
                     ["agy", "--output-format", "json", "-p", "/usage"],
                     cwd=cwd,
                     capture_output=True,
-                    text=True,
+                    text=True, encoding="utf-8", errors="replace",
                     timeout=15,
                     check=False,
                 )
@@ -1078,7 +1078,7 @@ class ClaudeAdapter(AgentAdapter):
                 ["claude", "auth", "status"],
                 cwd=cwd,
                 capture_output=True,
-                text=True,
+                text=True, encoding="utf-8", errors="replace",
                 timeout=5,
                 check=False,
             )
@@ -1112,7 +1112,7 @@ class ClaudeAdapter(AgentAdapter):
                 ["claude", "auth", "status"],
                 cwd=cwd,
                 capture_output=True,
-                text=True,
+                text=True, encoding="utf-8", errors="replace",
                 timeout=5,
                 check=False,
             )
@@ -1152,7 +1152,7 @@ class ClaudeAdapter(AgentAdapter):
                         ["claude", "auth", "status", "--text"],
                         cwd=cwd,
                         capture_output=True,
-                        text=True,
+                        text=True, encoding="utf-8", errors="replace",
                         timeout=5,
                         check=False,
                     )
@@ -1224,7 +1224,7 @@ class ClaudeAdapter(AgentAdapter):
 
         try:
             proc = subprocess.run(
-                argv, cwd=cwd, capture_output=True, text=True, timeout=timeout, check=False, stdin=subprocess.DEVNULL,
+                argv, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False, stdin=subprocess.DEVNULL,
             )
         except (OSError, subprocess.TimeoutExpired) as exc:
             raise AgRouteError(f"usage probe: Claude command failed: {exc}") from exc

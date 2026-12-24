@@ -100,7 +100,7 @@ def _candidate_repositories(config, payload: dict) -> list[dict]:
             raw_paths.extend(p for p in ws if isinstance(p, str) and p.strip())
         cwd = payload.get("cwd")
         if isinstance(cwd, str) and cwd.strip():
-            raw_paths.append(cwd.strip())
+            raw_paths.append(cwd)
         for raw_p in raw_paths:
             p = Path(raw_p)
             if not p.is_dir():

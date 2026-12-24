@@ -15,7 +15,7 @@ import shlex
 import stat
 import sys
 
-from .files import atomic_write
+from .files import atomic_write, expand_path
 from .state import git_path
 from .validation import AgRouteError, displayable
 
@@ -31,10 +31,14 @@ class ConfigApprovalError(AgRouteError):
         self.details = {"config_approval": report}
 
 
+def config_home() -> Path:
+    base = os.environ.get("XDG_CONFIG_HOME")
+    return expand_path(base, "XDG_CONFIG_HOME") if base else Path.home() / ".config"
+
+
 def approvals_path() -> Path:
     """The per-user approval file. It sits beside the user configuration, never in a repository."""
-    base = os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config"
-    return (Path(base).expanduser() / "agroute" / "approvals.json").resolve()
+    return (config_home() / "agroute" / "approvals.json").resolve()
 
 
 def covered_settings(override: dict) -> dict:
@@ -73,6 +77,15 @@ def _shell_word(path) -> str:
 def shell_quote(text: str) -> str:
     """`shlex.quote`, also for a path that is not valid UTF-8."""
     return shlex.quote(text) if displayable(text) == text else _shell_word(text)
+
+
+def shown_path(path: str) -> str:
+    """A repository path or name for text output.
+
+    One that is not valid UTF-8 is shown as a shell word, `$'caf\\xe9'`, so it differs from a
+    directory whose name holds the text of an escape.
+    """
+    return shell_quote(path) if path.startswith("$'") or displayable(path) != path else path
 
 
 def approve_command(directory: Path, selected: Path | None, project: Path | None) -> str:
@@ -170,6 +183,8 @@ class ConfigApproval:
         self.capture_root = capture_root
         self.settings = settings
         self.selection = selection  # the arguments of `approve_command`, used only for an error
+        # Looked up once, so a later change of the working directory keeps the same file.
+        self.path = approvals_path() if settings else None
         self._subject = None
         self._guarded = ()
         self._approved = False
@@ -193,7 +208,7 @@ class ConfigApproval:
 
     def _store(self) -> tuple[Path, list[dict]]:
         self.subject()
-        path = approvals_path()
+        path = self.path or approvals_path()
         inside = next((root for root in self._guarded if path.is_relative_to(root)), None)
         if inside is not None:
             raise AgRouteError(
@@ -213,7 +228,7 @@ class ConfigApproval:
             **self.subject(),
             "config_path": str(self.config_path),
             "digest": self.digest(),
-            "approvals_path": str(approvals_path()),
+            "approvals_path": str(self.path or approvals_path()),
         }
         if not self.settings:
             return {**report, "status": "not_needed"}
@@ -270,7 +285,7 @@ class ConfigApproval:
     def withdraw(self) -> dict:
         """Remove every approval recorded for this file in this repository."""
         subject = self.subject()
-        path = approvals_path()
+        path = self.path or approvals_path()
         removed = 0
         if path.exists() or path.is_symlink():
             with _store_locked(path):

@@ -2,22 +2,36 @@
 
 ## Unreleased
 
-- **Handle repository paths that are not UTF-8 and `--config` names that start with a tilde (#320).**
-  `agr` ended with a traceback in a Git repository whose path is not valid UTF-8. Commands and
-  hooks now work there. JSON output and stored records keep such a path exactly, as escapes. Text
-  output shows the escapes, and the commands of the `stop` hook run as printed. White space at the
-  end of a repository path is no longer dropped. `--config ~name` also ended with a traceback when
-  no user has that name. It now reads the file of that name, or stops with a clear error. With
-  `--config link/../agroute.toml`, where that file is itself a symbolic link, a relative `state_dir`
-  in your user configuration now starts at the directory that holds the selected file, not at the
-  directory of the link's target.
+- **Handle repository paths that are not UTF-8 and paths that start with a tilde (#320).**
+  `agr` ended with a traceback in a Git repository whose path is not valid UTF-8. Commands, hooks,
+  quota probes and `agr models --refresh` now work there. JSON output and stored records keep such
+  a path exactly, as escapes. `agr list`, `agr show` and `agr tui` show it as a shell word, such as
+  `$'caf\xe9'`, and the commands of the `stop` hook run as printed.
+  White space at the end of a repository path is no longer dropped, also for `--repo`, for running
+  Codex agents and for the directory a hook reports.
+  A setting such as `--config`, `--state-dir`, `state_dir` or `CODEX_HOME` whose value starts with
+  `~name` ended with a traceback when no user has that name. It now means the file or directory of
+  that name, or the command stops with an error that names the setting. `./~name` is never a home
+  directory. `~` is now also expanded in `XDG_CONFIG_HOME` for the user configuration, and in
+  `CODEX_HOME`, `CLAUDE_CONFIG_DIR`, `AGROUTE_CODEX_STATE_DIR` and `AGROUTE_AGY_STATE_DIR` for agent
+  tracking. An empty `XDG_CONFIG_HOME` now means `~/.config`.
+  In a locale without UTF-8, the same repository was stored under a second name, and `agr list` and
+  `agr show` ended with a traceback. `agr` now always reads file names as UTF-8, and prints only
+  characters that the terminal has. `agroute.Router` raises an error when Python itself reads file
+  names in another encoding; start Python with `-X utf8`.
+  With `--config link/../agroute.toml`, where that file is itself a symbolic link, a relative
+  `state_dir` in your user configuration now starts at the directory that holds the selected file,
+  not at the directory of the link's target.
 
 - **Keep the project directory of a `Router` after `config_set_plan` (#321).** After
   `Router("sub/a.toml").config_set_plan(...)` the router ran commands at the top of the checkout
   instead of in `sub`, and the project configuration needed a new approval. The router now keeps
-  its configuration file, project directory, state directory and approval. A router built with
-  `include_user_config=False` no longer starts to read the user configuration. It therefore does
-  not use a plan that the call saves there.
+  its configuration files, project directory, state directory and approval, also when the working
+  directory changes. A router built with `include_user_config=False` no longer starts to read the
+  user configuration. It therefore does not use a plan that the call saves there. With
+  `scope="project"`, a router built for a subdirectory without its own `agroute.toml` saves the
+  plan at the top of the checkout, as before, but no longer starts to read that file, so the plan
+  does not apply to that router.
 
 - **Ask once before a project configuration runs a command or chooses the state directory (#312).**
   A project `agroute.toml` comes with its repository, and `agr` used all of it without asking.

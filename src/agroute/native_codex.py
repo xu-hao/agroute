@@ -36,6 +36,7 @@ import stat
 import tempfile
 from typing import BinaryIO, TypeVar
 
+from .files import expand_path
 from .proc_locks import ProcLocksSnapshot, lock_held, read_proc_locks
 from .routes import AGENT_EVENT_FORMAT, ScanTime
 from .source_reads import KEPT, SourceReads, _KEPT_LOCK, db_change_stamp, file_stamp, kept, listing
@@ -85,7 +86,7 @@ def default_state_dir() -> Path:
     for env_var in (STATE_DIR_ENV, CODEX_HOME_ENV):
         override = os.environ.get(env_var)
         if override:
-            return Path(override)
+            return expand_path(override, env_var)
     return Path.home() / ".codex"
 
 
@@ -438,12 +439,11 @@ def _safe_file_within(path: Path, root: Path) -> bool:
 
 def _cwd_matches_project(cwd_str: str, project_root: Path) -> bool:
     """Return True when `cwd_str` resolves canonically inside or equal to `project_root`."""
-    raw = cwd_str.strip()
-    if not raw or not os.path.isabs(raw):
+    if not os.path.isabs(cwd_str):
         return False
     try:
         proj_real = Path(os.path.realpath(project_root))
-        cwd_real = Path(os.path.realpath(raw))
+        cwd_real = Path(os.path.realpath(cwd_str))
         return cwd_real.is_relative_to(proj_real)
     except (OSError, ValueError):
         return False
@@ -678,13 +678,14 @@ def _parse_thread_row(row: tuple) -> tuple[str, str | None, dict | None] | None:
         source = _decode_db_text(src_t, raw_src)
         model = _decode_db_text(model_t, raw_model)
         col_agent_path = _decode_db_text(ap_t, raw_ap)
-        cwd_val = _decode_db_text(cwd_t, raw_cwd)
+        # A directory name can hold bytes that are not UTF-8, and white space at its end.
+        cwd_val = os.fsdecode(raw_cwd) if cwd_t == b"text" and isinstance(raw_cwd, bytes) else None
     except UnicodeDecodeError:
         return None
     archived_flag = _db_flag(archived)
     if not valid_thread_id(tid) or archived_flag is None or source is None:
         return None
-    own_cwd = cwd_val.strip() if isinstance(cwd_val, str) and cwd_val.strip() else None
+    own_cwd = cwd_val if cwd_val and cwd_val.strip() else None
     spawn = _parse_spawn_source(source)
     if spawn is None:
         return tid, own_cwd, None
@@ -733,9 +734,8 @@ class _RealPaths:
     def __call__(self, path: object) -> str | None:
         key = str(path)
         if key not in self._real:
-            raw = key.strip()
             try:
-                self._real[key] = os.path.realpath(raw) if raw and os.path.isabs(raw) else None
+                self._real[key] = os.path.realpath(key) if os.path.isabs(key) else None
             except (OSError, ValueError):
                 self._real[key] = None
         return self._real[key]

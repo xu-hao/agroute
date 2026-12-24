@@ -22,7 +22,7 @@ from typing import NamedTuple
 
 from .adapters import get_adapter
 from .config import load_config
-from .files import atomic_write
+from .files import atomic_write, expand_path
 from .liveness import (
     capture_cli_attach_process,
     capture_process_identity,
@@ -161,7 +161,7 @@ def _spool_dir() -> Path | None:
         return None
     env = os.environ.get("AGROUTE_SPOOL_DIR")
     if env:
-        return Path(env).expanduser().resolve()
+        return expand_path(env, "AGROUTE_SPOOL_DIR").resolve()
     xdg = Path(os.environ.get("XDG_DATA_HOME", Path.home() / ".local" / "share"))
     return (xdg / "agroute").resolve()
 

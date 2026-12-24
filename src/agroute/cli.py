@@ -16,8 +16,11 @@ from .price_store import (
 )
 from .router import Router
 from . import tui
-from .trust import require_approval
+from .trust import require_approval, shown_path
 from .validation import AgRouteError, displayable
+
+# What a terminal shows for a character that its encoding does not have.
+_PLAIN = {"—": "-", "–": "-", "…": ".", "·": "-", "→": ">"}
 
 
 def _add_common_flags(parser):
@@ -362,15 +365,47 @@ def _parse_include_agents(raw):
     return [part.strip() for part in raw.split(",") if part.strip()]
 
 
+def _encodable(text, encoding):
+    """`text` with every character that `encoding` does not have replaced, so printing never fails."""
+    try:
+        text.encode(encoding)
+        return text
+    except UnicodeEncodeError:
+        pass
+    plain = "".join(ch if ch.encode(encoding, "ignore") else _PLAIN.get(ch, ch) for ch in text)
+    return plain.encode(encoding, "backslashreplace").decode(encoding)
+
+
+def _use_utf8_paths():
+    """Start again with UTF-8 file names where the locale gives Python another encoding.
+
+    The same path would otherwise be read, stored and compared under a second name. Output keeps
+    the encoding of the terminal.
+    """
+    stdio = sys._xoptions.get("agroute_stdio")
+    if stdio is not None:
+        for stream in filter(None, (sys.stdout, sys.stderr)):
+            stream.reconfigure(encoding=stdio, errors="backslashreplace")
+    elif sys.getfilesystemencoding().lower() != "utf-8" and sys.executable and sys.stdout is not None:
+        options = ["-X", "utf8", "-X", f"agroute_stdio={sys.stdout.encoding}"]
+        sys.stdout.flush()
+        try:
+            os.execv(sys.executable, [sys.executable, *options, *sys.orig_argv[1:]])
+        except OSError:
+            pass  # reading the configuration then stops with a clear error
+
+
 def _emit(payload, *, as_json=True):
     if isinstance(payload, str) and not as_json:
-        payload = displayable(payload)
+        payload = _encodable(displayable(payload), getattr(sys.stdout, "encoding", None) or "utf-8")
         sys.stdout.write(payload if payload.endswith("\n") else payload + "\n")
     else:
         sys.stdout.write(json.dumps(payload, indent=2, sort_keys=False) + "\n")
 
 
 def main(argv=None):
+    if argv is None:
+        _use_utf8_paths()
     parser = _build_parser()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     worker_argv = None
@@ -649,7 +684,7 @@ def main(argv=None):
                         f"{'ROUTE':<8} {'OUTCOME':<11} {'MODE':<6} {'REPO':<12} {'AGENT':<11} {'MODEL':<22} {'EFFORT':<7} {'RUN':<8} {'ID':<18} LABEL"
                     )
                     for r in routes:
-                        repo_lbl = tui._repository_label(r["repository"])[:12]
+                        repo_lbl = shown_path(tui._repository_label(r["repository"]))[:12]
                         ag_lbl = tui._agent_label(r)[:11]
                         rt_lbl = tui._row_route_label(r)[:8]
                         out_lbl = tui._outcome_cell_label(r, 11)
