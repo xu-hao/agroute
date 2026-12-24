@@ -28,10 +28,18 @@ from the locally installed agents at runtime:
   from the highest available numeric generation in model slugs (opaque unversioned IDs
   are retained), ordered by `priority`, and emits every supported reasoning level
   (`supported_reasoning_levels`).
-- **Claude Code (`claude`)**: reads the newest catalog in
-  `${CLAUDE_CONFIG_DIR:-~/.claude}/cache/model-catalog/*.json`, selects `main` (`quick_select`)
-  models (falling back to all catalog models only when none are marked), infers quota tier
-  (`opus`, `fable`, `sonnet`, `haiku`), and emits every `runtime.effort_levels` value.
+- **Claude Code (`claude`)**: reads the newest readable catalog in
+  `${CLAUDE_CONFIG_DIR:-~/.claude}/cache/model-catalog/*.json` whose selected models carry
+  `runtime` (skipping damaged or unreadable files and never taking companion files such as
+  `*.badges.json` whose models carry no `runtime`), selects `main` (`quick_select`) models
+  (falling back to all catalog models only when none are marked), infers quota tier
+  (`opus`, `fable`, `sonnet`, `haiku`), and emits every `runtime.effort_levels` value (`[]`
+  emits fixed-effort `effort = null`). When the newest catalog omits `runtime.effort_levels`
+  for any selected model, those models fall back to their declared default effort (or
+  `medium`); when that happens, or when the directory contains `*.json` files but none is a
+  readable catalog with `runtime`, `agr candidates --json`, `agr inventory`, `agr plan`, and
+  `agr prices pending` add one entry to `warnings` explaining how to refresh the catalog or
+  configure explicit candidates (plain `agr candidates` emits only the candidate array).
 - **Antigravity (`agy`)**: queries `agy models` (cached in
   `${AGROUTE_SPOOL_DIR:-~/.local/share/agroute}/agy_models_cache.json`, refreshable via
   `agr models --refresh`) for both surfaces, retaining every listed model. Each listed slug
@@ -121,8 +129,11 @@ stores this label; it is not part of the cell's identity. Earlier `howhard` rele
 cell that has it.
 The emitted list is the full eligible inventory with no model-count or cell-count cap.
 Efforts appear in canonical order (`low`, `medium`, `high`, `xhigh`, `max`), followed by
-additional efforts in their declared order. Missing effort catalogs retain the declared
-default effort (or `medium`). Use `--include-agents` to restrict agents by policy.
+additional efforts in their declared order. Models in a catalog carrying `runtime` that omit
+`runtime.effort_levels` fall back to the declared default effort (or `medium`), and Claude
+discovery adds a `warnings` entry (visible in `agr candidates --json`, `agr inventory`,
+`agr plan`, and `agr prices pending`; plain `agr candidates` emits only the candidate array).
+Use `--include-agents` to restrict agents by policy.
 Quota and per-bucket freshness or parse exclusions remain visible in `excluded` with their
 reasons (whole-agent exclusions carry `model = null` and `effort = null`; per-candidate and
 per-bucket exclusions name the candidate `model`, `effort`, and `quota_group '<group>'
@@ -721,6 +732,9 @@ candidate cells with the fields supported by the current `howhard` candidate con
 - `rate_limited` and `cooldown_until`: active rate-limit state and expiry timestamp.
 - `scope_availability.plan-report`: `observed_at` is the time of the newest report that named a plan.
   This entry is not a quota window. It stands there so that older releases can still read the file.
+- `scope_availability.seen-until`: `event_id` records the future time up to which a probe has settled
+  later session or shared evidence. This entry is not a quota window; it stays in the store for
+  compatibility with older releases and is hidden from output and the shared cache.
 
 An agent adapter can resolve more than one consumed quota pool for a model, such as
 a Claude model-specific pool and a shared pool, or independent multi-provider pools such as
@@ -734,11 +748,11 @@ in multi-bucket Antigravity state an absent or expired `3p` tier never falls bac
 A time later than now never wins against a new probe. After the computer clock is moved back, one
 successful `agr usage probe`, or the next automatic one, replaces the stored data that it reports. Session
 lines and shared data with a later time count only when that time has come, with one exception: when they
-show an agent at its limit, on a free plan or logged out, the agent is left out until a probe
-settles it. A stored limit that a probe does not report stays, and only evidence later than that probe
-replaces it. So after a clock change an agent can be left out for too long, but it is not offered while its
-last known state is at its limit. Data from before the change has the time `unknown`, in JSON `null`.
-A session line with an invalid time is ignored.
+are more than 5 seconds later than now and show an agent at its limit, on a free plan or logged out, the
+agent is left out until a probe settles it. A stored limit that a probe does not report stays, and only
+evidence later than that probe replaces it. So after a clock change an agent can be left out for too long,
+but it is not offered while its last known state is at its limit. Data from before the change has the time
+`unknown`, in JSON `null`. A session line with an invalid time is ignored.
 
 Window evaluation is time-aware: any window or cooldown with `now >= reset_at` expires
 automatically at evaluation time. When Antigravity reports a window with `100%` remaining
@@ -856,8 +870,12 @@ individually; recognized limits still apply and probe JSON includes `warnings`.
 A `rejected`, `rate_limited`, `exhausted`, or numeric 429 rate-limit status is availability
 evidence even without a percentage. `seven_day` names the weekly quota and `five_hour`
 the session quota; model scopes affect only that model. Unscoped credit/entitlement
-rejections affect the whole agent. Scoped access/credit evidence is stored separately in
-`scope_availability`, so partial session or weekly counters cannot erase it. A matching
+rejections affect the whole agent. An unscoped availability rejection without a limit type and without
+an error message stays until cleared by a direct full probe reporting both valid shared windows
+(`session_5h` and `weekly_7d`) or by an explicit unwindowed accepted/allowed event; partial probes and
+passive quota reports leave it active, and once stale (or expired), `agr candidates` starts that probe
+automatically. Scoped access/credit evidence
+is stored separately in `scope_availability`, so partial session or weekly counters cannot erase it. A matching
 unwindowed accepted/allowed event can restore that scope. `overageStatus: rejected` supplies
 no overage fallback.
 Active rejections exclude routes with a visible reason and reset time. Unknown usage
