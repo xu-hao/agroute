@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Give the right reason for a broken `store.json` or Git configuration (#340).** `agr list` now reports
+  when Git cannot use a bare repository without a record instead of saying that it has no record, and the
+  line now tells which `git -C ... status` command shows why. Outside Git, lists and
+  `scripts/migrate-routes.py --all-registered` now report when `store.json` links to a missing file or to
+  itself; the migration also reports such a link when a store's checkout is gone. The migration no longer
+  reports a Git error for a healthy state directory outside Git whose `.agroute` links to a directory named
+  `agroute`.
+
 - **Clearer errors around state directories (#327).** `agr send` and `agr interrupt` waited or said that
   there is no live worker when the worker was started with another `XDG_RUNTIME_DIR`. They now stop at
   once and name the value to set. `agr exec` and `agr send` no longer end with a traceback for a stored
