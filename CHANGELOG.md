@@ -18,7 +18,29 @@
   file can have. A `Router` for a project below a closed directory raises `AgRouteError`, not
   `PermissionError`. The credit calibration also uses the state directory of a repository whose last used
   checkout is gone, such as a removed worktree, as the lists do.
-
+- **Escape worker text in errors and wait for a worker that is ending (#335).** `agr interrupt`
+  printed the error of a worker as it was, with control characters and at any length. `agr interrupt`
+  and `agr send` now escape such text and show at most 500 characters. `agr send` waits up to 5 seconds
+  for a worker that is ending before it refuses. Without `/proc`, an old start time in another language
+  could make a running process look ended.
+  When Codex refused a message, `agr send` reported success and the message was lost. It now waits for
+  the answer and reports the refusal, or that no answer came.
+- **Run only one worker on a route (#328).** Several `agr exec` commands started at once on one route
+  all ran the worker. Now one runs it. The others stop with an error that names the process number of
+  the running worker, and leave its output files alone. If `agr exec` was killed and its worker still
+  runs, the route can be run again when that worker has ended. A worker that an earlier version started,
+  or that only `agr hook` found, does not block the route.
+  `agr send` names such a worker too. With the same file for `--output-file` and
+  `--stderr-file`, one stream overwrote the other; the file now gets both. On systems without `/proc`,
+  a running process looked ended when `agr` ran with another time zone.
+- **Do not offer an agent on a free plan (#329).** After a paid subscription ended, `agr` ignored the
+  report of a free plan and kept the last paid one, so Codex still showed `pro-100` and `OK`, and
+  `agr candidates` still offered it with the credit of that plan. A report of a free plan now
+  replaces the stored plan. `agr candidates` and `agr plan` leave the agent out with the reason
+  `free plan, no subscription`, and `agr tui` shows `FREE`. This holds for Codex, Claude and
+  Antigravity, whatever `plan` your configuration sets. When another plan is reported, also
+  one that `agr` does not know, such as a team plan, the agent is available again. A report without
+  any plan name changes nothing, and neither does a report that is older than the last one.
 - **Honor options given before the command (#325).** `agr --state-dir DIR list` ignored the option
   without a message and used the default store; the same held for `--config`, `--no-user-config`,
   `--now` and `--json`, and between `agr config` or `agr usage` and their subcommands. These options

@@ -548,6 +548,18 @@ proportion to their calibrated weekly credit ceilings. Each pool reports its all
 cost divided by calibrated weekly credit). A free plan reports `0.0`; a pay-as-you-go agent
 without a subscription plan reports `1.0`.
 
+**Free plans.** When Codex, Claude or Antigravity reports a free plan, the account has no
+subscription and the agent is not available, as a target or as the host. `agr candidates` and
+`agr plan` leave it out with the reason `free plan, no subscription`, and `agr tui` shows `FREE`.
+The report decides, whatever `plan` your configuration sets. The newest report counts, also with
+`agr usage ingest` and for reports of another repository. A free report is checked again when it is
+older than `usage_stale_after_seconds`, also while the account is in use, or at once with `agr usage probe --agent AGENT`. When a paid plan
+is reported, the agent is available again. This holds for every plan name that is not free, also one
+that `agr` does not know, such as a team plan: its credit is then unknown. A Claude account counts
+as free only with a claude.ai login whose status names no other plan, so a login by API key ends the
+free plan too. A report without any plan name changes nothing, and an unknown name does not replace
+a known subscription.
+
 (credit-calibration-store)=
 Plan credit ceilings are calibrated empirically per `(agent, effective_plan, pool_group,
 window)` in `credit_calibration.json` (`format = "agroute-credit-calibration-v2"`).
@@ -707,6 +719,8 @@ candidate cells with the fields supported by the current `howhard` candidate con
 - `models`: resolved per-model quota windows and eligibility (`session_5h`, `weekly_7d`,
   `quota_group`, `eligible`, `exclusion_reason`) for every available native and CLI model.
 - `rate_limited` and `cooldown_until`: active rate-limit state and expiry timestamp.
+- `scope_availability.plan-report`: `observed_at` is the time of the newest report that named a plan.
+  This entry is not a quota window. It stands there so that older releases can still read the file.
 
 An agent adapter can resolve more than one consumed quota pool for a model, such as
 a Claude model-specific pool and a shared pool, or independent multi-provider pools such as
@@ -1140,6 +1154,18 @@ code. It writes `agroute-route-attach-v1` with the child's process identity at l
 Another `agr exec` turn on an unclosed route reattaches a new worker and restores its
 active status until that turn ends. Unknown and closed routes are refused.
 
+A route has one running worker at a time. While one runs, another `agr exec` on the route stops with
+an error that names its process number, and changes nothing. Wait until the worker ends, or stop it.
+This also holds after the `agr exec` of that worker was killed, for a worker recorded with `agr attach`,
+and for a worker that runs `agr exec` on its own route. A worker that has ended does not block the route.
+Records of `agr exec` and `agr attach` with a `worker_process` have `recorded_by` set to `exec` or
+`attach`. A record without it does not block: `agr hook` finds its worker by agent and model and can be
+wrong, and earlier versions wrote no `recorded_by`. A process recorded with `agr attach` does not block
+the commands that it starts itself, such as the shell that runs `agr exec`.
+
+`--output-file` and `--stderr-file` can name the same file. It then gets both streams in the order in
+which they are written.
+
 (claude-cli-permissions)=
 ### Permissions of Claude CLI workers
 
@@ -1309,10 +1335,18 @@ outside the project). Without recorded output files the
 resumed turn writes its stream to `<state_root>/exec/<route_id>.resume.log` and its stderr to
 `<state_root>/exec/<route_id>.resume.stderr.log`, so the stream stays collectable by
 `howhard usage collect`.
+If a worker of the route still runs but takes no messages, for example because it is ending or its
+`agr exec` was killed, `agr send` waits up to 5 seconds for it to end. Then it stops with an error
+and resumes nothing.
+`agr send` waits for Codex to accept the message, at most 25 seconds. If Codex refuses it or gives no
+answer, the command stops with an error and does not send it again. Without an answer, the worker may
+still have the message.
 
 **`agr interrupt <route_id>`** stops the current turn of the route's live `agr exec` worker
 and prints the same shape with `"action": "interrupt"`. The worker reports the interrupted
 turn as its result; unless a message is queued, the channel then closes and the worker exits.
+If a worker refuses a message or an interrupt, the error shows its answer with control characters escaped and at
+most 500 characters long.
 
 Both commands (and `agr exec`) enforce store project identity before acting on a route, and
 are refused (exit 1) for unknown or closed routes, for routes no `agr exec` has run, for
@@ -1801,7 +1835,7 @@ not create a howhard capability observation. JSON exposes `route_status`, `outco
   or `Tab`:
   - **`ROUTES` view (default)**: full-height `#routes` `DataTable` of active and historical model
     routes with `#route-detail` summary pane, `Enter` route detail modal, `d` decision trace, and concise per-agent
-    target status (`codex OK|BLOCKED|LOGIN|OFF · claude ... · agy ...`) in `#route-status`. `h` hides
+    target status (`codex OK|BLOCKED|LOGIN|FREE|OFF · claude ... · agy ...`) in `#route-status`. `h` hides
     non-active rows (`stale`, terminal `done`/`switched`/`cancelled`, unplanned `hh-*` receipts, and
     standalone raw rows). Filter pickers select repository (`p`), target agent
     (`a`), model (`m`), and route lifecycle, `waiting` or outcome (`s`); `?` explains keybindings, both
@@ -1915,7 +1949,7 @@ not create a howhard capability observation. JSON exposes `route_status`, `outco
     `%LEFT`, `$CAP`, `$USED`, `$RSV(nom)`, `$LIVE`, `$RSV(eff)`, `$LEFT`, and `RESETS`) across multi-pool
     quotas (`codex`, `claude/shared`, `claude/fable`, `agy/gemini`, `agy/3p`), where `STATUS`
     distinguishes `OK`, `BLOCKED` (quota, rate-limit, or credit reserve exhausted), `LOGIN` (CLI
-    authentication expired or logged out), `EXCLUDED`, and `OFF`. Rows are ordered
+    authentication expired or logged out), `FREE` (free plan without a subscription), `EXCLUDED`, and `OFF`. Rows are ordered
     left-to-right across `POOL -> ROLE -> WIN`: by default (`role filter: all`), within each
     pool `#quotas` emits `target` rows (`5h`, then `7d`) followed by `host` rows (`5h`, then
     `7d`) without a `*` suffix on `POOL`; `H` cycles the role filter across `all`, `target`
@@ -2056,6 +2090,9 @@ verified and model-reported counts:
     route's live `owner_process`; a worker from another session is never bound. With no known
     owner, or no descendant, nothing is bound and the hook records the synchronous
     `cli_exit` ended event as before.
+    On systems without `/proc`, start times stored by earlier versions have no time zone. A process with
+    the same number that started within 14 hours of such a time counts as the recorded one, so its route
+    can stay open; close it with `agr close`.
     `invoke_subagent` binds its returned `conversationId` as `subagent_id` for targeted kills,
     on the route its `Prompt` token names or the one open matching route; a synchronous
     `Agent` completion or `close_agent` ends a route only when exactly one resolves.
