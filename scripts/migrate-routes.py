@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 import sqlite3
 import sys
+import tempfile
 
 from agroute.config import load_config
 from agroute.routes import _read_cached_json, _spool_dir
@@ -186,7 +187,17 @@ def _lost_checkouts_note(paths) -> str:
     return (
         f"agroute: {len(paths)} state director{'ies' if many else 'y'} not migrated, because the checkout last used with "
         f"{'them' if many else 'it'} is gone or is another project now: {', '.join(json.dumps(path) for path in paths)}. "
-        "Run `agr list` where the checkout is now, or in another worktree of it, and migrate again."
+        "Run `agr list` where the checkout is now, or in another worktree of it, and migrate again. If no checkout is "
+        "left, go to the directory that holds the state directory, and run this script there without --all-registered, "
+        "with GIT_WORK_TREE=. before the command. Delete a state directory that you do not need."
+    )
+
+
+def _broken_project_note(project, exc) -> str:
+    path = project / "agroute.toml"
+    return (
+        f"agroute: {json.dumps(str(path if path.is_file() else project))} cannot be used, so the state directory of "
+        f"this project is not migrated: {json.dumps(str(exc))}. Correct it and migrate again."
     )
 
 
@@ -218,14 +229,24 @@ def main(argv=None) -> int:
                     if not (targets or waiting or lost):
                         targets = [(args.directory, None)]
 
+        user_config = not args.no_user_config
+        if args.all_registered:
+            # An error in a configuration that every project shares stops the migration.
+            with tempfile.TemporaryDirectory() as empty:
+                load_config(
+                    args.config, project=empty, state_directory=Path(empty) / "state", include_user_config=user_config
+                )
         configs = []
+        broken = False
         for proj_dir, st_dir in targets:
-            cfg = load_config(
-                args.config,
-                project=proj_dir,
-                state_directory=st_dir,
-                include_user_config=not args.no_user_config,
-            )
+            try:
+                cfg = load_config(args.config, project=proj_dir, state_directory=st_dir, include_user_config=user_config)
+            except AgRouteError as exc:
+                if not args.all_registered:
+                    raise
+                broken = True
+                print(_broken_project_note(proj_dir, exc), file=sys.stderr)
+                continue
             if not (cfg.state_root / "store.json").is_file() and args.all_registered:
                 continue
             if args.all_registered and st_dir is not None and _is_of_another_project(cfg):
@@ -248,7 +269,7 @@ def main(argv=None) -> int:
                     f"Migrated {s['store']}: plans_files={s['plans_files']} "
                     f"routes_files={s['routes_files']} lines={s['lines']} raw_bytes={s['raw_bytes']}"
                 )
-        return SKIPPED if waiting or lost else 0
+        return SKIPPED if waiting or lost or broken else 0
     except KeyboardInterrupt:
         print("migrate-routes: interrupted", file=sys.stderr)
         return 130

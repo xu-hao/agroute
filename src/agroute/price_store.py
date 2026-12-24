@@ -15,14 +15,13 @@ from __future__ import annotations
 from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timedelta
-import fcntl
 import json
 from pathlib import Path
 import re
 
 from .adapters import get_adapter
 from .calibration import _shared_spool_dir
-from .files import atomic_write
+from .files import atomic_write, locked
 from .pricing import RATE_CATEGORIES, _CATALOG, cell_price, resolve_price
 from .state import check, claim, identity_locked
 from .validation import AgRouteError, format_timestamp, keys, number, parse_timestamp, table, text
@@ -379,11 +378,8 @@ def planned_cell_price(
 def _directory_locked(directory: Path):
     directory.mkdir(parents=True, exist_ok=True)
     with (directory / "prices.lock").open("a+b") as handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
-        try:
+        with locked(handle, directory / "prices.lock"):
             yield
-        finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
 
 
 @contextmanager

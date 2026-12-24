@@ -1,7 +1,6 @@
 """Project capture and durable project state have independent roots."""
 
 from contextlib import contextmanager, nullcontext
-import fcntl
 import json
 import os
 from pathlib import Path
@@ -9,7 +8,7 @@ import re
 import secrets
 import subprocess
 
-from .files import TEMPORARY_NAME, atomic_write
+from .files import TEMPORARY_NAME, atomic_write, locked, parse_json, read_regular
 from .validation import AgRouteError
 
 KNOWN_STORE_ENTRIES = {
@@ -36,6 +35,12 @@ class StoreWriteError(AgRouteError):
 
 # The variables that name a repository instead of the one Git finds from the directory.
 _GIT_PLACE_VARIABLES = ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE")
+
+
+def named_git_places(directory) -> dict[str, str]:
+    """The variables that name a repository, with absolute paths, for a command to run elsewhere."""
+    places = {name: os.environ[name] for name in _GIT_PLACE_VARIABLES if name in os.environ}
+    return {name: value and str(Path(directory) / value) for name, value in places.items()}
 
 
 def git_path(root, option, *, environment=True):
@@ -72,9 +77,9 @@ def read_identity(path):
     if not path.exists():
         return ""
     try:
-        value = json.loads(path.read_bytes())
-    except (ValueError, UnicodeError) as exc:
-        raise AgRouteError(f"state: invalid project identity at {path}") from exc
+        value = parse_json(read_regular(path))
+    except (OSError, ValueError) as exc:
+        raise AgRouteError(f"state: invalid project identity at {path} ({exc})") from exc
     if (
         not isinstance(value, dict)
         or set(value) != {"format", "id"}
@@ -181,9 +186,9 @@ def check(config):
     config.project_identity = identity
     if claimed:
         try:
-            existing = json.loads(path.read_bytes())
-        except (ValueError, UnicodeError) as exc:
-            raise AgRouteError(f"state: invalid store identity at {path}") from exc
+            existing = parse_json(read_regular(path))
+        except (OSError, ValueError) as exc:
+            raise AgRouteError(f"state: invalid store identity at {path} ({exc})") from exc
         if not identity or existing != {"format": "agroute-store-v1", "project": identity}:
             raise AgRouteError(
                 f"state: store belongs to another project or lacks this project's identity: {config.state_root}"
@@ -199,8 +204,8 @@ def pre_plan_locked(config):
         handle = path.open("a+b")
     except OSError as exc:
         raise store_write_error(config, path, exc) from exc
-    with handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
+    # Another plan can hold it for as long as its `pre_plan` hook runs.
+    with handle, locked(handle, path, seconds=600.0):
         yield
 
 
@@ -224,13 +229,9 @@ def identity_locked(config):
         handle = path.open("rb" if read_only_lock else "a+b")
     except OSError as exc:
         raise store_write_error(config, path, exc) from exc
-    with handle:
-        fcntl.flock(handle, fcntl.LOCK_EX)
-        try:
-            check(config)
-            yield
-        finally:
-            fcntl.flock(handle, fcntl.LOCK_UN)
+    with handle, locked(handle, path):
+        check(config)
+        yield
 
 
 def claim(config):

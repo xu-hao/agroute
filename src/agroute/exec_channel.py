@@ -14,7 +14,6 @@ Process tracking (attach/ended records) stays in `routes.exec_plan_route`.
 from __future__ import annotations
 
 import contextlib
-import fcntl
 import hashlib
 import json
 import math
@@ -28,7 +27,7 @@ import sys
 import threading
 import time
 
-from .files import atomic_write
+from .files import atomic_write, locked, parse_json, read_regular
 from .liveness import capture_process_identity, is_process_alive
 from .validation import AgRouteError
 
@@ -730,6 +729,8 @@ def read_stdin_prompt(stream=None, *, wait_s: float = _STDIN_PROMPT_WAIT_S) -> s
 
 def channel_paths(state_root: Path, route_id: str) -> tuple[Path, Path | None]:
     """Return `(metadata_path, socket_path)`; the socket moves to `$XDG_RUNTIME_DIR` when too long."""
+    if not route_id or route_id != Path(route_id).name or "\0" in route_id:
+        raise AgRouteError(f"exec: route ID {route_id!r} is not a plain file name")
     run_dir = Path(state_root) / "exec"
     meta = run_dir / f"{route_id}.json"
     sock = run_dir / f"{route_id}.sock"
@@ -750,12 +751,32 @@ def _private_dir(path: Path) -> None:
 
 
 def load_channel_meta(state_root: Path, route_id: str) -> dict | None:
-    meta_path, _ = channel_paths(state_root, route_id)
     try:
-        doc = json.loads(meta_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
+        meta_path, _ = channel_paths(state_root, route_id)
+        doc = parse_json(read_regular(meta_path))
+    except (OSError, ValueError):  # also an `AgRouteError`
         return None
     return doc if isinstance(doc, dict) and doc.get("format") == EXEC_CHANNEL_FORMAT else None
+
+
+def resume_target(meta: dict | None) -> dict | None:
+    """What a resumed turn runs and writes, or `None` when `meta` cannot be resumed.
+
+    `agr exec --resume` and the review of a store both read it here, so they see the same.
+    """
+    if meta is None or not meta.get("session_id") or not meta.get("steerable"):
+        return None
+    paths = {name: meta.get(name) for name in ("session_id", "cwd", "output_file", "stderr_file")}
+    if any(value is not None and not isinstance(value, str) for value in paths.values()):
+        raise AgRouteError(f"exec: the resume file of route {meta.get('route_id')!r} is damaged")
+    return {"command": command_words(meta.get("worker_argv"), meta.get("route_id")), **paths}
+
+
+def command_words(value, route_id) -> list[str]:
+    """A stored command as words. Anything else than a list of strings is refused."""
+    if not isinstance(value, list) or not value or not all(isinstance(word, str) for word in value):
+        raise AgRouteError(f"exec: the stored command of route {route_id!r} is damaged")
+    return list(value)
 
 
 def write_channel_meta(state_root: Path, route_id: str, meta: dict) -> None:
@@ -1022,12 +1043,13 @@ def new_channel_meta(route_id: str, host: str, worker_argv: list[str], *, cwd, o
     }
 
 
+@contextlib.contextmanager
 def _route_lock(state_root: Path, route_id: str):
     meta_path, _ = channel_paths(state_root, route_id)
     _private_dir(meta_path.parent)
-    handle = open(meta_path.with_suffix(".lock"), "a+")
-    fcntl.flock(handle, fcntl.LOCK_EX)
-    return handle
+    path = meta_path.with_suffix(".lock")
+    with open(path, "a+") as handle, locked(handle, path):
+        yield
 
 
 def _resume_exec_args(config, exec_args) -> list[str]:

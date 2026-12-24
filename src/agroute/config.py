@@ -685,7 +685,7 @@ def _read_toml(path, where):
         return tomllib.loads(Path(path).read_text(encoding="utf-8"))
     except OSError as exc:
         raise AgRouteError(f"{where}: unable to read {path}: {exc}") from exc
-    except tomllib.TOMLDecodeError as exc:
+    except (ValueError, RecursionError) as exc:  # also bytes that are not UTF-8
         raise AgRouteError(f"{where}: invalid TOML in {path}: {exc}") from exc
 
 

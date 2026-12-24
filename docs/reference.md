@@ -1545,7 +1545,13 @@ The record is an entry in the approval file. It is made in one of two ways:
 
 **Reviewing.** `agr config trust --check` lists every worker command stored in a directory that waits,
 as `commands` with the route IDs. It runs none of them and records nothing. The error prints this
-command too. If the directory cannot be read, `commands_error` says why. `--check` exits 0 also
+command too. A command that `agr exec --resume` or `agr send` would run again has `resumed` set to
+`true`, and shows its `session_id`, its working directory `cwd` and the files it writes to,
+`output_file` and `stderr_file`. `agr exec` reads the commands with the same code. If `--check` cannot
+show all of them, `commands_error` says why. This is the case for a damaged record, for a symbolic
+link, a FIFO or another file that is not regular, and for a database that uses write-ahead logging,
+which cannot be read without writing files beside it. Do not approve a directory with a
+`commands_error` that you cannot explain. `--check` changes nothing in the state directory. It exits 0 also
 when something waits, so a script has to read `status`.
 
 **Only the state directory.** `agr config trust --store-only` approves the state directory and leaves
@@ -1558,8 +1564,9 @@ above, in the command line and in Python. The commands that work without a `stat
 work here too. `agr hook` prints `{}` and exits 0. Lists, hooks and calibration that look at other
 repositories skip one without a record. `agr list`, `agr show` and `agr tui`, and
 `scripts/migrate-routes.py --all-registered`, then print one line on standard error with the number
-of these directories and their paths. JSON on standard output stays valid. Run `agr config trust` in the
-directory that holds the state directory to approve it. The list of known repositories is not a
+of these directories, their paths, and the command that approves each one. The command starts with
+`GIT_WORK_TREE=.` for a Git directory, because Git otherwise refuses to work in one whose checkout is
+gone, such as that of a removed submodule. JSON on standard output stays valid. The list of known repositories is not a
 record, because only looking at a directory adds it there.
 
 Everything else needs no record and no step: a checkout with its own `.git` directory, its linked
@@ -1573,12 +1580,13 @@ is also true of a relative path. `state_dir = "state"` in your user configuratio
 directory this run selected, and `AGROUTE_STATE_DIR=state` at the working directory, so both can
 select a directory that came with downloaded files. Use an absolute path there.
 
-- **What the record names.** The content of `store.json`, which has a random identity, and the time when
-  the file system last changed that file (its `ctime`). An archive or a copy cannot set this time. So a
-  state directory that was copied, restored from a backup or unpacked again needs your approval. So
-  does one after `chmod -R`, `chown -R` or hard links to its files, because they change the time too.
-  The path in the record is only for the reader. A project directory that you rename or move on the
-  same file system keeps its record, because these are still the same files.
+- **What the record names.** One state directory: its path, the content of `store.json`, which has a
+  random identity, and the time when the file system last changed that file (its `ctime`). An archive
+  or a copy cannot set this time. So a state directory that was copied, restored from a backup or
+  unpacked again needs your approval. So does one after `chmod -R`, `chown -R` or hard links to its
+  files, because they change the time too. After you rename or move a project directory, run
+  `agr config trust` once: two directories of one download can have files with the same content and
+  the same time, and only the path tells them apart.
 - **After an upgrade.** A state directory outside Git, or one used inside a bare repository, that an
   earlier version created has no record. It needs `agr config trust` once. Nothing that an earlier
   version left behind proves that it created the directory and did not only read it.
@@ -1588,8 +1596,9 @@ select a directory that came with downloaded files. Use an absolute path there.
 - **When no record can be written.** `agr` does not create a state directory in these places when the
   approval file cannot be written, for example in a sandbox. It says so and names `--state-dir`.
   Commands that only read keep working. A state directory with a record only needs a readable file.
-  When another process holds `approvals.lock` for more than three seconds, the command stops with an
-  error. Reading the approval file never waits.
+  When another process holds `approvals.lock` for more than eight seconds, the command stops with an
+  error. Reading the approval file never waits. When files arrive in the place while `agr` creates the
+  state directory, `agr` stops and does not record it as its own.
 - **An incomplete state directory.** If the first command is killed, the place can hold only identity
   files, lock files or a temporary file. None of them can hold a command, so the next command that
   writes completes the state directory and records it. This is the same when an archive brought
@@ -1603,8 +1612,9 @@ select a directory that came with downloaded files. Use an absolute path there.
   points into the archive, can carry a state directory. `agr` uses it, because it looks the same as
   a checkout with a state directory from an earlier version. Git itself trusts the configuration
   in such a directory, which can also run commands. A record or an approval also does not follow
-  later changes inside the state directory: files that you unpack over an existing one, or a
-  `git pull` that changes a committed one you approved, are used. Delete `agroute` in the Git
+  later changes inside the state directory: files that you unpack over an existing one, a
+  `git pull` that changes a committed one you approved, or another disk image with the same
+  `store.json`, path and time that you mount in its place, are used. Delete `agroute` in the Git
   directory, or `.agroute`, before you use `agr` in files you do not trust.
 
 **Limits.** The approval records your consent to settings that a repository ships. It is not a
@@ -1627,6 +1637,11 @@ write. Planning requires a writable selected store and fails with a store-path e
 `--state-dir` remedy when it cannot persist the route. It never redirects a plan into a
 temporary store. A successful plan includes its resolved `state_root` so the caller can
 identify the store holding the route.
+
+Identity files must be regular files, and a command that waits for the lock of a state directory
+stops with an error after two minutes (ten for `pre_plan.lock`, which another plan holds while its
+hooks run). The database `routes.sqlite3` holds only the tables that `agr` creates. `agr` refuses one
+with a view, a trigger or any other addition, because these can change a stored command.
 
 Plain folders use local `.agroute`. There, and inside a bare repository, `agr` uses only a store that
 it created or that you approved (see {ref}`the record <default-store-approval>`). A previous worktree-local `.agroute` store used with
@@ -2515,18 +2530,21 @@ python scripts/migrate-routes.py --directory /path/to/repo --json
 python scripts/migrate-routes.py --all-registered --json
 ```
 
-With `--all-registered`, the script leaves out two kinds of state directory, migrates all others, and
-then exits 3. For each kind it prints one line on standard error with the number and the paths, also
-with `--json`:
+With `--all-registered`, the script leaves out three kinds of state directory, migrates all others, and
+then exits 3. It names them on standard error, also with `--json`. The first two kinds get one line
+each, with the number and the paths. The third gets one line for each project:
 
-- One that waits for {ref}`your approval <default-store-approval>`. Run `agr config trust` in the
-  directory that holds it.
+- One that waits for {ref}`your approval <default-store-approval>`. Run the command that the line prints.
 - One whose last used checkout is gone, or has another project in its place, for example a moved
   checkout with a separate Git directory. Run `agr list` where the checkout is now, or in another
-  worktree of it.
+  worktree of it. If no checkout is left, as for a removed submodule, go to the Git directory that
+  holds the state directory and run
+  `GIT_WORK_TREE=. python /path/to/agroute/scripts/migrate-routes.py` there.
+- One of a project whose `agroute.toml` or identity file cannot be used. Correct the file that the
+  line names.
 
 Then run the script again. The other exit statuses are 0 when nothing was left out, 2 for an error,
-which stops the script, and 130 when it was interrupted.
+which stops the script, also one in your user configuration or in a `--config` file, and 130 when it was interrupted.
 
 `scripts/migrate-routes.py` verifies claimed store identity (`store.json`), refuses symlinks
 and unclaimed directories without unlinking, imports every JSONL line byte-for-byte into

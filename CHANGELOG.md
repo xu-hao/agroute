@@ -42,19 +42,28 @@
   worktrees, submodules, clones with a separate Git directory, and state directories you select
   yourself need no step. `GIT_DIR` and `GIT_COMMON_DIR` do not make a committed Git directory
   trusted.
-  `agr config trust --check` lists the stored worker commands of a state directory that waits.
+  `agr config trust --check` lists the stored worker commands of a state directory that waits, also
+  those of resumed turns with the files they write to, and says when it cannot show all of them.
   `--store-only` approves or withdraws only the state directory. Lists and
   `scripts/migrate-routes.py --all-registered` print one line on standard error that names the state
   directories they leave out; the script then exits 3. The script also no longer stops at a registered
-  checkout that was moved or removed: it names that state directory, exits 3 and migrates the others.
+  checkout that was moved or removed, or at a project with a broken `agroute.toml`: it names it, exits 3
+  and migrates the others.
   `agr config trust` and `untrust` print a clear error, not a traceback,
   when the approval file cannot be written, and no longer wait without limit for its lock.
   **After upgrading**, a state directory that an earlier version created outside Git, or inside a
   bare repository, needs `agr config trust` once, because nothing proves who created it. A copied
-  or restored one needs it too; a renamed project directory does not. Also changed: `agr` creates
+  or restored one needs it too, and so does one in a renamed or moved directory. Also changed: `agr` creates
   no state directory in these places when it cannot write the approval file, for example in a
   sandbox; use `--state-dir` there. An archive with a complete `.git` directory can still carry a
   state directory that `agr` uses. See the limits in the reference.
+
+- **No endless waits and no hidden changes in a state directory (#317).** `agr` refuses a route
+  database with a view, a trigger or another part that it did not create, and a route ID that is not a
+  plain file name. An identity file that is not a regular file, two lock files that are the same file,
+  a lock that another process keeps, and JSON that is nested too deeply give an error or are skipped.
+  Before, they made commands hang or stop with a traceback. A `codex` that ends at once while `agr`
+  reads its quota gives the error "ended without a quota response", no longer sometimes "Broken pipe".
 
 - **Prefer the newest Claude model version, and record the version a native launch runs (#307).**
   The Claude Code `Agent` tool takes a family alias (`opus`, `sonnet`, `haiku`, `fable`), not a

@@ -5,7 +5,6 @@ from __future__ import annotations
 from copy import deepcopy
 from contextlib import ExitStack, nullcontext
 from datetime import datetime, timezone
-import fcntl
 from functools import lru_cache
 import hashlib
 import heapq
@@ -14,6 +13,7 @@ import os
 from pathlib import Path
 import signal
 import sqlite3
+import stat
 import subprocess
 import sys
 import threading
@@ -22,7 +22,7 @@ from typing import NamedTuple
 
 from .adapters import get_adapter
 from .config import load_config
-from .files import atomic_write
+from .files import atomic_write, locked, parse_json, read_regular
 from .liveness import (
     capture_cli_attach_process,
     capture_process_identity,
@@ -53,6 +53,7 @@ from .route_store import (
     read_events,
     read_index_rows,
     read_route_records,
+    review_route_records,
     stored_decision_list_summaries,
     stored_decision_summaries,
     writable_store,
@@ -94,8 +95,8 @@ def _read_cached_json(path: Path) -> dict | None:
     if cached is not None and cached[:2] == sig:
         return cached[2]  # type: ignore[return-value]
     try:
-        data = json.loads(path.read_bytes())
-    except (OSError, ValueError, UnicodeError):
+        data = parse_json(read_regular(path))
+    except (OSError, ValueError):
         return None
     if not isinstance(data, dict):
         return None
@@ -183,28 +184,24 @@ def register_repository(config) -> None:
             "state_root": str(config.state_root),
             "repository_id": repo_id,
         }
-        with lock_path.open("a+b") as handle:
-            fcntl.flock(handle, fcntl.LOCK_EX)
-            try:
-                existing: list[dict] = []
-                if reg_path.exists():
-                    try:
-                        parsed = json.loads(reg_path.read_text(encoding="utf-8"))
-                        if isinstance(parsed, dict) and isinstance(parsed.get("repositories"), list):
-                            existing = [r for r in parsed["repositories"] if isinstance(r, dict)]
-                    except (OSError, ValueError):
-                        existing = []
-                by_state = {r.get("state_root"): r for r in existing if r.get("state_root")}
-                if by_state.get(entry["state_root"]) != entry:
-                    by_state[entry["state_root"]] = entry
-                    ordered = sorted(by_state.values(), key=lambda r: str(r.get("capture_root", "")))
-                    atomic_write(
-                        reg_path,
-                        json.dumps({"format": REPOS_FORMAT, "repositories": ordered}, indent=2, sort_keys=True) + "\n",
-                    )
-            finally:
-                fcntl.flock(handle, fcntl.LOCK_UN)
-    except OSError:
+        with lock_path.open("a+b") as handle, locked(handle, lock_path):
+            existing: list[dict] = []
+            if reg_path.exists():
+                try:
+                    parsed = json.loads(reg_path.read_text(encoding="utf-8"))
+                    if isinstance(parsed, dict) and isinstance(parsed.get("repositories"), list):
+                        existing = [r for r in parsed["repositories"] if isinstance(r, dict)]
+                except (OSError, ValueError):
+                    existing = []
+            by_state = {r.get("state_root"): r for r in existing if r.get("state_root")}
+            if by_state.get(entry["state_root"]) != entry:
+                by_state[entry["state_root"]] = entry
+                ordered = sorted(by_state.values(), key=lambda r: str(r.get("capture_root", "")))
+                atomic_write(
+                    reg_path,
+                    json.dumps({"format": REPOS_FORMAT, "repositories": ordered}, indent=2, sort_keys=True) + "\n",
+                )
+    except (OSError, AgRouteError):
         pass
 
 
@@ -699,6 +696,51 @@ def _exec_adapter_host(command: list[str]) -> str | None:
     return None
 
 
+def stored_command(plan: dict) -> list[str]:
+    """The worker command that `agr exec` runs for a planned route, or an empty list."""
+    from .exec_channel import command_words
+
+    invocation, fallback = (part if isinstance(part, dict) else {} for part in (plan.get("invocation"), plan.get("fallback")))
+    command = invocation.get("worker_argv") or fallback.get("worker_argv")
+    if command:
+        return command_words(command, plan.get("route_id"))
+    if invocation.get("argv"):
+        legacy = command_words(invocation["argv"], plan.get("route_id"))
+        if Path(legacy[0]).name not in ("agr", "agroute"):
+            return legacy
+    return []
+
+
+def review_stored_commands(state_root: Path):
+    """Yield every command that `agr exec` and resumed turns could run from a store, read as they read it.
+
+    Runs and changes nothing. Raises when a part cannot be read, or holds what agroute never stores.
+    """
+    from . import exec_channel as xc
+
+    turns = state_root / "exec"
+    for directory in (state_root, turns):
+        for entry in sorted(directory.iterdir()) if directory.is_dir() else ():
+            mode = entry.lstat().st_mode
+            if not (stat.S_ISREG(mode) or stat.S_ISDIR(mode) or (directory == turns and stat.S_ISSOCK(mode))):
+                raise AgRouteError(f"{entry} is not a regular file")
+    records, unreadable = review_route_records(state_root)
+    for record in records:
+        command = stored_command(record)
+        if command:
+            yield {"route_id": record.get("route_id"), "command": command}
+    for entry in sorted(turns.iterdir()) if turns.is_dir() else ():
+        if entry.name.lower().endswith(".json"):
+            meta = xc.load_channel_meta(state_root, entry.name[:-len(".json")])
+            if meta is None:
+                raise AgRouteError(f"{entry} cannot be read")
+            stored = xc.resume_target(meta)
+            if stored is not None:
+                yield {"route_id": entry.name[:-len(".json")], "resumed": True, **stored}
+    if unreadable:
+        raise AgRouteError(f"{state_root / DATABASE} holds {unreadable} records that cannot be read")
+
+
 def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_file=None,
                     stderr_file=None, stdin=None, stdout=None, stderr=None, now=None,
                     no_channel=False, resume=False) -> int:
@@ -712,11 +754,11 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
     append = False
     if resume:
         meta = xc.load_channel_meta(config.state_root, route_id)
-        if meta is None or not meta.get("session_id") or not meta.get("steerable"):
+        stored = xc.resume_target(meta)
+        if stored is None:
             raise AgRouteError(f"exec: route '{route_id}' has no resumable agr exec session")
-        command = list(meta["worker_argv"])
-        cwd = meta.get("cwd")
-        output_file, stderr_file = meta.get("output_file"), meta.get("stderr_file")
+        command, cwd = stored["command"], stored["cwd"]
+        output_file, stderr_file = stored["output_file"], stored["stderr_file"]
         prompt = (stdin.read() if stdin is not None else sys.stdin.read()) or ""
         if not prompt.strip():
             raise AgRouteError("exec: --resume needs the message on stdin")
@@ -727,12 +769,7 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
         if command[:1] == ["--"]:
             command.pop(0)
         if not command:
-            invocation = target.get("invocation") or {}
-            fallback = target.get("fallback") or {}
-            command = list(invocation.get("worker_argv") or fallback.get("worker_argv") or [])
-            legacy_argv = list(invocation.get("argv") or [])
-            if not command and legacy_argv and Path(legacy_argv[0]).name not in ("agr", "agroute"):
-                command = legacy_argv
+            command = stored_command(target)
     if not command:
         raise AgRouteError(f"exec: route '{route_id}' has no CLI worker command")
     prefix = command[:command.index("--")] if "--" in command else command

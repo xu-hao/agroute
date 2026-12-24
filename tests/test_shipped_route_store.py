@@ -1,6 +1,6 @@
 """agroute uses no default route store that may have come with the files before the user approves it (#317)."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 import fcntl
 import io
 import json
@@ -9,15 +9,18 @@ from pathlib import Path
 import shlex
 import shutil
 import signal
+import sqlite3
 import subprocess
 import sys
 import time
 
 import pytest
 
-from agroute import ConfigApprovalError, Router
+from agroute import ConfigApprovalError, Router, trust
+from agroute.adapters import get_adapter
 from agroute.calibration import _collect_telemetry_sources, read_calibration_store
 from agroute.cli import main
+from agroute.usage import _probe_codex_app_server
 
 NOW = "2026-12-15T12:00:00Z"
 RECEIPT = {"decision_id": "a" * 64, "chosen": {"model": "codex/gpt-5.4", "effort": "high"},
@@ -361,23 +364,74 @@ def test_a_hook_in_a_directory_that_waits_does_not_fail_the_host(tmp_path, capsy
 
 
 @pytest.mark.parametrize("how", ["project", "state-directory"])
-def test_a_store_stays_known_when_its_directory_is_renamed(tmp_path, capsys, monkeypatch, marker, how):
-    project = tmp_path / "project"
+def test_a_store_in_a_renamed_directory_needs_an_approval(tmp_path, capsys, monkeypatch, marker, how):
+    project, target = tmp_path / "project", tmp_path / "renamed"
     project.mkdir()
     route = plan_route(project)
-    target = tmp_path / "renamed"
     if how == "project":
         project.rename(target)
     else:
         target.mkdir()
         (project / ".agroute").rename(target / ".agroute")
     monkeypatch.chdir(target)
-    code, out, err = run(capsys, "list", "--json")
-    assert code == 0 and route in out, err
-    # A copy of it is still another store.
-    shutil.copytree(target, project, dirs_exist_ok=True)
-    monkeypatch.chdir(project)
-    assert run(capsys, "exec", route, "--no-channel")[0] == 1 and not marker.exists()
+    code, _, err = run(capsys, "exec", route, "--no-channel")
+    assert code == 1 and "needs your approval" in err and not marker.exists()
+    assert run(capsys, "config", "trust")[0] == 0
+    run(capsys, "exec", route, "--no-channel")
+    assert marker.exists()
+
+
+@pytest.fixture
+def same_change_time(monkeypatch):
+    """Give every `store.json` one change time, as files of one download can have. No test can set that time."""
+    real = Path.lstat
+
+    class Same:
+        st_ctime_ns = 1
+
+        def __init__(self, info):
+            self._info = info
+
+        def __getattr__(self, name):
+            return getattr(self._info, name)
+
+    monkeypatch.setattr(Path, "lstat", lambda self: Same(real(self)) if self.name == "store.json" else real(self))
+
+
+@pytest.mark.parametrize("kind", ["hard-link", "created-beside-a-hard-link", "equal-files", "bare-directories"])
+def test_a_record_covers_one_place(tmp_path, capsys, monkeypatch, marker, request, kind):
+    if kind != "hard-link":
+        request.getfixturevalue("same_change_time")
+    if kind == "bare-directories":
+        origin, route = committed_bare(tmp_path)
+        shutil.copytree(origin / "embedded.git", origin / "second.git")
+        git(origin, "add", "-f", "second.git")
+        git(origin, "commit", "-m", "second")
+        git(tmp_path, "clone", str(origin), str(tmp_path / "clone"))
+        docs, tools = tmp_path / "clone" / "embedded.git", tmp_path / "clone" / "second.git"
+        first, second = docs / "agroute", tools / "agroute"
+    else:
+        tools, second, route = ship(tmp_path, "archive")
+        docs = tmp_path / "docs"
+        first = docs / ".agroute"
+        shutil.copytree(tools, docs)
+        if kind != "equal-files":
+            (first / "store.json").unlink()
+            os.link(second / "store.json", first / "store.json")
+        if kind == "created-beside-a-hard-link":
+            for entry in first.iterdir():
+                if entry.name not in ("store.json", "project.json"):
+                    shutil.rmtree(entry) if entry.is_dir() else entry.unlink()
+    assert (first / "store.json").read_bytes() == (second / "store.json").read_bytes()
+    monkeypatch.chdir(docs)
+    if kind == "created-beside-a-hard-link":
+        assert run(capsys, *USAGE_SET)[0] == 0
+    else:
+        assert run(capsys, "config", "trust")[0] == 0
+    assert recorded_stores() >= {str(first)}
+    monkeypatch.chdir(tools)
+    code, _, err = run(capsys, "exec", route, "--no-channel")
+    assert code == 1 and "needs your approval" in err and not marker.exists()
 
 
 @pytest.mark.parametrize("how", ["copy", "copy-back", "replace-in-place"])
@@ -534,13 +588,51 @@ def test_a_checkout_below_a_git_directory_is_no_exception(tmp_path, capsys, monk
     assert marker.exists()
 
 
-@pytest.mark.parametrize("variable", ["GIT_DIR", "GIT_COMMON_DIR"])
-def test_a_variable_that_names_a_committed_git_directory_is_no_approval(tmp_path, capsys, monkeypatch, marker, variable):
+@pytest.mark.parametrize("variable, value", [("GIT_DIR", None), ("GIT_DIR", "embedded.git"), ("GIT_COMMON_DIR", None)])
+def test_a_variable_that_names_a_committed_git_directory_is_no_approval(
+    tmp_path, capsys, monkeypatch, marker, variable, value
+):
     project, store, route = ship(tmp_path, "bare")
+    value = value or str(project)
     monkeypatch.chdir(project.parent)
-    monkeypatch.setenv(variable, str(project))
+    monkeypatch.setenv(variable, value)
     code, _, err = run(capsys, "exec", route, "--no-channel")
     assert code == 1 and str(store) in err and "needs your approval" in err and not marker.exists()
+    # The printed commands select the same state directory in a shell without the variable.
+    monkeypatch.delenv(variable)
+    review, approve = err.splitlines()[-3], err.splitlines()[-1]
+    done = paste(tmp_path, review)
+    assert done.returncode == 0 and json.loads(done.stdout)["state_directory"]["path"] == str(store), done.stderr
+    assert paste(tmp_path, approve).returncode == 0
+    monkeypatch.setenv(variable, value)
+    run(capsys, "exec", route, "--no-channel")
+    assert marker.exists()
+
+
+def test_a_shipped_worktree_entry_does_not_hide_the_git_directory_around_it(tmp_path, capsys, monkeypatch, marker):
+    project, _, route = ship(tmp_path, "bare")
+    entry = project / "worktrees" / "x"
+    entry.mkdir(parents=True)
+    for name, text in (("HEAD", "ref: refs/heads/main"), ("commondir", "../.."), ("gitdir", str(tmp_path / "x" / ".git"))):
+        (entry / name).write_text(text + "\n")
+    monkeypatch.chdir(project)
+    monkeypatch.setenv("GIT_DIR", str(entry))
+    code, _, err = run(capsys, "exec", route, "--no-channel")
+    assert code == 1 and "needs your approval" in err and not marker.exists()
+
+
+def test_git_dir_of_another_repository_does_not_change_the_lists(tmp_path, capsys, monkeypatch):
+    source, checkout = tmp_path / "source", tmp_path / "separate"
+    git(tmp_path, "init", "-b", "main", str(source))
+    git(source, "commit", "--allow-empty", "-m", "init")
+    git(tmp_path, "clone", "--separate-git-dir", str(tmp_path / "git-files"), str(source), str(checkout))
+    route = plan_route(checkout)
+    register(checkout, tmp_path / "git-files" / "agroute")
+    approvals_file().unlink(missing_ok=True)
+    other = elsewhere(tmp_path, monkeypatch)
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    code, out, err = run(capsys, "list", "--json")
+    assert code == 0 and route in out and err == ""
 
 
 @pytest.mark.parametrize("kind", ["checkout", "worktree", "separate-git-dir", "own-git-dir"])
@@ -572,7 +664,18 @@ def test_ordinary_uses_of_git_dir_need_no_step(tmp_path, capsys, monkeypatch, ma
     assert marker.exists()
 
 
-@pytest.mark.parametrize("kind", ["archive", "removed-worktree", "moved-checkout"])
+def removed_submodule(tmp_path, source):
+    """A store of a submodule whose checkout is gone. Returns `(git directory, checkout, store, route)`."""
+    project = tmp_path / "project"
+    git(tmp_path, "init", "-b", "main", str(project))
+    git(project, "submodule", "add", str(source), "sub")
+    route = plan_route(project / "sub")
+    shutil.rmtree(project / "sub")
+    place = project / ".git" / "modules" / "sub"
+    return place, project / "sub", place / "agroute", route
+
+
+@pytest.mark.parametrize("kind", ["archive", "removed-worktree", "moved-checkout", "removed-submodule"])
 def test_lists_say_which_stores_they_leave_out(tmp_path, capsys, monkeypatch, kind):
     source = tmp_path / "source"
     git(tmp_path, "init", "-b", "main", str(source))
@@ -587,6 +690,9 @@ def test_lists_say_which_stores_they_leave_out(tmp_path, capsys, monkeypatch, ki
         route, store = plan_route(linked), place / "agroute"
         register(linked, store)
         git(place, "worktree", "remove", "--force", str(linked))
+    elif kind == "removed-submodule":
+        place, checkout, store, route = removed_submodule(tmp_path, source)
+        register(checkout, store)
     else:
         place, checkout = tmp_path / "git-files", tmp_path / "checkout"
         git(tmp_path, "clone", "--separate-git-dir", str(place), str(source), str(checkout))
@@ -606,12 +712,78 @@ def test_lists_say_which_stores_they_leave_out(tmp_path, capsys, monkeypatch, ki
     monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"session_id": "s-1", "cwd": os.getcwd()})))
     assert run(capsys, "hook", "session-start", "--host", "claude")[2] == ""
 
-    here = os.getcwd()
-    monkeypatch.chdir(place)
-    assert run(capsys, "config", "trust")[0] == 0
-    monkeypatch.chdir(here)
+    # The note prints the command that approves this state directory.
+    command = notes[0].split("`")[1]
+    assert command.startswith(f"cd {place} && ")
+    done = paste(tmp_path, command)
+    assert done.returncode == 0, done.stderr
     code, out, err = run(capsys, "list", "--json")
     assert code == 0 and route in out and err == ""
+
+
+def test_a_state_directory_without_a_checkout_can_be_migrated(tmp_path, monkeypatch):
+    source = tmp_path / "source"
+    git(tmp_path, "init", "-b", "main", str(source))
+    git(source, "commit", "--allow-empty", "-m", "init")
+    place, checkout, store, _ = removed_submodule(tmp_path, source)
+    (store / "plans.jsonl").write_text('{"event":"plan","route_id":"route-1"}\n')
+    register(checkout, store)
+    approvals_file().unlink(missing_ok=True)
+    elsewhere(tmp_path, monkeypatch)
+    done = migrate("--all-registered")
+    [note] = done.stderr.splitlines()
+    assert done.returncode == 3 and str(store) in note and "the checkout last used" in note and "GIT_WORK_TREE=." in note
+    # What the note says to do.
+    monkeypatch.chdir(place)
+    monkeypatch.setenv("GIT_WORK_TREE", ".")
+    stopped = migrate()
+    assert stopped.returncode == 2
+    monkeypatch.delenv("GIT_WORK_TREE")
+    assert paste(tmp_path, json.loads(stopped.stderr)["error"].splitlines()[-1]).returncode == 0
+    monkeypatch.setenv("GIT_WORK_TREE", ".")
+    done = migrate()
+    assert done.returncode == 0 and not (store / "plans.jsonl").exists(), done.stderr
+
+
+def migrate(*flags, user_config=False):
+    flags = flags if user_config else (*flags, "--no-user-config")
+    return subprocess.run(
+        [sys.executable, "-P", str(MIGRATE_SCRIPT), "--json", *flags], capture_output=True, text=True, timeout=120
+    )
+
+
+@pytest.mark.parametrize("broken", ["toml", "encoding", "setting", "shared-file", "user-file"])
+def test_the_migration_of_all_repositories_skips_a_project_with_a_broken_file(tmp_path, monkeypatch, broken):
+    line = '{"event":"plan","route_id":"route-1"}\n'
+    stores = {}
+    for name in ("a-broken", "b-good"):
+        git(tmp_path, "init", "-b", "main", str(tmp_path / name))
+        plan_route(tmp_path / name)
+        stores[name] = tmp_path / name / ".git" / "agroute"
+        (stores[name] / "plans.jsonl").write_text(line)
+        register(tmp_path / name, stores[name])
+    elsewhere(tmp_path, monkeypatch)
+    text = {"encoding": b"\xff = 1", "setting": b"no_such_setting = 1"}.get(broken, b"[agents")
+    if broken in ("shared-file", "user-file"):
+        # Every project uses this file, so nothing is migrated.
+        shared = tmp_path / "shared.toml"
+        shared.write_bytes(text)
+        if broken == "user-file":
+            monkeypatch.setenv("AGROUTE_USER_CONFIG", str(shared))
+            done = migrate("--all-registered", user_config=True)
+        else:
+            done = migrate("--all-registered", "--config", str(shared))
+        assert done.returncode == 2 and str(shared) in done.stderr and "Traceback" not in done.stderr
+        assert all((store / "plans.jsonl").exists() for store in stores.values())
+        return
+    (tmp_path / "a-broken" / "agroute.toml").write_bytes(text)
+    done = migrate("--all-registered")
+    assert done.returncode == 3, done.stderr
+    assert [entry["store"] for entry in json.loads(done.stdout)["stores"]] == [str(stores["b-good"])]
+    [note] = done.stderr.splitlines()
+    assert str(tmp_path / "a-broken" / "agroute.toml") in note and "not migrated" in note
+    assert (stores["a-broken"] / "plans.jsonl").read_text() == line
+    assert not (stores["b-good"] / "plans.jsonl").exists()
 
 
 def test_the_migration_of_all_repositories_leaves_a_waiting_store_alone_and_says_so(tmp_path, monkeypatch):
@@ -637,7 +809,7 @@ def test_the_migration_of_all_repositories_leaves_a_waiting_store_alone_and_says
     assert not (own / ".agroute" / "plans.jsonl").exists()
 
 
-@pytest.mark.parametrize("old_place", ["empty", "another-project"])
+@pytest.mark.parametrize("old_place", ["empty", "empty-without-a-record", "another-project"])
 def test_the_migration_of_all_repositories_goes_on_after_a_checkout_that_was_moved(tmp_path, monkeypatch, old_place):
     line = '{"event":"plan","route_id":"route-1"}\n'
     source = tmp_path / "source"
@@ -655,6 +827,8 @@ def test_the_migration_of_all_repositories_goes_on_after_a_checkout_that_was_mov
     if old_place == "another-project":
         git(tmp_path, "init", str(checkout))
     register(source, other)
+    if old_place == "empty-without-a-record":
+        approvals_file().unlink()
     monkeypatch.chdir(source)
 
     def migrate():
@@ -667,7 +841,7 @@ def test_the_migration_of_all_repositories_goes_on_after_a_checkout_that_was_mov
     assert done.returncode == 3, done.stderr
     assert [entry["store"] for entry in json.loads(done.stdout)["stores"]] == [str(other)]
     [note] = done.stderr.splitlines()
-    assert "1 state directory not migrated" in note and str(store) in note and "agr list" in note
+    assert "1 state directory not migrated" in note and str(store) in note and "the checkout last used" in note
     assert (store / "plans.jsonl").read_text() == line and not (other / "plans.jsonl").exists()
 
     # What the note says to do.
@@ -885,3 +1059,259 @@ def test_untrust_does_not_take_a_created_store_and_a_check_always_succeeds(tmp_p
     assert code == 0 and json.loads(out)["removed"] == 0
     assert json.loads(out)["state_directory"]["status"] == "created"
     assert route in run(capsys, "list", "--json")[1]
+
+
+@contextmanager
+def time_limit(seconds):
+    """Fail, instead of hanging, when the body takes too long."""
+    def stop(*_):
+        pytest.fail(f"still running after {seconds} seconds")  # no `Exception`, which a command could catch
+
+    before = signal.signal(signal.SIGALRM, stop)
+    signal.alarm(seconds)
+    try:
+        yield
+    finally:
+        signal.alarm(0)
+        signal.signal(signal.SIGALRM, before)
+
+
+def database(store):
+    return sqlite3.connect(store / "routes.sqlite3", isolation_level=None)
+
+
+def stored_plan(store):
+    with closing(database(store)) as db:
+        return json.loads(db.execute("SELECT payload FROM route_events ORDER BY sequence LIMIT 1").fetchone()[0])
+
+
+def resumable(store, route, command, **more):
+    path = store / "exec" / f"{route}.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"format": "agroute-exec-channel-v1", "route_id": route, "host": "codex", "steerable": True,
+                                "session_id": "s-1", "worker_argv": command, **more}))
+    return path
+
+
+def snapshot(store):
+    return {path: (path.lstat().st_mode, path.lstat().st_mtime_ns, path.read_bytes() if path.is_file() else None)
+            for path in store.rglob("*")}
+
+
+@pytest.mark.parametrize("sql", [
+    "CREATE VIEW extra AS SELECT 1",
+    "CREATE TRIGGER extra AFTER INSERT ON route_events BEGIN SELECT 1; END",
+    "CREATE TABLE extra (x)",
+    "CREATE INDEX extra ON route_events(digest)",
+])
+def test_a_database_with_a_part_that_agroute_does_not_create_is_refused(tmp_path, capsys, monkeypatch, marker, sql):
+    project, store, route = ship(tmp_path, "archive")
+    with closing(database(store)) as db:
+        db.execute(sql)
+    monkeypatch.chdir(project)
+    code, out, _ = run(capsys, "config", "trust", "--check")
+    shown = json.loads(out)["state_directory"]
+    assert code == 0 and "'extra'" in shown["commands_error"] and shown["commands"] == []
+    assert run(capsys, "config", "trust")[0] == 0
+    for argv in (["exec", route, "--no-channel"], ["list"]):
+        code, _, err = run(capsys, *argv)
+        assert code == 1 and "'extra'" in err, argv
+    assert not marker.exists()
+
+
+def test_a_view_cannot_replace_the_table_of_the_stored_commands(tmp_path, capsys, monkeypatch, marker):
+    project, store, route = ship(tmp_path, "archive")
+    with closing(database(store)) as db:
+        db.execute("ALTER TABLE route_events RENAME TO hidden")
+        db.execute("CREATE VIEW route_events AS SELECT * FROM hidden")
+    monkeypatch.chdir(project)
+    assert "commands_error" in json.loads(run(capsys, "config", "trust", "--check")[1])["state_directory"]
+    assert run(capsys, "config", "trust")[0] == 0
+    assert run(capsys, "exec", route, "--no-channel")[0] == 1 and not marker.exists()
+
+
+def test_a_review_shows_what_a_resumed_turn_runs_and_writes(tmp_path, capsys, monkeypatch, marker):
+    project, store, route = ship(tmp_path, "archive")
+    files = {"cwd": str(project), "output_file": str(tmp_path / "out"), "stderr_file": str(tmp_path / "err")}
+    resumable(store, route, ["codex", "exec", "resumed"], **files)
+    before = snapshot(store)
+    monkeypatch.chdir(project)
+    code, out, _ = run(capsys, "config", "trust", "--check")
+    shown = json.loads(out)["state_directory"]
+    assert code == 0 and "commands_error" not in shown
+    assert [entry["command"] for entry in shown["commands"] if "resumed" not in entry] == [
+        stored_plan(store)["invocation"]["worker_argv"]
+    ]
+    assert [entry for entry in shown["commands"] if "resumed" in entry] == [
+        {"route_id": route, "resumed": True, "command": ["codex", "exec", "resumed"], "session_id": "s-1", **files}
+    ]
+    assert snapshot(store) == before and not marker.exists()
+
+
+def test_a_route_id_cannot_name_a_file_outside_the_list(tmp_path, capsys, monkeypatch, marker):
+    project, store, _ = ship(tmp_path, "archive")
+    plan = stored_plan(store)
+    route = "sub/route-1"
+    with closing(database(store)) as db:
+        db.execute("INSERT INTO route_events (payload) VALUES (?)", (json.dumps({**plan, "route_id": route}).encode(),))
+    (store / "exec" / "sub").mkdir(parents=True)
+    resumable(store, route, plan["invocation"]["worker_argv"], cwd=str(project))
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(sys, "stdin", io.StringIO("hello"))
+    assert run(capsys, "config", "trust")[0] == 0
+    code, _, err = run(capsys, "exec", route, "--resume")
+    assert code == 1 and "no resumable agr exec session" in err and not marker.exists()
+    code, _, err = run(capsys, "exec", route)
+    assert code == 1 and "not a plain file name" in err and not marker.exists()
+
+
+@pytest.mark.parametrize("problem", ["fifo", "deep-record", "deep-resume-file", "damaged-command", "linked-resume-file",
+                                     "linked-database", "write-ahead-log"])
+def test_a_review_reports_what_it_cannot_show_and_changes_nothing(tmp_path, capsys, monkeypatch, marker, problem):
+    project, store, route = ship(tmp_path, "archive")
+    path = store / "exec" / "x.json"
+    path.parent.mkdir(exist_ok=True)
+    if problem == "fifo":
+        os.mkfifo(path)
+    elif problem == "deep-record":
+        with closing(database(store)) as db:
+            for text in (b"[" * 200000, b'{"a":' * 50000 + b"1" + b"}" * 50000):
+                db.execute("INSERT INTO route_events (payload) VALUES (?)", (text,))
+    elif problem == "deep-resume-file":
+        path.write_text("[" * 200000)
+    elif problem == "damaged-command":
+        resumable(store, "x", "codex exec")
+    elif problem == "linked-resume-file":
+        path.symlink_to(resumable(tmp_path, "x", ["codex"]))
+    elif problem == "linked-database":
+        (store / "routes.sqlite3").rename(tmp_path / "outside.sqlite3")
+        (store / "routes.sqlite3").symlink_to(tmp_path / "outside.sqlite3")
+    else:
+        with closing(database(store)) as db:
+            assert db.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
+    before = snapshot(store)
+    monkeypatch.chdir(project)
+    with time_limit(60):
+        code, out, _ = run(capsys, "config", "trust", "--check")
+        shown = json.loads(out)["state_directory"]
+        assert code == 0 and shown["status"] == "pending" and shown["commands_error"]
+        # What can be read is still shown.
+        assert [entry["route_id"] for entry in shown["commands"]] == (
+            [route] if problem in ("deep-record", "deep-resume-file", "damaged-command") else []
+        )
+        assert snapshot(store) == before
+        # Later commands end too, and never with a traceback.
+        assert run(capsys, "config", "trust")[0] == 0
+        monkeypatch.setattr(sys, "stdin", io.StringIO("hello"))
+        run(capsys, "exec", "x", "--resume")
+        run(capsys, "list")
+    assert not marker.exists()
+
+
+def test_a_state_directory_that_arrives_during_the_wait_for_the_lock_is_not_recorded(
+    tmp_path, capsys, monkeypatch, marker
+):
+    shipped, _, route = ship(tmp_path, "archive")
+    project = tmp_path / "project"
+    project.mkdir()
+    real = trust._store_locked
+
+    @contextmanager
+    def unpacked_meanwhile(path):
+        with real(path):
+            shutil.copytree(shipped, project, dirs_exist_ok=True)
+            yield
+
+    monkeypatch.setattr(trust, "_store_locked", unpacked_meanwhile)
+    monkeypatch.chdir(project)
+    code, _, err = run(capsys, *USAGE_SET)
+    monkeypatch.setattr(trust, "_store_locked", real)
+    assert code == 1 and "arrived" in err and str(project / ".agroute") not in recorded_stores()
+    code, _, err = run(capsys, "exec", route, "--no-channel")
+    assert code == 1 and "needs your approval" in err and not marker.exists()
+
+
+def test_a_first_command_goes_on_after_one_that_was_killed(tmp_path, capsys, monkeypatch):
+    project, store, _ = ship(tmp_path, "archive")
+    for entry in store.iterdir():
+        if entry.name not in ("store.json", "project.json"):
+            shutil.rmtree(entry) if entry.is_dir() else entry.unlink()
+    monkeypatch.chdir(project)
+    assert run(capsys, "list")[0] == 0
+    assert run(capsys, *USAGE_SET)[0] == 0
+    assert str(store) in recorded_stores()
+
+
+def test_untrust_also_removes_the_approval_of_an_earlier_store_in_the_same_place(tmp_path, capsys, monkeypatch):
+    project, store, _ = ship(tmp_path, "archive")
+    monkeypatch.chdir(project)
+    assert run(capsys, "config", "trust")[0] == 0
+    text = (store / "store.json").read_text()
+    (store / "store.json").write_text(text + "\n")
+    code, out, _ = run(capsys, "config", "untrust")
+    assert code == 0 and json.loads(out)["removed"] == 1 and str(store) not in recorded_stores()
+
+
+@pytest.mark.parametrize("name", ["project.json", "store.json"])
+def test_an_identity_that_is_not_a_regular_file_stops_no_command_for_ever(tmp_path, capsys, monkeypatch, name):
+    project = tmp_path / "project"
+    git(tmp_path, "init", str(project))
+    plan_route(project)
+    path = project / ".git" / ("agroute-project.json" if name == "project.json" else "agroute/store.json")
+    path.unlink()
+    os.mkfifo(path)
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps({"session_id": "s-1", "cwd": str(project)})))
+    with time_limit(60):
+        code, out, _ = run(capsys, "hook", "session-start", "--host", "claude")
+        assert code == 0 and isinstance(json.loads(out), dict)
+        for argv in (["list"], USAGE_SET):
+            code, _, err = run(capsys, *argv)
+            assert code == 1 and "identity" in err and "not a regular file" in err, argv
+
+
+def test_two_names_of_one_lock_file_give_an_error_and_no_endless_wait(tmp_path, capsys, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    plan_route(project)
+    store = project / ".agroute"
+    (store / "usage.lock").unlink(missing_ok=True)
+    os.link(store / "project.lock", store / "usage.lock")
+    monkeypatch.chdir(project)
+    with time_limit(60):
+        code, _, err = run(capsys, *USAGE_SET)
+    assert code == 1 and "usage.lock is the same file as another lock file" in err
+    (store / "usage.lock").unlink()
+    assert run(capsys, *USAGE_SET)[0] == 0
+
+
+def test_the_wait_for_a_state_lock_ends_with_an_error(tmp_path, capsys, monkeypatch):
+    project = tmp_path / "project"
+    project.mkdir()
+    plan_route(project)
+    monkeypatch.chdir(project)
+    monkeypatch.setattr("agroute.files.LOCK_SECONDS", 0.2, raising=False)
+    for name in ("project.lock", "usage.lock"):
+        with (project / ".agroute" / name).open("a+b") as handle, time_limit(60):
+            fcntl.flock(handle, fcntl.LOCK_EX)
+            code, _, err = run(capsys, *USAGE_SET)
+        assert code == 1 and "another process holds" in err and name in err
+
+
+def test_a_codex_that_ends_at_once_gives_one_clear_quota_error(tmp_path, capsys, monkeypatch, marker):
+    git(tmp_path, "init", str(tmp_path / "project"))
+    monkeypatch.chdir(tmp_path / "project")
+    real = subprocess.Popen
+
+    class Ended(real):
+        """A process that has ended before the first write, which is otherwise a matter of luck."""
+        def __init__(self, argv, *args, **options):
+            super().__init__(argv, *args, **options)
+            if argv[0] == "codex":
+                self.wait(timeout=30)
+
+    monkeypatch.setattr(subprocess, "Popen", Ended)
+    monkeypatch.setattr(get_adapter("codex"), "probe_usage", _probe_codex_app_server)  # not the stand-in of conftest.py
+    _, out, err = run(capsys, "usage", "probe", "--agent", "codex")
+    assert marker.exists()
+    assert "Codex RPC ended without a quota response" in out + err and "Broken pipe" not in out + err

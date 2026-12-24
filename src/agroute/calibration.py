@@ -17,7 +17,6 @@ from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
 import errno
-import fcntl
 import json
 import math
 import os
@@ -26,7 +25,7 @@ import threading
 
 from .adapters import get_adapter
 from .config import resolve_plan_credit_sources, resolve_plan_monthly_cost
-from .files import atomic_write
+from .files import atomic_write, locked
 from . import observations
 from .source_reads import appended_rows, file_stamp, kept
 from .state import check, claim
@@ -113,13 +112,12 @@ def _calibration_locked(config):
             return
         spool.mkdir(parents=True, exist_ok=True)
         with (spool / _LOCK_NAME).open("a+b") as handle:
-            fcntl.flock(handle, fcntl.LOCK_EX)
-            _HELD_SPOOL_LOCKS.add(spool)
-            try:
-                yield
-            finally:
-                _HELD_SPOOL_LOCKS.discard(spool)
-                fcntl.flock(handle, fcntl.LOCK_UN)
+            with locked(handle, spool / _LOCK_NAME):
+                _HELD_SPOOL_LOCKS.add(spool)
+                try:
+                    yield
+                finally:
+                    _HELD_SPOOL_LOCKS.discard(spool)
 
 
 @contextmanager

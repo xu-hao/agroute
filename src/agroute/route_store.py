@@ -20,6 +20,7 @@ from pathlib import Path
 import sqlite3
 import zlib
 
+from .files import parse_json, read_regular
 from .observations import label_hint
 from .source_reads import KEPT, db_change_stamp, kept
 from .validation import AgRouteError, format_timestamp
@@ -71,6 +72,32 @@ _DECISION_INDEX_TABLE = """CREATE TABLE IF NOT EXISTS decision_index (
     size INTEGER NOT NULL,
     summary TEXT NOT NULL
 )"""
+_FIXED_TABLES = {
+    "route_events": """CREATE TABLE IF NOT EXISTS route_events (
+    sequence INTEGER PRIMARY KEY,
+    payload BLOB NOT NULL,
+    source TEXT,
+    line_number INTEGER,
+    digest TEXT,
+    UNIQUE(source, line_number, digest)
+)""",
+    "decision_summaries": """CREATE TABLE IF NOT EXISTS decision_summaries (
+    decision_id TEXT NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    summary TEXT NOT NULL,
+    PRIMARY KEY(decision_id, mtime_ns, size)
+)""",
+    "reservation_state": """CREATE TABLE IF NOT EXISTS reservation_state (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    payload BLOB NOT NULL
+)""",
+}
+_ROUTE_ID_INDEX = "CREATE INDEX IF NOT EXISTS route_index_route_id ON route_index(route_id)"
+# No command is read from these tables, and agroute makes them again when their columns differ.
+_REBUILT_TABLES = frozenset({
+    "route_index", "route_summaries", "route_index_meta", "decision_index", "observation_files", "observation_rows",
+})
 # Earlier releases stored Claude `SubagentStart`/`SubagentStop` records with host "agy" (#264).
 # Antigravity never emits these sources, so the pair identifies those records exactly.
 _CLAUDE_SUBAGENT_HOOK_SOURCES = frozenset({"hook:SubagentStart", "hook:SubagentStop"})
@@ -98,6 +125,56 @@ def _table_columns(db: sqlite3.Connection, table: str, schema: str = "main") -> 
     return tuple(row[1] for row in db.execute(f"PRAGMA {schema}.table_info({table})"))
 
 
+def _words(sql: str) -> str:
+    return " ".join(sql.split())
+
+
+_OWN_SQL = {
+    ("table" if name in _FIXED_TABLES else "index", name): _words(sql.replace("IF NOT EXISTS ", ""))
+    for name, sql in {**_FIXED_TABLES, "route_index_route_id": _ROUTE_ID_INDEX}.items()
+}
+
+
+def require_own_schema(db: sqlite3.Connection, path: Path) -> None:
+    """Refuse a database with a view, a trigger or anything else that agroute did not create.
+
+    Such an object can change a stored command after the user has reviewed it.
+    """
+    for kind, name, sql in db.execute("SELECT type, name, sql FROM main.sqlite_master"):
+        if sql is None and kind == "index" and str(name).startswith("sqlite_autoindex_"):
+            continue  # part of the statement of its table
+        if isinstance(sql, str):
+            if _words(sql) == _OWN_SQL.get((kind, name)):
+                continue
+            if kind == "table" and name in _REBUILT_TABLES and _words(sql).startswith("CREATE TABLE "):
+                continue
+        raise AgRouteError(f"route store {path}: agr did not create its {kind} {name!r}, and does not use such a database")
+
+
+def review_route_records(root: Path) -> tuple[list[dict], int]:
+    """`read_route_records` for a store that the user has not approved yet, and how many it leaves out.
+
+    Raises when a later run could read something else, or when reading would change the store.
+    """
+    path = root / DATABASE
+    for suffix in ("-wal", "-journal"):
+        sidecar = path.with_name(path.name + suffix)
+        if sidecar.exists() and sidecar.stat().st_size:
+            raise AgRouteError(f"{sidecar} holds an unfinished change")
+    if path.exists():
+        # The bytes that name the write and read version: 2 means write-ahead logging.
+        if 2 in read_regular(path)[18:20]:
+            raise AgRouteError(f"{path} uses write-ahead logging, so reading it would write files beside it")
+        with _connect(root, writable=False) as db:
+            [(result,)] = db.execute("PRAGMA integrity_check(1)").fetchall()
+            [(stored,)] = db.execute("SELECT count(*) FROM route_events").fetchall()
+        if result != "ok":
+            raise AgRouteError(f"{path} is damaged: {result}")
+        records = read_route_records(root)
+        return records, stored - len(records)
+    return [], 0
+
+
 @contextmanager
 def _connect(root: Path, *, writable: bool):
     connection = None
@@ -114,34 +191,14 @@ def _connect(root: Path, *, writable: bool):
             )
         if connection is not None:
             connection.execute("PRAGMA busy_timeout = 30000")
-            if writable:
+            if not writable:
+                require_own_schema(connection, root / DATABASE)
+            else:
                 connection.execute("BEGIN IMMEDIATE")
                 try:
-                    connection.execute(
-                        """CREATE TABLE IF NOT EXISTS route_events (
-                        sequence INTEGER PRIMARY KEY,
-                        payload BLOB NOT NULL,
-                        source TEXT,
-                        line_number INTEGER,
-                        digest TEXT,
-                        UNIQUE(source, line_number, digest)
-                    )"""
-                    )
-                    connection.execute(
-                        """CREATE TABLE IF NOT EXISTS decision_summaries (
-                        decision_id TEXT NOT NULL,
-                        mtime_ns INTEGER NOT NULL,
-                        size INTEGER NOT NULL,
-                        summary TEXT NOT NULL,
-                        PRIMARY KEY(decision_id, mtime_ns, size)
-                    )"""
-                    )
-                    connection.execute(
-                        """CREATE TABLE IF NOT EXISTS reservation_state (
-                        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-                        payload BLOB NOT NULL
-                    )"""
-                    )
+                    require_own_schema(connection, root / DATABASE)
+                    for statement in _FIXED_TABLES.values():
+                        connection.execute(statement)
                     if _table_columns(connection, "decision_index") not in ((), _DECISION_INDEX_COL_TUPLE):
                         connection.execute("DROP TABLE IF EXISTS decision_index")
                     connection.execute(_DECISION_INDEX_TABLE)
@@ -160,7 +217,7 @@ def _connect(root: Path, *, writable: bool):
 
 def _decode(payload):
     try:
-        record = json.loads(payload)
+        record = parse_json(payload)
     except (ValueError, UnicodeError, TypeError):
         return None
     return record if isinstance(record, dict) else None
@@ -400,13 +457,13 @@ def _ensure_valid_main_index(db: sqlite3.Connection, *, verify_crc: bool = False
         db.execute("DROP TABLE IF EXISTS route_summaries")
         db.execute("DROP TABLE IF EXISTS route_index_meta")
         db.execute(_INDEX_TABLE.format(name="route_index"))
-        db.execute("CREATE INDEX IF NOT EXISTS route_index_route_id ON route_index(route_id)")
+        db.execute(_ROUTE_ID_INDEX)
         db.execute(_SUMMARY_TABLE.format(name="route_summaries"))
         db.execute(_META_TABLE)
         top_seq, count, crc = 0, 0, 0
         state = "behind"
     else:
-        db.execute("CREATE INDEX IF NOT EXISTS route_index_route_id ON route_index(route_id)")
+        db.execute(_ROUTE_ID_INDEX)
     if state == "behind":
         ix_rows, sum_rows, new_top, crc_delta = _build_index_entries(db, top_seq)
         if ix_rows:
