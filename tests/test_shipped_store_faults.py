@@ -512,25 +512,247 @@ def test_the_migration_keeps_quiet_about_an_empty_state_directory_and_names_one_
     assert done.returncode == 3 and "has no record" in done.stderr and "Git cannot use" not in done.stderr
 
 
-@pytest.mark.parametrize("kind", ["checkout", "linked worktree", "bare", "in another repository"])
+@pytest.mark.parametrize("kind", [
+    "checkout", "linked worktree", "bare", "bare without HEAD", "bare without objects", "bare without refs",
+    "in another repository",
+])
 def test_the_migration_says_when_git_cannot_use_a_repository(tmp_path, monkeypatch, kind):
     stores = four_stores(tmp_path, monkeypatch)
-    name = {"checkout": "a", "linked worktree": "c", "bare": "x.git", "in another repository": "a/inner"}[kind]
+    bare = kind.startswith("bare")
+    name = "x.git" if bare else {"checkout": "a", "linked worktree": "c", "in another repository": "a/inner"}[kind]
     if name not in stores:
         project = tmp_path / name
-        git(tmp_path, "init", "--bare", str(project)) if kind == "bare" else make_repo(project)
+        git(tmp_path, "init", "--bare", str(project)) if bare else make_repo(project)
         plan_route(project)
         approvals_file().unlink()  # as for a state directory of an earlier version
         forget_repositories()
-        stores = {"a": stores["a"], name: project / ("agroute" if kind == "bare" else ".git/agroute")}
+        stores = {"a": stores["a"], name: project / ("agroute" if bare else ".git/agroute")}
         for key, store in stores.items():
             register(tmp_path / key, store)
-    if kind == "in another repository":
+    if kind in ("in another repository", "bare without HEAD"):
         (stores[name].parent / "HEAD").unlink()
+    elif kind == "bare without objects":
+        shutil.rmtree(stores[name].parent / "objects")
+    elif kind == "bare without refs":
+        shutil.rmtree(stores[name].parent / "refs")
     else:
         (stores[name].parent / "config").write_text("[[[")
     line = migrated_all_but(migrate("--all-registered"), stores, name)
     assert f"{stores[name]}: Git cannot use the repository {stores[name].parent}" in line
+
+
+def test_a_list_says_when_git_cannot_use_a_bare_repository(tmp_path):
+    bare = tmp_path / "bare.git"
+    git(tmp_path, "init", "--bare", str(bare))
+    plan_route(bare)
+    approvals_file().unlink()  # as for a state directory of an earlier version
+    forget_repositories()
+    register(bare, bare / "agroute")
+    elsewhere = make_repo(tmp_path / "elsewhere")
+    done = agr(elsewhere, "list")
+    assert done.returncode == 0
+    note = done.stderr.decode()
+    assert "has no record" in note and "Git cannot use" not in note
+    config = (bare / "config").read_bytes()
+    (bare / "config").write_text("[[[")
+    done = agr(elsewhere, "list")
+    assert done.returncode == 0
+    [line] = done.stderr.decode().splitlines()
+    assert f"cannot read it: {bare / 'agroute'}: Git cannot use the repository {bare}" in line
+    assert "has no record" not in line and "Delete" not in line
+    (bare / "config").write_bytes(config)
+    (bare / "HEAD").unlink()
+    done = agr(elsewhere, "list")
+    assert done.returncode == 0
+    [line] = done.stderr.decode().splitlines()
+    assert f"cannot read it: {bare / 'agroute'}: Git cannot use the repository {bare}" in line
+    assert "has no record" not in line and "Delete" not in line
+
+
+@pytest.mark.parametrize("what", ["missing", "self"])
+def test_the_migration_names_a_broken_store_json_link_when_the_checkout_is_gone(tmp_path, monkeypatch, what):
+    repo, linked = make_repo(tmp_path / "repo"), tmp_path / "linked"
+    git(repo, "worktree", "add", str(linked))
+    plan_route(linked)
+    store = repo / ".git/agroute"
+    (store / "plans.jsonl").write_text(LINE)
+    forget_repositories()
+    register(linked, store)
+    shutil.rmtree(linked)
+    place = store / "store.json"
+    place.unlink()
+    place.symlink_to("nowhere" if what == "missing" else place)
+    monkeypatch.chdir(make_repo(tmp_path / "elsewhere"))
+    done = migrate("--all-registered")
+    assert done.returncode == 3 and json.loads(done.stdout) == {"stores": []}, done.stderr
+    [line] = done.stderr.splitlines()
+    expected = f"{place} is a link to a missing file" if what == "missing" else f"{place}: Too many levels of symbolic links"
+    assert expected in line and "Delete" not in line
+    place.unlink()
+    done = migrate("--all-registered")
+    assert done.returncode == 0 and done.stderr == ""
+
+
+@pytest.mark.parametrize("what", ["missing", "self"])
+def test_a_list_and_the_migration_name_a_broken_store_json_link(tmp_path, monkeypatch, what):
+    stores = four_stores(tmp_path, monkeypatch)
+    place = stores["b"] / "store.json"
+    place.unlink()
+    place.symlink_to("nowhere" if what == "missing" else place)
+    expected = f"{place} is a link to a missing file" if what == "missing" else f"{place}: Too many levels of symbolic links"
+    line = migrated_all_but(migrate("--all-registered"), stores, "b")
+    assert expected in line and "has no record" not in line
+    done = agr(tmp_path / "elsewhere", "list")
+    assert done.returncode == 0
+    [line] = done.stderr.decode().splitlines()
+    assert expected in line and "has no record" not in line and "Delete" not in line
+    target = tmp_path / "identity.json"
+    target.write_text("{}")
+    place.unlink()
+    place.symlink_to(target)
+    assert trust.store_fault(tmp_path / "b", stores["b"]) is None
+
+
+@pytest.mark.parametrize("in_git", [False, True], ids=["plain", "in-git"])
+def test_the_migration_and_a_list_ask_to_approve_a_linked_store_named_agroute(tmp_path, monkeypatch, in_git):
+    holder = make_repo(tmp_path / "real") if in_git else tmp_path / "real"
+    target = holder / "agroute"
+    target.mkdir(parents=True)
+    project = tmp_path / "outside"
+    project.mkdir()
+    (project / ".agroute").symlink_to(target)
+    plan_route(project)
+    (target / "plans.jsonl").write_text(LINE)
+    approvals_file().unlink()
+    forget_repositories()
+    register(project, target)
+    elsewhere = make_repo(tmp_path / "elsewhere")
+    monkeypatch.chdir(elsewhere)
+    done = agr(elsewhere, "list")
+    assert done.returncode == 0
+    [line] = done.stderr.decode().splitlines()
+    assert "has no record" in line and f"--state-dir {target}" in line and "Git cannot use" not in line
+    done = migrate("--all-registered")
+    assert done.returncode == 3
+    [line] = done.stderr.splitlines()
+    assert "has no record" in line and f"--state-dir {target}" in line and "Git cannot use" not in line
+
+
+def test_git_dir_in_the_environment_does_not_make_another_repository_look_damaged(tmp_path, monkeypatch):
+    bare = tmp_path / "bare.git"
+    git(tmp_path, "init", "--bare", str(bare))
+    plan_route(bare)
+    (bare / "agroute/plans.jsonl").write_text(LINE)
+    approvals_file().unlink()
+    forget_repositories()
+    register(bare, bare / "agroute")
+    other = make_repo(tmp_path / "other")
+    elsewhere = make_repo(tmp_path / "elsewhere")
+    monkeypatch.chdir(elsewhere)
+    monkeypatch.setenv("GIT_DIR", str(other / ".git"))
+    done = migrate("--all-registered")
+    assert done.returncode == 3
+    [line] = done.stderr.splitlines()
+    assert "has no record" in line and "Git cannot use" not in line
+    done = agr(elsewhere, "list", env={"GIT_DIR": str(other / ".git")})
+    assert done.returncode == 0
+    [line] = done.stderr.decode().splitlines()
+    assert "has no record" in line and "Git cannot use" not in line
+
+
+@pytest.mark.parametrize("beside", ["HEAD", "objects", "refs"])
+def test_a_linked_store_beside_one_git_name_still_asks_for_approval(tmp_path, monkeypatch, beside):
+    holder = tmp_path / "real"
+    target = holder / "agroute"
+    target.mkdir(parents=True)
+    if beside == "HEAD":
+        (holder / "HEAD").write_text("title\n")
+    else:
+        (holder / beside).mkdir()
+    project = tmp_path / "outside"
+    project.mkdir()
+    (project / ".agroute").symlink_to(target)
+    plan_route(project)
+    (target / "plans.jsonl").write_text(LINE)
+    approvals_file().unlink()
+    forget_repositories()
+    register(project, target)
+    elsewhere = make_repo(tmp_path / "elsewhere")
+    monkeypatch.chdir(elsewhere)
+    done = agr(elsewhere, "list")
+    assert done.returncode == 0
+    [line] = done.stderr.decode().splitlines()
+    assert "has no record" in line and f"--state-dir {target}" in line and "Git cannot use" not in line
+    done = migrate("--all-registered")
+    assert done.returncode == 3
+    [line] = done.stderr.splitlines()
+    assert "has no record" in line and f"--state-dir {target}" in line and "Git cannot use" not in line
+
+
+def test_git_fault_gives_a_safe_status_command_to_paste(tmp_path, monkeypatch):
+    bare = tmp_path / "it's a bare.git"
+    git(tmp_path, "init", "--bare", str(bare))
+    plan_route(bare)
+    (bare / "agroute/plans.jsonl").write_text(LINE)
+    approvals_file().unlink()
+    forget_repositories()
+    register(bare, bare / "agroute")
+    (bare / "config").write_text("[[[")
+    elsewhere = make_repo(tmp_path / "elsewhere")
+    monkeypatch.chdir(elsewhere)
+    for done, expected_rc in ((agr(elsewhere, "list"), 0), (migrate("--all-registered"), 3)):
+        assert done.returncode == expected_rc
+        stderr = done.stderr.decode() if isinstance(done.stderr, bytes) else done.stderr
+        [line] = stderr.splitlines()
+        assert f"{bare / 'agroute'}: Git cannot use the repository {bare}" in line
+        assert "status` to see why)" in line
+        command = line.split("`")[1]
+        assert command.startswith("git -C ") and command.endswith(" status")
+        ran = paste(tmp_path, command.encode(), {})
+        assert ran.returncode != 0 and b"bad config line" in ran.stderr
+    odd = tmp_path / os.fsdecode(b"caf\xe9.git")
+    git(tmp_path, "init", "--bare", str(odd))
+    (odd / "agroute").mkdir()
+    (odd / "config").write_text("[[[")
+    fault = trust.git_fault(odd / "agroute")
+    assert fault is not None and "status` to see why)" in fault
+    command = fault.split("`")[1]
+    assert "$'" in command
+    ran = paste(tmp_path, command.encode(), {})
+    assert ran.returncode != 0 and b"bad config line" in ran.stderr
+
+
+def test_a_store_named_dot_agroute_beside_git_parts_and_a_linked_bare_repo(tmp_path, monkeypatch):
+    project = tmp_path / "archive"
+    project.mkdir()
+    (project / "HEAD").write_text("not a ref\n")
+    (project / "objects").mkdir()
+    (project / "refs").mkdir()
+    plan_route(project)
+    (project / ".agroute/plans.jsonl").write_text(LINE)
+    approvals_file().unlink()
+    forget_repositories()
+    register(project, project / ".agroute")
+    elsewhere = make_repo(tmp_path / "elsewhere")
+    monkeypatch.chdir(elsewhere)
+    for done, expected_rc in ((agr(elsewhere, "list"), 0), (migrate("--all-registered"), 3)):
+        assert done.returncode == expected_rc
+        stderr = done.stderr.decode() if isinstance(done.stderr, bytes) else done.stderr
+        [line] = stderr.splitlines()
+        assert "has no record" in line and "Git cannot use" not in line
+    real, link = tmp_path / "real.git", tmp_path / "link.git"
+    git(tmp_path, "init", "--bare", str(real))
+    plan_route(real)
+    (real / "agroute/plans.jsonl").write_text(LINE)
+    approvals_file().unlink()
+    link.symlink_to(real)
+    forget_repositories()
+    register(link, link / "agroute")
+    for done, expected_rc in ((agr(elsewhere, "list"), 0), (migrate("--all-registered"), 3)):
+        assert done.returncode == expected_rc
+        stderr = done.stderr.decode() if isinstance(done.stderr, bytes) else done.stderr
+        [line] = stderr.splitlines()
+        assert "has no record" in line and "Git cannot use" not in line
 
 
 # What a printed command approves
