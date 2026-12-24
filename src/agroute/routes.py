@@ -250,6 +250,7 @@ def waiting_stores(config) -> list[str]:
         if isinstance(item, dict) and isinstance(item.get("state_root"), str) and isinstance(item.get("capture_root"), str)
         and item["state_root"] != str(config.state_root)
         and same_name_in_utf8(item["state_root"] + item["capture_root"])
+        and repository_is_open(item["capture_root"], item["state_root"])
         and not registered_store_usable(item["capture_root"], item["state_root"])
     }
     return sorted(found)

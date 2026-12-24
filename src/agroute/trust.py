@@ -289,7 +289,8 @@ class DefaultStore:
         content and time, as two names of one file or when unpacked together. The path tells these
         apart, so a store in a renamed directory needs the user's approval again. The inode number does
         it when one directory was moved to the place of another. The device number is left out: it can
-        change with every start of the system, and an exchange across devices is a copy with a new time.
+        change with every start of the system. A move across devices is a copy with a new time, but a
+        mount can put another store with the same path, inode number, content and time in this place.
         """
         marker = self.path / "store.json"
         try:
@@ -629,7 +630,8 @@ class ConfigApproval:
     def approve(self, *, store_only: bool = False, without_review: bool = False) -> dict:
         """Record the approval of exactly the settings this object holds, and of its default store.
 
-        A store whose commands `report` cannot all show is approved only `without_review`.
+        A store whose commands `report` cannot all show is approved only `without_review`. The result
+        then has the reason in `commands_error`.
         """
         store = self._selected_store(store_only)
         store_waits = store is not None and store.report()["status"] == "pending"
@@ -638,8 +640,8 @@ class ConfigApproval:
             return self.report(store_only=store_only)
         if store_waits:
             store.with_approval([])  # one that nothing can approve gives that reason first
-        hidden = store.commands().get("commands_error") if store_waits and not without_review else None
-        if hidden is not None:
+        hidden = store.commands().get("commands_error") if store_waits else None
+        if hidden is not None and not without_review:
             raise AgRouteError(_printable(
                 f"config trust: agr cannot show every command stored in {store.path}: {hidden}. Nothing was approved. "
                 "If you know who made this state directory, add --without-review to approve it all the same. "
@@ -654,7 +656,10 @@ class ConfigApproval:
             if kept != entries:
                 _write_store(path, kept)
         self._approved = self._approved or settings
-        return self.report(store_only=store_only)
+        report = self.report(store_only=store_only)
+        if hidden is not None:
+            report["state_directory"]["commands_error"] = hidden
+        return report
 
     def withdraw(self, *, store_only: bool = False) -> dict:
         """Remove every approval recorded for this file in this repository, and that of its default

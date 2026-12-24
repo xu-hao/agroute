@@ -1253,7 +1253,9 @@ inherited stdin, and the route takes no messages.
 **Control socket.** While the worker runs, `agr exec` serves an `AF_UNIX` socket at
 `<state_root>/exec/<route_id>.sock` (or `$XDG_RUNTIME_DIR/agroute/<hash>/<route_id>.sock`
 when that path is too long for `AF_UNIX`); the directory is `0700` and the socket `0600`. `agr send` and
-`agr interrupt` compute this path and never use the one stored in the file below.
+`agr interrupt` compute this path and never connect to the one stored in the file below. When the path
+depends on `XDG_RUNTIME_DIR` and the running `agr exec` was started with another value, they stop at once
+with an error that names the value to set.
 `<state_root>/exec/<route_id>.json` (`agroute-exec-channel-v1`) records the host, the worker
 argv, working directory, output files, socket path, the worker's session id once the event
 stream reports it, and the `agr exec` process identity. A second `agr exec` on a route whose
@@ -1445,7 +1447,7 @@ The three commands print one JSON object:
 | `config_file`, `run_directory` | Where the file is and where its commands run: relative to the checkout when inside it, otherwise absolute |
 | `settings` | The covered settings and their exact values |
 | `digest` | SHA-256 of `format`, `repository`, `config_file`, `run_directory` and `settings`: the value that is recorded |
-| `state_directory` | `{"path": <directory>, "status": <status>}` for a {ref}`default state directory <default-store-approval>` that needs a record, otherwise `null`. The status is `absent` (nothing there that can hold a route), `created` (by `agroute`), `approved` (by you) or `pending`. It can also have `approvals_error`, and with `--check` it has `commands` when it is `pending`, and `commands_error` when they cannot all be read |
+| `state_directory` | `{"path": <directory>, "status": <status>}` for a {ref}`default state directory <default-store-approval>` that needs a record, otherwise `null`. The status is `absent` (nothing there that can hold a route), `created` (by `agroute`), `approved` (by you) or `pending`. It can also have `approvals_error`, and with `--check` it has `commands` when it is `pending`, and `commands_error` when they cannot all be read. After `--without-review` it has the same `commands_error` |
 | `approvals_path` | The approval file |
 | `approvals_error` | Present when the approval file cannot be used |
 | `removed` | `agr config untrust` only: the number of approvals withdrawn |
@@ -1562,7 +1564,7 @@ part that this version does not create, for one with the unfinished change of a 
 one that uses write-ahead logging, which cannot be read without writing files beside it. `agr config
 trust` then approves nothing and gives the reason. If you know who made the directory, for example an
 earlier version of `agr` in your own project, `agr config trust --without-review` approves it all the
-same. `--check` changes nothing in the state directory. It exits 0 also when something waits, so a
+same, and still prints the reason in `commands_error`. `--check` changes nothing in the state directory. It exits 0 also when something waits, so a
 script has to read `status`.
 
 **Only the state directory.** `agr config trust --store-only` approves the state directory and leaves
@@ -1578,7 +1580,7 @@ work here too. `agr hook` prints `{}` and exits 0. Lists, hooks and calibration 
 repositories skip one without a record. `agr list`, `agr show` and `agr tui`, and
 `scripts/migrate-routes.py --all-registered`, then print one line on standard error with the number
 of these directories, their paths, and the command that approves each one:
-`agr config trust --store-only --state-dir PATH`. It works in every directory, and approves no settings.
+`agr config trust --store-only --state-dir PATH`. It works in every directory whose `agroute.toml` can be read, and approves no settings.
 Add `--check` to see the stored commands first. JSON on standard output stays valid. The list of known
 repositories is not a record, because only looking at a directory adds it there.
 
@@ -1632,7 +1634,7 @@ select a directory that came with downloaded files. Use an absolute path there.
   in such a directory, which can also run commands. A record or an approval also does not follow
   later changes inside the state directory: files that you unpack over an existing one, a
   `git pull` that changes a committed one you approved, or another disk image with the same
-  `store.json`, path and time that you mount in its place, are used. Delete `agroute` in the Git
+  `store.json`, path, inode number and time that you mount in its place, are used. Delete `agroute` in the Git
   directory, or `.agroute`, before you use `agr` in files you do not trust.
 
 **Limits.** The approval records your consent to settings that a repository ships. It is not a
@@ -1725,9 +1727,13 @@ as not set.
 **Paths that cannot be read.** A configuration file that is not UTF-8, or a configured path that can
 never be read, such as a symbolic link that leads back to itself, stops the command with an error
 that names the path. So does a missing permission for a file or directory that the command needs.
-Hooks then do nothing. Two cases are left out without a message: a registered repository without
+Hooks then do nothing. When the `.agroute` of a project outside Git links back to itself, commands that
+write fail also with `--state-dir`, because the identity of the project is stored there; the error names
+the link. Two cases are left out without a message: a registered repository without
 permission, in lists and in the calibration, and an agent directory from `AGROUTE_CODEX_STATE_DIR` or
 `AGROUTE_AGY_STATE_DIR`, where no agents are then found.
+A damaged state directory or database of a registered repository is another case: lists leave it out and
+name it on standard error.
 
 **Options for every command.** `--config`, `--state-dir`, `--no-user-config`, `--now` and `--json` have
 the same effect before the command, between a command and its subcommand, and after them. If an
@@ -2611,9 +2617,9 @@ python scripts/migrate-routes.py --directory /path/to/repo --json
 python scripts/migrate-routes.py --all-registered --json
 ```
 
-With `--all-registered`, the script leaves out four kinds of state directory, migrates all others, and
-then exits 3. It names them on standard error, also with `--json`. The first two kinds get one line
-each, with the number and the paths. The third gets one line for each project:
+With `--all-registered`, the script leaves out five kinds of state directory, migrates all others, and
+then exits 3. It names them on standard error, also with `--json`. The first three kinds get one line
+each, with the number and the paths. The others get one line for each project or state directory:
 
 - One that waits for {ref}`your approval <default-store-approval>`. Run the command that the line prints.
 - One whose last used checkout is gone, or has another project in its place, for example a moved
@@ -2621,6 +2627,8 @@ each, with the number and the paths. The third gets one line for each project:
   worktree of it. If no checkout is left, as for a removed submodule, go to the Git directory that
   holds the state directory and run
   `GIT_WORK_TREE=. python /path/to/agroute/scripts/migrate-routes.py` there.
+- One whose path is not ASCII, when Python reads file names in another encoding than UTF-8. Start the script
+  with `python -X utf8`.
 - One of a project whose `agroute.toml` or identity file cannot be used. Correct the file that the
   line names.
 - One that is damaged or that `agr` refuses, for example a `store.json` or database that cannot be read. The

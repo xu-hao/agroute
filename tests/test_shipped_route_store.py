@@ -870,6 +870,23 @@ def test_calibration_uses_no_numbers_from_a_waiting_store(tmp_path, monkeypatch)
     assert pools and routes == [route]
 
 
+def test_a_checkout_that_is_gone_or_links_to_itself(tmp_path, capsys, monkeypatch):
+    repo = tmp_path / "repo"
+    git(tmp_path, "init", str(repo))
+    route = plan_route(repo)
+    _, waiting, _ = ship(tmp_path, "bare")
+    forget_repositories()
+    (tmp_path / "loop").symlink_to("loop")
+    register(tmp_path / "gone", repo / ".git" / "agroute")
+    register(tmp_path / "loop", waiting)
+    elsewhere(tmp_path, monkeypatch)
+    # The list shows a store without its checkout. The calibration does not use it.
+    code, out, err = run(capsys, "list", "--json")
+    assert code == 0 and [row["route_id"] for row in json.loads(out)["routes"]] == [route]
+    assert str(waiting) in err
+    assert _collect_telemetry_sources(Router(include_user_config=False).config)[2] == []
+
+
 def test_a_store_in_the_home_directory_is_approved_without_its_settings(tmp_path, capsys, monkeypatch, marker):
     home = tmp_path / "home"
     home.mkdir()

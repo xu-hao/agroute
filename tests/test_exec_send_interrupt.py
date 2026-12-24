@@ -25,6 +25,7 @@ from agroute.cli import main
 from agroute.exec_channel import EXEC_CHANNEL_FORMAT, channel_paths, load_channel_meta, write_channel_meta
 from agroute.liveness import is_process_alive
 from agroute.route_store import ROUTE_ATTACH_FORMAT, read_route_records
+from agroute.trust import _shell_word
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -385,6 +386,37 @@ def test_send_and_interrupt_refuse_routes_without_a_live_channel(harness, monkey
     assert proc.returncode == 0 and stdout.decode().strip() == "plain worker"
     rc, _, err = harness.cli("send", rid, "hello")
     assert rc == 1 and "without an input channel" in err
+
+
+def test_a_shell_with_another_runtime_directory_is_told_which_one_to_set(harness, monkeypatch):
+    monkeypatch.setenv("FAKE_STEPS", "60")
+    store = harness.tmp / ("long" * 25)
+    harness.router = Router(harness.cfg, project=harness.repo, state_directory=store, include_user_config=False)
+    harness.flags += ["--state-dir", str(store)]
+    short = os.environ["XDG_RUNTIME_DIR"]
+    runtime = Path(short) / "a \x1b"
+    runtime.mkdir()
+    rid = harness.plan("claude", "claude-opus-5-5", "high")
+    monkeypatch.chdir(runtime)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", ".")  # a relative path is stored as an absolute one
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "agroute", "exec", rid, *harness.flags, "--output-file", str(harness.tmp / "out")],
+        stdin=subprocess.DEVNULL, start_new_session=True,
+    )
+    harness.procs.append(proc)
+    _wait(lambda: harness.entries("turn_started") == ["first task"], what="claude turn")
+    assert len(os.fsencode(store / "exec" / f"{rid}.sock")) > 100
+    for other in (None, short):
+        monkeypatch.delenv("XDG_RUNTIME_DIR") if other is None else monkeypatch.setenv("XDG_RUNTIME_DIR", other)
+        for argv in (["interrupt", rid], ["send", rid, "again"]):
+            started = time.monotonic()
+            rc, _, err = harness.cli(*argv)
+            assert rc == 1 and f"set XDG_RUNTIME_DIR={_shell_word(runtime)} and try again" in err
+            assert "\x1b" not in err and time.monotonic() - started < 10
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    rc, sent, err = harness.cli("interrupt", rid)
+    assert rc == 0 and sent["mode"] == "live", err
+    assert proc.wait(timeout=20) == 1
 
 
 def test_send_reads_message_from_stdin(harness, monkeypatch):

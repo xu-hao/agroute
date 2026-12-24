@@ -168,7 +168,7 @@ def require_own_schema(db: sqlite3.Connection, root: Path) -> None:
 
 
 def review_route_records(root: Path) -> tuple[list[dict], int]:
-    """`read_route_records` for a store that the user has not approved yet, and how many it leaves out.
+    """The records of a store that the user has not approved yet, and how many cannot be read.
 
     Raises when a later run could read something else, or when reading would change the store.
     """
@@ -183,11 +183,13 @@ def review_route_records(root: Path) -> tuple[list[dict], int]:
             raise AgRouteError(f"{path} uses write-ahead logging, so reading it would write files beside it")
         with _connect(root, writable=False, repair=False) as db:
             [(result,)] = db.execute("PRAGMA integrity_check(1)").fetchall()
-            [(stored,)] = db.execute("SELECT count(*) FROM route_events").fetchall()
+            # One read gives both results, so a process that writes meanwhile cannot make them differ.
+            events = [_event_record(payload) for (payload,) in db.execute("SELECT payload FROM route_events ORDER BY sequence")]
         if result != "ok":
             raise AgRouteError(f"{path} is damaged: {result}")
-        records = read_route_records(root, repair=False)
-        return records, stored - len(records)
+        # Every other reader ignores a database that is a symbolic link.
+        records = [] if path.is_symlink() else [record for record in events if record is not None]
+        return records, len(events) - len(records)
     return [], 0
 
 
@@ -276,12 +278,12 @@ def _event_record(payload) -> dict | None:
     return record
 
 
-def read_route_records(root: Path, *, repair: bool = True) -> list[dict]:
+def read_route_records(root: Path) -> list[dict]:
     """Read all route and close events from `<state_root>/routes.sqlite3`."""
     db_path = root / DATABASE
     if db_path.is_symlink() or not db_path.is_file():
         return []
-    with _connect(root, writable=False, repair=repair) as db:
+    with _connect(root, writable=False) as db:
         if db is None:
             return []
         rows = (_event_record(payload) for (payload,) in db.execute("SELECT payload FROM route_events ORDER BY sequence"))
@@ -398,7 +400,6 @@ def index_row(sequence: int, record: dict | None) -> tuple:
             turn_seq = raw_turn if type(raw_turn) is int and raw_turn > 0 else 0
             extra = f"{turn_seq}:{record['event']}"
     else:
-        route_id = str(record.get("route_id") or "") or None
         if route_id:
             kind = "plan"
             at = normalize_iso_utc(record["created_at"]) if _text(record.get("created_at")) else None

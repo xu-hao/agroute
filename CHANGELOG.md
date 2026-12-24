@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Clearer errors around state directories (#327).** `agr send` and `agr interrupt` waited or said that
+  there is no live worker when the worker was started with another `XDG_RUNTIME_DIR`. They now stop at
+  once and name the value to set. `agr exec` and `agr send` no longer end with a traceback for a stored
+  route ID that is not text. `agr config trust --without-review` also prints why the stored commands could
+  not be shown, and `--check` no longer prints a negative number of unreadable records while another
+  process writes. Lists no longer name a project outside Git whose `.agroute` has no permission. When that
+  directory links back to itself, a command with `--state-dir` that has to write now names the link.
+
 - **Honor options given before the command (#325).** `agr --state-dir DIR list` ignored the option
   without a message and used the default store; the same held for `--config`, `--no-user-config`,
   `--now` and `--json`, and between `agr config` or `agr usage` and their subcommands. These options
@@ -10,7 +18,7 @@
   configuration, prompt or usage file that is not valid UTF-8, for a configuration, state, shared or
   client directory whose symbolic link leads back to itself, and for a directory without permission.
   It now stops with an error that names the path. Hooks still never fail. A registered repository
-  without permission is left out and no longer stops commands in the others. `agr exec` starts no
+  without permission is left out without a message and no longer stops commands in the others. `agr exec` starts no
   worker when it cannot write to the state directory, and returns the exit code of the worker when
   the directory becomes closed later. A project `agroute.toml` that links to itself was ignored
   without a message and is now an error.
@@ -117,7 +125,8 @@
   reads its quota gives the error "ended without a quota response", no longer sometimes "Broken pipe".
 
 - **Damaged stores and busy locks stop less (#317).** `agr list`, `agr show` and `agr tui` leave out a
-  state directory of another repository that cannot be read, and name it. `agr exec` never stops a worker, or
+  damaged state directory or database of another repository, and name it. One without permission is left
+  out without a message (#324). `agr exec` never stops a worker, or
   changes its exit code, because it could not store something. `agr hook` waits at most four seconds for
   locks. `agr send` uses only the socket path that it computes, and a stored route is found only under its
   own route ID.

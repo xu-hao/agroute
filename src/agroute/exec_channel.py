@@ -29,6 +29,7 @@ import time
 
 from .files import atomic_write, locked, parse_json, read_regular, resolve_path
 from .liveness import capture_process_identity, is_process_alive
+from .trust import _shell_word
 from .validation import AgRouteError
 
 EXEC_CHANNEL_FORMAT = "agroute-exec-channel-v1"
@@ -727,8 +728,9 @@ def read_stdin_prompt(stream=None, *, wait_s: float = _STDIN_PROMPT_WAIT_S) -> s
 
 # -- control socket and state ----------------------------------------------------------------
 
-def channel_paths(state_root: Path, route_id: str) -> tuple[Path, Path | None]:
-    """Return `(metadata_path, socket_path)`; the socket moves to `$XDG_RUNTIME_DIR` when too long."""
+def channel_paths(state_root: Path, route_id: str, *, runtime: str | None = None) -> tuple[Path, Path | None]:
+    """Return `(metadata_path, socket_path)`; the socket moves to `runtime`, by default `$XDG_RUNTIME_DIR`,
+    when too long."""
     if not route_id or route_id != Path(route_id).name or "\0" in route_id:
         raise AgRouteError(f"exec: route ID {route_id!r} is not a plain file name")
     run_dir = Path(state_root) / "exec"
@@ -736,7 +738,7 @@ def channel_paths(state_root: Path, route_id: str) -> tuple[Path, Path | None]:
     sock = run_dir / f"{route_id}.sock"
     if len(os.fsencode(str(sock))) < _SOCKET_PATH_LIMIT:
         return meta, sock
-    runtime = os.environ.get("XDG_RUNTIME_DIR")
+    runtime = runtime or os.environ.get("XDG_RUNTIME_DIR")
     if runtime:
         digest = hashlib.sha256(os.fsencode(Path(state_root).resolve())).hexdigest()[:16]
         alt = Path(runtime) / "agroute" / digest / f"{route_id}.sock"
@@ -1033,6 +1035,20 @@ def exec_meta_alive(meta: dict | None) -> bool:
     return isinstance(proc, dict) and is_process_alive(proc)
 
 
+def _other_runtime(state_root: Path, route_id: str, meta: dict, socket_path: Path | None) -> str | None:
+    """The `XDG_RUNTIME_DIR` with which a live `agr exec` serves another socket than `socket_path`, or `None`."""
+    stored = meta.get("socket")
+    if not isinstance(stored, str) or not exec_meta_alive(meta):
+        return None
+    place = Path(stored)  # RUNTIME/agroute/DIGEST/ROUTE.sock
+    if not place.is_absolute() or len(place.parents) < 3:
+        return None
+    if socket_path is not None and place == socket_path.absolute():
+        return None
+    runtime = str(place.parents[2])
+    return runtime if channel_paths(state_root, route_id, runtime=runtime)[1] == place else None
+
+
 def new_channel_meta(route_id: str, host: str, worker_argv: list[str], *, cwd, output_file, stderr_file,
                      socket_path: Path | None, steerable: bool, reason: str | None,
                      session_id: str | None) -> dict:
@@ -1044,7 +1060,7 @@ def new_channel_meta(route_id: str, host: str, worker_argv: list[str], *, cwd, o
         "cwd": str(resolve_path(cwd, "--cwd")) if cwd else os.getcwd(),
         "output_file": str(resolve_path(output_file, "--output-file")) if output_file else None,
         "stderr_file": str(resolve_path(stderr_file, "--stderr-file")) if stderr_file else None,
-        "socket": str(socket_path) if socket_path is not None else None,
+        "socket": str(socket_path.absolute()) if socket_path is not None else None,
         "steerable": steerable,
         "reason": reason,
         "session_id": session_id,
@@ -1096,6 +1112,12 @@ def deliver(config, target: dict, op: str, message: str | None, *, exec_command:
         if not reply.get("ok"):
             raise AgRouteError(f"{op}: {reply.get('error')}")
         return {"route_id": route_id, "action": op, "mode": "live", **{k: v for k, v in reply.items() if k != "ok"}}
+    runtime = _other_runtime(state_root, route_id, meta, socket_path) if reply is None else None
+    if runtime is not None:
+        raise AgRouteError(
+            f"{op}: the agr exec of route '{route_id}' was started with another XDG_RUNTIME_DIR; "
+            f"set XDG_RUNTIME_DIR={_shell_word(runtime)} and try again"
+        )
     if op == "interrupt":
         raise AgRouteError(f"interrupt: route '{route_id}' has no live agr exec worker")
     if not meta.get("steerable"):

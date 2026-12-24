@@ -229,6 +229,10 @@ def identity_locked(config):
             path.parent.mkdir(parents=True, exist_ok=True)
         handle = path.open("rb" if read_only_lock else "a+b")
     except OSError as exc:
+        try:
+            resolve_path(config.identity_path.parent, "state")
+        except AgRouteError as unreadable:  # such as a link to itself, where no other store helps
+            raise StoreWriteError(str(unreadable)) from exc
         raise store_write_error(config, path, exc) from exc
     with handle, locked(handle, path):
         check(config)

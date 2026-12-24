@@ -1,6 +1,6 @@
 """State directories after a killed command, with damaged or shipped parts, and with busy locks (#317)."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 import fcntl
 import json
 import os
@@ -16,8 +16,9 @@ import time
 
 import pytest
 
-from agroute import AgRouteError, files, route_store, state
+from agroute import AgRouteError, ConfigApprovalError, Router, files, route_store, routes, state
 from agroute.cli import main
+from agroute.liveness import capture_process_identity
 from agroute.route_store import append_route_records
 from test_path_edge_cases import agr, agr_ok, git, make_repo, own_programs, script  # own_programs: a clean PATH
 from test_shipped_route_store import (
@@ -107,6 +108,30 @@ def test_a_journal_that_arrives_during_a_review_is_left_alone(tmp_path, monkeypa
     with pytest.raises(AgRouteError):
         route_store.review_route_records(store)
     assert (store / "routes.sqlite3-journal").stat().st_size
+
+
+def test_a_review_counts_and_reads_the_same_records(tmp_path, monkeypatch):
+    _, store, route = shipped(tmp_path, "plain")
+    real = route_store._connect
+
+    @contextmanager
+    def connect_before_a_write(*args, **kwargs):
+        with real(*args, **kwargs) as db:
+            yield db
+        with closing(database(store)) as other:
+            other.execute("INSERT INTO route_events(payload) VALUES ('{}')")
+
+    monkeypatch.setattr(route_store, "_connect", connect_before_a_write)
+    records, unreadable = route_store.review_route_records(store)
+    assert [record["route_id"] for record in records] == [route] and unreadable == 0
+
+
+def test_a_review_reads_no_record_through_a_linked_database(tmp_path):
+    _, store, _ = shipped(tmp_path, "plain")
+    path = store / "routes.sqlite3"
+    path.rename(tmp_path / "elsewhere.sqlite3")
+    path.symlink_to(tmp_path / "elsewhere.sqlite3")
+    assert route_store.review_route_records(store) == ([], 1)
 
 
 def test_a_store_that_waits_is_never_opened_for_writing(tmp_path, marker):
@@ -291,6 +316,16 @@ def test_the_printed_commands_work_elsewhere_with_a_relative_git_directory(tmp_p
     assert shown["status"] == "approved"
 
 
+def test_a_printed_command_keeps_a_relative_git_directory_of_a_router_elsewhere(tmp_path, monkeypatch):
+    project, store, _ = shipped(tmp_path, "shipped.git", "bare")
+    monkeypatch.setenv("GIT_DIR", project.name)
+    with pytest.raises(ConfigApprovalError) as error:
+        Router(project=project.parent).list_routes()
+    monkeypatch.delenv("GIT_DIR")
+    shown = json.loads(paste(tmp_path, str(error.value).splitlines()[-1], {}).stdout)["state_directory"]
+    assert (shown["path"], shown["status"]) == (str(store), "approved")
+
+
 # What a record covers
 
 
@@ -381,18 +416,22 @@ def test_an_index_that_names_the_event_of_another_route_is_not_followed(tmp_path
     agr_ok(project, "list")
 
 
+@pytest.mark.parametrize("index", ["kept", "rebuilt"])
 @pytest.mark.parametrize("number", [5, True, ["x"], {}])
-def test_a_route_id_that_is_no_text_gives_an_error(tmp_path, marker, number):
+def test_a_route_id_that_is_no_text_gives_an_error(tmp_path, marker, number, index):
     project, store, _ = shipped(tmp_path, "plain")
     plan = stored_plan(store)
     plan["route_id"] = number
     with closing(database(store)) as db:
         db.execute("UPDATE route_events SET payload = ?", (json.dumps(plan).encode(),))
+    if index == "rebuilt":
+        rebuild(store, "route_index", "SELECT 1")
     agr_ok(project, "config", "trust", "--check")
     agr_ok(project, "config", "trust", "--without-review")
     agr_ok(project, "list")
-    done = agr(project, "exec", str(number), "--no-channel")
-    assert done.returncode == 1 and b"unknown planned route" in done.stderr and not marker.exists()
+    for argv in (["exec", str(number), "--no-channel"], ["send", str(number), "x"], ["interrupt", str(number)]):
+        done = agr(project, *argv)
+        assert done.returncode == 1 and b"unknown planned route" in done.stderr and not marker.exists()
 
 
 def test_a_message_goes_only_to_the_socket_of_the_route(tmp_path):
@@ -408,6 +447,11 @@ def test_a_message_goes_only_to_the_socket_of_the_route(tmp_path):
             assert agr(project, *argv).returncode == 1
             with pytest.raises(TimeoutError):
                 server.accept()
+        # Also while the stored process runs, nobody is told to use the directory of that program.
+        resumable(store, route, ["codex", "exec", "--json", "--", "x"], socket=str(address.parent / "a/b/c" / address.name),
+                  exec_process=capture_process_identity(os.getpid()))
+        done = agr(project, "interrupt", route)
+        assert done.returncode == 1 and b"no live agr exec worker" in done.stderr
 
 
 @pytest.mark.parametrize("change, reason", [
@@ -498,7 +542,9 @@ def test_a_store_that_could_read_differently_later_is_approved_only_without_a_re
     done = agr(project, "config", "trust")
     assert done.returncode == 1 and reason.encode() in done.stderr and b"--without-review" in done.stderr
     assert snapshot(store) == before and entries() == []
-    assert json.loads(agr_ok(project, "config", "trust", "--without-review"))["status"] == "approved"
+    approved = json.loads(agr_ok(project, "config", "trust", "--without-review"))
+    assert approved["status"] == "approved" and reason in approved["state_directory"]["commands_error"]
+    assert "commands_error" not in json.loads(agr_ok(project, "config", "trust"))["state_directory"]
 
 
 def test_a_depth_limit_gives_every_reader_the_same_answer():
@@ -594,6 +640,25 @@ def test_a_worker_goes_on_when_nothing_can_be_stored(tmp_path, monkeypatch, capf
     monkeypatch.setattr(routes, "append_route_records", full)
     assert main(["exec", route, "--no-channel", "--no-user-config"]) == 0
     assert marker.exists() and "No space left on device" in capfd.readouterr().err
+
+
+def test_the_start_of_a_worker_is_stored_later_when_the_store_was_busy(tmp_path, monkeypatch, capfd, marker):
+    repo = make_repo(tmp_path / "repo")
+    route = plan_route(repo)
+    monkeypatch.chdir(repo)
+    real, calls = append_route_records, []
+
+    def busy_once(root, records, **kwargs):
+        calls.append(records)
+        if len(calls) == 1:
+            raise AgRouteError("database is locked")
+        return real(root, records, **kwargs)
+
+    monkeypatch.setattr(routes, "append_route_records", busy_once)
+    assert main(["exec", route, "--no-channel", "--no-user-config"]) == 0
+    assert marker.exists() and "database is locked" in capfd.readouterr().err
+    stored = route_store.read_route_records(repo / ".git" / "agroute")
+    assert [record["format"] for record in stored[-2:]] == ["agroute-route-attach-v1", "agroute-route-ended-v1"]
 
 
 @pytest.mark.parametrize("busy", ["project lock", "usage.lock", "shared directory", "database"])
