@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Clear a Claude rejection without a limit type, and keep internal probe times out of the shared
+  cache (#341).** A Claude `rate_limit_event` rejection without `rateLimitType` and without an error
+  message is now cleared by a later full probe reporting both shared windows or by a newer accepted
+  assistant turn, while partial reports still keep it in place. Non-limit future windows no longer
+  trigger an extra probe on a fresh free plan. Internal `seen_until` and `late_until` fields now stay
+  in the store and are omitted from the shared cache and `agr usage clear`, and `probe_usage` reads
+  Claude transcripts using its given `now` timestamp.
+
 - **Do not offer an agent on a free plan (#329).** After a paid subscription ended, `agr` ignored the
   report of a free plan and kept the last paid one, so Codex still showed `pro-100` and `OK`, and
   `agr candidates` still offered it with the credit of that plan. A report of a free plan now

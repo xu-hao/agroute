@@ -721,6 +721,9 @@ candidate cells with the fields supported by the current `howhard` candidate con
 - `rate_limited` and `cooldown_until`: active rate-limit state and expiry timestamp.
 - `scope_availability.plan-report`: `observed_at` is the time of the newest report that named a plan.
   This entry is not a quota window. It stands there so that older releases can still read the file.
+- `scope_availability.seen-until`: `event_id` records the future time up to which a probe has settled
+  later session or shared evidence. This entry is not a quota window; it stays in the store for
+  compatibility with older releases and is hidden from output and the shared cache.
 
 An agent adapter can resolve more than one consumed quota pool for a model, such as
 a Claude model-specific pool and a shared pool, or independent multi-provider pools such as
@@ -734,11 +737,11 @@ in multi-bucket Antigravity state an absent or expired `3p` tier never falls bac
 A time later than now never wins against a new probe. After the computer clock is moved back, one
 successful `agr usage probe`, or the next automatic one, replaces the stored data that it reports. Session
 lines and shared data with a later time count only when that time has come, with one exception: when they
-show an agent at its limit, on a free plan or logged out, the agent is left out until a probe
-settles it. A stored limit that a probe does not report stays, and only evidence later than that probe
-replaces it. So after a clock change an agent can be left out for too long, but it is not offered while its
-last known state is at its limit. Data from before the change has the time `unknown`, in JSON `null`.
-A session line with an invalid time is ignored.
+are more than 5 seconds later than now and show an agent at its limit, on a free plan or logged out, the
+agent is left out until a probe settles it. A stored limit that a probe does not report stays, and only
+evidence later than that probe replaces it. So after a clock change an agent can be left out for too long,
+but it is not offered while its last known state is at its limit. Data from before the change has the time
+`unknown`, in JSON `null`. A session line with an invalid time is ignored.
 
 Window evaluation is time-aware: any window or cooldown with `now >= reset_at` expires
 automatically at evaluation time. When Antigravity reports a window with `100%` remaining
@@ -856,7 +859,10 @@ individually; recognized limits still apply and probe JSON includes `warnings`.
 A `rejected`, `rate_limited`, `exhausted`, or numeric 429 rate-limit status is availability
 evidence even without a percentage. `seven_day` names the weekly quota and `five_hour`
 the session quota; model scopes affect only that model. Unscoped credit/entitlement
-rejections affect the whole agent. Scoped access/credit evidence is stored separately in
+rejections affect the whole agent. An unscoped availability rejection without a limit type and without
+an error message stays until cleared by an unwindowed accepted/allowed event, a newer accepted assistant
+turn, or a newer full probe reporting both `session_5h` and `weekly_7d`; partial single-window quota
+counters still leave it active. Scoped access/credit evidence is stored separately in
 `scope_availability`, so partial session or weekly counters cannot erase it. A matching
 unwindowed accepted/allowed event can restore that scope. `overageStatus: rejected` supplies
 no overage fallback.

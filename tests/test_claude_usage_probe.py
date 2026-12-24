@@ -1002,3 +1002,82 @@ def test_untimed_null_report_cannot_be_superseded_in_any_stream_order(tmp_path, 
     router, _ = setup(tmp_path)
     with pytest.raises(AgRouteError, match="rate_limits: null"):
         router.usage_ingest("claude", "\n".join(json.dumps(events[i]) for i in order), now=T2)
+
+
+def test_unscoped_rejection_without_error_is_cleared_by_full_probe_or_accepted_turn(tmp_path):
+    # 1. A full probe reporting both shared windows clears an unscoped rejection without error,
+    #    unless the probe itself still reports a rejection.
+    router, script = setup(tmp_path, usage([limit("session", 5), limit("weekly_all", 10)]))
+    router.usage_ingest("claude", json.dumps(event(kind=None, timestamp=T1)), now=T1)
+    assert not router.usage_show("claude", now=T1)["agents"]["claude"]["eligible_as_target"]
+    still_rejected = "\n".join([
+        json.dumps(usage([limit("session", 5), limit("weekly_all", 10)])),
+        json.dumps(event(kind=None, timestamp=T2)),
+    ])
+    script.write_text("print(" + repr(still_rejected) + ")\n")
+    router.usage_probe("claude", now=T2)
+    assert not router.usage_show("claude", now=T2)["agents"]["claude"]["eligible_as_target"]
+
+    recovered_at = "2026-11-09T12:25:00Z"
+    script.write_text("print(" + repr(json.dumps(usage([limit("session", 5), limit("weekly_all", 10)]))) + ")\n")
+    router.usage_probe("claude", now=recovered_at)
+    state = router.usage_show("claude", now=recovered_at)["agents"]["claude"]
+    assert state["eligible_as_target"] and state["availability"].get("status") != "rejected"
+
+    # 2. A newer accepted turn in a transcript clears both transcript and stored rejections without error,
+    #    while an older turn or synthetic error turn leaves the rejection intact.
+    older_turn = {
+        "type": "assistant", "timestamp": T0,
+        "message": {"role": "assistant", "model": "claude-sonnet-4-6", "content": [{"type": "text", "text": "old"}]},
+    }
+    synthetic_turn = {
+        "type": "assistant", "timestamp": T2, "isApiErrorMessage": True,
+        "message": {"role": "assistant", "model": "<synthetic>", "content": [{"type": "text", "text": "err"}]},
+    }
+    accepted_turn = {
+        "type": "assistant", "timestamp": recovered_at,
+        "message": {"role": "assistant", "model": "claude-sonnet-4-6", "content": [{"type": "text", "text": "ok"}]},
+    }
+
+    (tmp_path / "r2").mkdir()
+    router2, _ = setup(tmp_path / "r2", usage([limit("session", 5), limit("weekly_all", 10)]))
+    path = transcript(event(kind=None, timestamp=T1))
+    path.write_text(path.read_text() + json.dumps(older_turn) + "\n" + json.dumps(synthetic_turn) + "\n")
+    assert not router2.usage_show("claude", now=T2)["agents"]["claude"]["eligible_as_target"]
+    path.write_text(path.read_text() + json.dumps(accepted_turn) + "\n")
+    assert router2.usage_show("claude", now=recovered_at)["agents"]["claude"]["eligible_as_target"]
+    # Touching the transcript after clearing must not replay the old rejection.
+    path.write_text(path.read_text() + json.dumps({"type": "assistant", "message": "fixture"}) + "\n")
+    assert router2.usage_show("claude", now=recovered_at)["agents"]["claude"]["eligible_as_target"]
+
+    # Stored rejection via ingest cleared by a later accepted turn in a transcript.
+    (tmp_path / "r3").mkdir()
+    router3, _ = setup(tmp_path / "r3", usage([limit("session", 5), limit("weekly_all", 10)]))
+    path.unlink()
+    router3.usage_ingest("claude", json.dumps(event(kind=None, timestamp=T1)), now=T1)
+    assert not router3.usage_show("claude", now=T1)["agents"]["claude"]["eligible_as_target"]
+    transcript(accepted_turn)
+    assert router3.usage_show("claude", now=recovered_at)["agents"]["claude"]["eligible_as_target"]
+
+
+@pytest.mark.parametrize("kind", ["rejection", "login"])
+def test_probe_usage_uses_given_now_for_claude_transcripts(tmp_path, kind):
+    reset = "2026-12-01T17:00:00Z"
+    router, _ = setup(tmp_path, usage([
+        limit("session", 5, resets_at=reset),
+        limit("weekly_all", 10, resets_at=reset),
+    ]))
+    future_ts = "2026-12-01T12:01:03Z"
+    entry = event(kind="five_hour", timestamp=future_ts) if kind == "rejection" else {
+        "timestamp": future_ts, "type": "assistant", "error": "authentication_failed",
+        "isApiErrorMessage": True,
+        "message": {"model": "<synthetic>", "content": [{"type": "text", "text": "Failed to authenticate. API Error: 401"}]},
+    }
+    if kind == "rejection":
+        entry["rate_limit_info"]["resetsAt"] = reset
+    path = transcript(entry)
+    t_future = datetime.fromisoformat("2026-12-01T12:01:03+00:00").timestamp()
+    os.utime(path, (t_future, t_future))
+    router.usage_probe("claude", now="2026-12-01T12:01:00Z")
+    assert router.usage_show("claude", now="2026-12-01T12:01:00Z")["agents"]["claude"]["eligible_as_target"] is True
+    assert router.usage_show("claude", now=future_ts)["agents"]["claude"]["eligible_as_target"] is False

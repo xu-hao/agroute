@@ -467,3 +467,131 @@ def test_a_settled_line_from_the_future_does_not_count_again(claude, transcripts
         assert claude(at(1), subscriptionType="pro")["eligible_as_target"] is True
     transcripts("late", line, 120)
     assert shown(router, at(2), "claude")["eligible_as_target"] is True
+
+
+def test_a_future_claude_rejection_without_limit_type_clears_after_full_probe(tmp_path, monkeypatch, transcripts):
+    from agroute.adapters import ClaudeAdapter, get_adapter
+
+    monkeypatch.setattr(get_adapter("claude"), "probe_usage", ClaudeAdapter.probe_usage.__get__(get_adapter("claude")))
+    monkeypatch.setattr("agroute.adapters.shutil.which", lambda name: name)
+    real_run = usage.subprocess.run
+    quota = {
+        "type": "rate_limit_event",
+        "rate_limit_info": {
+            "status": "allowed",
+            "rateLimitType": "five_hour",
+            "unifiedWindows": {
+                "five_hour": {"utilization": 0.1, "resetsAt": 1796162400, "status": "allowed"},
+                "seven_day": {"utilization": 0.2, "resetsAt": 1796767200, "status": "allowed"},
+            },
+        },
+    }
+
+    def run(argv, *args, **kwargs):
+        if argv[0] != "claude":
+            return real_run(argv, *args, **kwargs)
+        out = {"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "pro"} if argv[1:3] == ["auth", "status"] else quota
+        return usage.subprocess.CompletedProcess(argv, 0, json.dumps(out), "")
+
+    monkeypatch.setattr("agroute.adapters.subprocess.run", run)
+    router = Router(project=tmp_path)
+    transcripts("late", json.dumps({
+        "timestamp": at(60), "type": "rate_limit_event",
+        "rate_limit_info": {"status": "rejected", "resetsAt": 4070912400},
+    }) + "\n", 60)
+    assert shown(router, at(0), "claude")["eligible_as_target"] is False
+    result = router.candidates("claude", include_agents=["claude"], now=at(1))
+    assert {c["agent"] for c in result["candidates"]} == {"claude"}
+    assert shown(router, at(1), "claude")["availability"].get("status") != "rejected"
+
+
+def test_a_non_limit_future_window_does_not_cause_an_extra_probe_on_a_free_plan(codex, rollout, monkeypatch):
+    router = codex()
+    codex.report("free")
+    router.usage_probe("codex", now=at(0))
+    rollout("late", codex_line(at(60), 10, 10, plan="plus"), 60)
+    calls = counted(monkeypatch)
+    assert "codex" not in offered(router, at(1))[0] and calls == []
+
+
+def test_seen_until_and_late_until_stay_in_the_store_and_out_of_cache_and_clear(codex, tmp_path, rollout, capsys):
+    from agroute.cli import main
+
+    router = codex()
+    codex.report("plus")
+    rollout("late", codex_line(at(60), 100), 60)
+    router.usage_ingest("codex", codex_line(at(0), 5), now=at(0))
+    cache_file = usage._live_usage_cache_file()
+    assert cache_file is not None and cache_file.is_file()
+    cached = json.loads(cache_file.read_text())["agents"]["codex"]
+    assert "seen_until" not in cached and "late_until" not in cached
+
+    router.usage_probe("codex", now=at(1))
+    stored = json.loads(store_file(router).read_text())["agents"]["codex"]
+    assert stored["scope_availability"][usage.SEEN_UNTIL]["event_id"] == at(60)
+    cached = json.loads(cache_file.read_text())["agents"]["codex"]
+    assert "seen_until" not in cached and "late_until" not in cached
+
+    assert main(["usage", "clear", "--agent", "codex", "--config", str(tmp_path / "agroute.toml")]) == 0
+    cli_cleared = capsys.readouterr().out
+    assert "seen_until" not in cli_cleared and "late_until" not in cli_cleared
+    cleared_all = router.usage_clear()["cleared"]
+    assert all("seen_until" not in entry and "late_until" not in entry for entry in cleared_all.values())
+
+
+def test_a_refusal_of_unknown_time_requires_valid_probe_evidence_and_recovers_on_retry(tmp_path, monkeypatch):
+    from agroute.adapters import get_adapter
+
+    # Part 1: A probe returning only a rejected tier must not let pre-probe windows clear an aged refusal.
+    router = Router(project=tmp_path)
+    full_quota = json.dumps({
+        "type": "assistant",
+        "usage_report": {"rate_limits": {"limits": [
+            {"kind": "session", "percent": 10, "resets_at": at(300)},
+            {"kind": "weekly_all", "percent": 10, "resets_at": at(600)},
+        ]}},
+    })
+    router.usage_ingest("claude", full_quota, now=EARLY)
+    router.usage_ingest("claude", json.dumps({
+        "timestamp": at(60), "type": "result", "is_error": True, "api_error_status": 402,
+        "result": "Your organization has disabled Claude subscription access",
+    }), now=at(60))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(get_adapter("claude"), "probe_usage", lambda cwd, now=None: {
+            "tiers": {"opus": {"used_pct": None, "reset_at": at(300), "status": "rejected"}},
+        })
+        router.usage_probe("claude", now=at(1))
+    assert shown(router, at(1), "claude")["availability"]["status"] == "rejected"
+
+    # Part 2: An aged refusal with no prior probe (late_until set) is not cleared by an older ingest.
+    router2 = Router(project=tmp_path / "r2")
+    (tmp_path / "r2").mkdir()
+    (tmp_path / "claude-home" / "projects" / "p").mkdir(parents=True, exist_ok=True)
+    router2.usage_ingest("claude", full_quota, now=EARLY)
+    (tmp_path / "claude-home" / "projects" / "p" / "late.jsonl").write_text(json.dumps({
+        "timestamp": at(60), "type": "result", "is_error": True, "api_error_status": 402,
+        "result": "Your organization has disabled Claude subscription access",
+    }) + "\n")
+    router2.usage_ingest("claude", json.dumps({
+        "timestamp": EARLY, "type": "rate_limit_event",
+        "rate_limit_info": {"status": "allowed", "rateLimitType": "five_hour", "scope": "sonnet"},
+    }), now=at(1))
+    assert shown(router2, at(1), "claude")["availability"]["status"] == "rejected"
+
+    # Part 3: A failed attempt 1 at at(1) followed by a successful attempt 2 at the same at(1) clears the refusal.
+    attempts = 0
+
+    def flaky_probe(cwd, now=None):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise AgRouteError("transient failure")
+        return {
+            "session_5h": {"used_pct": 10.0, "reset_at": at(300), "status": "reported"},
+            "weekly_7d": {"used_pct": 10.0, "reset_at": at(600), "status": "reported"},
+        }
+
+    monkeypatch.setattr(get_adapter("claude"), "probe_usage", flaky_probe)
+    result = router.candidates("claude", include_agents=["claude"], now=at(1))
+    assert attempts == 2 and {c["agent"] for c in result["candidates"]} == {"claude"}
+    assert shown(router, at(1), "claude")["availability"].get("status") != "rejected"
