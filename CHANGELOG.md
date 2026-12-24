@@ -10,6 +10,11 @@
   Antigravity, whatever `plan` your configuration sets. When another plan is reported, also
   one that `agr` does not know, such as a team plan, the agent is available again. A report without
   any plan name changes nothing, and neither does a report that is older than the last one.
+- **Let a new probe win over quota data from the future (#333).** When the clock of the computer was
+  moved back, stored quota data still counted as newer than a new probe. `agr candidates` left the
+  agent out as an infrastructure incident, with two probes for each call, and an earlier plan stayed.
+  Now one successful probe makes the agent available again. Session lines and shared data with a
+  later time count only when that time has come.
 - **Honor options given before the command (#325).** `agr --state-dir DIR list` ignored the option
   without a message and used the default store; the same held for `--config`, `--no-user-config`,
   `--now` and `--json`, and between `agr config` or `agr usage` and their subcommands. These options

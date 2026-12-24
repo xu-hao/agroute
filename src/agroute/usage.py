@@ -1,6 +1,6 @@
 """Lightweight native quota and rate-limit tracking across Codex, Claude Code, and Antigravity."""
 
-from contextlib import contextmanager, suppress
+from contextlib import contextmanager, nullcontext, suppress
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import hashlib
@@ -587,7 +587,11 @@ def _read_shared_probe_cache(agent_name: str) -> dict:
     if not isinstance(agents_map, dict):
         return {}
     entry = agents_map.get(agent_name)
-    return entry if isinstance(entry, dict) else {}
+    if not isinstance(entry, dict):
+        return {}
+    if isinstance(entry.get("scope_availability"), dict):
+        entry["scope_availability"].pop(PLAN_REPORT, None)  # an older release copies it from the store
+    return entry
 
 
 def _write_shared_probe_cache(agent_name: str, state: dict) -> None:
@@ -651,25 +655,64 @@ def _read_raw_store(config):
     return _validate_store_payload(raw)
 
 
-def read_store(config):
-    store, recovered = _read_reconciled_store(config)
+def read_store(config, now_dt=None):
+    store, recovered = _read_reconciled_store(config, now_dt=now_dt)
     if recovered and os.environ.get("AGROUTE_IN_PRE_PLAN") != "1" and _is_writable_dir(config.identity_path.parent):
         try:
             with _usage_locked(config):
                 # Re-read after locking so concurrent updates cannot be overwritten.
-                return _read_store_locked(config)
+                return _read_store_locked(config, now_dt)
         except (OSError, StoreWriteError):
             # Passive reads still work when recovery cannot be made durable.
             pass
     return store
 
 
-def _read_store_locked(config):
+def _read_store_locked(config, now_dt=None):
     """Reconcile passive evidence and retain recovery identities under the usage lock."""
-    store, recovered = _read_reconciled_store(config)
+    store, recovered = _read_reconciled_store(config, now_dt=now_dt)
     if recovered:
         write_store(config, store)
     return store
+
+
+def _dated_parts(state):
+    """Every part of a state or patch that carries the time of an observation."""
+    yield from (part for part in (state, state.get("probe"), state.get("auth")) if isinstance(part, dict))
+    yield from (win for _, win in _patch_windows(state))
+
+
+def _future_keys(part, now_dt):
+    if not isinstance(part, dict):  # the shared cache is validated later
+        return []
+    keys = ("observed_at", "measured_at", "updated_at", "plan_reported_at", "attempted_at", "succeeded_at", "failed_at")
+    return [key for key in keys if part.get(key) and parse_timestamp(part[key]) > now_dt]
+
+
+def _limit_times(state, now_dt):
+    """No stored time is later than now, so data from before a clock change cannot win against a new report."""
+    for part in _dated_parts(state):
+        part.update(dict.fromkeys(_future_keys(part, now_dt), format_timestamp(now_dt)))
+
+
+def _without_future(patch, now_dt):
+    """Passive evidence without the parts that are dated later than now. They count when their time has come."""
+    result = deepcopy(patch)
+    late = _future_keys(result, now_dt)
+    if "plan_reported_at" in late:
+        result.pop("detected_plan", None)
+    if "updated_at" in late:
+        result.pop("rate_limited", None)
+        result.pop("cooldown_until", None)
+    for key in late:
+        del result[key]
+    for key in ("probe", "auth", "session_5h", "weekly_7d", "availability"):
+        if isinstance(result.get(key), dict) and _future_keys(result[key], now_dt):
+            del result[key]
+    for container in ("tiers", "scope_availability"):
+        if container in result:
+            result[container] = {k: win for k, win in result[container].items() if not _future_keys(win, now_dt)}
+    return result
 
 
 def _latest(*times):
@@ -712,17 +755,18 @@ def _take_passive_plan(state, patch):
     _take_plan_report(state, plan, reported_at or _window_time(patch), passive=True)
 
 
-def _read_reconciled_store(config, raw_store=None):
+def _read_reconciled_store(config, raw_store=None, *, now_dt=None):
     """Read passive evidence without writes and report newly retired refusal identities."""
+    now_dt = now_dt or _now_utc()
     store = _read_raw_store(config) if raw_store is None else deepcopy(raw_store)
     stored_claude = deepcopy(store["agents"]["claude"])
     for name in registered_agents():
         ag = store["agents"][name]
         if name == "claude":
-            patch = _discover_claude_live_patch()
+            patch = _without_future(_discover_claude_live_patch(), now_dt)
+            cached = _without_future(_read_shared_probe_cache(name), now_dt)
             # A cache is fallback data, never a new successful probe.
             if ag["updated_at"] is None and not patch:
-                cached = _read_shared_probe_cache(name)
                 if cached:
                     cached_auth = _validate_auth(cached.get("auth", {}), "cached.claude.auth")
                     local_auth = ag.get("auth") or {}
@@ -774,7 +818,7 @@ def _read_reconciled_store(config, raw_store=None):
                             dict.fromkeys(list(superseded) + merged_auth.get("superseded_events", []))
                         )[-256:]
                     ag["auth"] = merged_auth
-            _take_passive_plan(ag, _read_shared_probe_cache(name))
+            _take_passive_plan(ag, cached)
             times = [win["observed_at"] for _, win in _patch_windows(ag) if win.get("observed_at")]
             if times:
                 ag["updated_at"] = max(times + ([ag["updated_at"]] if ag["updated_at"] else []), key=parse_timestamp)
@@ -786,6 +830,7 @@ def _read_reconciled_store(config, raw_store=None):
         # local probe attempt. Reconcile both sources independently, allowing
         # passive windows to advance only strictly newer local windows.
         for patch in (_read_shared_probe_cache(name), discover_live_usage_patch(name)):
+            patch = _without_future(patch, now_dt)
             if name == "codex":
                 _migrate_codex_limit(patch)
             for key, win in _patch_windows(patch):
@@ -1417,9 +1462,9 @@ def routing_freshness_reason(state, cfg, now_dt, *, agent_name="agent", is_host=
 class PendingUsageRefresh:
     """Keep automatic probe effects local until a configured plan hook admits the route."""
 
-    def __init__(self, config):
+    def __init__(self, config, now_dt=None):
         self.baseline = _read_raw_store(config)
-        self.store, self.dirty = _read_reconciled_store(config, self.baseline)
+        self.store, self.dirty = _read_reconciled_store(config, self.baseline, now_dt=now_dt)
         self.reservations = read_reservations(config)
         self.probes = []
         self.cache_agents = set()
@@ -1443,18 +1488,19 @@ class PendingUsageRefresh:
 
 
 @contextmanager
-def _usage_update(config, pending_refresh):
-    if pending_refresh is not None:
-        yield pending_refresh.store
-    else:
-        with _usage_locked(config):
-            yield _read_store_locked(config)
+def _usage_update(config, now_dt, pending_refresh, *, probed=None):
+    """The store to change. A direct probe of agent `probed` wins over everything that is stored for it."""
+    with nullcontext() if pending_refresh is not None else _usage_locked(config):
+        store = _read_store_locked(config, now_dt) if pending_refresh is None else pending_refresh.store
+        if probed is not None:
+            _limit_times(store["agents"][probed], now_dt)
+        yield store
 
 
 def ensure_fresh_usage(config, targets, *, host=None, now=None, pending_refresh=None):
     """Refresh routing inputs with one retry, isolating per-bucket and infrastructure failures."""
     def current_store():
-        return read_store(config) if pending_refresh is None else pending_refresh.store
+        return read_store(config, _now_utc(now)) if pending_refresh is None else pending_refresh.store
 
     store = current_store()
     names = list(dict.fromkeys(targets))
@@ -3382,7 +3428,7 @@ def parse_native_usage(agent, raw_text, *, tier=None, now=None, claude_logged_in
 def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pending_refresh=None):
     agent_id(agent, "agent")
     now_dt = _now_utc(now)
-    with _usage_update(config, pending_refresh) as store:
+    with _usage_update(config, now_dt, pending_refresh, probed=agent if source == "probe" else None) as store:
         # Retain expired raw scopes as refresh obligations. Evaluation alone
         # clears them; a partial report must not forget an unrefreshed scope.
         current = deepcopy(store["agents"][agent])
@@ -3634,8 +3680,9 @@ def _record_probe_failure(config, name, exc, now, *, pending_refresh=None, conta
     """
     from .config import FREE_PLAN
 
-    now_iso = format_timestamp(_now_utc(now))
-    with _usage_update(config, pending_refresh) as store:
+    now_dt = _now_utc(now)
+    now_iso = format_timestamp(now_dt)
+    with _usage_update(config, now_dt, pending_refresh, probed=name) as store:
         ag = store["agents"][name]
         probe = ag.setdefault("probe", {})
         # A login can name its plan although its quota cannot be read.

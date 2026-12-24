@@ -290,10 +290,14 @@ def test_untimestamped_old_rejection_does_not_replay_but_new_occurrence_does(tmp
     os.utime(path, (event_time, event_time))
     router.usage_probe("claude", now=T2)
     assert router.usage_show("claude", now=T2)["agents"]["claude"]["eligible_as_target"]
+    later = "2026-11-09T12:21:00Z"
+    later_time = datetime.fromisoformat(later.replace("Z", "+00:00")).timestamp()
     path.write_text(path.read_text() + json.dumps({"type": "assistant"}) + "\n")
-    assert router.usage_show("claude", now=T2)["agents"]["claude"]["eligible_as_target"]
+    os.utime(path, (later_time, later_time))
+    assert router.usage_show("claude", now=later)["agents"]["claude"]["eligible_as_target"]
     path.write_text(path.read_text() + json.dumps(rejected) + "\n")
-    assert not router.usage_show("claude", now=T2)["agents"]["claude"][
+    os.utime(path, (later_time, later_time))
+    assert not router.usage_show("claude", now=later)["agents"]["claude"][
         "eligible_as_target"
     ]
 
