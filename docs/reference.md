@@ -1140,6 +1140,11 @@ code. It writes `agroute-route-attach-v1` with the child's process identity at l
 Another `agr exec` turn on an unclosed route reattaches a new worker and restores its
 active status until that turn ends. Unknown and closed routes are refused.
 
+A route has one running worker at a time. While one runs, another `agr exec` on the route stops with
+an error that names its process number, and changes nothing. This also holds after the `agr exec` of
+that worker was killed, and for a worker recorded with `agr attach`. A worker that has ended does not
+block the route.
+
 (claude-cli-permissions)=
 ### Permissions of Claude CLI workers
 

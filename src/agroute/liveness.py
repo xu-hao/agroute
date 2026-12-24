@@ -513,6 +513,16 @@ def _is_descendant_of(pid: int, ancestor_pid: int, inspect: Callable[[int], dict
     return False
 
 
+def runs_as_other_process(identity: dict) -> bool:
+    """Whether `identity` names a live process that is neither this one nor one of its ancestors.
+
+    Without a start token it could be another process that got the same number, so the answer is no.
+    """
+    token = identity.get("start_token")
+    return (isinstance(token, str) and token != "" and is_process_alive(identity)
+            and not _is_descendant_of(os.getpid(), identity["pid"], _inspect_pid))
+
+
 def capture_cli_attach_process(pid: int, *, owner_process: dict | None = None) -> tuple[dict | None, bool]:
     """Capture the identity and classify a legacy attach PID from the same process inspection."""
     entry = _inspect_pid(pid)

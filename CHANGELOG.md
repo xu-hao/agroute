@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Run only one worker on a route (#328).** Several `agr exec` commands started at once on one route
+  all ran the worker. Now one runs it. The others stop with an error that names the process number of
+  the running worker, and leave its output files alone. If `agr exec` was killed and its worker still
+  runs, the route can be run again when that worker has ended.
 - **Honor options given before the command (#325).** `agr --state-dir DIR list` ignored the option
   without a message and used the default store; the same held for `--config`, `--no-user-config`,
   `--now` and `--json`, and between `agr config` or `agr usage` and their subcommands. These options

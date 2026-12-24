@@ -23,8 +23,8 @@ import pytest
 from agroute import AgRouteError, Router, routes
 from agroute.cli import main
 from agroute.exec_channel import EXEC_CHANNEL_FORMAT, channel_paths, load_channel_meta, write_channel_meta
-from agroute.liveness import is_process_alive
-from agroute.route_store import ROUTE_ATTACH_FORMAT, read_route_records
+from agroute.liveness import capture_process_identity, is_process_alive
+from agroute.route_store import ROUTE_ATTACH_FORMAT, append_route_records, read_route_records
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -1379,3 +1379,93 @@ def test_resume_with_text_that_is_not_utf8_gives_a_clear_error(harness):
     )
     assert done.returncode == 1 and b"unable to read the standard input" in done.stderr
     assert b"Traceback" not in done.stderr
+
+
+def _workers(harness, rid) -> list[dict]:
+    return [row["worker_process"] for row in read_route_records(harness.router.config.state_root)
+            if row["route_id"] == rid and "worker_process" in row]
+
+
+def _waiting_worker(harness, tmp_path) -> list[str]:
+    """A worker without a message channel that runs until `tmp_path/ready` exists."""
+    return ["--", "sh", "-c", f"echo $$ >> '{tmp_path}/started'; echo output; "
+            f"while [ ! -e '{tmp_path}/ready' ]; do sleep 0.05; done"]
+
+
+@pytest.mark.parametrize("with_channel", [True, False])
+def test_one_of_several_execs_started_at_once_runs_the_worker(harness, monkeypatch, tmp_path, with_channel):
+    monkeypatch.setenv("FAKE_STEPS", "20")
+    rid = harness.plan("claude", "claude-opus-5-5", "high")
+    outputs = [tmp_path / f"{number}.out" for number in range(3)]
+    for path in outputs[:2]:  # the third does not exist yet
+        path.write_text("earlier\n", encoding="utf-8")
+    command = [] if with_channel else _waiting_worker(harness, tmp_path)
+    procs = [harness.exec(rid, "--output-file", str(path), *command) for path in outputs]
+    _wait(lambda: sum(proc.poll() is not None for proc in procs) == 2, timeout=30, what="two refusals")
+    [winner] = [number for number, proc in enumerate(procs) if proc.poll() is None]
+    [worker] = _workers(harness, rid)
+    for number, proc in enumerate(procs):
+        if number != winner:
+            assert proc.returncode == 1
+            assert f"already has a running worker (process {worker['pid']})" in proc.stderr.read().decode()
+            assert (outputs[number].read_text(encoding="utf-8") == "earlier\n") if number < 2 else (
+                not outputs[number].exists())
+    assert load_channel_meta(harness.router.config.state_root, rid)["exec_process"]["pid"] == procs[winner].pid
+    (tmp_path / "ready").touch()
+    assert procs[winner].wait(timeout=30) == 0
+    assert "earlier" not in outputs[winner].read_text(encoding="utf-8")
+    started = harness.entries("argv") if with_channel else (tmp_path / "started").read_text().split()
+    assert len(started) == 1 and harness.ended(rid) == [0]
+
+
+def test_a_refused_exec_changes_nothing_and_a_killed_exec_leaves_its_worker_protected(harness, tmp_path):
+    rid = harness.plan("codex", "gpt-6.2-sol", "high")
+    out, pipe = tmp_path / "worker.out", tmp_path / "pipe"
+    os.mkfifo(pipe)
+    first = harness.exec(rid, "--output-file", str(out), *_waiting_worker(harness, tmp_path))
+    _wait(lambda: out.exists() and out.read_text() == "output\n" and _workers(harness, rid), what="worker")
+    [worker] = _workers(harness, rid)
+    folder = harness.router.config.state_root
+
+    def state():
+        return read_route_records(folder), {path.name: path.read_bytes() for path in (folder / "exec").iterdir()}
+
+    before = state()
+    for killed in (False, True):
+        if killed:
+            first.kill()
+            first.wait(timeout=10)
+        # The worker is a known host CLI here, so this command would also make a socket.
+        for target in (out, tmp_path / "new" / "file", pipe):  # nobody reads the pipe
+            second = harness.exec(rid, "--output-file", str(target), "--", "codex", "exec", "--json", "task")
+            assert second.wait(timeout=20) == 1
+            assert f"already has a running worker (process {worker['pid']})" in second.stderr.read().decode()
+        assert state() == before and out.read_text() == "output\n" and not (tmp_path / "new").exists()
+    (tmp_path / "ready").touch()
+    _wait(lambda: not is_process_alive(worker), what="worker to end")
+    again = harness.exec(rid, "--output-file", str(out), "--", "sh", "-c", "echo again")
+    assert again.wait(timeout=20) == 0 and out.read_text() == "again\n"
+
+
+def test_only_a_live_worker_of_another_command_blocks_exec(harness):
+    rid = harness.plan("codex", "gpt-6.2-sol", "high")
+    other = subprocess.Popen(["sleep", "60"])
+    try:
+        live = capture_process_identity(other.pid)
+
+        def run(identity) -> int:
+            append_route_records(harness.router.config.state_root, [{
+                "format": ROUTE_ATTACH_FORMAT, "route_id": rid, "attached_at": "2026-12-01T00:00:00Z",
+                "worker_process": identity}])
+            return harness.exec(rid, "--", "true").wait(timeout=20)
+
+        assert run({**live, "start_token": "1"}) == 0  # the process number was used again
+        assert run({**live, "start_token": None}) == 0
+        assert run({**live, "boot_id": "an earlier start"}) == 0
+        assert run(capture_process_identity(os.getpid())) == 0  # `agr attach --pid` of the shell that runs `agr exec`
+        assert run(live) == 1
+        assert run(capture_process_identity(os.getpid())) == 1  # a later record does not hide the worker
+    finally:
+        other.kill()
+        other.wait()
+    assert harness.exec(rid, "--", "true").wait(timeout=20) == 0
