@@ -1114,145 +1114,6 @@ def test_candidates_probes_unscoped_rejection_without_error_once_stale(tmp_path)
             assert any(c["agent"] == "claude" for c in result["candidates"])
 
 
-def test_clearing_rejection_never_advances_updated_at_past_quota_evidence(tmp_path, monkeypatch):
-    # 1. Empty store + rejection (T1) + unwindowed allowed (T2): updated_at remains None and candidates still probes.
-    (tmp_path / "r1").mkdir()
-    router1, _ = setup(tmp_path / "r1", usage([limit("session", 5), limit("weekly_all", 10)]))
-    path = transcript(event(kind=None, timestamp=T1))
-    with path.open("a", encoding="utf-8") as handle:
-        handle.write(json.dumps(event("allowed", kind=None, timestamp=T2)) + "\n")
-    t2_ts = datetime.fromisoformat(T2).timestamp()
-    os.utime(path, (t2_ts, t2_ts))
-    show1 = router1.usage_show("claude", now=T2)["agents"]["claude"]
-    assert show1["availability"].get("status") != "rejected"
-    assert show1["updated_at"] is None
-    result1 = router1.candidates("claude", include_agents=["claude"], now=T2)
-    assert any(c["agent"] == "claude" for c in result1["candidates"])
-    assert router1.usage_show("claude", now=T2)["agents"]["claude"]["probe"]["succeeded_at"] == T2
-
-    # Ingesting unwindowed allowed (T2) after quota evidence (T0) keeps updated_at at T0.
-    path.unlink()
-    (tmp_path / "r1b").mkdir()
-    router1b, _ = setup(tmp_path / "r1b", usage([limit("session", 5), limit("weekly_all", 10)]))
-    router1b.usage_probe("claude", now=T0)
-    router1b.usage_ingest("claude", json.dumps(event(kind=None, timestamp=T1)), now=T1)
-    router1b.usage_ingest("claude", json.dumps(event("allowed", kind=None, timestamp=T2)), now=T2)
-    show1b = router1b.usage_show("claude", now=T2)["agents"]["claude"]
-    assert show1b["availability"].get("status") != "rejected"
-    assert show1b["updated_at"] == T0
-
-    # 2. Shared cache at 100% (T0) + empty store with rej (T1) and unwindowed allowed (T2) keeps 100% and T0.
-    spool = tmp_path / "spool_100"
-    spool.mkdir()
-    with pytest.MonkeyPatch.context() as env:
-        env.setenv("AGROUTE_SPOOL_DIR", str(spool))
-        (tmp_path / "writer_100").mkdir()
-        w100, _ = setup(tmp_path / "writer_100", usage([limit("session", 100), limit("weekly_all", 10)]))
-        w100.usage_probe("claude", now=T0)
-        path = transcript(event(kind=None, timestamp=T1))
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(event("allowed", kind=None, timestamp=T2)) + "\n")
-        os.utime(path, (t2_ts, t2_ts))
-        (tmp_path / "r2").mkdir()
-        r2, script2 = setup(tmp_path / "r2", usage([limit("session", 5), limit("weekly_all", 10)]))
-        ran = tmp_path / "ran_100"
-        script2.write_text(
-            f"from pathlib import Path; Path({str(ran)!r}).write_text('x')\n"
-            f"print({repr(json.dumps(usage([limit('session', 5), limit('weekly_all', 10)])))})\n"
-        )
-        show2 = r2.usage_show("claude", now=T2)["agents"]["claude"]
-        assert show2["updated_at"] == T0
-        assert show2["session_5h"]["used_pct"] == 100 and not show2["eligible_as_target"]
-        with pytest.raises(AgRouteError, match="session_5h"):
-            r2.candidates("claude", include_agents=["claude"], now=T2)
-        assert not ran.exists()
-
-    # 3. Shared cache logged out (T0) + empty store with rej (T1) and unwindowed allowed (T2) keeps logged_out.
-    path.unlink()
-    spool_out = tmp_path / "spool_logged_out"
-    spool_out.mkdir()
-    with pytest.MonkeyPatch.context() as env:
-        env.setenv("AGROUTE_SPOOL_DIR", str(spool_out))
-        (tmp_path / "writer_out").mkdir()
-        w_out, script_out = setup(tmp_path / "writer_out")
-        script_out.write_text("import json; print(json.dumps({'loggedIn': False, 'authMethod': 'none'}))\n")
-        with pytest.raises(AgRouteAuthError):
-            w_out.usage_probe("claude", now=T0)
-        path = transcript(event(kind=None, timestamp=T1))
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(event("allowed", kind=None, timestamp=T2)) + "\n")
-        os.utime(path, (t2_ts, t2_ts))
-        (tmp_path / "r3").mkdir()
-        r3, script3 = setup(tmp_path / "r3")
-        script3.write_text("import json; print(json.dumps({'loggedIn': False, 'authMethod': 'none'}))\n")
-        show3 = r3.usage_show("claude", now=T2)["agents"]["claude"]
-        assert show3["auth"]["status"] == "logged_out" and not show3["eligible_as_target"]
-        assert show3["updated_at"] is None
-        with pytest.raises(AgRouteError, match="logged in"):
-            r3.candidates("claude", include_agents=["claude"], now=T2)
-
-
-def test_error_assistant_turns_do_not_clear_failed_login(tmp_path):
-    t2_ts = datetime.fromisoformat(T2).timestamp()
-    auth_fail = {
-        "type": "assistant",
-        "timestamp": T1,
-        "error": "authentication_failed",
-        "isApiErrorMessage": True,
-        "message": {
-            "role": "assistant",
-            "model": "<synthetic>",
-            "content": [{"type": "text", "text": "Failed to authenticate: login expired. Run claude auth login"}],
-        },
-    }
-
-    def turn(**extra):
-        msg = {"role": "assistant", "model": "claude-sonnet-4-6", "content": [{"type": "text", "text": "ok"}]}
-        if "stop_reason" in extra:
-            msg["stop_reason"] = extra.pop("stop_reason")
-        return {"type": "assistant", "timestamp": T2, "message": msg, **extra}
-
-    # Error turns (message.stop_reason == "error" and top-level api_error_status) must not clear failed login.
-    for idx, bad_turn in enumerate((turn(stop_reason="error"), turn(api_error_status=401))):
-        proj = tmp_path / f"bad_{idx}"
-        proj.mkdir()
-        for leftover in Path(os.environ["CLAUDE_CONFIG_DIR"]).rglob("*.jsonl"):
-            leftover.unlink()
-        router, _ = setup(proj, usage([limit("session", 5), limit("weekly_all", 10)]))
-        router.usage_probe("claude", now=T0)
-        path = transcript(auth_fail)
-        with path.open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(bad_turn) + "\n")
-        os.utime(path, (t2_ts, t2_ts))
-        state = router.usage_show("claude", now=T2)["agents"]["claude"]
-        assert not state["eligible_as_target"] and state["auth"]["status"] == "expired"
-
-    # Sidechain and subagent valid assistant turns follow origin/main rules and still clear a failed login.
-    for idx, write_recovery in enumerate((
-        lambda root: (root / "run.jsonl").write_text(
-            json.dumps(auth_fail) + "\n" + json.dumps(turn(isSidechain=True)) + "\n"
-        ),
-        lambda root: (
-            (root / "run.jsonl").write_text(json.dumps(auth_fail) + "\n"),
-            (root / "sess" / "subagents").mkdir(parents=True, exist_ok=True),
-            (root / "sess" / "subagents" / "agent-1.jsonl").write_text(json.dumps(turn()) + "\n"),
-        ),
-    )):
-        proj = tmp_path / f"ok_{idx}"
-        proj.mkdir()
-        for leftover in Path(os.environ["CLAUDE_CONFIG_DIR"]).rglob("*.jsonl"):
-            leftover.unlink()
-        router, _ = setup(proj, usage([limit("session", 5), limit("weekly_all", 10)]))
-        router.usage_probe("claude", now=T0)
-        projects_root = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / "owned-fixture"
-        projects_root.mkdir(parents=True, exist_ok=True)
-        write_recovery(projects_root)
-        for jf in projects_root.rglob("*.jsonl"):
-            os.utime(jf, (t2_ts, t2_ts))
-        state = router.usage_show("claude", now=T2)["agents"]["claude"]
-        assert state["eligible_as_target"] and not state["auth"].get("status")
-
-
 @pytest.mark.parametrize("kind", ["rejection", "login"])
 def test_probe_usage_uses_given_now_for_claude_transcripts(tmp_path, kind):
     reset = "2026-12-01T17:00:00Z"
@@ -1274,3 +1135,150 @@ def test_probe_usage_uses_given_now_for_claude_transcripts(tmp_path, kind):
     router.usage_probe("claude", now="2026-12-01T12:01:00Z")
     assert router.usage_show("claude", now="2026-12-01T12:01:00Z")["agents"]["claude"]["eligible_as_target"] is True
     assert router.usage_show("claude", now=future_ts)["agents"]["claude"]["eligible_as_target"] is False
+
+
+@pytest.mark.parametrize("kind", ["billing_ingest", "billing_probe", "unscoped_rej_ingest"])
+def test_older_shared_cache_does_not_erase_local_refusal(tmp_path, kind):
+    t1_early = "2026-11-09T12:05:00Z"
+    t2_later = T2
+    t3_show = "2026-11-09T12:25:00Z"
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("AGROUTE_SPOOL_DIR", str(spool))
+        for d in ("p1", "p2", "s1", "s2"):
+            (tmp_path / d).mkdir()
+        script = tmp_path / "probe.py"
+        script.write_text("import json; print(json.dumps(" + repr(usage([limit("session", 5), limit("weekly_all", 10)])) + "))\n")
+        cfg = tmp_path / "agroute.toml"
+        cfg.write_text(
+            "[agents.claude]\nusage_probe_cmd=" + json.dumps([sys.executable, str(script)])
+            + '\nnative_candidates=[{model="claude-fable-5-2",effort="high",tier="fable"}]\n'
+            "[agents.codex]\nenabled=false\n[agents.agy]\nenabled=false\n"
+        )
+        r1 = trusted_router(cfg, project=tmp_path / "p1", state_directory=tmp_path / "s1", include_user_config=False)
+        r2 = trusted_router(cfg, project=tmp_path / "p2", state_directory=tmp_path / "s2", include_user_config=False)
+        r1.usage_probe("claude", now=T0)
+        r2.usage_clear("claude")
+
+        if kind == "billing_ingest":
+            r2.usage_ingest("claude", json.dumps(past_due_result()), now=t2_later)
+        elif kind == "unscoped_rej_ingest":
+            r2.usage_ingest("claude", json.dumps(event(kind=None, timestamp=t2_later)), now=t2_later)
+        else:
+            script.write_text("import json; print(json.dumps(" + repr(past_due_result()) + "))\n")
+            r2.usage_probe("claude", now=t2_later)
+
+        r1.usage_ingest(
+            "claude",
+            json.dumps(dict(usage([limit("session", 11), limit("weekly_all", 21)]), timestamp=t1_early)),
+            now="2026-11-09T12:21:00Z",
+        )
+        marker = tmp_path / "probed"
+        script.write_text(
+            f"from pathlib import Path; import json; Path({str(marker)!r}).write_text('x'); "
+            "print(json.dumps(" + repr(usage([limit("session", 5), limit("weekly_all", 10)])) + "))\n"
+        )
+        stored = json.loads((tmp_path / "s2" / "usage.json").read_text())["agents"]["claude"]
+        assert stored["updated_at"] == t2_later
+        show2 = r2.usage_show("claude", now=t3_show)["agents"]["claude"]
+        assert not show2["eligible_as_target"] and show2["availability"]["status"] == "rejected"
+        with pytest.raises(AgRouteError):
+            r2.candidates("claude", include_agents=["claude"], now=t3_show)
+        assert not marker.exists()
+
+
+def test_chronological_partial_cache_keeps_unscoped_rejection(tmp_path):
+    t3_later = "2026-11-09T12:25:00Z"
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("AGROUTE_SPOOL_DIR", str(spool))
+        for d in ("p1", "p2", "s1", "s2"):
+            (tmp_path / d).mkdir()
+        script = tmp_path / "probe.py"
+        script.write_text("import json; print(json.dumps(" + repr(usage([limit("session", 5), limit("weekly_all", 10)])) + "))\n")
+        cfg = tmp_path / "agroute.toml"
+        cfg.write_text(
+            "[agents.claude]\nusage_probe_cmd=" + json.dumps([sys.executable, str(script)])
+            + '\nnative_candidates=[{model="claude-fable-5-2",effort="high",tier="fable"}]\n'
+            "[agents.codex]\nenabled=false\n[agents.agy]\nenabled=false\n"
+        )
+        r1 = trusted_router(cfg, project=tmp_path / "p1", state_directory=tmp_path / "s1", include_user_config=False)
+        r2 = trusted_router(cfg, project=tmp_path / "p2", state_directory=tmp_path / "s2", include_user_config=False)
+        r1.usage_probe("claude", now=T0)
+        r2.usage_clear("claude")
+        r2.usage_ingest("claude", json.dumps(event(kind=None, timestamp=T2)), now=T2)
+        script.write_text("import json; print(json.dumps(" + repr(usage([limit("session", 15)])) + "))\n")
+        r1.usage_probe("claude", now=t3_later)
+        show2 = r2.usage_show("claude", now=t3_later)["agents"]["claude"]
+        assert not show2["eligible_as_target"] and show2["availability"]["status"] == "rejected"
+        with pytest.raises(AgRouteError, match="claude access rejected"):
+            r2.candidates("claude", include_agents=["claude"], now=t3_later)
+
+
+def test_older_shared_cache_does_not_overwrite_rotated_future_limit(tmp_path):
+    t1_early = "2026-11-09T12:05:00Z"
+    t_fut = "2026-11-09T13:00:00Z"
+    spool = tmp_path / "spool"
+    spool.mkdir()
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("AGROUTE_SPOOL_DIR", str(spool))
+        for d in ("p1", "p2", "s1", "s2"):
+            (tmp_path / d).mkdir()
+        script = tmp_path / "probe.py"
+        script.write_text("import json; print(json.dumps(" + repr(usage([limit("session", 5), limit("weekly_all", 10)])) + "))\n")
+        cfg = tmp_path / "agroute.toml"
+        cfg.write_text(
+            "[agents.claude]\nusage_probe_cmd=" + json.dumps([sys.executable, str(script)])
+            + '\nnative_candidates=[{model="claude-fable-5-2",effort="high",tier="fable"}]\n'
+            "[agents.codex]\nenabled=false\n[agents.agy]\nenabled=false\n"
+        )
+        r1 = trusted_router(cfg, project=tmp_path / "p1", state_directory=tmp_path / "s1", include_user_config=False)
+        r2 = trusted_router(cfg, project=tmp_path / "p2", state_directory=tmp_path / "s2", include_user_config=False)
+        r1.usage_probe("claude", now=T0)
+        r2.usage_clear("claude")
+
+        projects = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / "owned-fixture"
+        projects.mkdir(parents=True, exist_ok=True)
+        s1_file = projects / "s1.jsonl"
+        s1_file.write_text(
+            json.dumps(event(kind=None, timestamp=t1_early)) + "\n"
+            + json.dumps(event("allowed", kind=None, timestamp=T2)) + "\n"
+        )
+        t2_ts = datetime.fromisoformat(T2).timestamp()
+        os.utime(s1_file, (t2_ts, t2_ts))
+        late_file = projects / "late.jsonl"
+        late_file.write_text(json.dumps(dict(usage([limit("session", 100)]), timestamp=t_fut)) + "\n")
+        t_fut_ts = datetime.fromisoformat(t_fut).timestamp()
+        os.utime(late_file, (t_fut_ts, t_fut_ts))
+
+        first_show = r2.usage_show("claude", now=T2)["agents"]["claude"]
+        assert not first_show["eligible_as_target"] and first_show["session_5h"]["used_pct"] == 100
+        stored = json.loads((tmp_path / "s2" / "usage.json").read_text())["agents"]["claude"]
+        assert stored["updated_at"] == T2 and stored["session_5h"]["used_pct"] == 100
+
+        r1.usage_ingest(
+            "claude",
+            json.dumps(dict(usage([limit("session", 11), limit("weekly_all", 21)]), timestamp=t1_early)),
+            now="2026-11-09T12:21:00Z",
+        )
+        for i in range(5):
+            nf = projects / f"newer_{i}.jsonl"
+            ts_str = f"2026-11-09T13:01:0{i}Z"
+            nf.write_text(json.dumps({
+                "type": "assistant", "timestamp": ts_str,
+                "message": {"role": "assistant", "model": "claude-sonnet-4-6", "content": [{"type": "text", "text": "ok"}]},
+            }) + "\n")
+            ts_val = datetime.fromisoformat(ts_str).timestamp()
+            os.utime(nf, (ts_val, ts_val))
+
+        marker = tmp_path / "probed"
+        script.write_text(
+            f"from pathlib import Path; import json; Path({str(marker)!r}).write_text('x'); "
+            "print(json.dumps(" + repr(usage([limit("session", 5), limit("weekly_all", 10)])) + "))\n"
+        )
+        second_show = r2.usage_show("claude", now=T2)["agents"]["claude"]
+        assert not second_show["eligible_as_target"] and second_show["session_5h"]["used_pct"] == 100
+        result = r2.candidates("claude", include_agents=["claude"], now=T2)
+        assert marker.exists() and any(c["agent"] == "claude" for c in result["candidates"])

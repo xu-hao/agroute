@@ -862,8 +862,7 @@ the session quota; model scopes affect only that model. Unscoped credit/entitlem
 rejections affect the whole agent. An unscoped availability rejection without a limit type and without
 an error message stays until cleared by an unwindowed accepted/allowed event or by newer evidence of both
 shared windows (`session_5h` and `weekly_7d`), while partial single-window quota counters leave it
-active; clearing such a rejection does not advance `updated_at` past the newest quota evidence, and once
-stale (or expired) `agr candidates` probes the agent automatically. Scoped access/credit evidence
+active; once stale (or expired), `agr candidates` probes the agent automatically. Scoped access/credit evidence
 is stored separately in `scope_availability`, so partial session or weekly counters cannot erase it. A matching
 unwindowed accepted/allowed event can restore that scope. `overageStatus: rejected` supplies
 no overage fallback.
