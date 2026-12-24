@@ -76,6 +76,7 @@ def ship(tmp_path, layout):
         route = plan_route(origin)
         project = tmp_path / "unpacked"
         shutil.copytree(origin, project)
+        forget_repositories()
         return project, project / ".agroute", route
     origin, route = committed_bare(tmp_path, layout=layout)
     git(tmp_path, "clone", str(origin), str(tmp_path / "clone"))
@@ -90,8 +91,8 @@ def committed_bare(tmp_path, name="embedded.git", layout="bare"):
     embedded = origin / name
     git(tmp_path, "init", "--bare", str(embedded))
     route = plan_route(embedded)
-    for name in ("refs/heads", "objects/info", "objects/pack"):
-        (embedded / name / "keep").write_text("")
+    for part in ("refs/heads", "objects/info", "objects/pack"):
+        (embedded / part / "keep").write_text("")
     (embedded / "agroute.toml").write_text("")
     if layout == "bare-that-names-a-worktree":
         (origin / "work").mkdir()
@@ -101,7 +102,13 @@ def committed_bare(tmp_path, name="embedded.git", layout="bare"):
         git(origin, "add", "work")
     git(origin, "add", "-f", name)
     git(origin, "commit", "-m", "init")
+    forget_repositories()
     return origin, route
+
+
+def forget_repositories():
+    """The user who gets the files never used the original, so the user's list does not name it."""
+    (Path(os.environ["AGROUTE_SPOOL_DIR"]) / "repositories.json").unlink(missing_ok=True)
 
 
 def paste(tmp_path, command):
