@@ -1,5 +1,6 @@
 """Configuration that cannot be read, and options before the command (#324, #325)."""
 
+import io
 import json
 import os
 from pathlib import Path
@@ -173,14 +174,93 @@ def test_a_closed_shared_or_client_directory_stops_only_what_needs_it(tmp_path, 
         assert trust.approvals_path() == closed / "agroute/approvals.json"
         assert usage._read_shared_probe_cache("codex") == {}
         assert discovery.discover_agy_cli_candidates() == []
+        for name in ("AGROUTE_SPOOL_DIR", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "XDG_DATA_HOME"):
+            monkeypatch.delenv(name, raising=False)
+        monkeypatch.setenv("HOME", str(closed))
+        assert files.spool_root() == closed / ".local/share/agroute"
+        assert (discovery._codex_home(), discovery._claude_home()) == (closed / ".codex", closed / ".claude")
     finally:
         closed.chmod(0o700)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read every directory")
+def test_a_linked_worktree_of_a_closed_repository_stops_no_other(tmp_path, project):
+    main_checkout, linked = tmp_path / "main", tmp_path / "linked"
+    git = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-C", str(main_checkout)]
+    subprocess.run(["git", "init", "-q", str(main_checkout)], check=True)
+    subprocess.run([*git, "commit", "-q", "--allow-empty", "-m", "x"], check=True)
+    subprocess.run([*git, "worktree", "add", "-q", str(linked)], check=True)
+    (main_checkout / ".git/howhard").mkdir()
+    for path in (linked, project):
+        assert agr(path, "list").returncode == 0  # registers the repository
+    config = agroute.Router(project=project).config
+    for closed in (main_checkout / ".git", main_checkout):
+        closed.chmod(0)
+        try:
+            assert agr(project, "list").returncode == 0
+            calibration._collect_telemetry_sources(config)
+        finally:
+            closed.chmod(0o700)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read every file")
+def test_a_repository_is_left_out_for_each_place_that_is_closed(tmp_path):
+    checkout, store = tmp_path / "checkout", tmp_path / "data/agroute"
+    folders = [checkout, checkout / ".git", checkout / ".git/howhard", checkout / ".howhard", store, store.parent / "howhard"]
+    for folder in folders:
+        folder.mkdir(parents=True)
+    journals = [folder / name for folder in folders if folder.name.endswith("howhard") for name in ("outcomes.jsonl", "pending.jsonl")]
+    for name in (store / "routes.sqlite3", *journals):
+        name.touch()
+    assert files.repository_is_open(checkout, store)
+    for place in (*folders, store / "routes.sqlite3", *journals):
+        mode = place.stat().st_mode
+        place.chmod(0)
+        try:
+            assert not files.repository_is_open(checkout, store), place
+        finally:
+            place.chmod(mode)
+    shutil.rmtree(checkout)
+    assert files.repository_is_open(checkout, store)  # its store remains
+    shutil.rmtree(store)
+    assert not files.repository_is_open(checkout, store)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read every directory")
+def test_an_absolute_configuration_works_below_a_closed_directory(tmp_path):
+    (tmp_path / "shut/wd").mkdir(parents=True)
+    (tmp_path / "agroute.toml").touch()
+    code = ("import os, sys\nfrom agroute.cli import main\nos.chdir('shut/wd')\nos.chmod(sys.argv[1], 0)\n"
+            "sys.exit(main(sys.argv[2:]))")
+    try:
+        done = subprocess.run(
+            [sys.executable, "-c", code, tmp_path / "shut", "--config", tmp_path / "agroute.toml", "list"],
+            cwd=tmp_path, capture_output=True, text=True,
+        )
+        assert done.returncode == 0, done.stderr
+    finally:
+        (tmp_path / "shut").chmod(0o700)
+
+
+def test_standard_input_is_utf8_in_every_locale():
+    text = io.TextIOWrapper(io.BytesIO("café".encode()), encoding="ascii", errors="surrogateescape")
+    assert files.read_stdin("send", text) == "café"
+    for bad in (io.TextIOWrapper(io.BytesIO(BAD), encoding="ascii", errors="surrogateescape"), io.StringIO(chr(0xD800))):
+        with pytest.raises(agroute.AgRouteError, match="send: unable to read the standard input"):
+            files.read_stdin("send", bad)
+
+    class Broken(io.StringIO):
+        def read(self, *args):
+            raise OSError("broken")
+
+    with pytest.raises(agroute.AgRouteError, match="broken"):
+        files.read_stdin("send", Broken())
 
 
 def test_a_working_directory_that_is_gone_gives_a_clear_error(tmp_path, project):
     code = ("import os, sys\nfrom agroute.cli import main\nos.mkdir('gone')\nos.chdir('gone')\nos.rmdir('../gone')\n"
             "sys.exit(main(sys.argv[1:]))")
-    for argv in (["paths"], ["paths", "--config", "x.toml"], ["config", "set-plan", "codex", "auto", "--config", "x.toml"]):
+    for argv in (["paths"], ["paths", "--config", "x.toml"], ["config", "set-plan", "codex", "auto", "--project"], ["config", "set-plan", "codex", "auto", "--config", "x.toml"]):
         done = subprocess.run(
             [sys.executable, "-c", code, *argv], cwd=tmp_path, capture_output=True, text=True,
             env={**os.environ, "AGROUTE_STATE_DIR": str(tmp_path / "store")},

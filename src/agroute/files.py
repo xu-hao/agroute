@@ -56,20 +56,30 @@ def read_stdin(command: str, stream=None) -> str:
         raise AgRouteError(f"{command}: the standard input is closed")
     try:
         text = stream.read()
-        if isinstance(text, str):
-            text.encode("utf-8")  # in the C locale and in Python's UTF-8 mode, other bytes become lone surrogates
+        try:
+            text.encode("utf-8")
+        except UnicodeEncodeError:  # the C locale and Python's UTF-8 mode turn unknown bytes into lone surrogates
+            text = text.encode(getattr(stream, "encoding", None) or "utf-8", "surrogateescape").decode("utf-8")
         return text
     except (OSError, ValueError) as exc:
         raise AgRouteError(f"{command}: unable to read the standard input: {exc}") from exc
 
 
 def repository_is_open(capture_root, state_root) -> bool:
-    """Whether a registered repository still exists and permits access to the directories that `agr` reads."""
+    """Whether a registered repository still exists and permits access to what `agr` reads there."""
     checkout, store = Path(capture_root), Path(state_root)
     if not (os.path.exists(checkout) or os.path.exists(store)):
         return False
-    places = (checkout, checkout / ".git", checkout / ".git/howhard", checkout / ".howhard", store.parent / "howhard", store)
-    return all(os.access(place, os.X_OK) for place in places if os.path.isdir(place))
+    journals = (checkout / ".git/howhard", checkout / ".howhard", store.parent / "howhard")
+    for place in (checkout, checkout / ".git", store, *journals):
+        try:
+            os.stat(os.path.join(place, "."))  # also fails for a directory that cannot be entered
+        except PermissionError:
+            return False
+        except OSError:
+            pass
+    files = [store / "routes.sqlite3", *(place / name for place in journals for name in ("outcomes.jsonl", "pending.jsonl"))]
+    return all(os.access(name, os.R_OK) for name in files if os.path.exists(name))
 
 
 def spool_root() -> Path:

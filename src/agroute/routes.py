@@ -766,9 +766,10 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
                 )
                 supervisor.bind_socket()
                 files.callback(supervisor.shutdown)
-            # Before the worker starts: a state directory that is not writable must not leave it running alone.
-            previous_meta = xc.load_channel_meta(config.state_root, route_id)
-            xc.write_channel_meta(config.state_root, route_id, channel_meta)
+            # Written before the worker starts, so that no worker runs without a record, but in its place only
+            # after that: until then `agr send` must not take this process for one with a worker.
+            prepared, record = xc.prepare_channel_meta(config.state_root, route_id, channel_meta)
+            proc = None
             try:
                 if channel is not None:
                     proc = subprocess.Popen(channel.argv, cwd=cwd, stdin=subprocess.PIPE,
@@ -776,11 +777,12 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
                     supervisor.proc = proc
                 else:
                     proc = subprocess.Popen(command, cwd=cwd, stdin=stdin, stdout=child_stdout, stderr=child_stderr)
-            except BaseException:  # no worker: `agr send` must not find a record of one
-                if previous_meta is None:
-                    xc.channel_paths(config.state_root, route_id)[0].unlink(missing_ok=True)
-                else:
-                    xc.write_channel_meta(config.state_root, route_id, previous_meta)
+                os.replace(prepared, record)
+            except BaseException:
+                if proc is not None:
+                    proc.kill()
+                    proc.wait()
+                prepared.unlink(missing_ok=True)
                 raise
         except OSError as exc:
             raise AgRouteError(f"exec: failed to launch {command[0]!r}: {exc}") from exc
@@ -836,9 +838,12 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
                 "exit_code": returncode,
                 "seconds": round(time.monotonic() - started, 6),
             }
-            with _usage_locked(config):
-                claim(config)
-                append_route_records(config.state_root, [ended])
+            try:
+                with _usage_locked(config):
+                    claim(config)
+                    append_route_records(config.state_root, [ended])
+            except (OSError, sqlite3.Error, AgRouteError) as exc:  # the caller still needs the worker's exit code
+                print(f"agroute: warning: exec: cannot record the end of route '{route_id}': {exc}", file=sys.stderr)
     return returncode
 
 

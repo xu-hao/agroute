@@ -764,6 +764,15 @@ def write_channel_meta(state_root: Path, route_id: str, meta: dict) -> None:
     atomic_write(meta_path, json.dumps(meta, indent=2, sort_keys=True) + "\n")
 
 
+def prepare_channel_meta(state_root: Path, route_id: str, meta: dict) -> tuple[Path, Path]:
+    """Write a record beside its place, as `(prepared, record)`. Renaming it there needs no more space or permission."""
+    record, _ = channel_paths(state_root, route_id)
+    _private_dir(record.parent)
+    prepared = record.with_suffix(f".{os.getpid()}.new")
+    atomic_write(prepared, json.dumps(meta, indent=2, sort_keys=True) + "\n")
+    return prepared, record
+
+
 def control_request(socket_path: str | Path | None, request: dict, *, timeout: float = 30.0) -> dict | None:
     """Send one control request; `None` when no live `agr exec` serves the socket."""
     if not socket_path:

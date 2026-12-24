@@ -691,7 +691,7 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
     user_state = "state_dir" in merged
 
     explicit = path is not None
-    base_dir = resolve_path(project if project is not None else ".", "project")
+    base_dir = resolve_path(project if project is not None else ".", "project", denied_ok=True)
     # The directory this run selected, before a symbolic link of the project file is followed.
     selected = config_path = None
     if explicit:
