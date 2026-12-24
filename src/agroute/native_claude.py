@@ -26,7 +26,7 @@ import tempfile
 import time
 from typing import BinaryIO
 
-from .files import atomic_write, expand_path
+from .files import atomic_write, expand_path, resolve_path
 from .liveness import _binary_base, _list_live_entries, process_start_time
 from .routes import AGENT_EVENT_FORMAT, _spool_dir
 from .source_reads import SourceReads, file_stamp, kept, listing
@@ -100,7 +100,7 @@ def default_state_root() -> Path | None:
         return None
     isolated = os.environ.get("AGROUTE_STATE_DIR")
     if isolated and not os.environ.get("AGROUTE_SPOOL_DIR"):
-        return expand_path(isolated, "AGROUTE_STATE_DIR").resolve()
+        return resolve_path(expand_path(isolated, "AGROUTE_STATE_DIR"), "AGROUTE_STATE_DIR")
     return _spool_dir()
 
 

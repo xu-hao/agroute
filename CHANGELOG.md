@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Honor options given before the command (#325).** `agr --state-dir DIR list` ignored the option
+  without a message and used the default store; the same held for `--config`, `--no-user-config`,
+  `--now` and `--json`, and between `agr config` or `agr usage` and their subcommands. These options
+  now have the same effect in every place. If one is given twice, the later one counts.
+- **Report configuration that cannot be read (#324).** `agr` ended with a traceback for a
+  configuration file that is not valid UTF-8, and for a configuration, state or shared directory
+  whose symbolic link leads back to itself. It now stops with an error that names the setting and
+  the path. Hooks go on without the configuration, as before.
 - **Handle repository paths that are not UTF-8 and paths that start with a tilde (#320).**
   `agr` ended with a traceback in a Git repository whose path is not valid UTF-8. Commands, hooks,
   quota probes and `agr models --refresh` now work there. JSON output and stored records keep such

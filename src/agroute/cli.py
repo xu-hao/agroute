@@ -20,16 +20,26 @@ from .trust import require_approval, shown_path
 from .validation import AgRouteError, displayable
 
 
-def _add_common_flags(parser):
-    parser.add_argument("--config", default=None, help="Path to agroute.toml configuration file")
-    parser.add_argument("--state-dir", default=None, help="Explicit state directory override")
+def _add_common_flags(parser, *, default=argparse.SUPPRESS, flag=argparse.SUPPRESS):
+    """Options that every command takes. Only the main parser sets defaults: a command parser would
+    replace a value given before the command with its own default."""
+    parser.add_argument("--config", default=default, help="Path to agroute.toml configuration file")
+    parser.add_argument("--state-dir", default=default, help="Explicit state directory override")
     parser.add_argument(
         "--no-user-config",
         action="store_true",
+        default=flag,
         help="Ignore user-level ~/.config/agroute/config.toml",
     )
-    parser.add_argument("--now", default=None, help="Evaluation timestamp override (ISO-8601 UTC)")
-    parser.add_argument("--json", action="store_true", help="Emit structured JSON output")
+    parser.add_argument("--now", default=default, help="Evaluation timestamp override (ISO-8601 UTC)")
+    parser.add_argument("--json", action="store_true", default=flag, help="Emit structured JSON output")
+
+
+def _command(argv):
+    """The command in `argv`, after any options that every command takes."""
+    parser = argparse.ArgumentParser(prog="agr", add_help=False)
+    _add_common_flags(parser)
+    return next(iter(parser.parse_known_args(argv)[1]), None)
 
 
 def _display_limit(value):
@@ -48,7 +58,7 @@ def _build_parser():
         description="Configurable local agent router across Codex, Claude Code, and Antigravity.",
     )
     parser.add_argument("--version", action="version", version=f"agr {__version__}")
-    _add_common_flags(parser)
+    _add_common_flags(parser, default=None, flag=False)
 
     subparsers = parser.add_subparsers(dest="command")
 
@@ -430,10 +440,11 @@ def main(argv=None):
     parser = _build_parser()
     raw_argv = list(sys.argv[1:] if argv is None else argv)
     worker_argv = None
-    if raw_argv[:1] == ["exec"] and "--" in raw_argv:
+    if "exec" in raw_argv and "--" in raw_argv:
         marker = raw_argv.index("--")
-        worker_argv = raw_argv[marker + 1:]
-        raw_argv = raw_argv[:marker]
+        if _command(raw_argv[:marker]) == "exec":
+            worker_argv = raw_argv[marker + 1:]
+            raw_argv = raw_argv[:marker]
     args = parser.parse_args(raw_argv)
     if not args.command:
         parser.print_help(sys.stderr)

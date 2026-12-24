@@ -26,7 +26,7 @@ import threading
 
 from .adapters import get_adapter
 from .config import resolve_plan_credit_sources, resolve_plan_monthly_cost
-from .files import atomic_write, expand_path, same_name_in_utf8
+from .files import atomic_write, expand_path, resolve_path, same_name_in_utf8
 from . import observations
 from .source_reads import appended_rows, file_stamp, kept
 from .state import check, claim
@@ -660,7 +660,7 @@ def _collect_telemetry_sources(config) -> tuple[dict[str, dict], list[dict], lis
     seen_hh: set[str] = set()
     env_hh = os.environ.get("HOWHARD_STATE_DIR")
     if env_hh:
-        p = expand_path(env_hh, "HOWHARD_STATE_DIR").resolve()
+        p = resolve_path(expand_path(env_hh, "HOWHARD_STATE_DIR"), "HOWHARD_STATE_DIR")
         if p.is_dir():
             seen_hh.add(str(p))
             hh_roots.append(p)
@@ -678,8 +678,7 @@ def _collect_telemetry_sources(config) -> tuple[dict[str, dict], list[dict], lis
         if not getattr(config, "explicit_state", False):
             candidates.insert(1, cr / ".git" / "howhard")
         for cand in candidates:
-            resolved = cand.resolve()
-            if str(resolved) not in seen_hh and resolved.is_dir():
+            if cand.is_dir() and str(resolved := cand.resolve()) not in seen_hh:
                 seen_hh.add(str(resolved))
                 hh_roots.append(resolved)
 

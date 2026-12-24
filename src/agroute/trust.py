@@ -15,7 +15,7 @@ import shlex
 import stat
 import sys
 
-from .files import atomic_write, expand_path
+from .files import atomic_write, expand_path, resolve_path
 from .state import git_path
 from .validation import AgRouteError, displayable
 
@@ -38,7 +38,7 @@ def config_home() -> Path:
 
 def approvals_path() -> Path:
     """The per-user approval file. It sits beside the user configuration, never in a repository."""
-    return (config_home() / "agroute" / "approvals.json").resolve()
+    return resolve_path(config_home() / "agroute" / "approvals.json", "config approval")
 
 
 def covered_settings(override: dict) -> dict:

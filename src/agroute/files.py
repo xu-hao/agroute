@@ -1,5 +1,6 @@
 """Atomic writes for backend-owned durable state."""
 
+import errno
 import json
 import os
 from pathlib import Path
@@ -30,14 +31,25 @@ def expand_path(path, setting: str, *, base=None) -> Path:
     return literal
 
 
+def resolve_path(path, setting: str) -> Path:
+    """`path` without symbolic links. A link that leads back to itself is an error that names `setting`."""
+    path = Path(path)
+    try:
+        path.stat()
+    except OSError as exc:
+        if exc.errno == errno.ELOOP:  # `resolve` raises a RuntimeError or, since Python 3.13, returns the link
+            raise AgRouteError(f"{setting}: unable to read {path}: {exc.strerror}") from exc
+    return path.resolve()
+
+
 def spool_root() -> Path:
     """The per-user directory for data that all repositories share."""
     env = os.environ.get("AGROUTE_SPOOL_DIR")
     if env:
-        return expand_path(env, "AGROUTE_SPOOL_DIR").resolve()
+        return resolve_path(expand_path(env, "AGROUTE_SPOOL_DIR"), "AGROUTE_SPOOL_DIR")
     xdg = os.environ.get("XDG_DATA_HOME")
     base = expand_path(xdg, "XDG_DATA_HOME") if xdg else Path.home() / ".local" / "share"
-    return (base / "agroute").resolve()
+    return resolve_path(base / "agroute", "shared data directory")
 
 
 def names_are_utf8() -> bool:

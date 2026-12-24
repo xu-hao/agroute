@@ -10,7 +10,7 @@ import sys
 import tomllib
 
 from .adapters import CLAUDE_PERMISSION_MODES, get_adapter
-from .files import atomic_write, expand_path, names_are_utf8, spool_root
+from .files import atomic_write, expand_path, names_are_utf8, resolve_path, spool_root
 from .pricing import RATE_CATEGORIES
 from .state import roots, validate_selected_store
 from .trust import ConfigApproval, config_home, covered_settings
@@ -661,7 +661,7 @@ def _validate_merged(raw):
 def _read_toml(path, where):
     try:
         return tomllib.loads(Path(path).read_text(encoding="utf-8"))
-    except OSError as exc:
+    except (OSError, UnicodeError) as exc:
         raise AgRouteError(f"{where}: unable to read {path}: {exc}") from exc
     except tomllib.TOMLDecodeError as exc:
         raise AgRouteError(f"{where}: invalid TOML in {path}: {exc}") from exc
@@ -693,19 +693,18 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
     explicit = path is not None
     base_dir = Path(project).resolve() if project is not None else Path.cwd().resolve()
     # The directory this run selected, before a symbolic link of the project file is followed.
-    selected = None
+    selected = config_path = None
     if explicit:
         path = expand_path(path, "config")
+        config_path = resolve_path(path, "config")
         selected = Path(os.path.abspath(path))
         # Shortening `link/../file` drops the link and can name another directory than the one that
         # is read. Resolve the directory then, and keep the name of the file, which can be a link.
-        if selected.parent.resolve() != path.parent.resolve():
+        if resolve_path(selected.parent, "config") != path.parent.resolve():
             selected = path.parent.resolve() / path.name
     selected_dir = selected.parent if explicit and project is None else base_dir
-    config_path = None
     override = {}
     if explicit:
-        config_path = path.resolve()
         if not config_path.is_file():
             raise AgRouteError(f"config: file not found at {config_path}")
         if project is None:
@@ -758,7 +757,8 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
         # the directory of its file. A project file must not choose where the user's value points.
         anchor = config_path.parent if project_state else selected_dir
         source = config_path if project_state else user_cfg_path
-        cfg_state_dir = (anchor / expand_path(merged["state_dir"], f"{source}: state_dir", base=anchor)).resolve()
+        setting = f"{source}: state_dir"
+        cfg_state_dir = resolve_path(anchor / expand_path(merged["state_dir"], setting, base=anchor), setting)
 
     capture_root, state_root, identity_path, project_identity = roots(
         base_dir,
@@ -803,8 +803,8 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
 def resolve_user_config_path() -> Path:
     env_user = os.environ.get("AGROUTE_USER_CONFIG")
     if env_user:
-        return expand_path(env_user, "AGROUTE_USER_CONFIG").resolve()
-    return (config_home() / "agroute" / "config.toml").resolve()
+        return resolve_path(expand_path(env_user, "AGROUTE_USER_CONFIG"), "AGROUTE_USER_CONFIG")
+    return resolve_path(config_home() / "agroute" / "config.toml", "user config")
 
 
 def _require_ascii_names(*paths) -> None:
@@ -1052,13 +1052,13 @@ def set_agent_plan_in_config(
 
     if scope == "project":
         if config_path is not None:
-            target_path = expand_path(config_path, "config set-plan").resolve()
+            target_path = resolve_path(expand_path(config_path, "config set-plan"), "config set-plan")
         else:
             base_dir = Path(project).resolve() if project is not None else Path.cwd().resolve()
-            target_path = (base_dir / "agroute.toml").resolve()
+            target_path = resolve_path(base_dir / "agroute.toml", "config set-plan")
     else:
         if config_path is not None:
-            target_path = expand_path(config_path, "config set-plan").resolve()
+            target_path = resolve_path(expand_path(config_path, "config set-plan"), "config set-plan")
         else:
             target_path = resolve_user_config_path()
 

@@ -11,7 +11,7 @@ import shutil
 import subprocess
 import time
 
-from .files import atomic_write, expand_path, spool_root
+from .files import atomic_write, expand_path, resolve_path, spool_root
 
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\r")
 _MODEL_SLUG = re.compile(r"^[a-z0-9][a-z0-9._-]{1,120}$")
@@ -25,14 +25,14 @@ _MEM_CACHE: dict[str, tuple[float, list[dict]]] = {}
 def _codex_home() -> Path:
     env = os.environ.get("CODEX_HOME")
     if env:
-        return expand_path(env, "CODEX_HOME").resolve()
+        return resolve_path(expand_path(env, "CODEX_HOME"), "CODEX_HOME")
     return (Path.home() / ".codex").resolve()
 
 
 def _claude_home() -> Path:
     env = os.environ.get("CLAUDE_CONFIG_DIR")
     if env:
-        return expand_path(env, "CLAUDE_CONFIG_DIR").resolve()
+        return resolve_path(expand_path(env, "CLAUDE_CONFIG_DIR"), "CLAUDE_CONFIG_DIR")
     return (Path.home() / ".claude").resolve()
 
 
