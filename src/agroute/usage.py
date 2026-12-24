@@ -758,6 +758,11 @@ def _read_reconciled_store(config, raw_store=None):
                     ag["rate_limited"] = bool(patch["rate_limited"])
                 if "cooldown_until" in patch and ag["cooldown_until"] is None:
                     ag["cooldown_until"] = patch["cooldown_until"]
+            # Windows of an old session can fill a gap, but its plan is not newer than the last probe.
+            probed = ag.get("probe", {}).get("succeeded_at")
+            times = [win["observed_at"] for _, win in _patch_windows(patch) if win.get("observed_at")]
+            if probed and times and parse_timestamp(max(times, key=parse_timestamp)) <= parse_timestamp(probed):
+                patch_advanced = False
             if patch.get("detected_plan") is not None and (ag["detected_plan"] is None or patch_advanced):
                 ag["detected_plan"] = patch["detected_plan"]
         times = [win["observed_at"] for _, win in _patch_windows(ag) if win.get("observed_at")]
@@ -943,6 +948,16 @@ def _auth_failure_reason(agent, state):
     return None
 
 
+def _access_failure_reason(agent, state):
+    """Why the account cannot be used at all: no login, or a plan without a subscription."""
+    from .config import FREE_PLAN
+
+    reason = _auth_failure_reason(agent, state)
+    if reason is None and state.get("detected_plan") == FREE_PLAN:
+        reason = f"free plan, no subscription: {agent} reports the plan '{FREE_PLAN}'"
+    return reason
+
+
 def usage_warnings(agent, state, cfg, now_dt):
     probe = state.get("probe", {})
     success = probe.get("succeeded_at")
@@ -981,6 +996,10 @@ def _window_has_evidence(win):
 
 def _current_probe_evidence(patch, cfg, now_dt):
     """Operation success alone cannot refresh a cached or empty report."""
+    from .config import FREE_PLAN
+
+    if patch.get("detected_plan") == FREE_PLAN:
+        return True
     reference = patch.get("updated_at") or format_timestamp(now_dt)
     for _, win in _patch_windows(patch):
         if not _window_has_evidence(win) or win.get("status") == "invalid":
@@ -1291,6 +1310,9 @@ def _fresh_global_block(state, cfg, now_dt, *, agent_name=None):
     """Current whole-provider denial needs no claim about remaining scopes."""
     if _auth_failure_reason(agent_name or "agent", state):
         return False
+    if _access_failure_reason(agent_name or "agent", state):
+        observed = state.get("updated_at")
+        return bool(observed) and 0 <= (now_dt - parse_timestamp(observed)).total_seconds() <= cfg["usage_stale_after_seconds"]
     tiers = state.get("tiers") or {}
     agy_multi_bucket = agent_name == "agy" and (
         ("3p-5h" in tiers or "3p-weekly" in tiers)
@@ -1485,9 +1507,9 @@ def evaluate_agent_quota(agent_name, agent_cfg, effective_state, *, is_host=Fals
     """Return (eligible: bool, reason: str | None) for the agent as a whole."""
     if not agent_cfg["enabled"]:
         return False, "agent is disabled in configuration"
-    auth_reason = _auth_failure_reason(agent_name, effective_state)
-    if auth_reason:
-        return False, auth_reason
+    access_reason = _access_failure_reason(agent_name, effective_state)
+    if access_reason:
+        return False, access_reason
     rejection = _rejection_reason(agent_name, effective_state)
     if rejection:
         return False, rejection
@@ -1998,9 +2020,9 @@ def resolve_model_quota(
     if not agent_cfg["enabled"]:
         return _result(False, "agent is disabled in configuration")
 
-    auth_reason = _auth_failure_reason(agent_name, effective_state)
-    if auth_reason:
-        return _result(False, auth_reason)
+    access_reason = _access_failure_reason(agent_name, effective_state)
+    if access_reason:
+        return _result(False, access_reason)
 
     excluded_groups = agent_cfg.get("exclude_quota_groups", ())
     for grp, _, _ in quota_pools:
@@ -2104,10 +2126,11 @@ def _apply_rate_limits_dict(rl_obj, patch, where="rate_limits"):
     changed = False
     raw_plan_type = rl_obj.get("planType", rl_obj.get("plan_type"))
     if isinstance(raw_plan_type, str) and raw_plan_type.strip():
-        from .config import normalize_plan_slug
-        canonical = normalize_plan_slug("codex", raw_plan_type)
+        from .config import FREE_PLAN, reported_plan_slug
+        canonical = reported_plan_slug("codex", raw_plan_type)
         if canonical is not None:
             patch["detected_plan"] = canonical
+            changed = canonical == FREE_PLAN  # evidence also without any quota window
     for slot in ("primary", "secondary", "session_5h", "weekly_7d"):
         if slot in rl_obj and isinstance(rl_obj[slot], dict):
             sub = rl_obj[slot]
@@ -2494,8 +2517,8 @@ def _apply_agy_status_line(obj: dict, patch: dict) -> bool:
     """Normalize an Antigravity `statusLine` JSON payload (`plan_tier` and/or `quota`)."""
     raw_plan = obj.get("plan_tier")
     if isinstance(raw_plan, str) and raw_plan.strip():
-        from .config import normalize_plan_slug
-        canonical = normalize_plan_slug("agy", raw_plan)
+        from .config import reported_plan_slug
+        canonical = reported_plan_slug("agy", raw_plan)
         if canonical is not None:
             patch["detected_plan"] = canonical
     quota_obj = obj.get("quota")
@@ -2569,16 +2592,16 @@ def _apply_agy_status_line(obj: dict, patch: dict) -> bool:
 
 def _extract_claude_detected_plan(obj: dict) -> str | None:
     """Normalize `claude auth status` `planTier` / `subscriptionType` to canonical `claude` plan."""
-    from .config import normalize_plan_slug
+    from .config import reported_plan_slug
 
     plan_tier = obj.get("planTier")
     if isinstance(plan_tier, str) and plan_tier.strip():
-        canonical = normalize_plan_slug("claude", plan_tier)
+        canonical = reported_plan_slug("claude", plan_tier)
         if canonical is not None:
             return canonical
     sub_type = obj.get("subscriptionType")
     if isinstance(sub_type, str) and sub_type.strip():
-        canonical = normalize_plan_slug("claude", sub_type)
+        canonical = reported_plan_slug("claude", sub_type)
         if canonical is not None:
             return canonical
     return None
@@ -3335,8 +3358,8 @@ def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pendin
             if cd is not None and "rate_limited" not in patch:
                 current["rate_limited"] = True
         if patch.get("detected_plan"):
-            from .config import normalize_plan_slug
-            canonical_plan = normalize_plan_slug(agent, patch["detected_plan"])
+            from .config import reported_plan_slug
+            canonical_plan = reported_plan_slug(agent, patch["detected_plan"])
             if canonical_plan is not None:
                 current["detected_plan"] = canonical_plan
         if isinstance(patch.get("auth"), dict) and patch["auth"].get("status"):

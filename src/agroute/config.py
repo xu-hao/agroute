@@ -298,6 +298,18 @@ def normalize_plan_slug(agent: str, raw: str | None) -> str | None:
     return None
 
 
+FREE_PLAN = "free"
+_FREE_PLAN_NAMES = frozenset({"free", "free-tier", "free-workspace"})
+
+
+def reported_plan_slug(agent: str, raw: str | None) -> str | None:
+    """The plan that a provider reports: a known subscription, `FREE_PLAN`, or `None` for any other text."""
+    canonical = normalize_plan_slug(agent, raw)
+    if canonical is None and isinstance(raw, str) and re.sub(r"[\s_]+", "-", raw.strip().lower()) in _FREE_PLAN_NAMES:
+        return FREE_PLAN
+    return canonical
+
+
 def _merge_credit_dict(base_credit: dict, override_credit: dict) -> dict:
     effective = deepcopy(base_credit)
     effective.setdefault("tiers", {})
