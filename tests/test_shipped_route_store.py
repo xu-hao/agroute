@@ -714,7 +714,7 @@ def test_lists_say_which_stores_they_leave_out(tmp_path, capsys, monkeypatch, ki
 
     # The note prints the command that approves this state directory.
     command = notes[0].split("`")[1]
-    assert command.startswith(f"cd {place} && ")
+    assert command == f"agr config trust --store-only --state-dir {store}"
     done = paste(tmp_path, command)
     assert done.returncode == 0, done.stderr
     code, out, err = run(capsys, "list", "--json")
@@ -1112,7 +1112,7 @@ def test_a_database_with_a_part_that_agroute_does_not_create_is_refused(tmp_path
     code, out, _ = run(capsys, "config", "trust", "--check")
     shown = json.loads(out)["state_directory"]
     assert code == 0 and "'extra'" in shown["commands_error"] and shown["commands"] == []
-    assert run(capsys, "config", "trust")[0] == 0
+    assert run(capsys, "config", "trust", "--without-review")[0] == 0
     for argv in (["exec", route, "--no-channel"], ["list"]):
         code, _, err = run(capsys, *argv)
         assert code == 1 and "'extra'" in err, argv
@@ -1126,7 +1126,7 @@ def test_a_view_cannot_replace_the_table_of_the_stored_commands(tmp_path, capsys
         db.execute("CREATE VIEW route_events AS SELECT * FROM hidden")
     monkeypatch.chdir(project)
     assert "commands_error" in json.loads(run(capsys, "config", "trust", "--check")[1])["state_directory"]
-    assert run(capsys, "config", "trust")[0] == 0
+    assert run(capsys, "config", "trust", "--without-review")[0] == 0
     assert run(capsys, "exec", route, "--no-channel")[0] == 1 and not marker.exists()
 
 
@@ -1200,8 +1200,10 @@ def test_a_review_reports_what_it_cannot_show_and_changes_nothing(tmp_path, caps
             [route] if problem in ("deep-record", "deep-resume-file", "damaged-command") else []
         )
         assert snapshot(store) == before
+        code, _, err = run(capsys, "config", "trust")
+        assert code == 1 and "--without-review" in err and str(store) not in recorded_stores()
         # Later commands end too, and never with a traceback.
-        assert run(capsys, "config", "trust")[0] == 0
+        assert run(capsys, "config", "trust", "--without-review")[0] == 0
         monkeypatch.setattr(sys, "stdin", io.StringIO("hello"))
         run(capsys, "exec", "x", "--resume")
         run(capsys, "list")

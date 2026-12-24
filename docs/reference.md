@@ -1252,11 +1252,17 @@ inherited stdin, and the route takes no messages.
 
 **Control socket.** While the worker runs, `agr exec` serves an `AF_UNIX` socket at
 `<state_root>/exec/<route_id>.sock` (or `$XDG_RUNTIME_DIR/agroute/<hash>/<route_id>.sock`
-when that path is too long for `AF_UNIX`); the directory is `0700` and the socket `0600`.
+when that path is too long for `AF_UNIX`); the directory is `0700` and the socket `0600`. `agr send` and
+`agr interrupt` compute this path and never use the one stored in the file below.
 `<state_root>/exec/<route_id>.json` (`agroute-exec-channel-v1`) records the host, the worker
 argv, working directory, output files, socket path, the worker's session id once the event
 stream reports it, and the `agr exec` process identity. A second `agr exec` on a route whose
 socket answers is refused.
+
+**A busy or full state directory.** `agr exec` takes the lock of the state directory before it starts the
+worker. If the lock stays busy, the command stops with an error and starts no worker. Once the worker
+runs, nothing that goes wrong while `agr exec` stores its state stops the worker or changes the exit code:
+`agr exec` prints what it could not store. The route can then stay open; close it with `agr close`.
 
 **Lifecycle.** After the worker's result, `agr exec` closes the input channel once every
 message sent has been consumed and the event stream reports no running background task:
@@ -1444,7 +1450,7 @@ The three commands print one JSON object:
 | `approvals_error` | Present when the approval file cannot be used |
 | `removed` | `agr config untrust` only: the number of approvals withdrawn |
 
-The Python API has `Router.config_trust(check=False, store_only=False)` and
+The Python API has `Router.config_trust(check=False, store_only=False, without_review=False)` and
 `Router.config_untrust(store_only=False)` with the same results.
 
 **Until you approve.** A command that needs one of these settings stops with exit status 1. The
@@ -1550,26 +1556,31 @@ as `commands` with the route IDs. It runs none of them and records nothing. The 
 command too. A command that `agr exec --resume` or `agr send` would run again has `resumed` set to
 `true`, and shows its `session_id`, its working directory `cwd` and the files it writes to,
 `output_file` and `stderr_file`. `agr exec` reads the commands with the same code. If `--check` cannot
-show all of them, `commands_error` says why. This is the case for a damaged record, for a symbolic
-link, a FIFO or another file that is not regular, and for a database that uses write-ahead logging,
-which cannot be read without writing files beside it. Do not approve a directory with a
-`commands_error` that you cannot explain. `--check` changes nothing in the state directory. It exits 0 also
-when something waits, so a script has to read `status`.
+show all of them, `commands_error` says why. This is the case for a damaged record, for a database or
+resume file that is a symbolic link, a FIFO or another file that is not regular, for a database with a
+part that this version does not create, for one with the unfinished change of a killed command, and for
+one that uses write-ahead logging, which cannot be read without writing files beside it. `agr config
+trust` then approves nothing and gives the reason. If you know who made the directory, for example an
+earlier version of `agr` in your own project, `agr config trust --without-review` approves it all the
+same. `--check` changes nothing in the state directory. It exits 0 also when something waits, so a
+script has to read `status`.
 
 **Only the state directory.** `agr config trust --store-only` approves the state directory and leaves
 the settings of the project file waiting. `agr config untrust --store-only` withdraws only that
 approval. `agr config untrust` never withdraws a state directory that `agr` created itself: it stays in
-use. Delete the directory if you do not want it.
+use. Delete the directory if you do not want it. With `--state-dir PATH`, or another setting that selects a
+state directory, `--store-only` approves that one for later runs that use it by default. Without
+`--store-only`, a selected directory is used and not recorded.
 
 Without a record, every command that needs the state directory stops with the error described
 above, in the command line and in Python. The commands that work without a `state_dir` approval
 work here too. `agr hook` prints `{}` and exits 0. Lists, hooks and calibration that look at other
 repositories skip one without a record. `agr list`, `agr show` and `agr tui`, and
 `scripts/migrate-routes.py --all-registered`, then print one line on standard error with the number
-of these directories, their paths, and the command that approves each one. The command starts with
-`GIT_WORK_TREE=.` for a Git directory, because Git otherwise refuses to work in one whose checkout is
-gone, such as that of a removed submodule. JSON on standard output stays valid. The list of known repositories is not a
-record, because only looking at a directory adds it there.
+of these directories, their paths, and the command that approves each one:
+`agr config trust --store-only --state-dir PATH`. It works in every directory, and approves no settings.
+Add `--check` to see the stored commands first. JSON on standard output stays valid. The list of known
+repositories is not a record, because only looking at a directory adds it there.
 
 Everything else needs no record and no step: a checkout with its own `.git` directory, its linked
 worktrees, a submodule, a clone with a separate Git directory, and a linked worktree of a bare
@@ -1582,13 +1593,18 @@ is also true of a relative path. `state_dir = "state"` in your user configuratio
 directory this run selected, and `AGROUTE_STATE_DIR=state` at the working directory, so both can
 select a directory that came with downloaded files. Use an absolute path there.
 
-- **What the record names.** One state directory: its path, the content of `store.json`, which has a
-  random identity, and the time when the file system last changed that file (its `ctime`). An archive
+- **What the record names.** One state directory: its path, its inode number, the content of
+  `store.json`, which has a random identity, and the time when the file system last changed that file
+  (its `ctime`). When `store.json` is a symbolic link, the time is that of the link. An archive
   or a copy cannot set this time. So a state directory that was copied, restored from a backup or
   unpacked again needs your approval. So does one after `chmod -R`, `chown -R` or hard links to its
   files, because they change the time too. After you rename or move a project directory, run
   `agr config trust` once: two directories of one download can have files with the same content and
-  the same time, and only the path tells them apart.
+  the same time, and only the path tells them apart. The inode number does so when you move one of them
+  to the place of the other. The number of the device is not in the record, because on many ordinary
+  systems it can change with every start, and `agr` would then ask again each time. On a file system
+  that does not keep inode numbers, such as some network and FUSE file systems, `agr` can ask again
+  after a new mount. Use `--state-dir` there.
 - **After an upgrade.** A state directory outside Git, or one used inside a bare repository, that an
   earlier version created has no record. It needs `agr config trust` once. Nothing that an earlier
   version left behind proves that it created the directory and did not only read it.
@@ -1640,10 +1656,18 @@ write. Planning requires a writable selected store and fails with a store-path e
 temporary store. A successful plan includes its resolved `state_root` so the caller can
 identify the store holding the route.
 
-Identity files must be regular files, and a command that waits for the lock of a state directory
+The files that `agr` reads in a state directory must be regular files, and a command that waits for the lock of a state directory
 stops with an error after two minutes (ten for `pre_plan.lock`, which another plan holds while its
-hooks run). The database `routes.sqlite3` holds only the tables that `agr` creates. `agr` refuses one
-with a view, a trigger or any other addition, because these can change a stored command.
+hooks run). `agr hook` waits at most four seconds for all locks together, then goes on without
+what it could not record, because the host stops a hook after ten. The database `routes.sqlite3` holds only the tables
+that `agr` and the statistics command of SQLite create. `agr` refuses one with a view, a trigger or any
+other addition, because these can change a stored command. A newer version of `agr` can have added a
+table; use that version there. When a command was killed while it wrote, the next command undoes the
+unfinished change. `agr` never does that in a state directory that waits for your approval.
+
+`agr list`, `agr show` and `agr tui` leave out a state directory of another repository that they cannot
+read, and name it with the reason in one line on standard error. Hooks and calibration skip it. In its
+own repository it is an error.
 
 Plain folders use local `.agroute`. There, and inside a bare repository, `agr` uses only a store that
 it created or that you approved (see {ref}`the record <default-store-approval>`). A previous worktree-local `.agroute` store used with
@@ -2562,7 +2586,7 @@ piping or updated runtime hooks; `hooks/hooks.json` registers `Bash|Agent|spawn_
 ### Route storage, migration, and display bounds
 
 `<state_root>/routes.sqlite3` stores the complete route and close-event history in
-`route_events`. SQLite uses a 30-second busy timeout and immediate transactions to
+`route_events`. SQLite uses a 30-second busy timeout (less in a hook) and immediate transactions to
 serialize concurrent writers safely; the rollback journal permits read-only readers
 without writable WAL sidecars. The database and its `-wal`, `-shm`, and `-journal` sidecars
 are recognized store entries; an unclaimed database is refused by identity validation.
@@ -2576,7 +2600,7 @@ python scripts/migrate-routes.py --directory /path/to/repo --json
 python scripts/migrate-routes.py --all-registered --json
 ```
 
-With `--all-registered`, the script leaves out three kinds of state directory, migrates all others, and
+With `--all-registered`, the script leaves out four kinds of state directory, migrates all others, and
 then exits 3. It names them on standard error, also with `--json`. The first two kinds get one line
 each, with the number and the paths. The third gets one line for each project:
 
@@ -2588,6 +2612,8 @@ each, with the number and the paths. The third gets one line for each project:
   `GIT_WORK_TREE=. python /path/to/agroute/scripts/migrate-routes.py` there.
 - One of a project whose `agroute.toml` or identity file cannot be used. Correct the file that the
   line names.
+- One that is damaged or that `agr` refuses, for example a `store.json` or database that cannot be read. The
+  line gives the reason. Its files are left as they are.
 
 Then run the script again. The other exit statuses are 0 when nothing was left out, 2 for an error,
 which stops the script, also one in your user configuration or in a `--config` file, and 130 when it was interrupted.

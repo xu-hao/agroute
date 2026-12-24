@@ -21,7 +21,7 @@ import re
 
 from .adapters import get_adapter
 from .calibration import _shared_spool_dir
-from .files import atomic_write, locked
+from .files import atomic_write, locked, parse_json, read_regular
 from .pricing import RATE_CATEGORIES, _CATALOG, cell_price, resolve_price
 from .state import check, claim, identity_locked
 from .validation import AgRouteError, format_timestamp, keys, number, parse_timestamp, table, text
@@ -262,8 +262,8 @@ def read_snapshot(config) -> dict | None:
     if not path.exists():
         return None
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, UnicodeError) as exc:
+        raw = parse_json(read_regular(path))
+    except (OSError, ValueError) as exc:
         raise AgRouteError(
             f"price snapshot: invalid JSON at {path}: {exc}; repair with agr prices resolve --file <path>"
         ) from exc

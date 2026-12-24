@@ -819,6 +819,8 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
                 base_dir, selected, base_dir if project is not None else None,
             ),
             store=default_store if needs_record else None,
+            named_store=DefaultStore(state_root) if state_directory is not None else None,
+            unused=(DefaultStore(default_path), state_root) if guarded and explicit_state else None,
             user_config=include_user_config,
         ),
         default_store=default_store,

@@ -17,7 +17,7 @@ from .price_store import (
 from .router import Router
 from . import tui
 from .routes import waiting_stores
-from .trust import require_approval, shown_path, waiting_stores_note
+from .trust import require_approval, shown_path, unreadable_stores_note, waiting_stores_note
 from .validation import AgRouteError, displayable
 
 
@@ -92,7 +92,14 @@ def _build_parser():
         "--check", action="store_true",
         help="Show what is approved or waiting, with the stored commands; record nothing",
     )
-    p_c_trust.add_argument("--store-only", action="store_true", help="Approve only the default state directory")
+    p_c_trust.add_argument(
+        "--store-only", action="store_true",
+        help="Approve only the default state directory, or the one that --state-dir names",
+    )
+    p_c_trust.add_argument(
+        "--without-review", action="store_true",
+        help="Approve a state directory also when agr cannot show all of its stored commands",
+    )
     _add_common_flags(p_c_trust)
 
     p_c_untrust = config_sub.add_parser(
@@ -373,6 +380,12 @@ def _note_waiting_stores(router, args) -> None:
             print(waiting_stores_note(waiting), file=sys.stderr)
 
 
+def _note_unreadable_stores(stores) -> None:
+    """Say on standard error which stores of other repositories the last list could not read."""
+    if stores:
+        print(unreadable_stores_note(stores), file=sys.stderr)
+
+
 def _parse_include_agents(raw):
     if not raw:
         return None
@@ -527,7 +540,9 @@ def main(argv=None):
                 _emit(router.config_show(now=args.now), as_json=True)
                 return 0
             if sub == "trust":
-                _emit(router.config_trust(check=args.check, store_only=args.store_only), as_json=True)
+                _emit(router.config_trust(
+                    check=args.check, store_only=args.store_only, without_review=args.without_review,
+                ), as_json=True)
                 return 0
             if sub == "untrust":
                 _emit(router.config_untrust(store_only=args.store_only), as_json=True)
@@ -712,6 +727,7 @@ def main(argv=None):
                 limit=args.limit,
                 now=args.now,
             )
+            _note_unreadable_stores(router.unreadable_stores)
             if args.json:
                 _emit(res, as_json=True)
             else:
@@ -786,11 +802,14 @@ def main(argv=None):
 
         if args.command == "show":
             _note_waiting_stores(router, args)
-            route = router.show_route(
-                args.identifier,
-                all_repos=not args.current_repo,
-                now=args.now,
-            )
+            try:
+                route = router.show_route(
+                    args.identifier,
+                    all_repos=not args.current_repo,
+                    now=args.now,
+                )
+            finally:
+                _note_unreadable_stores(router.unreadable_stores)
             if args.json:
                 _emit(route, as_json=True)
             else:
@@ -840,8 +859,17 @@ def main(argv=None):
                     include_user_config=not args.no_user_config,
                 )
 
-            return tui.run(
-                lambda: router_now().snapshot(all_repos=not args.current_repo, now=args.now, limit=args.limit),
+            unreadable = {}
+
+            def snapshot_now():
+                nonlocal unreadable
+                latest = router_now()
+                result = latest.snapshot(all_repos=not args.current_repo, now=args.now, limit=args.limit)
+                unreadable = latest.unreadable_stores
+                return result
+
+            code = tui.run(
+                snapshot_now,
                 history_factory=lambda: router_now().snapshot(all_repos=not args.current_repo, now=args.now, limit=None),
                 detail_loader=lambda row: router_now().show_route(
                     row["route_id"], all_repos=not args.current_repo, now=args.now
@@ -853,6 +881,8 @@ def main(argv=None):
                 initial_agent_filter=args.agent,
                 decision_loader=load_trace_receipt,
             )
+            _note_unreadable_stores(unreadable)  # the screen hides what is printed before it closes
+            return code
 
     except AgRouteError as exc:
         if getattr(args, "json", False) and hasattr(exc, "details"):

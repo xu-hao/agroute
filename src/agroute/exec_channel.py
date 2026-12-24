@@ -1080,7 +1080,9 @@ def deliver(config, target: dict, op: str, message: str | None, *, exec_command:
     request = {"op": op}
     if message is not None:
         request["message"] = message
-    reply = control_request(meta.get("socket"), request)
+    # Not the `socket` of the resume file: with a shipped store it could name another program's socket.
+    _, socket_path = channel_paths(state_root, route_id)
+    reply = control_request(socket_path, request)
     if reply is not None and (reply.get("ok") or not reply.get("closing")):
         if not reply.get("ok"):
             raise AgRouteError(f"{op}: {reply.get('error')}")
@@ -1099,7 +1101,7 @@ def deliver(config, target: dict, op: str, message: str | None, *, exec_command:
         raise AgRouteError(f"send: route '{route_id}' agr exec is still finishing; retry")
     with _route_lock(state_root, route_id):
         meta = load_channel_meta(state_root, route_id) or meta
-        reply = control_request(meta.get("socket"), request)
+        reply = control_request(socket_path, request)
         if reply is not None and reply.get("ok"):
             return {"route_id": route_id, "action": op, "mode": "live", **{k: v for k, v in reply.items() if k != "ok"}}
         if not meta.get("session_id"):
@@ -1121,8 +1123,9 @@ def deliver(config, target: dict, op: str, message: str | None, *, exec_command:
         start_deadline = time.monotonic() + wait_s
         while time.monotonic() < start_deadline:
             fresh = load_channel_meta(state_root, route_id) or {}
-            if fresh.get("exec_process", {}).get("pid") == child.pid and control_request(
-                    fresh.get("socket"), {"op": "ping"}, timeout=2.0) is not None:
+            process = fresh.get("exec_process")
+            if isinstance(process, dict) and process.get("pid") == child.pid and control_request(
+                    socket_path, {"op": "ping"}, timeout=2.0) is not None:
                 break
             if child.poll() is not None:
                 break

@@ -25,7 +25,7 @@ import threading
 
 from .adapters import get_adapter
 from .config import resolve_plan_credit_sources, resolve_plan_monthly_cost
-from .files import atomic_write, expand_path, locked, same_name_in_utf8
+from .files import atomic_write, expand_path, locked, parse_json, read_regular, same_name_in_utf8
 from . import observations
 from .source_reads import appended_rows, file_stamp, kept
 from .state import check, claim
@@ -227,8 +227,8 @@ def _validate_calibration_store(payload: dict, path: Path) -> dict:
 def _read_legacy_pools(path: Path) -> dict[str, dict]:
     """Return the individually valid pools of a per-repository store, ignoring damaged evidence."""
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, RecursionError):
+        raw = parse_json(read_regular(path))
+    except (OSError, ValueError):
         return {}
     if not isinstance(raw, dict) or not isinstance(raw.get("pools"), dict):
         return {}
@@ -295,8 +295,8 @@ def read_calibration_store(config) -> dict:
     if not path.exists():
         return _seed_spool_calibration_from_repositories(config) if shared else _empty_calibration_store()
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, UnicodeError) as exc:
+        raw = parse_json(read_regular(path))
+    except (OSError, ValueError) as exc:
         raise AgRouteError(f"credit calibration store: invalid JSON at {path}: {exc}") from exc
     return _validate_calibration_store(raw, path)
 
@@ -694,9 +694,17 @@ def _collect_telemetry_sources(config) -> tuple[dict[str, dict], list[dict], lis
         for decision_id, obs in dec_map.items():
             obs_by_decision[decision_id] = obs_by_id[obs["id"]]
 
+    from .route_store import RouteStoreError
+
     routes_by_id: dict[str, dict] = {}
     for rf in route_files:
-        for rec in _load_routes_file(rf):
+        try:
+            records = _load_routes_file(rf)
+        except RouteStoreError:
+            if rf.parent == config.state_root:
+                raise
+            continue  # another repository, which must not stop this one
+        for rec in records:
             routes_by_id[rec["route_id"]] = rec
             if (
                 rec.get("closed_dt") is None

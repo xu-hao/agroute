@@ -1,9 +1,11 @@
 """Atomic writes for backend-owned durable state."""
 
 from contextlib import contextmanager
+from contextvars import ContextVar
 import errno
 import fcntl
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -20,6 +22,7 @@ TEMPORARY_NAME = re.compile(r"tmp[a-z0-9_]{8}")
 JSON_DEPTH = 100  # far more than agroute writes, and far less than Python can read
 LOCK_SECONDS = 120.0
 _HELD_LOCKS: dict[tuple[int, int], int] = {}  # (device, inode) of each file locked here -> thread
+_NO_WAIT_AFTER: ContextVar[float] = ContextVar("agroute_no_wait_after", default=math.inf)
 
 
 def read_regular(path) -> bytes:
@@ -57,6 +60,21 @@ def parse_json(data):
 
 
 @contextmanager
+def waiting_at_most(seconds):
+    """Share one limit between all waits of the body. When it has passed, a lock is tried only once."""
+    token = _NO_WAIT_AFTER.set(min(_NO_WAIT_AFTER.get(), time.monotonic() + seconds))
+    try:
+        yield
+    finally:
+        _NO_WAIT_AFTER.reset(token)
+
+
+def allowed_wait(seconds) -> float:
+    """`seconds`, or what `waiting_at_most` leaves of them."""
+    return max(0.0, min(seconds, _NO_WAIT_AFTER.get() - time.monotonic()))
+
+
+@contextmanager
 def locked(handle, path, seconds=None):
     """Hold the exclusive lock of an open lock file. The wait for another holder ends with an error."""
     info = os.fstat(handle.fileno())
@@ -64,7 +82,7 @@ def locked(handle, path, seconds=None):
     if _HELD_LOCKS.get(key) == thread:
         # Waiting would never end: this very command holds the lock under another name.
         raise AgRouteError(f"{path} is the same file as another lock file that this command holds; delete it and try again")
-    give_up = time.monotonic() + (LOCK_SECONDS if seconds is None else seconds)
+    give_up = time.monotonic() + allowed_wait(LOCK_SECONDS if seconds is None else seconds)
     pause = 0.002
     while True:
         try:

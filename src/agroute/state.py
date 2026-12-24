@@ -37,10 +37,9 @@ class StoreWriteError(AgRouteError):
 _GIT_PLACE_VARIABLES = ("GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE")
 
 
-def named_git_places(directory) -> dict[str, str]:
-    """The variables that name a repository, with absolute paths, for a command to run elsewhere."""
-    places = {name: os.environ[name] for name in _GIT_PLACE_VARIABLES if name in os.environ}
-    return {name: value and str(Path(directory) / value) for name, value in places.items()}
+def named_git_places() -> dict[str, str]:
+    """The variables that name a repository. Git reads a relative path from the directory it works in."""
+    return {name: os.environ[name] for name in _GIT_PLACE_VARIABLES if name in os.environ}
 
 
 def git_path(root, option, *, environment=True):

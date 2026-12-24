@@ -81,12 +81,13 @@
   yourself need no step. `GIT_DIR` and `GIT_COMMON_DIR` do not make a committed Git directory
   trusted.
   `agr config trust --check` lists the stored worker commands of a state directory that waits, also
-  those of resumed turns with the files they write to, and says when it cannot show all of them.
-  `--store-only` approves or withdraws only the state directory. Lists and
+  those of resumed turns with the files they write to, and says when it cannot show all of them. Then
+  `agr config trust` refuses, unless you add `--without-review`.
+  `--store-only` approves or withdraws only the state directory, also one that `--state-dir` names. Lists and
   `scripts/migrate-routes.py --all-registered` print one line on standard error that names the state
   directories they leave out; the script then exits 3. The script also no longer stops at a registered
-  checkout that was moved or removed, or at a project with a broken `agroute.toml`: it names it, exits 3
-  and migrates the others.
+  checkout that was moved or removed, at a project with a broken `agroute.toml`, or at a damaged state
+  directory: it names it, exits 3 and migrates the others.
   `agr config trust` and `untrust` print a clear error, not a traceback,
   when the approval file cannot be written, and no longer wait without limit for its lock.
   **After upgrading**, a state directory that an earlier version created outside Git, or inside a
@@ -98,10 +99,16 @@
 
 - **No endless waits and no hidden changes in a state directory (#317).** `agr` refuses a route
   database with a view, a trigger or another part that it did not create, and a route ID that is not a
-  plain file name. An identity file that is not a regular file, two lock files that are the same file,
+  plain file name. A file of a state directory that is not a regular file, two lock files that are the same file,
   a lock that another process keeps, and JSON that is nested too deeply give an error or are skipped.
   Before, they made commands hang or stop with a traceback. A `codex` that ends at once while `agr`
   reads its quota gives the error "ended without a quota response", no longer sometimes "Broken pipe".
+
+- **Damaged stores and busy locks stop less (#317).** `agr list`, `agr show` and `agr tui` leave out a
+  state directory of another repository that cannot be read, and name it. `agr exec` never stops a worker, or
+  changes its exit code, because it could not store something. `agr hook` waits at most four seconds for
+  locks. `agr send` uses only the socket path that it computes, and a stored route is found only under its
+  own route ID.
 
 - **Prefer the newest Claude model version, and record the version a native launch runs (#307).**
   The Claude Code `Agent` tool takes a family alias (`opus`, `sonnet`, `haiku`, `fable`), not a

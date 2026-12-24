@@ -100,25 +100,31 @@ def shown_path(path: str) -> str:
 
 
 def approve_command(
-    directory: Path, selected: Path | None, project: Path | None, *, user_config=True, store_only=False, check=False
+    directory: Path, selected: Path | None, project: Path | None, *, user_config=True, store_only=False, check=False,
+    state_dir: Path | None = None,
 ) -> str:
     """The shell command that approves the file as this run selected it, or with `check` only shows it.
 
     `selected` is the `--config` path before symbolic links are resolved, and `directory` is where
     a project file was looked up. With both a file and a project, only the Python API can name them.
     `user_config=False` names a run without the user configuration, whose `state_dir` can select
-    another state directory than the one that waits. Variables that name a Git repository are part of
-    the selection too, and the shell where the command is pasted may not have them.
+    another state directory than the one that waits. `state_dir` keeps the command from approving the
+    default state directory, which this run does not use and the message does not name. Variables that name a Git repository are part of
+    the selection too, and the shell where the command is pasted may not have them. The command selects the
+    same directory as this run, so their relative paths mean the same place.
     """
-    places = [f"{name}={_shell_word(value)}" for name, value in named_git_places(directory).items()]
+    places = [f"{name}={_shell_word(value)}" for name, value in named_git_places().items()]
     if selected is None or project is None:
         flags = (("--check", check), ("--store-only", store_only), ("--no-user-config", not user_config))
         command = " ".join([*places, "agr config trust", *(flag for flag, wanted in flags if wanted)])
+        if state_dir is not None:
+            command += f" --state-dir {_shell_word(state_dir)}"
         if selected is None:
             return f"cd {_shell_word(directory)} && {command}"
         return f"{command} --config {_shell_word(selected)}"
     # -P: import nothing from the directory the command is pasted in, which may be the project.
     router = "" if user_config else ", include_user_config=False"
+    router += "" if state_dir is None else ", state_directory=sys.argv[3]"
     options = ", ".join(f"{name}=True" for name, wanted in (("check", check), ("store_only", store_only)) if wanted)
     code = (
         "import sys; from agroute import Router; "
@@ -126,7 +132,7 @@ def approve_command(
     )
     # A path that is not ASCII needs UTF-8 mode in a locale without UTF-8, and this process may have it.
     utf8 = ("-X", "utf8") if sys.flags.utf8_mode else ()
-    words = (sys.executable, "-P", *utf8, "-c", code, selected, project)
+    words = (sys.executable, "-P", *utf8, "-c", code, selected, project, *([state_dir] if state_dir is not None else []))
     return " ".join([*places, *(_shell_word(word) for word in words)])
 
 
@@ -275,24 +281,24 @@ class DefaultStore:
         return False
 
     def _mark(self) -> dict | None:
-        """What identifies this very store, or None without a regular `store.json`.
+        """What identifies this very store, or None without a `store.json`.
 
-        agroute writes that file once, with a random identity. `changed_ns` is when the system put it
-        in place. No archive, checkout or copy can choose that time, so a store that was unpacked
-        again or replaced is another store. But two files can have the same content and time, as two
-        names of one file or when unpacked together. Only the path tells these apart, so the record
-        covers one place, and a store in a renamed directory needs the user's approval again.
+        agroute writes that file once, with a random identity. `changed_ns` is when the system put it,
+        or the link that stands for it, in place. No archive, checkout or copy can choose that time, so
+        a store that was unpacked again or replaced is another store. But two files can have the same
+        content and time, as two names of one file or when unpacked together. The path tells these
+        apart, so a store in a renamed directory needs the user's approval again. The inode number does
+        it when one directory was moved to the place of another. The device number is left out: it can
+        change with every start of the system, and an exchange across devices is a copy with a new time.
         """
         marker = self.path / "store.json"
         try:
-            info = marker.lstat()
-            if not stat.S_ISREG(info.st_mode):
-                return None
+            inode, info = self.path.stat().st_ino, marker.lstat()
             digest = hashlib.sha256(read_regular(marker)).hexdigest()
         except FileNotFoundError:
             return None
         return {
-            "format": APPROVAL_FORMAT, "state_directory": str(self.path),
+            "format": APPROVAL_FORMAT, "state_directory": str(self.path), "inode": inode,
             "store_sha256": digest, "changed_ns": info.st_ctime_ns,
         }
 
@@ -316,8 +322,10 @@ class DefaultStore:
         return {**report, "status": "pending" if known is None else "created" if known.get("created") else "approved"}
 
     def _incomplete(self) -> str:
+        marker = self.path / "store.json"
+        what = f"{marker} is a link to a missing file" if marker.is_symlink() else f"{self.path} has no store.json"
         return (
-            f"{self.path} has no store.json, so it is not a complete state directory and cannot be approved; "
+            f"{what}, so it is not a complete state directory and cannot be approved; "
             "move it away, or select another state directory with --state-dir PATH"
         )
 
@@ -341,7 +349,10 @@ class DefaultStore:
 
     def with_approval(self, entries: list[dict]) -> list[dict]:
         """`entries` with the user's approval of the store that is there now."""
-        mark = self._mark()
+        try:
+            mark = self._mark()
+        except OSError as exc:
+            raise AgRouteError(f"state: {self.path} cannot be approved: {exc}") from exc
         if mark is None:
             raise AgRouteError(f"state: {self._incomplete()}")
         return [*(entry for entry in entries if entry["digest"] != _digest(mark)), _entry(mark)]
@@ -406,7 +417,7 @@ class DefaultStore:
         if self._holds_state():
             raise AgRouteError(_printable(
                 f"state: other files arrived in {self.path} while agr created a state directory there, so agr did "
-                "not record it as its own; run the command again"
+                "not record it as its own; move away what you do not know there and run the command again"
             ))
 
     def _not_recorded(self, exc) -> StoreWriteError:
@@ -438,16 +449,20 @@ def waiting_stores_note(paths, what="not shown") -> str:
     """One line that names the stores a list leaves out, and how to approve them."""
     names = ", ".join(json.dumps(str(path)) for path in paths)
     many = len(paths) != 1
-    # A Git directory can name a checkout that is gone, and Git then refuses to work there.
-    # `GIT_WORK_TREE=.` replaces that name, and changes nothing about the state directory.
-    commands = ", ".join(
-        f"`cd {_shell_word(path.parent)} && {'' if path.name == '.agroute' else 'GIT_WORK_TREE=. '}agr config trust`"
-        for path in map(Path, paths)
-    )
+    # The path selects the store in every directory and with every configuration, and nothing else is approved.
+    commands = ", ".join(f"`agr config trust --store-only --state-dir {_shell_word(path)}`" for path in paths)
     return (
         f"agroute: {len(paths)} state director{'ies' if many else 'y'} {what}, because agr has no record that it "
         f"created {'them' if many else 'it'}: {names}. To approve one, run its command: {commands}. "
         "Add --check to see the stored commands first. Delete a state directory that you do not need."
+    )
+
+
+def unreadable_stores_note(stores: dict[str, str]) -> str:
+    """One line that names the stores a list leaves out because they cannot be read. `{path: error}`."""
+    return _printable(
+        f"agroute: {len(stores)} state director{'ies' if len(stores) != 1 else 'y'} not shown, because agr cannot "
+        f"read {'them' if len(stores) != 1 else 'it'}: {'; '.join(stores[path] for path in sorted(stores))}"
     )
 
 
@@ -459,12 +474,15 @@ class ConfigApproval:
     """
 
     def __init__(self, config_path: Path | None, capture_root: Path, settings: dict, *, selection: tuple,
-                 store: DefaultStore | None = None, user_config: bool = True):
+                 store: DefaultStore | None = None, named_store: DefaultStore | None = None,
+                 unused: tuple[DefaultStore, Path] | None = None, user_config: bool = True):
         self.config_path = config_path
         self.capture_root = capture_root
         self.settings = settings
         self.selection = selection  # the arguments of `approve_command`, used only for an error
         self.store = store  # only a default store that this run uses and that needs a record
+        self.named_store = named_store  # the one of `--state-dir`, which only `--store-only` approves
+        self.unused = unused  # a default store that may need a record, and the store used instead of it
         self.user_config = user_config
         # Looked up once, so a later change of the working directory keeps the same file.
         self.path = approvals_path() if settings else store.approvals if store is not None else None
@@ -492,17 +510,21 @@ class ConfigApproval:
         self.subject()
         return _open_store(self.path, self._guarded)
 
-    def report(self, *, commands: bool = False) -> dict:
+    def _selected_store(self, store_only: bool) -> DefaultStore | None:
+        return self.named_store if store_only and self.named_store is not None else self.store
+
+    def report(self, *, commands: bool = False, store_only: bool = False) -> dict:
         """What is approved or waiting, for display. Never raises for an unusable approval file.
 
         `commands` adds the commands stored in a default state directory that waits.
         """
         report = self._settings_report()
-        store = self.store.report() if self.store is not None else None
+        selected = self._selected_store(store_only)
+        store = selected.report() if selected is not None else None
         waiting = {report["status"], store["status"] if store else None}
         status = next((status for status in ("pending", "approved") if status in waiting), "not_needed")
         if commands and store and store["status"] == "pending":
-            store.update(self.store.commands())
+            store.update(selected.commands())
         return {**report, "status": status, "state_directory": store}
 
     def _shown_path(self) -> str | None:
@@ -578,7 +600,10 @@ class ConfigApproval:
             _printable(f"{reason} Settings waiting for approval: {'; '.join(waiting)}.{notes}")
             + look
             + "\nReview them. To approve, run the command on the next line:\n"
-            + approve_command(*self.selection, user_config=user_config, store_only=store_only),
+            + approve_command(
+                *self.selection, user_config=user_config, store_only=store_only,
+                state_dir=self.unused[1] if self.unused is not None and not self.unused[0].usable() else None,
+            ),
             report,
         )
 
@@ -601,45 +626,59 @@ class ConfigApproval:
         except OSError as exc:
             raise AgRouteError(_printable(f"config {action}: {_cannot_write(exc, self.path or approvals_path())}")) from exc
 
-    def approve(self, *, store_only: bool = False) -> dict:
-        """Record the approval of exactly the settings this object holds, and of its default store."""
-        store_waits = self.store is not None and self.store.report()["status"] == "pending"
+    def approve(self, *, store_only: bool = False, without_review: bool = False) -> dict:
+        """Record the approval of exactly the settings this object holds, and of its default store.
+
+        A store whose commands `report` cannot all show is approved only `without_review`.
+        """
+        store = self._selected_store(store_only)
+        store_waits = store is not None and store.report()["status"] == "pending"
         settings = bool(self.settings) and not store_only
         if not settings and not store_waits:
-            return self.report()
+            return self.report(store_only=store_only)
+        if store_waits:
+            store.with_approval([])  # one that nothing can approve gives that reason first
+        hidden = store.commands().get("commands_error") if store_waits and not without_review else None
+        if hidden is not None:
+            raise AgRouteError(_printable(
+                f"config trust: agr cannot show every command stored in {store.path}: {hidden}. Nothing was approved. "
+                "If you know who made this state directory, add --without-review to approve it all the same. "
+                "Otherwise delete it, or select another one with --state-dir PATH"
+            ))
         with self._entries_locked("trust", for_settings=settings) as (path, entries):
             kept = list(entries)
             if settings and not any(entry["digest"] == self.digest() for entry in entries):
                 kept.append(_entry(self.subject()))
             if store_waits:
-                kept = self.store.with_approval(kept)
+                kept = store.with_approval(kept)
             if kept != entries:
                 _write_store(path, kept)
         self._approved = self._approved or settings
-        return self.report()
+        return self.report(store_only=store_only)
 
     def withdraw(self, *, store_only: bool = False) -> dict:
         """Remove every approval recorded for this file in this repository, and that of its default
         store. A store that agroute created stays usable."""
         settings = self.config_path is not None and not store_only
+        store = self._selected_store(store_only)
         path = self.path or approvals_path()
         removed = 0
-        if (settings or self.store is not None) and (path.exists() or path.is_symlink()):
+        if (settings or store is not None) and (path.exists() or path.is_symlink()):
             with self._entries_locked("untrust", for_settings=settings) as (path, entries):
                 kept = list(entries)
                 if settings:
                     place = (self.subject()["repository"], self.subject()["config_file"])
                     kept = [entry for entry in kept if (entry.get("repository"), entry.get("config_file")) != place]
-                if self.store is not None:
-                    kept = self.store.without_approval(kept)
+                if store is not None:
+                    kept = store.without_approval(kept)
                 removed = len(entries) - len(kept)
                 if removed:
                     _write_store(path, kept)
         if not store_only:
             self._approved = False
-        if self.store is not None:
-            self.store._usable = False
-        return {**self.report(), "removed": removed}
+        if store is not None:
+            store._usable = False
+        return {**self.report(store_only=store_only), "removed": removed}
 
 
 def require_approval(config, name: str) -> None:

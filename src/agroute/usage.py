@@ -16,7 +16,7 @@ import time
 
 from .adapters import get_adapter
 from .discovery import _claude_home, _codex_home
-from .files import atomic_write, locked, spool_root
+from .files import atomic_write, locked, parse_json, read_regular, spool_root
 from .source_reads import file_stamp, kept
 from .route_store import append_route_records, read_reservation_snapshot
 from .state import StoreWriteError, _is_writable_dir, check, claim, identity_locked, store_write_error
@@ -635,8 +635,8 @@ def _read_raw_store(config):
     if not path.exists():
         return _empty_store()
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, UnicodeError) as exc:
+        raw = parse_json(read_regular(path))
+    except (OSError, ValueError) as exc:
         raise AgRouteError(f"usage store: invalid JSON at {path}: {exc}") from exc
     return _validate_store_payload(raw)
 
@@ -1614,8 +1614,8 @@ def read_reservations(config) -> list[dict]:
     if snapshot is None and not path.exists():
         return []
     try:
-        raw = json.loads(snapshot if snapshot is not None else path.read_bytes())
-    except (OSError, ValueError, UnicodeError) as exc:
+        raw = parse_json(snapshot if snapshot is not None else read_regular(path))
+    except (OSError, ValueError) as exc:
         raise AgRouteError(f"reservations store: invalid JSON at {path}: {exc}") from exc
     table(raw, "reservations store")
     keys(raw, ["format", "reservations"], where="reservations store")

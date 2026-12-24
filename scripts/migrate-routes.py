@@ -179,7 +179,7 @@ def _is_of_another_project(config) -> bool:
     try:
         claimed = json.loads((config.state_root / "store.json").read_bytes())["project"]
     except (OSError, ValueError, KeyError, TypeError):
-        return False  # damaged: the migration stops with that error
+        return False  # damaged: the migration says so
     return claimed != config.project_identity
 
 
@@ -199,6 +199,13 @@ def _other_encoding_note(paths) -> str:
         f"agroute: {len(paths)} state director{'ies' if len(paths) != 1 else 'y'} not migrated, because Python reads file "
         f"names as {sys.getfilesystemencoding()} here: {', '.join(json.dumps(path) for path in paths)}. "
         "Run this script with `python -X utf8`."
+    )
+
+
+def _broken_store_note(root, exc) -> str:
+    return (
+        f"agroute: state directory {json.dumps(str(root))} not migrated, because it cannot be used: {json.dumps(str(exc))}. "
+        "Repair it or move it away, and migrate again."
     )
 
 
@@ -274,7 +281,15 @@ def main(argv=None) -> int:
             print(_lost_checkouts_note(sorted(lost)), file=sys.stderr)
         if unreadable:
             print(_other_encoding_note(sorted(unreadable)), file=sys.stderr)
-        summaries = [migrate_store(cfg) for cfg in configs]
+        summaries = []
+        for cfg in configs:
+            try:
+                summaries.append(migrate_store(cfg))
+            except (AgRouteError, OSError) as exc:
+                if not args.all_registered:
+                    raise
+                broken = True
+                print(_broken_store_note(cfg.state_root, exc), file=sys.stderr)
 
         payload = summaries[0] if len(summaries) == 1 and not args.all_registered else {"stores": summaries}
         if args.json:
