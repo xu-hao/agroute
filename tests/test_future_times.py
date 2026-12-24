@@ -612,3 +612,15 @@ def test_a_refusal_of_unknown_time_requires_valid_probe_evidence_and_recovers_on
     result = router.candidates("claude", include_agents=["claude"], now=at(1))
     assert attempts == 2 and {c["agent"] for c in result["candidates"]} == {"claude"}
     assert shown(router, at(1), "claude")["availability"].get("status") != "rejected"
+
+
+def test_a_free_plan_upgrade_probe_still_retires_a_future_free_report(codex, rollout):
+    router = codex()
+    codex.report("free")
+    router.usage_probe("codex", now=at(60))
+    rollout("late", codex_line(at(60), 10, 10, plan="free"), 60)
+    codex.report("plus")
+    probed = router.usage_probe("codex", now=at(1))["probed"]["codex"]
+    assert probed["detected_plan"] == "plus-20"
+    after = shown(router, at(2))
+    assert after["detected_plan"] == "plus-20" and after["eligible_as_target"] is True

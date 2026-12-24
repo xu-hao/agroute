@@ -818,10 +818,10 @@ def _keep_late_limits(name, state, patch, cfg, now_dt):
             if win.get("used_pct") is not None:
                 win["measured_at"] = EPOCH_TIMESTAMP
             _put_window(state, key, _with_retired_events(win, known))
-    if patch.get("detected_plan") == FREE_PLAN != state["detected_plan"] and counts(patch.get("plan_reported_at")):
+    if patch.get("detected_plan") == FREE_PLAN and counts(patch.get("plan_reported_at")) and state["detected_plan"] != FREE_PLAN:
         state["detected_plan"], state["plan_reported_at"] = FREE_PLAN, EPOCH_TIMESTAMP
     auth, known = patch.get("auth") or {}, state.get("auth") or {}
-    if auth.get("status") and counts(auth.get("observed_at"), auth.get("event_id"), known) and not known.get("status"):
+    if counts(auth.get("observed_at"), auth.get("event_id"), known) and auth.get("status") and not known.get("status"):
         auth = {**_validate_auth(auth, f"late.{name}.auth"), "observed_at": EPOCH_TIMESTAMP}
         state["auth"] = _with_retired_events(auth, known)
 
@@ -1120,28 +1120,25 @@ def _reconcile_claude_access(state, probed=None):
     availability = state["availability"]
     probe = state["probe"]
     unscoped = availability.get("status") == "rejected" and not availability.get("error")
-    subscription_unavailable = unscoped or (availability.get("status") in ("rejected", "invalid") and availability.get("error"))
+    subscription_unavailable = availability.get("status") in ("rejected", "invalid") and availability.get("error")
     failed_at = probe.get("failed_at")
-    if not subscription_unavailable and not failed_at:
+    if not unscoped and not subscription_unavailable and not failed_at:
         return
     valid_at = _claude_access_evidence_time(state)
-    if not valid_at:
+    if not valid_at and not unscoped:
         return
     refusal_at = availability.get("observed_at")
     probed_at = _claude_access_evidence_time(probed) if probed is not None else None
     if refusal_at == EPOCH_TIMESTAMP and probed_at is None:
         refusal_at = _order_time(state, refusal_at) if probed is None else valid_at
-    if unscoped:
-        shared = [_claude_access_evidence_time({key: state[key]}) for key in ("session_5h", "weekly_7d")]
-        evidence_at = min(shared, key=parse_timestamp) if all(shared) else None
-    else:
-        evidence_at = valid_at
-    if subscription_unavailable and evidence_at and (not refusal_at or parse_timestamp(evidence_at) > parse_timestamp(refusal_at)):
+    shared = [_claude_access_evidence_time({key: probed.get(key)}) for key in ("session_5h", "weekly_7d")] if probed else []
+    evidence_at = (min(shared, key=parse_timestamp) if shared and all(shared) else None) if unscoped else valid_at
+    if (unscoped or subscription_unavailable) and evidence_at and (not refusal_at or parse_timestamp(evidence_at) > parse_timestamp(refusal_at)):
         # Retain the refusal's identity without creating a separate quota freshness obligation.
-        recovered = _merge_window(availability, {**_empty_window(), "status": "allowed", "observed_at": valid_at})
+        recovered = _merge_window(availability, {**_empty_window(), "status": "allowed", "observed_at": evidence_at})
         recovered.pop("status")
         state["availability"] = recovered
-    if failed_at and parse_timestamp(valid_at) > parse_timestamp(failed_at):
+    if failed_at and valid_at and parse_timestamp(valid_at) > parse_timestamp(failed_at):
         probe.pop("failed_at")
         probe.pop("error", None)
 
@@ -3643,7 +3640,9 @@ def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pendin
             probed = {} if source == "probe" else None
             if probed is not None:
                 for key, _ in _patch_windows(patch):
-                    _put_window(probed, key, _get_window(current, key))
+                    win = _get_window(current, key)
+                    if win.get("reset_at") is None or now_dt < parse_timestamp(win["reset_at"]):
+                        _put_window(probed, key, win)
             _reconcile_claude_access(current, probed)
         if "rate_limited" in patch and patch["rate_limited"] is not None:
             current["rate_limited"] = boolean(patch["rate_limited"], "rate_limited")

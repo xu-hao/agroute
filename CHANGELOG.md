@@ -3,10 +3,11 @@
 ## Unreleased
 
 - **Clear a Claude rejection without a limit type, and keep internal probe times out of the shared
-  cache (#341).** When Claude rejects access without naming a limit window or an error message, a later
-  full quota probe or evidence for both shared windows now clears it. Future data without a limit, free
-  plan, or failed login no longer triggers an extra probe on a fresh free plan, and `agr usage clear`
-  and the shared cache no longer include internal timestamps from clock-change checks.
+  cache (#341).** When Claude rejects access without naming a limit window or an error message, only a
+  full probe or an explicit allowed event clears it, and `agr` starts that probe automatically once the
+  state is stale. Future data without a limit, free plan, or failed login no longer triggers an extra
+  probe on a fresh free plan, and `agr usage clear` and the shared cache no longer include internal
+  timestamps from clock-change checks.
 - **Clearer errors around state directories (#327).** `agr send` and `agr interrupt` waited or said that
   there is no live worker when the worker was started with another `XDG_RUNTIME_DIR`. They now stop at
   once and name the value to set. `agr exec` and `agr send` no longer end with a traceback for a stored
