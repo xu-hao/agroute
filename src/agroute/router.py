@@ -393,6 +393,7 @@ class Router:
             state_directory=state_directory,
             include_user_config=include_user_config,
         )
+        self.stores_without_record = None  # what `agr` already looked up for this command
         self.unreadable_stores = {}  # what the last list left out: {state directory: error}
 
     def paths(self):

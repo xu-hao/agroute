@@ -184,6 +184,26 @@ def test_lists_and_the_migration_name_a_waiting_store(tmp_path, name, env, other
     assert not (store / "plans.jsonl").exists()
 
 
+def test_a_python_program_in_another_encoding_names_no_waiting_store_that_its_lists_leave_out(tmp_path):
+    project, store, _ = shipped(tmp_path, RAW)
+    register(project, store)
+    elsewhere = make_repo(tmp_path / "elsewhere")
+    code = "from agroute import Router\nfrom agroute.routes import stores_without_record\nprint(ascii([*stores_without_record(Router().config)]))"
+    assert python(elsewhere, code).strip() == "[]"
+    assert python(elsewhere, code, env=UTF8).strip() == ascii([str(store)])
+
+
+def test_the_migration_prints_a_path_that_the_terminal_does_not_have(tmp_path):
+    repo = make_repo(tmp_path / ACCENT)
+    plan_route(repo)
+    (repo / ".git/agroute/plans.jsonl").write_text('{"event":"plan","route_id":"route-1"}\n')
+    done = subprocess.run(
+        [sys.executable, "-X", "utf8", str(MIGRATE_SCRIPT), "--no-user-config"],
+        cwd=repo, env={**os.environ, "PYTHONIOENCODING": "ascii"}, capture_output=True,
+    )
+    assert done.returncode == 0 and rb"Migrated" in done.stdout and rb"caf\xe9" in done.stdout, done.stderr
+
+
 @pytest.mark.parametrize("env", [ASCII, {"PYTHONIOENCODING": "ascii"}, UTF8], ids=["ASCII locale", "ASCII output", "UTF-8"])
 def test_a_review_shows_stored_words_on_every_terminal(tmp_path, env):
     project, store, route = shipped(tmp_path, RAW)

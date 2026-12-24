@@ -168,7 +168,7 @@ def repository_is_open(capture_root, state_root) -> bool:
     for place in (checkout, checkout / ".git", store, *journals):
         try:
             os.stat(os.path.join(place, "."))  # also fails for a directory that cannot be entered
-        except PermissionError:
+        except (PermissionError, ValueError):  # the latter for a name that no file can have
             return False
         except OSError:
             pass
