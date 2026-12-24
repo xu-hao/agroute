@@ -227,6 +227,8 @@ independent quota-credit ceilings:
 - `plan = "auto"` (packaged default) resolves credit and cost from the provider's detected
   plan. `""` or `"none"` disables preset lookup, leaving any explicit `credit` override in
   place. An explicit preset or alias selects the corresponding packaged subscription.
+  When the provider itself reports a free plan, the agent is not offered, whatever `plan` says.
+  Without such a report, a configured `plan = "free"` for `agy` only sets the credit ceilings.
 - `monthly_cost_usd` optionally overrides the preset's monthly subscription cost. When the
   plan has a known cost, `weekly_cost_usd` is derived as
   `monthly_cost_usd * 7 / 30`.
