@@ -48,6 +48,9 @@ _CLOSE_POLL_S = 0.2
 # long to drain its output and wait for it to exit before failing the exec and terminating it.
 # `AGROUTE_EXEC_DRAIN_GRACE_S` overrides it.
 INPUT_DRAIN_GRACE_S = 5.0
+# How long `agr send` waits for a worker that still runs although its input is closed or its `agr exec` is gone.
+_ENDING_WAIT_S = 5.0
+_MAX_ERROR_CHARS = 500
 
 
 def _grace_from_env(name: str, default: float) -> float:
@@ -1078,6 +1081,14 @@ def _resume_exec_args(config, exec_args) -> list[str]:
     return args
 
 
+def _shown(value) -> str:
+    """Text that a worker can have written, for an error: without control characters, and not too long."""
+    from .trust import _printable
+
+    shown = _printable(str(value)[:_MAX_ERROR_CHARS + 1])
+    return shown if len(shown) <= _MAX_ERROR_CHARS else shown[:_MAX_ERROR_CHARS] + "..."
+
+
 def deliver(config, target: dict, op: str, message: str | None, *, exec_command: list[str],
             exec_args: list[str] = (), wait_s: float = 30.0) -> dict:
     """Deliver `send`/`interrupt` to a route's live `agr exec`, resuming a finished worker for `send`."""
@@ -1096,13 +1107,13 @@ def deliver(config, target: dict, op: str, message: str | None, *, exec_command:
     reply = control_request(socket_path, request)
     if reply is not None and (reply.get("ok") or not reply.get("closing")):
         if not reply.get("ok"):
-            raise AgRouteError(f"{op}: {reply.get('error')}")
+            raise AgRouteError(f"{op}: {_shown(reply.get('error'))}")
         return {"route_id": route_id, "action": op, "mode": "live", **{k: v for k, v in reply.items() if k != "ok"}}
     if op == "interrupt":
         raise AgRouteError(f"interrupt: route '{route_id}' has no live agr exec worker")
     if not meta.get("steerable"):
         raise AgRouteError(
-            f"send: route '{route_id}' ran an agr exec worker without an input channel ({meta.get('reason')})"
+            f"send: route '{route_id}' ran an agr exec worker without an input channel ({_shown(meta.get('reason'))})"
         )
     deadline = time.monotonic() + wait_s
     while exec_meta_alive(meta) and time.monotonic() < deadline:
@@ -1115,9 +1126,22 @@ def deliver(config, target: dict, op: str, message: str | None, *, exec_command:
         reply = control_request(socket_path, request)
         if reply is not None and reply.get("ok"):
             return {"route_id": route_id, "action": op, "mode": "live", **{k: v for k, v in reply.items() if k != "ok"}}
+        if reply is not None and not reply.get("closing"):
+            raise AgRouteError(f"send: {_shown(reply.get('error'))}")  # the worker may have the message already
+        ending = time.monotonic() + _ENDING_WAIT_S
+        while True:
+            meta = load_channel_meta(state_root, route_id) or meta
+            try:
+                if exec_meta_alive(meta):
+                    raise AgRouteError(f"send: route '{route_id}' agr exec is still finishing; retry")
+                refuse_second_worker(state_root, route_id, action="send")  # `agr exec` only logs the reason
+                break
+            except AgRouteError:
+                if time.monotonic() >= ending:
+                    raise
+            time.sleep(0.1)
         if not meta.get("session_id"):
             raise AgRouteError(f"send: route '{route_id}' worker reported no session id to resume")
-        refuse_second_worker(state_root, route_id, action="send")  # `agr exec` checks again, but only logs the reason
         # Start the resumed `agr exec` in the owning project so it validates the route's project
         # identity and store; `exec_plan_route(..., resume=True)` runs the worker in `meta["cwd"]`.
         project_cwd = str(config.capture_root) if getattr(config, "capture_root", None) else None

@@ -1318,10 +1318,15 @@ outside the project). Without recorded output files the
 resumed turn writes its stream to `<state_root>/exec/<route_id>.resume.log` and its stderr to
 `<state_root>/exec/<route_id>.resume.stderr.log`, so the stream stays collectable by
 `howhard usage collect`.
+If a worker of the route still runs but takes no messages, for example because it is ending or its
+`agr exec` was killed, `agr send` waits up to 5 seconds for it to end. Then it stops with an error
+and resumes nothing.
 
 **`agr interrupt <route_id>`** stops the current turn of the route's live `agr exec` worker
 and prints the same shape with `"action": "interrupt"`. The worker reports the interrupted
 turn as its result; unless a message is queued, the channel then closes and the worker exits.
+If a worker refuses an interrupt, the error shows its answer with control characters escaped and at
+most 500 characters long.
 
 Both commands (and `agr exec`) enforce store project identity before acting on a route, and
 are refused (exit 1) for unknown or closed routes, for routes no `agr exec` has run, for

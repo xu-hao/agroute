@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
-from calendar import timegm
 from collections.abc import Callable, Mapping
+from datetime import datetime, timedelta
 from email.utils import parsedate
 import os
 from pathlib import Path
+import re
 import subprocess
 
 from .adapters import get_adapter
@@ -173,6 +174,8 @@ def _parse_proc_entry(proc: Path, pid: int, boot_id: str | None, *, identity_onl
     }
 
 
+_ENGLISH_DATE = re.compile(
+    r"(Mon|Tue|Wed|Thu|Fri|Sat|Sun) (Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec) \d{1,2} \d\d:\d\d:\d\d \d{4}", re.ASCII)
 _PS_ZONE = " UTC"  # ends every start token from `ps`; earlier versions stored local time without a zone
 
 
@@ -264,11 +267,14 @@ def _may_be_local_time_of(stored: str, live: str) -> bool:
     """Whether a start token without a zone, of an earlier version, can be the time `live` in some time zone."""
     if stored.endswith(_PS_ZONE) or stored.isdigit():
         return False
-    try:
-        distance = timegm(parsedate(stored)) - timegm(parsedate(live.removesuffix(_PS_ZONE)))
-    except (TypeError, ValueError, OverflowError):  # `parsedate` gives `None` for a text that is no date
+    live = live.removesuffix(_PS_ZONE)
+    if not (_ENGLISH_DATE.fullmatch(stored) and _ENGLISH_DATE.fullmatch(live)):
         return True  # written in another language, which does not show that the process ended
-    return abs(distance) <= 14 * 3600  # no zone is further from UTC
+    try:
+        distance = datetime(*parsedate(stored)[:6]) - datetime(*parsedate(live)[:6])
+    except ValueError:  # no such day or time
+        return True
+    return abs(distance) <= timedelta(hours=14)  # no zone is further from UTC
 
 
 def is_process_alive(owner_process: dict | None, *, proc_root: Path | None = None) -> bool:

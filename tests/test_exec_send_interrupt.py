@@ -1540,6 +1540,7 @@ def test_send_shows_why_the_resumed_command_was_refused(harness, monkeypatch):
     rid = harness.plan("claude", "claude-opus-5-5", "high")
     assert harness.exec(rid, "--output-file", str(harness.tmp / "out")).wait(timeout=30) == 0
     other = subprocess.Popen(["sleep", "60"])
+    monkeypatch.setattr(exec_channel, "_ENDING_WAIT_S", 0.3, raising=False)
     try:
         assert harness.cli("attach", rid, "--worker-pid", str(other.pid))[0] == 0
         rc, _, err = harness.cli("send", rid, "hello")
@@ -1596,5 +1597,82 @@ def test_the_start_time_of_ps_does_not_depend_on_the_time_zone(monkeypatch, tmp_
     # An earlier version stored local time without its zone. No zone is more than 14 hours from UTC.
     for stored, alive in (("Sun Nov 30 08:00:00 2025", True), ("Mon Dec  1 12:00:00 2025", True),
                           ("Sun Nov 30 07:59:59 2025", False), ("Mon Dec  1 12:00:01 2025", False),
-                          ("Sun Aug 30 22:00:00 2025", False), ("30. Nov. 22:00:00 2025", True), ("Sun Nov 30 22:00:00 99999", True)):
+                          ("Sun Aug 30 22:00:00 2025", False), ("1764540000", False),  # the last is from /proc
+                          ("Mar 2 Dic 12:00:00 2025", True), ("Tue Dec 99 99:99:99 2025", True),
+                          ("30. Nov. 22:00:00 2025", True), ("Sun Nov 30 22:00:00 99999", True)):
         assert is_process_alive({**identity, "start_token": " ".join(stored.split())}) is alive, stored
+
+
+@pytest.mark.parametrize(("host", "model"), [("claude", "claude-opus-5-5"), ("codex", "gpt-6.2-sol")])
+def test_interrupt_escapes_and_shortens_the_error_of_a_worker(harness, monkeypatch, host, model):
+    monkeypatch.setenv("FAKE_STEPS", "60")
+    worker = harness.bin / host
+    worker.write_text(worker.read_text().replace("import fake_host_worker\n", """import fake_host_worker
+plain = fake_host_worker.out
+def out(message):
+    if message.get("type") == "control_response":
+        message["response"].update(subtype="error", error=text)
+    elif message.get("id") and message.get("result") == {}:
+        message = {"id": message["id"], "error": text}
+    plain(message)
+text = "\\x1b[31mred\\x07\\nagroute: error: false\\x9b" + "x" * 100000
+fake_host_worker.out = out
+"""))
+    rid = harness.plan(host, model, "high")
+    harness.exec(rid)
+    _wait(lambda: harness.entries("turn_started"), what="first turn")
+    rc, _, err = harness.cli("interrupt", rid)
+    assert rc == 1 and f"{host} refused" in err and "\\x1b[31mred\\x07\\nagroute: error: false\\x9bxxx" in err
+    assert err.endswith("...\n") and err[:-1].isprintable() and len(err) < 700
+
+
+def test_send_waits_for_a_worker_that_is_ending(harness, monkeypatch):
+    monkeypatch.setenv("FAKE_STEPS", "1")
+    rid = harness.plan("claude", "claude-opus-5-5", "high")
+    assert harness.exec(rid).wait(timeout=30) == 0
+    claude = harness.bin / "claude"
+    claude.write_text(claude.read_text().replace(
+        "raise SystemExit(fake_host_worker.main('claude'))",
+        "code = fake_host_worker.main('claude')\nimport time\ntime.sleep(1)\nraise SystemExit(code)"))
+    real, started = exec_channel._route_lock, []
+
+    @contextlib.contextmanager
+    def lock(*args):  # another command resumes the route first, and its worker is ending when this one goes on
+        ends = len(harness.entries("stdin_eof"))
+        started.append(harness.exec(rid))
+        _wait(lambda: len(harness.entries("stdin_eof")) > ends, what="worker to end")
+        with real(*args):
+            yield
+
+    monkeypatch.setattr(exec_channel, "_route_lock", lock)
+    rc, resumed, err = harness.cli("send", rid, "hello")
+    assert rc == 0 and resumed["mode"] == "resumed", err
+    assert started[0].wait(timeout=20) == 0
+    harness.wait_resumed(rid, resumed, 3)
+    assert harness.entries("turn_started") == ["first task", "first task", "hello"]
+
+
+def test_send_waits_for_a_worker_whose_exec_is_gone(harness, monkeypatch):
+    monkeypatch.setenv("FAKE_STEPS", "1")
+    rid = harness.plan("claude", "claude-opus-5-5", "high")
+    assert harness.exec(rid).wait(timeout=30) == 0
+    other = subprocess.Popen(["sleep", "1.5"])
+    try:
+        assert harness.cli("attach", rid, "--worker-pid", str(other.pid))[0] == 0
+        rc, resumed, err = harness.cli("send", rid, "hello")
+        assert rc == 0 and resumed["mode"] == "resumed", err
+        harness.wait_resumed(rid, resumed, 2)
+    finally:
+        other.kill()
+        other.wait()
+
+
+def test_send_reports_the_error_of_a_live_worker_and_does_not_send_twice(harness, monkeypatch):
+    monkeypatch.setenv("FAKE_STEPS", "1")
+    rid = harness.plan("claude", "claude-opus-5-5", "high")
+    assert harness.exec(rid).wait(timeout=30) == 0
+    replies = [None, {"ok": False, "error": "no answer\x1b[31m"}]
+    monkeypatch.setattr(exec_channel, "control_request", lambda *args, **kwargs: replies.pop(0))
+    rc, _, err = harness.cli("send", rid, "hello")
+    assert rc == 1 and err == "agroute: error: send: no answer\\x1b[31m\n"
+    assert harness.entries("turn_started") == ["first task"]

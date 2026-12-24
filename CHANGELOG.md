@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Escape worker text in errors and wait for a worker that is ending (#335).** `agr interrupt`
+  printed the error of a worker as it was, with control characters and at any length. `agr interrupt`
+  and `agr send` now escape such text and show at most 500 characters. `agr send` waits up to 5 seconds
+  for a worker that is ending before it refuses. Without `/proc`, an old start time in another language
+  could make a running process look ended.
 - **Run only one worker on a route (#328).** Several `agr exec` commands started at once on one route
   all ran the worker. Now one runs it. The others stop with an error that names the process number of
   the running worker, and leave its output files alone. If `agr exec` was killed and its worker still
