@@ -230,7 +230,7 @@ def registered_repositories(config) -> list[dict]:
         cr = item.get("capture_root")
         if not (isinstance(sr, str) and isinstance(cr, str) and same_name_in_utf8(sr + cr)):
             continue
-        if Path(cr).exists() or Path(sr).exists():
+        if os.path.exists(cr) or os.path.exists(sr):  # `False` without permission, where `Path.exists` can fail
             by_state[sr] = {
                 "capture_root": cr,
                 "state_root": sr,

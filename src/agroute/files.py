@@ -1,6 +1,5 @@
 """Atomic writes for backend-owned durable state."""
 
-import errno
 import json
 import os
 from pathlib import Path
@@ -31,25 +30,30 @@ def expand_path(path, setting: str, *, base=None) -> Path:
     return literal
 
 
-def resolve_path(path, setting: str) -> Path:
-    """`path` without symbolic links. A link that leads back to itself is an error that names `setting`."""
-    path = Path(path)
+def resolve_path(path, setting: str, *, denied_ok=False) -> Path:
+    """`path` without symbolic links. It need not exist, but a path that can never be read, such as a
+    link that leads back to itself, is an error that names `setting`. With `denied_ok` a missing
+    permission is left to the code that opens the path."""
     try:
-        path.stat()
-    except OSError as exc:
-        if exc.errno == errno.ELOOP:  # `resolve` raises a RuntimeError or, since Python 3.13, returns the link
-            raise AgRouteError(f"{setting}: unable to read {path}: {exc.strerror}") from exc
-    return path.resolve()
+        resolved = Path(path).resolve()  # for such a link a RuntimeError or, since Python 3.13, the link
+        resolved.stat()
+    except (FileNotFoundError, NotADirectoryError):
+        pass
+    except (OSError, RuntimeError, ValueError) as exc:
+        if not (denied_ok and isinstance(exc, PermissionError)):
+            reason = getattr(exc, "strerror", None) or exc
+            raise AgRouteError(f"{setting}: unable to read {path}: {reason}") from exc
+    return resolved
 
 
 def spool_root() -> Path:
     """The per-user directory for data that all repositories share."""
     env = os.environ.get("AGROUTE_SPOOL_DIR")
     if env:
-        return resolve_path(expand_path(env, "AGROUTE_SPOOL_DIR"), "AGROUTE_SPOOL_DIR")
+        return resolve_path(expand_path(env, "AGROUTE_SPOOL_DIR"), "AGROUTE_SPOOL_DIR", denied_ok=True)
     xdg = os.environ.get("XDG_DATA_HOME")
     base = expand_path(xdg, "XDG_DATA_HOME") if xdg else Path.home() / ".local" / "share"
-    return resolve_path(base / "agroute", "shared data directory")
+    return resolve_path(base / "agroute", "shared data directory", denied_ok=True)
 
 
 def names_are_utf8() -> bool:

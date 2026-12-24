@@ -10,7 +10,8 @@ import sys
 import pytest
 
 import agroute
-from agroute import calibration
+from agroute import calibration, discovery, exec_channel
+from agroute.cli import main
 
 BAD = b"# caf\xe9\n"  # Latin-1, which is not valid UTF-8
 
@@ -35,10 +36,10 @@ def project(tmp_path):
     return path
 
 
-def agr(cwd, *argv, **env):
+def agr(cwd, *argv, stdin=subprocess.DEVNULL, **env):
     done = subprocess.run(
         [sys.executable, "-m", "agroute", *map(str, argv)], cwd=cwd, env={**os.environ, **env},
-        stdin=subprocess.DEVNULL, capture_output=True, text=True,
+        stdin=stdin, capture_output=True, text=True,
     )
     assert "Traceback" not in done.stderr, done.stderr
     return done
@@ -90,6 +91,113 @@ def test_every_setting_that_links_to_itself_gives_a_clear_error(tmp_path, projec
     assert str(loop) in done.stderr
 
 
+@pytest.mark.parametrize("argv", [
+    ["paths"], ["config", "trust"], ["config", "set-plan", "claude", "auto", "--project"],
+])
+def test_a_project_file_that_links_to_itself_is_not_ignored(project, argv):
+    (project / "agroute.toml").symlink_to("agroute.toml")
+    done = agr(project, *argv)
+    assert done.returncode == 1 and f"unable to read {project / 'agroute.toml'}" in done.stderr
+
+
+@pytest.mark.parametrize("option", ["--config", "--state-dir"])
+def test_a_loop_behind_dots_and_a_missing_directory_gives_a_clear_error(tmp_path, project, option):
+    (tmp_path / "loop").symlink_to("loop")
+    done = agr(project, "paths", option, f"{tmp_path}/missing/../loop")
+    assert done.returncode == 1 and "unable to read" in done.stderr
+
+
+def test_a_long_chain_of_links_still_works(tmp_path, project):
+    (tmp_path / "link0").mkdir()
+    for n in range(1, 46):
+        (tmp_path / f"link{n}").symlink_to(f"link{n - 1}")
+    done = agr(project, "paths", "--state-dir", tmp_path / "link45")
+    assert json.loads(done.stdout)["state_root"] == str(tmp_path / "link0")
+
+
+def test_a_config_file_is_read_although_its_shortened_path_is_a_loop(tmp_path, project):
+    (tmp_path / "a/b").mkdir(parents=True)
+    (tmp_path / "a/dir").mkdir()
+    (tmp_path / "a/dir/x.toml").write_text("")
+    (tmp_path / "link").symlink_to("a/b")
+    (tmp_path / "dir").symlink_to("dir")
+    done = agr(project, "paths", "--config", f"{tmp_path}/link/../dir/x.toml")
+    assert json.loads(done.stdout)["config_path"] == str(tmp_path / "a/dir/x.toml"), done.stderr
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read every directory")
+@pytest.mark.parametrize("name", ["user", "--config", "--state-dir", "AGROUTE_SPOOL_DIR", "CLAUDE_CONFIG_DIR"])
+def test_a_directory_without_permission_gives_a_clear_error(tmp_path, project, name):
+    closed = tmp_path / "closed"
+    closed.mkdir(mode=0)
+    try:
+        argv = [name, closed / "x"] if name.startswith("--") else []
+        env = {"XDG_CONFIG_HOME": str(closed)} if name == "user" else {name: str(closed / "x")} if name.isupper() else {}
+        done = agr(project, "list", *argv, **env)
+        assert done.returncode == 1 and str(closed) in done.stderr
+        assert agr(project, "hook", "stop", "--host", "claude", *argv, **env).returncode == 0
+    finally:
+        closed.chmod(0o700)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read every directory")
+def test_a_list_leaves_out_a_registered_repository_without_permission(tmp_path, project):
+    other = tmp_path / "closed" / "other"
+    other.mkdir(parents=True)
+    for path in (other, project):
+        assert agr(path, "usage", "set", "--agent", "codex", "--session-used-pct", "1").returncode == 0
+    (tmp_path / "closed").chmod(0)
+    try:
+        assert agr(project, "list").returncode == 0
+    finally:
+        (tmp_path / "closed").chmod(0o700)
+
+
+@pytest.mark.parametrize("value", ["a" * 300, "a\0b"], ids=["too long", "null character"])
+def test_an_impossible_state_directory_gives_a_clear_error(tmp_path, project, value):
+    (tmp_path / "user.toml").write_text(f"state_dir = {json.dumps(value)}\n")
+    done = agr(project, "paths", AGROUTE_USER_CONFIG=str(tmp_path / "user.toml"))
+    assert done.returncode == 1 and "state_dir: unable to read" in done.stderr
+
+
+@pytest.mark.parametrize("name", ["CODEX_HOME", "CLAUDE_CONFIG_DIR", ".codex", ".claude"])
+def test_a_client_directory_that_links_to_itself_gives_a_clear_error(tmp_path, monkeypatch, name):
+    (tmp_path / name).symlink_to(name)
+    for variable in ("CODEX_HOME", "CLAUDE_CONFIG_DIR"):
+        monkeypatch.delenv(variable, raising=False)
+    monkeypatch.setenv("HOME", str(tmp_path))
+    if name.isupper():
+        monkeypatch.setenv(name, str(tmp_path / name))
+    read = discovery._codex_home if "codex" in name.lower() else discovery._claude_home
+    with pytest.raises(agroute.AgRouteError, match="unable to read"):
+        read()
+
+
+def test_text_that_is_not_utf8_gives_a_clear_error(tmp_path, project):
+    (tmp_path / "text").write_bytes(BAD)
+    decision = tmp_path / "decision.json"
+    decision.write_text("{}")
+    for argv in (["usage", "ingest", "--agent", "codex", "--file", tmp_path / "text"],
+                 ["plan", "--host", "claude", "--decision", decision, "--prompt-file", tmp_path / "text"]):
+        done = agr(project, *argv)
+        assert done.returncode == 1 and f"unable to read {tmp_path / 'text'}" in done.stderr
+    for argv in (["usage", "ingest", "--agent", "codex"], ["send", "route-0123456789ab", "-"]):
+        with open(tmp_path / "text", "rb") as text:
+            done = agr(project, *argv, stdin=text, PYTHONUTF8="1", PYTHONIOENCODING="utf-8:strict")
+        assert done.returncode == 1 and "unable to read the standard input" in done.stderr
+
+
+@pytest.mark.parametrize("key", ["cwd", "output_file", "stderr_file"])
+def test_a_worker_path_that_links_to_itself_gives_a_clear_error(tmp_path, key):
+    (tmp_path / "loop").symlink_to("loop")
+    paths = {"cwd": None, "output_file": None, "stderr_file": None, key: str(tmp_path / "loop")}
+    with pytest.raises(agroute.AgRouteError, match=f"--{key.replace('_', '-')}: unable to read"):
+        exec_channel.new_channel_meta(
+            "route-0123456789ab", "claude", ["true"], **paths, socket_path=None, steerable=False, reason=None,
+            session_id=None,
+        )
+
+
 def test_a_state_directory_that_links_to_itself_gives_a_clear_error(project):
     (project / ".agroute").symlink_to(".agroute")
     assert agr(project, "list").returncode == 1
@@ -132,6 +240,15 @@ def test_options_before_the_command_have_an_effect(tmp_path, project):
     missing = tmp_path / "missing.toml"
     assert agr(project, "--config", missing, "paths").returncode == 1
     assert agr(project, "config", "--config", missing, "show").returncode == 1
+    # The same options between a command and its subcommand.
+    user = tmp_path / "between.toml"
+    user.write_text("")
+    shown = json.loads(agr(project, "config", "--no-user-config", "show", AGROUTE_USER_CONFIG=str(user)).stdout)
+    assert shown["user_config_path"] is None
+    agr(project, "usage", "--state-dir", store, "set", "--agent", "codex", "--session-used-pct", "1")
+    assert (store / "usage.json").exists()
+    assert json.loads(agr(project, "usage", "--json", "show").stdout)
+    assert "nonsense" in agr(project, "usage", "--now", "nonsense", "show").stderr
 
     user = tmp_path / "user.toml"
     user.write_text("")
@@ -150,6 +267,18 @@ def test_options_before_exec_leave_the_worker_command_alone(tmp_path, project):
         done = agr(project, *argv, "--", "true", "--json", "exec")
         assert done.returncode == 1
         assert "route-0123456789ab" in done.stderr and "usage:" not in done.stderr
-    # Only the program's own command decides: this message is for `send`.
-    done = agr(project, "send", "route-0123456789ab", "--", "exec")
-    assert done.returncode == 1 and "usage:" not in done.stderr
+    # Only the program's own command decides: `exec` is a route and a message here.
+    for argv in (["send", "exec", "--", "--json"], ["send", "route-0123456789ab", "--", "exec"]):
+        done = agr(project, *argv)
+        assert done.returncode == 1 and "usage:" not in done.stderr
+
+
+def test_exec_passes_the_worker_command_on_unchanged(tmp_path, project, monkeypatch):
+    calls = []
+    monkeypatch.chdir(project)
+    monkeypatch.setattr(agroute.Router, "exec_route", lambda self, *args, **kwargs: calls.append((str(self.config.state_root), args)) or 0)
+    worker = ["codex", "--json", "--state-dir", "x", "--", "exec"]
+    for argv in (["--state-dir", str(tmp_path / "s"), "exec", "r"], [f"--state-dir={tmp_path / 's'}", "--json", "exec", "r"],
+                 ["exec", "r", "--state-dir", str(tmp_path / "s")]):
+        assert main([*argv, "--", *worker]) == 0
+    assert calls == [(str(tmp_path / "s"), ("r", worker))] * 3

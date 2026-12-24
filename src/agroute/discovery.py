@@ -25,15 +25,15 @@ _MEM_CACHE: dict[str, tuple[float, list[dict]]] = {}
 def _codex_home() -> Path:
     env = os.environ.get("CODEX_HOME")
     if env:
-        return resolve_path(expand_path(env, "CODEX_HOME"), "CODEX_HOME")
-    return (Path.home() / ".codex").resolve()
+        return resolve_path(expand_path(env, "CODEX_HOME"), "CODEX_HOME", denied_ok=True)
+    return resolve_path(Path.home() / ".codex", "Codex home", denied_ok=True)
 
 
 def _claude_home() -> Path:
     env = os.environ.get("CLAUDE_CONFIG_DIR")
     if env:
-        return resolve_path(expand_path(env, "CLAUDE_CONFIG_DIR"), "CLAUDE_CONFIG_DIR")
-    return (Path.home() / ".claude").resolve()
+        return resolve_path(expand_path(env, "CLAUDE_CONFIG_DIR"), "CLAUDE_CONFIG_DIR", denied_ok=True)
+    return resolve_path(Path.home() / ".claude", "Claude home", denied_ok=True)
 
 
 def _agy_cache_file() -> Path | None:
@@ -316,7 +316,7 @@ def discover_agy_cli_candidates(*, refresh: bool = False, timeout: float = 15.0)
         if now - ts < _AGY_CACHE_TTL_SECONDS and cached_list:
             return deepcopy(cached_list)
 
-    if not refresh and cache_file is not None and cache_file.is_file():
+    if not refresh and cache_file is not None and os.path.isfile(cache_file):
         try:
             data = json.loads(cache_file.read_text(encoding="utf-8", errors="replace"))
             if (

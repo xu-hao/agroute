@@ -28,7 +28,7 @@ import sys
 import threading
 import time
 
-from .files import atomic_write
+from .files import atomic_write, resolve_path
 from .liveness import capture_process_identity, is_process_alive
 from .validation import AgRouteError
 
@@ -1011,9 +1011,9 @@ def new_channel_meta(route_id: str, host: str, worker_argv: list[str], *, cwd, o
         "route_id": route_id,
         "host": host,
         "worker_argv": list(worker_argv),
-        "cwd": str(Path(cwd).resolve()) if cwd else os.getcwd(),
-        "output_file": str(Path(output_file).resolve()) if output_file else None,
-        "stderr_file": str(Path(stderr_file).resolve()) if stderr_file else None,
+        "cwd": str(resolve_path(cwd, "--cwd")) if cwd else os.getcwd(),
+        "output_file": str(resolve_path(output_file, "--output-file")) if output_file else None,
+        "stderr_file": str(resolve_path(stderr_file, "--stderr-file")) if stderr_file else None,
         "socket": str(socket_path) if socket_path is not None else None,
         "steerable": steerable,
         "reason": reason,

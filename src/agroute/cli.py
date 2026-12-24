@@ -42,6 +42,15 @@ def _command(argv):
     return next(iter(parser.parse_known_args(argv)[1]), None)
 
 
+def _read_text(path, command):
+    """The text of a file, or of the standard input when `path` is `None`."""
+    try:
+        return sys.stdin.read() if path is None else Path(path).read_text(encoding="utf-8")
+    except (OSError, ValueError) as exc:
+        name = "the standard input" if path is None else path
+        raise AgRouteError(f"{command}: unable to read {name}: {exc}") from exc
+
+
 def _display_limit(value):
     try:
         limit = int(value)
@@ -502,7 +511,7 @@ def main(argv=None):
             )
 
         if args.command == "send":
-            message = sys.stdin.read() if args.message == "-" else args.message
+            message = _read_text(None, "send") if args.message == "-" else args.message
             exec_args = (
                 ["--config", str(router.config.config_path)]
                 if args.config and router.config.config_path is not None
@@ -556,14 +565,11 @@ def main(argv=None):
                 if args.file and args.text:
                     raise AgRouteError("usage ingest: specify either --file or --text, not both")
                 if args.file:
-                    try:
-                        raw_text = Path(args.file).read_text(encoding="utf-8")
-                    except OSError as exc:
-                        raise AgRouteError(f"usage ingest: unable to read {args.file}: {exc}") from exc
+                    raw_text = _read_text(args.file, "usage ingest")
                 elif args.text is not None:
                     raw_text = args.text
                 else:
-                    raw_text = sys.stdin.read()
+                    raw_text = _read_text(None, "usage ingest")
                 res = router.usage_ingest(args.agent, raw_text, tier=args.tier, now=args.now)
                 _emit(res, as_json=True)
                 return 0
@@ -627,10 +633,7 @@ def main(argv=None):
                 raise AgRouteError("plan: specify either --prompt or --prompt-file, not both")
             prompt = args.prompt
             if args.prompt_file is not None:
-                try:
-                    prompt = Path(args.prompt_file).read_text(encoding="utf-8")
-                except OSError as exc:
-                    raise AgRouteError(f"plan: unable to read {args.prompt_file}: {exc}") from exc
+                prompt = _read_text(args.prompt_file, "plan")
             dec_arg = str(args.decision).strip()
             dec_path = Path(args.decision)
             decision_obj = None
@@ -845,7 +848,7 @@ def main(argv=None):
                 decision_loader=load_trace_receipt,
             )
 
-    except AgRouteError as exc:
+    except (AgRouteError, PermissionError) as exc:
         if getattr(args, "json", False) and hasattr(exc, "details"):
             _emit({**exc.details, "error": str(exc)}, as_json=True)
         print(f"agroute: error: {exc}", file=sys.stderr)

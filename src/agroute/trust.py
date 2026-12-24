@@ -38,7 +38,7 @@ def config_home() -> Path:
 
 def approvals_path() -> Path:
     """The per-user approval file. It sits beside the user configuration, never in a repository."""
-    return resolve_path(config_home() / "agroute" / "approvals.json", "config approval")
+    return resolve_path(config_home() / "agroute" / "approvals.json", "config approval", denied_ok=True)
 
 
 def covered_settings(override: dict) -> dict:

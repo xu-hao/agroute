@@ -700,7 +700,11 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
         selected = Path(os.path.abspath(path))
         # Shortening `link/../file` drops the link and can name another directory than the one that
         # is read. Resolve the directory then, and keep the name of the file, which can be a link.
-        if resolve_path(selected.parent, "config") != path.parent.resolve():
+        try:
+            shortened = selected.parent.resolve()
+        except RuntimeError:  # a link that leads back to itself
+            shortened = None
+        if shortened != path.parent.resolve():
             selected = path.parent.resolve() / path.name
     selected_dir = selected.parent if explicit and project is None else base_dir
     override = {}
@@ -710,9 +714,9 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
         if project is None:
             base_dir = config_path.parent
     else:
-        local_candidate = base_dir / "agroute.toml"
+        local_candidate = resolve_path(base_dir / "agroute.toml", "config")
         if local_candidate.is_file():
-            config_path = local_candidate.resolve()
+            config_path = local_candidate
     if config_path is not None:
         override = _read_toml(config_path, "config")
         merged = _merge_config(merged, override, "config")

@@ -1589,8 +1589,12 @@ error that names the setting. `./~name` always means the file or directory. This
 `AGROUTE_SPOOL_DIR`, `AGROUTE_CODEX_STATE_DIR`, `AGROUTE_AGY_STATE_DIR`, `CODEX_HOME`,
 `CLAUDE_CONFIG_DIR`, `HOWHARD_STATE_DIR`, `XDG_CONFIG_HOME` and `XDG_DATA_HOME`. In Python, pass text
 and not a `Path`, because `Path` drops the `./`. An empty `XDG_CONFIG_HOME` or `XDG_DATA_HOME` counts
-as not set. A path whose symbolic link leads back to itself, and a configuration file that is not
-UTF-8, stop the command with an error that names the setting or the file.
+as not set.
+
+**Paths that cannot be read.** A configuration file that is not UTF-8, or a configured path that can
+never be read, such as a symbolic link that leads back to itself, stops the command with an error
+that names the path. So does a missing permission for a file or directory that the command needs.
+Hooks go on without it.
 
 **Options for every command.** `--config`, `--state-dir`, `--no-user-config`, `--now` and `--json` have
 the same effect before the command, between a command and its subcommand, and after them. If an
