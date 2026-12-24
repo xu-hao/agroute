@@ -614,6 +614,51 @@ def test_a_refusal_of_unknown_time_requires_valid_probe_evidence_and_recovers_on
     assert shown(router, at(1), "claude")["availability"].get("status") != "rejected"
 
 
+@pytest.mark.parametrize("minute", [0, 5], ids=["older", "current"])
+def test_an_aged_claude_refusal_stays_without_a_probe(tmp_path, monkeypatch, transcripts, minute):
+    from agroute.adapters import get_adapter
+
+    router = Router(project=tmp_path)
+    router.usage_ingest("claude", json.dumps({
+        "type": "assistant",
+        "timestamp": at(0),
+        "usage_report": {"rate_limits": {"limits": [
+            {"kind": "session", "percent": 10, "resets_at": at(300)},
+            {"kind": "weekly_all", "percent": 20, "resets_at": at(600)},
+        ]}},
+    }), now=at(0))
+    transcripts("late", json.dumps({
+        "timestamp": at(60), "type": "result", "is_error": True, "api_error_status": 402,
+        "result": "Your organization has disabled Claude subscription access",
+    }) + "\n", 60)
+    assert shown(router, at(5), "claude")["eligible_as_target"] is False
+
+    router.usage_ingest("claude", json.dumps({
+        "type": "assistant",
+        "timestamp": at(minute),
+        "usage_report": {"rate_limits": {"limits": [
+            {"kind": "session", "percent": 15, "resets_at": at(300)},
+        ]}},
+    }), now=at(5))
+    after = shown(router, at(5), "claude")
+    assert after["availability"].get("status") == "rejected" and after["eligible_as_target"] is False
+
+    calls = 0
+
+    def full_probe(cwd, now=None):
+        nonlocal calls
+        calls += 1
+        return {
+            "session_5h": {"used_pct": 10.0, "reset_at": at(300), "status": "reported"},
+            "weekly_7d": {"used_pct": 20.0, "reset_at": at(600), "status": "reported"},
+        }
+
+    monkeypatch.setattr(get_adapter("claude"), "probe_usage", full_probe)
+    result = router.candidates("claude", include_agents=["claude"], now=at(5))
+    assert calls == 1 and {c["agent"] for c in result["candidates"]} == {"claude"}
+    assert shown(router, at(5), "claude")["eligible_as_target"] is True
+
+
 def test_a_free_plan_upgrade_probe_still_retires_a_future_free_report(codex, rollout):
     router = codex()
     codex.report("free")

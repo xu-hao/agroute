@@ -1131,6 +1131,8 @@ def _reconcile_claude_access(state, probed=None):
     probed_at = _claude_access_evidence_time(probed) if probed is not None else None
     if refusal_at == EPOCH_TIMESTAMP and probed_at is None:
         refusal_at = _order_time(state, refusal_at) if probed is None else valid_at
+        if refusal_at == EPOCH_TIMESTAMP:
+            refusal_at = valid_at
     shared = [_claude_access_evidence_time({key: probed.get(key)}) for key in ("session_5h", "weekly_7d")] if probed else []
     evidence_at = (min(shared, key=parse_timestamp) if shared and all(shared) else None) if unscoped else valid_at
     if (unscoped or subscription_unavailable) and evidence_at and (not refusal_at or parse_timestamp(evidence_at) > parse_timestamp(refusal_at)):
