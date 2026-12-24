@@ -26,7 +26,7 @@ import threading
 
 from .adapters import get_adapter
 from .config import resolve_plan_credit_sources, resolve_plan_monthly_cost
-from .files import atomic_write, expand_path, resolve_path, same_name_in_utf8
+from .files import atomic_write, expand_path, repository_is_open, resolve_path, same_name_in_utf8
 from . import observations
 from .source_reads import appended_rows, file_stamp, kept
 from .state import check, claim
@@ -652,7 +652,7 @@ def _collect_telemetry_sources(config) -> tuple[dict[str, dict], list[dict], lis
                     sr, cr = item.get("state_root"), item.get("capture_root")
                     if not (isinstance(sr, str) and isinstance(cr, str) and same_name_in_utf8(sr + cr)):
                         continue
-                    if sr not in seen_states and Path(cr).exists():
+                    if sr not in seen_states and os.path.exists(cr) and repository_is_open(cr, sr):
                         seen_states.add(sr)
                         repos.append({"capture_root": cr, "state_root": sr})
 

@@ -8,7 +8,7 @@ import sys
 
 from . import __version__
 from .config import set_agent_plan_in_config
-from .files import atomic_write
+from .files import atomic_write, read_stdin
 from .price_store import (
     format_pending_report,
     format_resolve_report,
@@ -44,11 +44,12 @@ def _command(argv):
 
 def _read_text(path, command):
     """The text of a file, or of the standard input when `path` is `None`."""
+    if path is None:
+        return read_stdin(command)
     try:
-        return sys.stdin.read() if path is None else Path(path).read_text(encoding="utf-8")
+        return Path(path).read_text(encoding="utf-8")
     except (OSError, ValueError) as exc:
-        name = "the standard input" if path is None else path
-        raise AgRouteError(f"{command}: unable to read {name}: {exc}") from exc
+        raise AgRouteError(f"{command}: unable to read {path}: {exc}") from exc
 
 
 def _display_limit(value):
@@ -637,7 +638,7 @@ def main(argv=None):
             dec_arg = str(args.decision).strip()
             dec_path = Path(args.decision)
             decision_obj = None
-            if not dec_path.exists() and len(dec_arg) == 64 and all(ch in "0123456789abcdef" for ch in dec_arg):
+            if not os.path.exists(dec_path) and len(dec_arg) == 64 and all(ch in "0123456789abcdef" for ch in dec_arg):
                 from .route_store import load_howhard_decision_document
                 from .routes import _resolve_howhard_root
 

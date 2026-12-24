@@ -9,8 +9,9 @@
 - **Report files and directories that cannot be read (#324).** `agr` ended with a traceback for a
   configuration, prompt or usage file that is not valid UTF-8, for a configuration, state, shared or
   client directory whose symbolic link leads back to itself, and for a directory without permission.
-  It now stops with an error that names the path. Hooks go on without the configuration, as before.
-  `agr list` leaves out a registered repository without permission. A project `agroute.toml` that links to itself was ignored without a
+  It now stops with an error that names the path. Hooks still never fail.
+  A registered repository without permission is left out and no longer stops commands in the others.
+  `agr exec` starts no worker when it cannot write to the state directory. A project `agroute.toml` that links to itself was ignored without a
   message and is now an error.
 - **Handle repository paths that are not UTF-8 and paths that start with a tilde (#320).**
   `agr` ended with a traceback in a Git repository whose path is not valid UTF-8. Commands, hooks,

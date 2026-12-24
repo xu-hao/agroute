@@ -10,7 +10,7 @@ import sys
 import pytest
 
 import agroute
-from agroute import calibration, discovery, exec_channel
+from agroute import calibration, config, discovery, exec_channel, files, trust, usage
 from agroute.cli import main
 
 BAD = b"# caf\xe9\n"  # Latin-1, which is not valid UTF-8
@@ -141,16 +141,63 @@ def test_a_directory_without_permission_gives_a_clear_error(tmp_path, project, n
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root can read every directory")
-def test_a_list_leaves_out_a_registered_repository_without_permission(tmp_path, project):
-    other = tmp_path / "closed" / "other"
+@pytest.mark.parametrize("closed", [".", "other", "other/.git"])
+def test_a_registered_repository_without_permission_stops_no_other(tmp_path, project, closed):
+    other, closed = tmp_path / "closed/other", tmp_path / "closed" / closed
     other.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(other)], check=True)
     for path in (other, project):
-        assert agr(path, "usage", "set", "--agent", "codex", "--session-used-pct", "1").returncode == 0
-    (tmp_path / "closed").chmod(0)
+        assert agr(path, "list").returncode == 0  # registers the repository
+    registry = json.loads((Path(os.environ["AGROUTE_SPOOL_DIR"]) / "repositories.json").read_text())
+    assert len(registry["repositories"]) == 2
+    config = agroute.Router(project=project).config
+    closed.chmod(0)
     try:
         assert agr(project, "list").returncode == 0
+        assert "unknown route" in agr(project, "show", "route-0123456789ab").stderr
+        calibration._collect_telemetry_sources(config)
     finally:
-        (tmp_path / "closed").chmod(0o700)
+        closed.chmod(0o700)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read every directory")
+def test_a_closed_shared_or_client_directory_stops_only_what_needs_it(tmp_path, project, monkeypatch):
+    closed = tmp_path / "closed"
+    closed.mkdir(mode=0)
+    try:
+        for name in ("AGROUTE_SPOOL_DIR", "CODEX_HOME", "CLAUDE_CONFIG_DIR"):
+            monkeypatch.setenv(name, str(closed / "x"))
+        assert agr(project, "config", "trust").returncode == 0
+        monkeypatch.setenv("XDG_CONFIG_HOME", str(closed))
+        assert files.spool_root() == discovery._codex_home() == discovery._claude_home() == closed / "x"
+        assert trust.approvals_path() == closed / "agroute/approvals.json"
+        assert usage._read_shared_probe_cache("codex") == {}
+        assert discovery.discover_agy_cli_candidates() == []
+    finally:
+        closed.chmod(0o700)
+
+
+def test_a_working_directory_that_is_gone_gives_a_clear_error(tmp_path, project):
+    code = ("import os, sys\nfrom agroute.cli import main\nos.mkdir('gone')\nos.chdir('gone')\nos.rmdir('../gone')\n"
+            "sys.exit(main(sys.argv[1:]))")
+    for argv in (["paths"], ["paths", "--config", "x.toml"], ["config", "set-plan", "codex", "auto", "--config", "x.toml"]):
+        done = subprocess.run(
+            [sys.executable, "-c", code, *argv], cwd=tmp_path, capture_output=True, text=True,
+            env={**os.environ, "AGROUTE_STATE_DIR": str(tmp_path / "store")},
+        )
+        assert done.returncode == 1 and "unable to read" in done.stderr and "Traceback" not in done.stderr
+
+
+def test_the_approval_file_and_set_plan_name_a_path_that_links_to_itself(tmp_path, monkeypatch):
+    (tmp_path / "loop").symlink_to("loop")
+    (tmp_path / "agroute.toml").symlink_to("agroute.toml")
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "loop"))
+    with pytest.raises(agroute.AgRouteError, match="config approval: unable to read"):
+        trust.approvals_path()
+    for options in ({"config_path": tmp_path / "loop"}, {"config_path": tmp_path / "loop", "scope": "project"},
+                    {"project": tmp_path, "scope": "project"}):
+        with pytest.raises(agroute.AgRouteError, match="config set-plan: unable to read"):
+            config.set_agent_plan_in_config("codex", "auto", **options)
 
 
 @pytest.mark.parametrize("value", ["a" * 300, "a\0b"], ids=["too long", "null character"])
@@ -182,9 +229,15 @@ def test_text_that_is_not_utf8_gives_a_clear_error(tmp_path, project):
         done = agr(project, *argv)
         assert done.returncode == 1 and f"unable to read {tmp_path / 'text'}" in done.stderr
     for argv in (["usage", "ingest", "--agent", "codex"], ["send", "route-0123456789ab", "-"]):
-        with open(tmp_path / "text", "rb") as text:
-            done = agr(project, *argv, stdin=text, PYTHONUTF8="1", PYTHONIOENCODING="utf-8:strict")
-        assert done.returncode == 1 and "unable to read the standard input" in done.stderr
+        for errors in ("strict", "surrogateescape"):
+            with open(tmp_path / "text", "rb") as text:
+                done = agr(project, *argv, stdin=text, PYTHONUTF8="1", PYTHONIOENCODING=f"utf-8:{errors}")
+            assert done.returncode == 1 and "unable to read the standard input" in done.stderr
+    done = agr(project, "plan", "--host", "claude", "--decision", "x" * 5000)
+    assert done.returncode == 1 and "invalid decision JSON file" in done.stderr
+    code = "import sys\nsys.stdin = None\nfrom agroute.cli import main\nsys.exit(main(['usage', 'ingest', '--agent', 'codex']))"
+    done = subprocess.run([sys.executable, "-c", code], cwd=project, capture_output=True, text=True)
+    assert done.returncode == 1 and "the standard input is closed" in done.stderr
 
 
 @pytest.mark.parametrize("key", ["cwd", "output_file", "stderr_file"])
@@ -221,8 +274,6 @@ def test_a_hook_goes_on_without_a_readable_configuration(tmp_path, project):
 
 
 def test_an_explicit_store_alone_uses_no_shared_cache(tmp_path, monkeypatch):
-    from agroute import discovery, usage
-
     readers = [discovery._agy_cache_file, usage._live_usage_cache_file]
     monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(tmp_path / "shared"))
     monkeypatch.setenv("AGROUTE_STATE_DIR", str(tmp_path / "store"))

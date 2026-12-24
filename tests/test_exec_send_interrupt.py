@@ -22,7 +22,7 @@ import pytest
 
 from agroute import Router
 from agroute.cli import main
-from agroute.exec_channel import load_channel_meta
+from agroute.exec_channel import EXEC_CHANNEL_FORMAT, channel_paths, load_channel_meta, write_channel_meta
 from agroute.liveness import is_process_alive
 from agroute.route_store import read_route_records
 
@@ -1310,3 +1310,40 @@ def test_exec_send_interrupt_refuse_foreign_state_dir_before_side_effects(tmp_pa
         if live_proc.poll() is None:
             _kill_pgids([live_proc.pid])
         live_proc.communicate(timeout=10)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can write every directory")
+def test_exec_starts_no_worker_that_it_cannot_record(harness, tmp_path):
+    rid = harness.plan("codex", "gpt-6.2-sol", "high")
+    folder = harness.router.config.state_root
+    assert not channel_paths(folder, rid)[0].parent.exists()
+    folder.chmod(0o500)
+    try:
+        proc = harness.exec(rid, "--", "sh", "-c", f"echo > '{tmp_path}/started'")
+        assert b"Permission denied" in proc.communicate(timeout=30)[1] and proc.returncode == 1
+        assert not (tmp_path / "started").exists()
+    finally:
+        folder.chmod(0o700)
+
+
+def test_a_worker_that_cannot_start_leaves_the_channel_record_unchanged(harness, tmp_path):
+    rid = harness.plan("codex", "gpt-6.2-sol", "high")
+    record = channel_paths(harness.router.config.state_root, rid)[0]
+    for before in (None, {"format": EXEC_CHANNEL_FORMAT, "session_id": "earlier"}):
+        if before is not None:
+            record.write_text(json.dumps(before), encoding="utf-8")
+        proc = harness.exec(rid, "--", str(tmp_path / "missing"))
+        assert b"failed to launch" in proc.communicate(timeout=30)[1] and proc.returncode == 1
+        assert (json.loads(record.read_text(encoding="utf-8")) if record.exists() else None) == before
+
+
+def test_resume_with_text_that_is_not_utf8_gives_a_clear_error(harness):
+    rid = harness.plan("codex", "gpt-6.2-sol", "high")
+    write_channel_meta(harness.router.config.state_root, rid, {
+        "format": EXEC_CHANNEL_FORMAT, "session_id": "s", "steerable": True, "worker_argv": ["codex", "exec", "x"]})
+    done = subprocess.run(
+        [sys.executable, "-m", "agroute", "exec", rid, *harness.flags, "--resume"], cwd=harness.repo,
+        input=b"caf\xe9", capture_output=True, env={**os.environ, "PYTHONUTF8": "1"}, timeout=30,
+    )
+    assert done.returncode == 1 and b"unable to read the standard input" in done.stderr
+    assert b"Traceback" not in done.stderr

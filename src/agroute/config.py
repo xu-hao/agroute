@@ -691,7 +691,7 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
     user_state = "state_dir" in merged
 
     explicit = path is not None
-    base_dir = Path(project).resolve() if project is not None else Path.cwd().resolve()
+    base_dir = resolve_path(project if project is not None else ".", "project")
     # The directory this run selected, before a symbolic link of the project file is followed.
     selected = config_path = None
     if explicit:
@@ -1058,7 +1058,7 @@ def set_agent_plan_in_config(
         if config_path is not None:
             target_path = resolve_path(expand_path(config_path, "config set-plan"), "config set-plan")
         else:
-            base_dir = Path(project).resolve() if project is not None else Path.cwd().resolve()
+            base_dir = resolve_path(project if project is not None else ".", "config set-plan")
             target_path = resolve_path(base_dir / "agroute.toml", "config set-plan")
     else:
         if config_path is not None:

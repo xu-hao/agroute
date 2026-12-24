@@ -1594,7 +1594,9 @@ as not set.
 **Paths that cannot be read.** A configuration file that is not UTF-8, or a configured path that can
 never be read, such as a symbolic link that leads back to itself, stops the command with an error
 that names the path. So does a missing permission for a file or directory that the command needs.
-Hooks go on without it.
+Hooks then do nothing. Two cases are left out without a message: a registered repository without
+permission, in lists and in the calibration, and an agent directory from `AGROUTE_CODEX_STATE_DIR` or
+`AGROUTE_AGY_STATE_DIR`, where no agents are then found.
 
 **Options for every command.** `--config`, `--state-dir`, `--no-user-config`, `--now` and `--json` have
 the same effect before the command, between a command and its subcommand, and after them. If an

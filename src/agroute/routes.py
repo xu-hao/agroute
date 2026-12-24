@@ -22,7 +22,7 @@ from typing import NamedTuple
 
 from .adapters import get_adapter
 from .config import load_config
-from .files import atomic_write, same_name_in_utf8, spool_root
+from .files import atomic_write, read_stdin, repository_is_open, same_name_in_utf8, spool_root
 from .liveness import (
     capture_cli_attach_process,
     capture_process_identity,
@@ -230,7 +230,7 @@ def registered_repositories(config) -> list[dict]:
         cr = item.get("capture_root")
         if not (isinstance(sr, str) and isinstance(cr, str) and same_name_in_utf8(sr + cr)):
             continue
-        if os.path.exists(cr) or os.path.exists(sr):  # `False` without permission, where `Path.exists` can fail
+        if repository_is_open(cr, sr):
             by_state[sr] = {
                 "capture_root": cr,
                 "state_root": sr,
@@ -697,7 +697,7 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
         command = list(meta["worker_argv"])
         cwd = meta.get("cwd")
         output_file, stderr_file = meta.get("output_file"), meta.get("stderr_file")
-        prompt = (stdin.read() if stdin is not None else sys.stdin.read()) or ""
+        prompt = read_stdin("exec", stdin) or ""
         if not prompt.strip():
             raise AgRouteError("exec: --resume needs the message on stdin")
         append = True
@@ -766,11 +766,22 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
                 )
                 supervisor.bind_socket()
                 files.callback(supervisor.shutdown)
-                proc = subprocess.Popen(channel.argv, cwd=cwd, stdin=subprocess.PIPE,
-                                        stdout=subprocess.PIPE, stderr=child_stderr)
-                supervisor.proc = proc
-            else:
-                proc = subprocess.Popen(command, cwd=cwd, stdin=stdin, stdout=child_stdout, stderr=child_stderr)
+            # Before the worker starts: a state directory that is not writable must not leave it running alone.
+            previous_meta = xc.load_channel_meta(config.state_root, route_id)
+            xc.write_channel_meta(config.state_root, route_id, channel_meta)
+            try:
+                if channel is not None:
+                    proc = subprocess.Popen(channel.argv, cwd=cwd, stdin=subprocess.PIPE,
+                                            stdout=subprocess.PIPE, stderr=child_stderr)
+                    supervisor.proc = proc
+                else:
+                    proc = subprocess.Popen(command, cwd=cwd, stdin=stdin, stdout=child_stdout, stderr=child_stderr)
+            except BaseException:  # no worker: `agr send` must not find a record of one
+                if previous_meta is None:
+                    xc.channel_paths(config.state_root, route_id)[0].unlink(missing_ok=True)
+                else:
+                    xc.write_channel_meta(config.state_root, route_id, previous_meta)
+                raise
         except OSError as exc:
             raise AgRouteError(f"exec: failed to launch {command[0]!r}: {exc}") from exc
 
@@ -778,7 +789,6 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
             channel_meta["session_id"] = session_id
             xc.write_channel_meta(config.state_root, route_id, channel_meta)
 
-        xc.write_channel_meta(config.state_root, route_id, channel_meta)
         started = time.monotonic()
         prior_handlers = {}
         returncode = None

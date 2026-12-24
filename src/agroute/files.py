@@ -36,14 +36,40 @@ def resolve_path(path, setting: str, *, denied_ok=False) -> Path:
     permission is left to the code that opens the path."""
     try:
         resolved = Path(path).resolve()  # for such a link a RuntimeError or, since Python 3.13, the link
-        resolved.stat()
-    except (FileNotFoundError, NotADirectoryError):
-        pass
+        try:
+            resolved.stat()
+        except (FileNotFoundError, NotADirectoryError):
+            pass
+        except PermissionError:
+            if not denied_ok:
+                raise
+        return resolved
     except (OSError, RuntimeError, ValueError) as exc:
-        if not (denied_ok and isinstance(exc, PermissionError)):
-            reason = getattr(exc, "strerror", None) or exc
-            raise AgRouteError(f"{setting}: unable to read {path}: {reason}") from exc
-    return resolved
+        reason = getattr(exc, "strerror", None) or exc
+        raise AgRouteError(f"{setting}: unable to read {path}: {reason}") from exc
+
+
+def read_stdin(command: str, stream=None) -> str:
+    """The text of the standard input, which must be valid UTF-8 also where Python would let other bytes pass."""
+    stream = sys.stdin if stream is None else stream
+    if stream is None:
+        raise AgRouteError(f"{command}: the standard input is closed")
+    try:
+        text = stream.read()
+        if isinstance(text, str):
+            text.encode("utf-8")  # in the C locale and in Python's UTF-8 mode, other bytes become lone surrogates
+        return text
+    except (OSError, ValueError) as exc:
+        raise AgRouteError(f"{command}: unable to read the standard input: {exc}") from exc
+
+
+def repository_is_open(capture_root, state_root) -> bool:
+    """Whether a registered repository still exists and permits access to the directories that `agr` reads."""
+    checkout, store = Path(capture_root), Path(state_root)
+    if not (os.path.exists(checkout) or os.path.exists(store)):
+        return False
+    places = (checkout, checkout / ".git", checkout / ".git/howhard", checkout / ".howhard", store.parent / "howhard", store)
+    return all(os.access(place, os.X_OK) for place in places if os.path.isdir(place))
 
 
 def spool_root() -> Path:
