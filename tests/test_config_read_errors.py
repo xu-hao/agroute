@@ -10,6 +10,7 @@ import sys
 import pytest
 
 import agroute
+from agroute import calibration
 
 BAD = b"# caf\xe9\n"  # Latin-1, which is not valid UTF-8
 
@@ -70,7 +71,7 @@ def test_a_configuration_directory_that_links_to_itself_gives_a_clear_error(tmp_
 
 
 @pytest.mark.parametrize("name", [
-    "AGROUTE_USER_CONFIG", "AGROUTE_STATE_DIR", "AGROUTE_SPOOL_DIR", "HOWHARD_STATE_DIR", "XDG_DATA_HOME",
+    "AGROUTE_USER_CONFIG", "AGROUTE_STATE_DIR", "AGROUTE_SPOOL_DIR", "XDG_DATA_HOME",
     "--config", "--state-dir", "state_dir",
 ])
 def test_every_setting_that_links_to_itself_gives_a_clear_error(tmp_path, project, name):
@@ -89,11 +90,18 @@ def test_every_setting_that_links_to_itself_gives_a_clear_error(tmp_path, projec
     assert str(loop) in done.stderr
 
 
-@pytest.mark.parametrize("name", [".howhard", ".agroute"])
-def test_a_project_directory_that_links_to_itself_ends_no_command_with_a_traceback(project, name):
-    (project / name).symlink_to(name)
-    done = agr(project, "list")
-    assert done.returncode == (1 if name == ".agroute" else 0)
+def test_a_state_directory_that_links_to_itself_gives_a_clear_error(project):
+    (project / ".agroute").symlink_to(".agroute")
+    assert agr(project, "list").returncode == 1
+
+
+def test_calibration_reports_its_own_setting_and_skips_a_project_link_that_leads_to_itself(project, monkeypatch):
+    (project / ".howhard").symlink_to(".howhard")
+    config = agroute.Router(project=project).config
+    calibration._collect_telemetry_sources(config)
+    monkeypatch.setenv("HOWHARD_STATE_DIR", str(project / ".howhard"))
+    with pytest.raises(agroute.AgRouteError, match="HOWHARD_STATE_DIR: unable to read"):
+        calibration._collect_telemetry_sources(config)
 
 
 def test_a_hook_goes_on_without_a_readable_configuration(tmp_path, project):
