@@ -9,7 +9,7 @@
   `free plan, no subscription`, and `agr tui` shows `FREE`. This holds for Codex, Claude and
   Antigravity, whatever `plan` your configuration sets. When another plan is reported, also
   one that `agr` does not know, such as a team plan, the agent is available again. A report without
-  any plan name changes nothing.
+  any plan name changes nothing, and neither does a report that is older than the last one.
 - **Handle repository paths that are not UTF-8 and paths that start with a tilde (#320).**
   `agr` ended with a traceback in a Git repository whose path is not valid UTF-8. Commands, hooks,
   quota probes and `agr models --refresh` now work there. JSON output and stored records keep such

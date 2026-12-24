@@ -551,8 +551,9 @@ without a subscription plan reports `1.0`.
 **Free plans.** When Codex, Claude or Antigravity reports a free plan, the account has no
 subscription and the agent is not available, as a target or as the host. `agr candidates` and
 `agr plan` leave it out with the reason `free plan, no subscription`, and `agr tui` shows `FREE`.
-The report decides, whatever `plan` your configuration sets. It is checked again when it is older
-than `usage_stale_after_seconds`, or at once with `agr usage probe --agent AGENT`. When a paid plan
+The report decides, whatever `plan` your configuration sets. The newest report counts, also with
+`agr usage ingest` and for reports of another repository. A free report is checked again when it is
+older than `usage_stale_after_seconds`, also while the account is in use, or at once with `agr usage probe --agent AGENT`. When a paid plan
 is reported, the agent is available again. This holds for every plan name that is not free, also one
 that `agr` does not know, such as a team plan: its credit is then unknown. A Claude account counts
 as free only with a claude.ai login whose status names no other plan, so a login by API key ends the
@@ -718,6 +719,8 @@ candidate cells with the fields supported by the current `howhard` candidate con
 - `models`: resolved per-model quota windows and eligibility (`session_5h`, `weekly_7d`,
   `quota_group`, `eligible`, `exclusion_reason`) for every available native and CLI model.
 - `rate_limited` and `cooldown_until`: active rate-limit state and expiry timestamp.
+- `scope_availability.plan-report`: `observed_at` is the time of the newest report that named a plan.
+  This entry is not a quota window. It stands there so that older releases can still read the file.
 
 An agent adapter can resolve more than one consumed quota pool for a model, such as
 a Claude model-specific pool and a shared pool, or independent multi-provider pools such as

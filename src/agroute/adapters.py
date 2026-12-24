@@ -1197,7 +1197,7 @@ class ClaudeAdapter(AgentAdapter):
         try:
             return self._probe_quota(cwd, now, auth_info)
         except AgRouteError as exc:
-            exc.reported_plan = auth_info.get("detected_plan") if auth_info is not None else None
+            exc.plan_report = {"detected_plan": auth_info.get("detected_plan")} if auth_info is not None else None
             raise
 
     def _probe_quota(self, cwd: Path, now, auth_info) -> dict:
