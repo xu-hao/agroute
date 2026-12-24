@@ -595,3 +595,56 @@ def test_a_refusal_of_unknown_time_requires_valid_probe_evidence_and_recovers_on
     result = router.candidates("claude", include_agents=["claude"], now=at(1))
     assert attempts == 2 and {c["agent"] for c in result["candidates"]} == {"claude"}
     assert shown(router, at(1), "claude")["availability"].get("status") != "rejected"
+
+
+def test_aged_refusal_keeps_blocking_when_probe_returns_tiers_or_late_until_is_set(tmp_path, monkeypatch):
+    from agroute.adapters import get_adapter
+
+    full_quota = json.dumps({
+        "type": "assistant",
+        "usage_report": {"rate_limits": {"limits": [
+            {"kind": "session", "percent": 10, "resets_at": at(300)},
+            {"kind": "weekly_all", "percent": 10, "resets_at": at(600)},
+        ]}},
+    })
+    session_only = json.dumps({
+        "type": "assistant",
+        "usage_report": {"rate_limits": {"limits": [{"kind": "session", "percent": 10, "resets_at": at(300)}]}},
+    })
+    refusal = json.dumps({
+        "timestamp": at(60), "type": "result", "is_error": True, "api_error_status": 402,
+        "result": "Your organization has disabled Claude subscription access",
+    })
+
+    # 1. `probed is None`: after a failed probe at at(1) and session_5h at at(2), a probe at at(3) returning only
+    #    a rejected tier must not let the pre-probe session_5h clear the aged at(60) refusal (with no late cache).
+    (tmp_path / "r1").mkdir()
+    with pytest.MonkeyPatch.context() as env:
+        env.setenv("AGROUTE_DISABLE_SPOOL", "1")
+        router1 = Router(project=tmp_path / "r1")
+        env.setattr(get_adapter("claude"), "probe_usage", lambda cwd, now=None: (_ for _ in ()).throw(AgRouteError("down")))
+        with pytest.raises(AgRouteError):
+            router1.usage_probe("claude", now=at(1))
+        router1.usage_ingest("claude", session_only, now=at(2))
+        router1.usage_ingest("claude", refusal, now=at(60))
+        env.setattr(get_adapter("claude"), "probe_usage", lambda cwd, now=None: {
+            "tiers": {"opus": {"used_pct": None, "reset_at": at(300), "status": "rejected"}},
+        })
+        router1.usage_probe("claude", now=at(3))
+        assert shown(router1, at(3), "claude")["availability"]["status"] == "rejected"
+
+    # 2. `not state.get("late_until")`: after a failed probe at at(1) and a future transcript refusal at at(60),
+    #    usage_ingest of full quota at at(2) must not clear or retire the unsettled future refusal.
+    (tmp_path / "r2").mkdir()
+    router2 = Router(project=tmp_path / "r2")
+    monkeypatch.setattr(get_adapter("claude"), "probe_usage", lambda cwd, now=None: (_ for _ in ()).throw(AgRouteError("down")))
+    with pytest.raises(AgRouteError):
+        router2.usage_probe("claude", now=at(1))
+    late_file = tmp_path / "claude-home" / "projects" / "p" / "late.jsonl"
+    late_file.parent.mkdir(parents=True, exist_ok=True)
+    late_file.write_text(refusal + "\n", encoding="utf-8")
+    t60 = datetime.fromisoformat(at(60).replace("Z", "+00:00")).timestamp()
+    os.utime(late_file, (t60, t60))
+    ingested = router2.usage_ingest("claude", full_quota, now=at(2))["usage"]
+    assert ingested["availability"]["status"] == "rejected"
+    assert shown(router2, at(2), "claude")["availability"]["status"] == "rejected"

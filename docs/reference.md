@@ -860,10 +860,12 @@ A `rejected`, `rate_limited`, `exhausted`, or numeric 429 rate-limit status is a
 evidence even without a percentage. `seven_day` names the weekly quota and `five_hour`
 the session quota; model scopes affect only that model. Unscoped credit/entitlement
 rejections affect the whole agent. An unscoped availability rejection without a limit type and without
-an error message stays until cleared by an unwindowed accepted/allowed event, a newer accepted assistant
-turn, or a newer full probe reporting both `session_5h` and `weekly_7d`; partial single-window quota
-counters still leave it active. Scoped access/credit evidence is stored separately in
-`scope_availability`, so partial session or weekly counters cannot erase it. A matching
+an error message stays until cleared by an unwindowed accepted/allowed event, a strictly newer accepted
+ordinary assistant turn (not a subagent, sidechain, or error turn) with its own timestamp, or a newer
+full probe reporting both `session_5h` and `weekly_7d`; partial single-window quota counters,
+same-second turns, untimed turns, rejections without an observation time, and rejections carrying an
+error message or `rate_limits: null` are not cleared by accepted turns. Scoped access/credit evidence
+is stored separately in `scope_availability`, so partial session or weekly counters cannot erase it. A matching
 unwindowed accepted/allowed event can restore that scope. `overageStatus: rejected` supplies
 no overage fallback.
 Active rejections exclude routes with a visible reason and reset time. Unknown usage
