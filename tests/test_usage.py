@@ -533,7 +533,7 @@ def test_usage_reads_succeed_with_readonly_directories(tmp_path, monkeypatch, ca
             "status": "rejected", "error": "Payment is past due", "event_id": "old-refusal",
             "observed_at": "2026-11-09T12:10:00Z",
         }}, now="2026-11-09T12:10:00Z")
-        monkeypatch.setattr("agroute.usage._discover_claude_live_patch", lambda: {"weekly_7d": {
+        monkeypatch.setattr("agroute.usage._discover_claude_live_patch", lambda now=None: {"weekly_7d": {
             "used_pct": 15, "reset_at": None,
             "observed_at": "2026-11-09T12:20:00Z", "measured_at": "2026-11-09T12:20:00Z",
         }})
@@ -585,7 +585,7 @@ def test_passive_recovery_write_failure_returns_in_memory_snapshot(tmp_path, mon
         "used_pct": None, "reset_at": None, "status": "rejected", "error": "Payment is past due",
         "event_id": "old-refusal", "observed_at": "2026-11-09T12:10:00Z",
     }}, now="2026-11-09T12:10:00Z")
-    monkeypatch.setattr("agroute.usage._discover_claude_live_patch", lambda: {"weekly_7d": {
+    monkeypatch.setattr("agroute.usage._discover_claude_live_patch", lambda now=None: {"weekly_7d": {
         "used_pct": 15, "reset_at": None, "observed_at": "2026-11-09T12:20:00Z",
     }})
 

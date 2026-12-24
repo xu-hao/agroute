@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **Clearer errors around state directories (#327).** `agr send` and `agr interrupt` waited or said that
+  there is no live worker when the worker was started with another `XDG_RUNTIME_DIR`. They now stop at
+  once and name the value to set. `agr exec` and `agr send` no longer end with a traceback for a stored
+  route ID that is not text. `agr config trust --without-review` also prints why the stored commands could
+  not be shown, and `--check` no longer prints a negative number of unreadable records while another
+  process writes. Lists no longer name a project outside Git whose `.agroute` has no permission. When
+  that directory links back to itself or to a missing directory, or is a file, a command that has to
+  write now names it, also with `--state-dir`. When `agr` cannot read a state directory of another
+  project or its Git metadata, lists give the reason, and no longer advise to approve or delete it.
+  `scripts/migrate-routes.py --all-registered` stopped at a state directory or project without
+  permission. It now names it, migrates the others and exits 3. It also does so when `store.json` is not
+  a regular file, which it left out without a message, and when Git cannot use the repository, for which
+  it said that the checkout is gone. Lists no longer end with a traceback for a registered path that no
+  file can have. A `Router` for a project below a closed directory raises `AgRouteError`, not
+  `PermissionError`. The credit calibration also uses the state directory of a repository whose last used
+  checkout is gone, such as a removed worktree, as the lists do.
 - **Escape worker text in errors and wait for a worker that is ending (#335).** `agr interrupt`
   printed the error of a worker as it was, with control characters and at any length. `agr interrupt`
   and `agr send` now escape such text and show at most 500 characters. `agr send` waits up to 5 seconds
@@ -25,6 +41,15 @@
   Antigravity, whatever `plan` your configuration sets. When another plan is reported, also
   one that `agr` does not know, such as a team plan, the agent is available again. A report without
   any plan name changes nothing, and neither does a report that is older than the last one.
+- **Let a new probe win over quota data from the future (#333).** When the clock of the computer was
+  moved back, stored quota data still counted as newer than a new probe. `agr candidates` left the
+  agent out as an infrastructure incident, with two probes for each call, and an earlier plan stayed.
+  Now one successful probe makes the agent available again. Session lines and shared data with a
+  later time count only when that time has come, but a limit, a free plan or a failed login that they
+  show leaves the agent out until a probe settles it. A limit that the probe does not report stays,
+  and older session lines do not replace it. The time of such data is shown as `unknown`, in JSON as
+  `null`. An entry of the shared usage cache or a session line with an invalid time is now ignored. Such
+  an entry or Claude line made `agr usage show` fail.
 - **Honor options given before the command (#325).** `agr --state-dir DIR list` ignored the option
   without a message and used the default store; the same held for `--config`, `--no-user-config`,
   `--now` and `--json`, and between `agr config` or `agr usage` and their subcommands. These options
@@ -33,9 +58,9 @@
   configuration, prompt or usage file that is not valid UTF-8, for a configuration, state, shared or
   client directory whose symbolic link leads back to itself, and for a directory without permission.
   It now stops with an error that names the path. Hooks still never fail. A registered repository
-  without permission is left out and no longer stops commands in the others. `agr exec` starts no
-  worker when it cannot write to the state directory, and returns the exit code of the worker when
-  the directory becomes closed later. A project `agroute.toml` that links to itself was ignored
+  without permission is left out without a message and no longer stops commands in the others.
+  `agr exec` starts no worker when it cannot write to the state directory, and returns the exit code of
+  the worker when the directory becomes closed later. A project `agroute.toml` that links to itself was ignored
   without a message and is now an error.
 - **Handle repository paths that are not UTF-8 and paths that start with a tilde (#320).**
   `agr` ended with a traceback in a Git repository whose path is not valid UTF-8. Commands, hooks,
@@ -139,8 +164,9 @@
   Before, they made commands hang or stop with a traceback. A `codex` that ends at once while `agr`
   reads its quota gives the error "ended without a quota response", no longer sometimes "Broken pipe".
 
-- **Damaged stores and busy locks stop less (#317).** `agr list`, `agr show` and `agr tui` leave out a
-  state directory of another repository that cannot be read, and name it. `agr exec` never stops a worker, or
+- **Damaged stores and busy locks stop less (#317).** `agr list`, `agr show` and `agr tui` leave out
+  another repository whose route database is damaged, and name it. One without permission is left
+  out without a message (#324). `agr exec` never stops a worker, or
   changes its exit code, because it could not store something. `agr hook` waits at most four seconds for
   locks. `agr send` uses only the socket path that it computes, and a stored route is found only under its
   own route ID.

@@ -242,6 +242,97 @@ def test_an_absolute_configuration_works_below_a_closed_directory(tmp_path):
         (tmp_path / "shut").chmod(0o700)
 
 
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read every directory")
+def test_a_router_below_a_closed_directory_reads_what_it_can_and_names_what_it_cannot(tmp_path, monkeypatch):
+    work = tmp_path / "shut/wd"
+    work.mkdir(parents=True)
+    (tmp_path / "agroute.toml").touch()
+    monkeypatch.chdir(work)
+    (tmp_path / "shut").chmod(0)
+    try:
+        router = agroute.Router("../../agroute.toml", include_user_config=False)
+        assert router.paths()["config_path"] == str(tmp_path / "agroute.toml")
+        with pytest.raises(agroute.AgRouteError, match=f"unable to read {work / 'agroute.toml'}: "):
+            agroute.Router(include_user_config=False)
+    finally:
+        (tmp_path / "shut").chmod(0o700)
+
+
+@pytest.mark.parametrize("options", [[], ["--state-dir", "../store"]], ids=["default", "--state-dir"])
+def test_a_project_directory_that_links_to_nothing_is_named(tmp_path, project, options):
+    link = project / ".agroute"
+    link.symlink_to("missing")
+    write = ["usage", "set", "--agent", "codex", "--session-used-pct", "5", *options]
+    done = agr(project, *write)
+    assert done.returncode == 1 and f"state: {link} is a symbolic link to a missing directory" in done.stderr
+    assert "--state-dir" not in done.stderr and link.is_symlink()
+    assert agr(project, "list", *options).returncode == 0
+    (project / "missing").mkdir()  # as the error says
+    assert agr(project, *write).returncode == 0
+
+
+def test_a_file_in_the_place_of_the_project_directory_is_named_with_another_state_directory(tmp_path, project):
+    (project / ".agroute").touch()
+    done = agr(project, "usage", "set", "--agent", "codex", "--session-used-pct", "5", "--state-dir", tmp_path / "store")
+    assert done.returncode == 1 and f"state: {project / '.agroute'} is not a directory" in done.stderr
+    assert "--state-dir" not in done.stderr
+
+
+@pytest.mark.parametrize("what", ["link", "file"])
+def test_a_list_says_what_is_wrong_with_a_registered_state_directory(tmp_path, project, what):
+    other = tmp_path / "other"
+    other.mkdir()
+    assert agr(other, "usage", "set", "--agent", "codex", "--session-used-pct", "5").returncode == 0
+    assert agr(other, "list").returncode == 0  # registers the project
+    place = other / ".agroute"
+    shutil.rmtree(place)
+    place.symlink_to(place) if what == "link" else place.touch()
+    done = agr(project, "list")
+    assert done.returncode == 0 and "Delete" not in done.stderr and "approve" not in done.stderr
+    [line] = done.stderr.splitlines()
+    reason = f"{place}: Too many levels of symbolic links" if what == "link" else f"{place} is not a directory"
+    assert "1 state directory not shown" in line and reason in line
+    assert agr(project, "list", "--current-repo").stderr == ""
+
+
+def test_set_plan_changes_the_target_of_a_linked_project_file(tmp_path, project):
+    target = tmp_path / "shared.toml"
+    target.write_text("# shared\n")
+    (project / "agroute.toml").symlink_to(target)
+    assert agr(project, "config", "set-plan", "codex", "pro-200", "--project").returncode == 0
+    assert (project / "agroute.toml").readlink() == target
+    assert target.read_text().startswith("# shared\n") and 'plan = "pro-200"' in target.read_text()
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read every directory")
+def test_a_router_for_a_project_below_a_closed_directory_gives_a_clear_error(tmp_path):
+    work = tmp_path / "shut/wd"
+    work.mkdir(parents=True)
+    (tmp_path / "x.toml").touch()
+    (tmp_path / "shut").chmod(0)
+    try:
+        with pytest.raises(agroute.AgRouteError, match=f"state: unable to read {work / '.agroute/project.json'}: "):
+            agroute.Router(tmp_path / "x.toml", project=work, state_directory=tmp_path / "s", include_user_config=False)
+    finally:
+        (tmp_path / "shut").chmod(0o700)
+
+
+@pytest.mark.skipif(os.geteuid() == 0, reason="root can read every directory")
+def test_a_closed_state_directory_outside_git_is_left_out_without_a_message(tmp_path, project):
+    other = tmp_path / "other"
+    other.mkdir()
+    assert agr(other, "usage", "set", "--agent", "codex", "--session-used-pct", "5").returncode == 0
+    assert agr(other, "list").returncode == 0  # registers the project
+    registry = json.loads((Path(os.environ["AGROUTE_SPOOL_DIR"]) / "repositories.json").read_text())
+    assert str(other / ".agroute") in [entry["state_root"] for entry in registry["repositories"]]
+    (other / ".agroute").chmod(0)
+    try:
+        done = agr(project, "list")
+        assert done.returncode == 0 and done.stderr == ""
+    finally:
+        (other / ".agroute").chmod(0o700)
+
+
 def test_standard_input_is_utf8_in_every_locale():
     text = io.TextIOWrapper(io.BytesIO("café".encode()), encoding="ascii", errors="surrogateescape")
     assert files.read_stdin("send", text) == "café"
@@ -274,8 +365,10 @@ def test_the_approval_file_and_set_plan_name_a_path_that_links_to_itself(tmp_pat
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path / "loop"))
     with pytest.raises(agroute.AgRouteError, match="config approval: unable to read"):
         trust.approvals_path()
+    with pytest.raises(agroute.AgRouteError, match=f"project: unable to read {tmp_path / 'loop'}: "):
+        config.load_config(project=tmp_path / "loop", include_user_config=False)
     for options in ({"config_path": tmp_path / "loop"}, {"config_path": tmp_path / "loop", "scope": "project"},
-                    {"project": tmp_path, "scope": "project"}):
+                    {"project": tmp_path, "scope": "project"}, {"project": tmp_path / "loop", "scope": "project"}):
         with pytest.raises(agroute.AgRouteError, match="config set-plan: unable to read"):
             config.set_agent_plan_in_config("codex", "auto", **options)
 
@@ -331,9 +424,25 @@ def test_a_worker_path_that_links_to_itself_gives_a_clear_error(tmp_path, key):
         )
 
 
-def test_a_state_directory_that_links_to_itself_gives_a_clear_error(project):
+@pytest.mark.parametrize("argv", [["list"], ["paths"]])
+@pytest.mark.parametrize("place", [".agroute", ".git/agroute"])
+def test_a_state_directory_that_links_to_itself_gives_a_clear_error(project, place, argv):
+    if place.startswith(".git"):
+        subprocess.run(["git", "init", "-q", str(project)], check=True)
+    (project / place).symlink_to("agroute" if place.startswith(".git") else place)
+    done = agr(project, *argv)
+    assert done.returncode == 1 and f"state: unable to read {project / place}: " in done.stderr
+
+
+def test_a_project_directory_that_links_to_itself_is_named_with_another_state_directory(tmp_path, project):
     (project / ".agroute").symlink_to(".agroute")
-    assert agr(project, "list").returncode == 1
+    done = agr(project, "usage", "set", "--agent", "codex", "--session-used-pct", "5", "--state-dir", tmp_path / "store")
+    assert done.returncode == 1 and f"state: unable to read {project / '.agroute'}: " in done.stderr
+    assert "--state-dir" not in done.stderr
+    assert agr(project, "list", "--state-dir", tmp_path / "store").returncode == 0  # reading needs no identity
+    (project / ".agroute").unlink()
+    (project / ".agroute").touch()
+    assert agr(project, "list", "--state-dir", tmp_path / "store").returncode == 0
 
 
 def test_calibration_reports_its_own_setting_and_skips_a_project_link_that_leads_to_itself(project, monkeypatch):

@@ -28,6 +28,7 @@ from agroute.cli import main
 from agroute.exec_channel import EXEC_CHANNEL_FORMAT, channel_paths, load_channel_meta, write_channel_meta
 from agroute.liveness import capture_process_identity, is_process_alive
 from agroute.route_store import ROUTE_ATTACH_FORMAT, append_route_records, read_route_records
+from agroute.trust import _shell_word
 
 FIXTURES = Path(__file__).parent / "fixtures"
 
@@ -388,6 +389,69 @@ def test_send_and_interrupt_refuse_routes_without_a_live_channel(harness, monkey
     assert proc.returncode == 0 and stdout.decode().strip() == "plain worker"
     rc, _, err = harness.cli("send", rid, "hello")
     assert rc == 1 and "without an input channel" in err
+
+
+def test_a_shell_with_another_runtime_directory_is_told_which_one_to_set(harness, monkeypatch):
+    monkeypatch.setenv("FAKE_STEPS", "60")
+    store = harness.tmp / ("long" * 25)
+    harness.router = Router(harness.cfg, project=harness.repo, state_directory=store, include_user_config=False)
+    harness.flags += ["--state-dir", str(store)]
+    short = os.environ["XDG_RUNTIME_DIR"]
+    runtime = Path(short) / "a \x1b"
+    runtime.mkdir()
+    rid = harness.plan("claude", "claude-opus-5-5", "high")
+    monkeypatch.chdir(runtime)
+    monkeypatch.setenv("XDG_RUNTIME_DIR", ".")  # a relative path is stored as an absolute one
+    proc = subprocess.Popen(
+        [sys.executable, "-m", "agroute", "exec", rid, *harness.flags, "--output-file", str(harness.tmp / "out")],
+        stdin=subprocess.DEVNULL, start_new_session=True,
+    )
+    harness.procs.append(proc)
+    _wait(lambda: harness.entries("turn_started") == ["first task"], what="claude turn")
+    assert len(os.fsencode(store / "exec" / f"{rid}.sock")) > 100
+    for other in (None, short):
+        monkeypatch.delenv("XDG_RUNTIME_DIR") if other is None else monkeypatch.setenv("XDG_RUNTIME_DIR", other)
+        for argv in (["interrupt", rid], ["send", rid, "again"]):
+            started = time.monotonic()
+            rc, _, err = harness.cli(*argv)
+            assert rc == 1 and f"set XDG_RUNTIME_DIR={_shell_word(runtime)} and try again" in err
+            assert "\x1b" not in err and time.monotonic() - started < 10
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(runtime))
+    rc, sent, err = harness.cli("interrupt", rid)
+    assert rc == 0 and sent["mode"] == "live", err
+    assert proc.wait(timeout=20) == 1
+    # Nobody has to set anything when the process has ended, or when another directory would not help.
+    place = channel_paths(store, rid)[1]
+    monkeypatch.setenv("XDG_RUNTIME_DIR", short)
+    rc, _, err = harness.cli("interrupt", rid)
+    assert rc == 1 and "has no live agr exec worker" in err
+    meta = {**load_channel_meta(store, rid), "exec_process": capture_process_identity(os.getpid())}
+    unowned = str(channel_paths(store, rid, runtime="/")[1])
+    cases = [{"socket": stored} for stored in (
+        str(channel_paths(store, rid)[1]), str(place.relative_to(runtime)), "/x.sock", None, 5,
+        f"/a{chr(0xD800)}/agroute/d/{rid}.sock", *([unowned] if os.geteuid() else []),
+        str(channel_paths(store, rid, runtime=f"{short}/missing")[1]),
+    )]
+    # A process that is known only by its number can be any process.
+    cases += [{"socket": str(place), "exec_process": process} for process in (
+        {"pid": os.getpid()}, {**meta["exec_process"], "start_token": None}, {**meta["exec_process"], "start_token": 5}, None, [], "x",
+    )]
+    record = channel_paths(store, rid)[0]
+    for change in cases:
+        record.write_text(json.dumps({**meta, **change}))
+        rc, _, err = harness.cli("interrupt", rid)
+        assert rc == 1 and "has no live agr exec worker" in err, change
+    record.write_text(json.dumps({**meta, "socket": str(place)}))
+    assert "set XDG_RUNTIME_DIR=" in harness.cli("interrupt", rid)[2]
+    # On a system that does not tell when a process started, its number says nothing either.
+    unknown = {"pid": os.getpid(), "start_token": None, "boot_id": None}
+    monkeypatch.setattr(exec_channel, "capture_process_identity", lambda pid: dict(unknown))
+    record.write_text(json.dumps({**meta, "socket": str(place), "exec_process": unknown}))
+    assert "has no live agr exec worker" in harness.cli("interrupt", rid)[2]
+
+
+def test_a_number_too_large_for_a_process_is_no_process():
+    assert liveness._parse_ps_entry(10**30) is None
 
 
 def test_send_reads_message_from_stdin(harness, monkeypatch):
