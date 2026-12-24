@@ -553,8 +553,11 @@ subscription and the agent is not available, as a target or as the host. `agr ca
 `agr plan` leave it out with the reason `free plan, no subscription`, and `agr tui` shows `FREE`.
 The report decides, whatever `plan` your configuration sets. It is checked again when it is older
 than `usage_stale_after_seconds`, or at once with `agr usage probe --agent AGENT`. When a paid plan
-is reported, the agent is available again. A report without a plan, or with a plan that `agr` does
-not know, does not count as free and keeps the last known plan.
+is reported, the agent is available again. This holds for every plan name that is not free, also one
+that `agr` does not know, such as a team plan: its credit is then unknown. A Claude account counts
+as free only with a claude.ai login whose status names no other plan, so a login by API key ends the
+free plan too. A report without any plan name changes nothing, and an unknown name does not replace
+a known subscription.
 
 (credit-calibration-store)=
 Plan credit ceilings are calibrated empirically per `(agent, effective_plan, pool_group,

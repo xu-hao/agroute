@@ -7,8 +7,9 @@
   `agr candidates` still offered it with the credit of that plan. A report of a free plan now
   replaces the stored plan. `agr candidates` and `agr plan` leave the agent out with the reason
   `free plan, no subscription`, and `agr tui` shows `FREE`. This holds for Codex, Claude and
-  Antigravity, whatever `plan` your configuration sets. When a paid plan is reported again, the
-  agent is available again. A report without a plan, or with an unknown one, changes nothing.
+  Antigravity, whatever `plan` your configuration sets. When another plan is reported, also
+  one that `agr` does not know, such as a team plan, the agent is available again. A report without
+  any plan name changes nothing.
 - **Handle repository paths that are not UTF-8 and paths that start with a tilde (#320).**
   `agr` ended with a traceback in a Git repository whose path is not valid UTF-8. Commands, hooks,
   quota probes and `agr models --refresh` now work there. JSON output and stored records keep such

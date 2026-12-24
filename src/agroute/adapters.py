@@ -1182,7 +1182,7 @@ class ClaudeAdapter(AgentAdapter):
         if not shutil.which("claude"):
             raise AgRouteError("usage probe: Claude CLI is not installed")
         from .config import FREE_PLAN
-        from .usage import _CLAUDE_NO_RATE_LIMITS, _now_utc
+        from .usage import _now_utc
 
         now_dt = _now_utc(now) if now is not None else None
         auth_info = self._probe_auth_status(cwd, now_dt=now_dt)
@@ -1194,6 +1194,16 @@ class ClaudeAdapter(AgentAdapter):
             )
         if auth_info is not None and auth_info.get("detected_plan") == FREE_PLAN:
             return {"detected_plan": FREE_PLAN}
+        try:
+            return self._probe_quota(cwd, now, auth_info)
+        except AgRouteError as exc:
+            exc.reported_plan = auth_info.get("detected_plan") if auth_info is not None else None
+            raise
+
+    def _probe_quota(self, cwd: Path, now, auth_info) -> dict:
+        """The quota windows and the plan of a login that can have a subscription."""
+        from .usage import _CLAUDE_NO_RATE_LIMITS
+
         try:
             patch = self._run_quota_command(
                 CLAUDE_USAGE_ARGV, cwd, CLAUDE_PROBE_TIMEOUT_SECONDS, now, auth_info
