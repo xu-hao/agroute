@@ -12,7 +12,7 @@ rebuilt from `route_events` (persisted when writable, or in memory when read-onl
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from datetime import datetime, timezone
 import json
 import os
@@ -20,6 +20,7 @@ from pathlib import Path
 import sqlite3
 import zlib
 
+from .files import allowed_wait, parse_json, read_regular
 from .observations import label_hint
 from .source_reads import KEPT, db_change_stamp, kept
 from .validation import AgRouteError, format_timestamp
@@ -71,12 +72,46 @@ _DECISION_INDEX_TABLE = """CREATE TABLE IF NOT EXISTS decision_index (
     size INTEGER NOT NULL,
     summary TEXT NOT NULL
 )"""
+_FIXED_TABLES = {
+    "route_events": """CREATE TABLE IF NOT EXISTS route_events (
+    sequence INTEGER PRIMARY KEY,
+    payload BLOB NOT NULL,
+    source TEXT,
+    line_number INTEGER,
+    digest TEXT,
+    UNIQUE(source, line_number, digest)
+)""",
+    "decision_summaries": """CREATE TABLE IF NOT EXISTS decision_summaries (
+    decision_id TEXT NOT NULL,
+    mtime_ns INTEGER NOT NULL,
+    size INTEGER NOT NULL,
+    summary TEXT NOT NULL,
+    PRIMARY KEY(decision_id, mtime_ns, size)
+)""",
+    "reservation_state": """CREATE TABLE IF NOT EXISTS reservation_state (
+    singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
+    payload BLOB NOT NULL
+)""",
+}
+_ROUTE_ID_INDEX = "CREATE INDEX IF NOT EXISTS route_index_route_id ON route_index(route_id)"
+# No command is read from these tables, and agroute makes them again when their columns differ.
+_REBUILT_TABLES = frozenset({
+    "route_index", "route_summaries", "route_index_meta", "decision_index", "observation_files", "observation_rows",
+})
 # Earlier releases stored Claude `SubagentStart`/`SubagentStop` records with host "agy" (#264).
 # Antigravity never emits these sources, so the pair identifies those records exactly.
 _CLAUDE_SUBAGENT_HOOK_SOURCES = frozenset({"hook:SubagentStart", "hook:SubagentStop"})
 _OMITTED_PLAN_FIELDS = frozenset({"invocation", "fallback", "feedback", "task_text", "host_affinity_detail"})
 # `<store>` -> `(db_change_stamp, top_sequence)` once CRC-verified in this process.
 _VERIFIED_STORES: dict[str, tuple[tuple, int]] = {}
+
+
+class RouteStoreError(AgRouteError):
+    """The route database of the state directory `root` cannot be used."""
+
+    def __init__(self, root: Path, reason) -> None:
+        super().__init__(f"route store {root / DATABASE}: {reason}")
+        self.root = root
 
 
 def writable_store(root: Path) -> bool:
@@ -98,50 +133,113 @@ def _table_columns(db: sqlite3.Connection, table: str, schema: str = "main") -> 
     return tuple(row[1] for row in db.execute(f"PRAGMA {schema}.table_info({table})"))
 
 
+def _words(sql: str) -> str:
+    return " ".join(sql.split())
+
+
+_OWN_SQL = {
+    ("table" if name in _FIXED_TABLES else "index", name): _words(sql.replace("IF NOT EXISTS ", ""))
+    for name, sql in {**_FIXED_TABLES, "route_index_route_id": _ROUTE_ID_INDEX}.items()
+}
+
+
+# SQLite makes these for `ANALYZE`. They hold only numbers about the indexes.
+_OWN_SQL["table", "sqlite_stat1"] = "CREATE TABLE sqlite_stat1(tbl,idx,stat)"
+_OWN_SQL["table", "sqlite_stat4"] = "CREATE TABLE sqlite_stat4(tbl,idx,neq,nlt,ndlt,sample)"
+
+
+def require_own_schema(db: sqlite3.Connection, root: Path) -> None:
+    """Refuse a database with a view, a trigger or anything else that agroute did not create.
+
+    Such an object can change a stored command after the user has reviewed it.
+    """
+    for kind, name, sql in db.execute("SELECT type, name, sql FROM main.sqlite_master"):
+        if sql is None and kind == "index" and str(name).startswith("sqlite_autoindex_"):
+            continue  # part of the statement of its table
+        if isinstance(sql, str):
+            if _words(sql) == _OWN_SQL.get((kind, name)):
+                continue
+            if kind == "table" and name in _REBUILT_TABLES and _words(sql).startswith("CREATE TABLE "):
+                continue
+        raise RouteStoreError(root, (
+            f"agr did not create its {kind} {name!r}, and does not use such a database. "
+            "If a newer agr made this state directory, use that version here"
+        ))
+
+
+def review_route_records(root: Path) -> tuple[list[dict], int]:
+    """`read_route_records` for a store that the user has not approved yet, and how many it leaves out.
+
+    Raises when a later run could read something else, or when reading would change the store.
+    """
+    path = root / DATABASE
+    for suffix in ("-wal", "-journal"):
+        sidecar = path.with_name(path.name + suffix)
+        if sidecar.exists() and sidecar.stat().st_size:
+            raise AgRouteError(f"{sidecar} holds an unfinished change")
+    if path.exists():
+        # The bytes that name the write and read version: 2 means write-ahead logging.
+        if 2 in read_regular(path)[18:20]:
+            raise AgRouteError(f"{path} uses write-ahead logging, so reading it would write files beside it")
+        with _connect(root, writable=False, repair=False) as db:
+            [(result,)] = db.execute("PRAGMA integrity_check(1)").fetchall()
+            [(stored,)] = db.execute("SELECT count(*) FROM route_events").fetchall()
+        if result != "ok":
+            raise AgRouteError(f"{path} is damaged: {result}")
+        records = read_route_records(root, repair=False)
+        return records, stored - len(records)
+    return [], 0
+
+
+def _roll_back_killed_write(root: Path, exc: sqlite3.OperationalError) -> bool:
+    """Undo the change that a killed command left in the journal. A read-only connection cannot do it."""
+    if getattr(exc, "sqlite_errorcode", 0) & 0xFF != sqlite3.SQLITE_READONLY:
+        return False
+    if not writable_store(root):
+        raise RouteStoreError(root, (
+            f"a killed command left an unfinished change, and agr needs to write in {root} to undo it"
+        )) from exc
+    uri = (root / DATABASE).resolve().as_uri() + "?mode=rw"
+    with closing(sqlite3.connect(uri, uri=True, timeout=allowed_wait(30))) as db:
+        db.execute("SELECT count(*) FROM sqlite_master").fetchone()
+    return True
+
+
 @contextmanager
-def _connect(root: Path, *, writable: bool):
+def _connect(root: Path, *, writable: bool, repair: bool = True):
+    """A checked connection. `repair=False` is for a store that waits for approval: it is never opened
+    for writing, because its journal, like all its files, can come from someone else."""
     connection = None
+    for name in (DATABASE, *(f"{DATABASE}{suffix}" for suffix in ("-journal", "-wal", "-shm"))):
+        # SQLite opens each of them, and a FIFO would make it wait for ever.
+        if (root / name).exists() and not (root / name).is_file():
+            raise RouteStoreError(root, f"{root / name} is not a regular file")
     try:
         if writable:
             root.mkdir(parents=True, exist_ok=True)
-            connection = sqlite3.connect(root / DATABASE, timeout=30, isolation_level=None)
+            connection = sqlite3.connect(root / DATABASE, timeout=allowed_wait(30), isolation_level=None)
         elif (root / DATABASE).exists():
             connection = sqlite3.connect(
                 (root / DATABASE).resolve().as_uri() + "?mode=ro",
                 uri=True,
-                timeout=30,
+                timeout=allowed_wait(30),
                 isolation_level=None,
             )
         if connection is not None:
-            connection.execute("PRAGMA busy_timeout = 30000")
-            if writable:
+            connection.execute(f"PRAGMA busy_timeout = {round(allowed_wait(30) * 1000)}")
+            if not writable:
+                try:
+                    require_own_schema(connection, root)
+                except sqlite3.OperationalError as exc:
+                    if not repair or not _roll_back_killed_write(root, exc):
+                        raise
+                    require_own_schema(connection, root)
+            else:
                 connection.execute("BEGIN IMMEDIATE")
                 try:
-                    connection.execute(
-                        """CREATE TABLE IF NOT EXISTS route_events (
-                        sequence INTEGER PRIMARY KEY,
-                        payload BLOB NOT NULL,
-                        source TEXT,
-                        line_number INTEGER,
-                        digest TEXT,
-                        UNIQUE(source, line_number, digest)
-                    )"""
-                    )
-                    connection.execute(
-                        """CREATE TABLE IF NOT EXISTS decision_summaries (
-                        decision_id TEXT NOT NULL,
-                        mtime_ns INTEGER NOT NULL,
-                        size INTEGER NOT NULL,
-                        summary TEXT NOT NULL,
-                        PRIMARY KEY(decision_id, mtime_ns, size)
-                    )"""
-                    )
-                    connection.execute(
-                        """CREATE TABLE IF NOT EXISTS reservation_state (
-                        singleton INTEGER PRIMARY KEY CHECK (singleton = 1),
-                        payload BLOB NOT NULL
-                    )"""
-                    )
+                    require_own_schema(connection, root)
+                    for statement in _FIXED_TABLES.values():
+                        connection.execute(statement)
                     if _table_columns(connection, "decision_index") not in ((), _DECISION_INDEX_COL_TUPLE):
                         connection.execute("DROP TABLE IF EXISTS decision_index")
                     connection.execute(_DECISION_INDEX_TABLE)
@@ -152,7 +250,7 @@ def _connect(root: Path, *, writable: bool):
                     raise
         yield connection
     except sqlite3.Error as exc:
-        raise AgRouteError(f"route store {root / DATABASE}: {exc}") from exc
+        raise RouteStoreError(root, exc) from exc
     finally:
         if connection is not None:
             connection.close()
@@ -160,7 +258,7 @@ def _connect(root: Path, *, writable: bool):
 
 def _decode(payload):
     try:
-        record = json.loads(payload)
+        record = parse_json(payload)
     except (ValueError, UnicodeError, TypeError):
         return None
     return record if isinstance(record, dict) else None
@@ -178,12 +276,12 @@ def _event_record(payload) -> dict | None:
     return record
 
 
-def read_route_records(root: Path) -> list[dict]:
+def read_route_records(root: Path, *, repair: bool = True) -> list[dict]:
     """Read all route and close events from `<state_root>/routes.sqlite3`."""
     db_path = root / DATABASE
     if db_path.is_symlink() or not db_path.is_file():
         return []
-    with _connect(root, writable=False) as db:
+    with _connect(root, writable=False, repair=repair) as db:
         if db is None:
             return []
         rows = (_event_record(payload) for (payload,) in db.execute("SELECT payload FROM route_events ORDER BY sequence"))
@@ -410,13 +508,13 @@ def _ensure_valid_main_index(db: sqlite3.Connection, *, verify_crc: bool = False
         db.execute("DROP TABLE IF EXISTS route_summaries")
         db.execute("DROP TABLE IF EXISTS route_index_meta")
         db.execute(_INDEX_TABLE.format(name="route_index"))
-        db.execute("CREATE INDEX IF NOT EXISTS route_index_route_id ON route_index(route_id)")
+        db.execute(_ROUTE_ID_INDEX)
         db.execute(_SUMMARY_TABLE.format(name="route_summaries"))
         db.execute(_META_TABLE)
         top_seq, count, crc = 0, 0, 0
         state = "behind"
     else:
-        db.execute("CREATE INDEX IF NOT EXISTS route_index_route_id ON route_index(route_id)")
+        db.execute(_ROUTE_ID_INDEX)
     if state == "behind":
         ix_rows, sum_rows, new_top, crc_delta = _build_index_entries(db, top_seq)
         if ix_rows:
@@ -546,18 +644,22 @@ def read_event_summaries(db: sqlite3.Connection, sequences) -> dict[int, dict]:
 
 
 def read_events(db: sqlite3.Connection, sequences) -> dict[int, dict]:
-    """`{sequence: full_record}` for the events at `sequences`; unusable events are omitted."""
+    """`{sequence: full_record}` for the events at `sequences`; unusable events are omitted.
+
+    So is an event of another route than the stored index says, which a shipped store can hold.
+    """
     found: dict[int, dict] = {}
     wanted = sorted(set(sequences))
     for start in range(0, len(wanted), 500):
         batch = wanted[start : start + 500]
         marks = ",".join("?" for _ in batch)
+        indexed = dict(db.execute(f"SELECT sequence, route_id FROM indexed WHERE sequence IN ({marks})", batch))
         for sequence, payload in db.execute(
             f"SELECT sequence, payload FROM route_events WHERE sequence IN ({marks})",
             batch,
         ):
             record = _event_record(payload)
-            if record is not None:
+            if record is not None and index_row(sequence, record)[2] == indexed.get(sequence):
                 found[sequence] = record
     return found
 

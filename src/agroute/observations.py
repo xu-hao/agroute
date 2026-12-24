@@ -21,6 +21,7 @@ import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import zlib
 
 from .source_reads import file_stamp
@@ -284,7 +285,7 @@ def file_rows(path: Path, store_db: Path | None = None) -> list[dict]:
     except OSError:
         _HELD.pop(key, None)
         return []
-    if os.path.islink(path):
+    if not stat.S_ISREG(st.st_mode):  # opening a FIFO would wait for its writer
         _HELD.pop(key, None)
         return []
     stamp = file_stamp(path)
@@ -368,7 +369,7 @@ def line_text(hh_root: Path, where, field: str):
     if name not in FILES or type(offset) is not int or type(length) is not int or offset < 0 or length <= 0:
         return None
     target = hh_root / name
-    if target.is_symlink():
+    if target.is_symlink() or not target.is_file():
         return None
     try:
         with open(target, "rb") as handle:

@@ -1345,12 +1345,13 @@ def test_the_channel_record_changes_only_when_the_worker_runs(harness, monkeypat
     assert [path.name for path in record.parent.iterdir()] == ([record.name] if earlier else [])
 
 
-def test_a_worker_whose_record_cannot_be_put_in_place_is_stopped(harness, tmp_path):
+def test_a_worker_whose_record_cannot_be_put_in_place_goes_on(harness):
     rid = harness.plan("codex", "gpt-6.2-sol", "high")
-    channel_paths(harness.router.config.state_root, rid)[0].mkdir(parents=True)
-    proc = harness.exec(rid, "--", "sh", "-c", f"sleep 5; echo > '{tmp_path}/finished'")
-    assert b"failed to launch" in proc.communicate(timeout=20)[1] and proc.returncode == 1
-    assert not (tmp_path / "finished").exists()
+    record = channel_paths(harness.router.config.state_root, rid)[0]
+    record.mkdir(parents=True)
+    proc = harness.exec(rid, "--", "sh", "-c", "exit 7")
+    assert b"goes on, but its state was not stored" in proc.communicate(timeout=20)[1] and proc.returncode == 7
+    assert [path.name for path in record.parent.iterdir()] == [record.name]
 
 
 @pytest.mark.skipif(os.geteuid() == 0, reason="root can write every directory")
@@ -1363,7 +1364,7 @@ def test_exec_returns_the_exit_code_of_a_worker_whose_end_it_cannot_record(harne
         _wait(lambda: any(row["format"] == ROUTE_ATTACH_FORMAT for row in read_route_records(folder)), what="attach")
         folder.chmod(0)
         ready.touch()
-        assert b"cannot record the end" in proc.communicate(timeout=30)[1] and proc.returncode == 7
+        assert b"but that was not stored" in proc.communicate(timeout=30)[1] and proc.returncode == 7
     finally:
         folder.chmod(0o700)
 

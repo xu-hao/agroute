@@ -13,7 +13,7 @@ from .adapters import CLAUDE_PERMISSION_MODES, get_adapter
 from .files import atomic_write, expand_path, names_are_utf8, resolve_path, spool_root
 from .pricing import RATE_CATEGORIES
 from .state import roots, validate_selected_store
-from .trust import ConfigApproval, config_home, covered_settings
+from .trust import ConfigApproval, DefaultStore, config_home, covered_settings
 from .validation import (
     AgRouteError,
     agent_id,
@@ -123,9 +123,11 @@ class Config:
     include_user_config: bool = True
     profiles: dict = field(default_factory=dict)
     hooks: dict = field(default_factory=lambda: {"pre_plan": [], "pre_plan_timeout_seconds": 10.0})
-    # Covered settings of the project or `--config` file, or None when no such file was loaded.
+    # Covered settings of the project or `--config` file, and the default store if it needs a record.
     approval: ConfigApproval | None = None
-    state_needs_approval = False  # not a field: True where `state_root` comes from the project file
+    # The default store, used by this run or not, where agroute records a store that it creates.
+    default_store: DefaultStore | None = None
+    state_needs_approval = False  # not a field: True where using `state_root` can need an approval
 
     def selected_state_root(self) -> Path:
         """The state directory for display. It does not need the approval that using it needs."""
@@ -136,8 +138,7 @@ class _ProjectStateConfig(Config):
     """A configuration whose state directory comes from the `state_dir` of the project file.
 
     Every use of `state_root` first needs the user's approval of that file. Until then no command
-    looks into that directory or falls back to another store. This does not cover a store that a
-    directory ships in the default location.
+    looks into that directory or falls back to another store.
     """
 
     state_needs_approval = True
@@ -154,6 +155,28 @@ class _ProjectStateConfig(Config):
     def state_root(self, value):
         self._state_root = value
         self._state_checked = False
+
+    def selected_state_root(self) -> Path:
+        return self._state_root
+
+
+class _DefaultStateConfig(Config):
+    """A configuration with the default state directory in a place where files can come with a repository.
+
+    Every use of `state_root` first needs a record that agroute created the store there, or the
+    user's approval. An empty place needs neither.
+    """
+
+    state_needs_approval = True
+
+    @property
+    def state_root(self):
+        self.approval.require_store()
+        return self._state_root
+
+    @state_root.setter
+    def state_root(self, value):
+        self._state_root = value
 
     def selected_state_root(self) -> Path:
         return self._state_root
@@ -663,7 +686,7 @@ def _read_toml(path, where):
         return tomllib.loads(Path(path).read_text(encoding="utf-8"))
     except (OSError, UnicodeError) as exc:
         raise AgRouteError(f"{where}: unable to read {path}: {exc}") from exc
-    except tomllib.TOMLDecodeError as exc:
+    except (ValueError, RecursionError) as exc:  # also bytes that are not UTF-8
         raise AgRouteError(f"{where}: invalid TOML in {path}: {exc}") from exc
 
 
@@ -764,7 +787,7 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
         setting = f"{source}: state_dir"
         cfg_state_dir = resolve_path(anchor / expand_path(merged["state_dir"], setting, base=anchor), setting)
 
-    capture_root, state_root, identity_path, project_identity = roots(
+    capture_root, state_root, identity_path, project_identity, default = roots(
         base_dir,
         explicit=explicit and project is None,
         state_directory=cfg_state_dir,
@@ -776,7 +799,10 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
         _require_ascii_names(
             capture_root, state_root, identity_path, config_path, user_cfg_path, spool_root() if shared else None
         )
-    return (_ProjectStateConfig if project_state else Config)(
+    default_path, delivered, guarded = default
+    default_store = DefaultStore(default_path) if delivered else None
+    needs_record = guarded and not explicit_state
+    return (_ProjectStateConfig if project_state else _DefaultStateConfig if needs_record else Config)(
         capture_root=capture_root,
         state_root=state_root,
         identity_path=identity_path,
@@ -791,16 +817,17 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
         profiles=_validate_profiles(merged.get("profiles", {})),
         explicit_state=explicit_state,
         include_user_config=include_user_config,
-        approval=(
-            ConfigApproval(
-                config_path, capture_root, covered_settings(override),
-                selection=(
-                    base_dir, selected, base_dir if project is not None else None,
-                ),
-            )
-            if config_path is not None
-            else None
+        approval=ConfigApproval(
+            config_path, capture_root, covered_settings(override),
+            selection=(
+                base_dir, selected, base_dir if project is not None else None,
+            ),
+            store=default_store if needs_record else None,
+            named_store=DefaultStore(state_root) if state_directory is not None else None,
+            unused=(DefaultStore(default_path), state_root) if guarded and explicit_state else None,
+            user_config=include_user_config,
         ),
+        default_store=default_store,
     )
 
 

@@ -17,7 +17,6 @@ from contextlib import contextmanager
 from copy import deepcopy
 from datetime import datetime, timezone
 import errno
-import fcntl
 import json
 import math
 import os
@@ -26,10 +25,13 @@ import threading
 
 from .adapters import get_adapter
 from .config import resolve_plan_credit_sources, resolve_plan_monthly_cost
-from .files import atomic_write, expand_path, repository_is_open, resolve_path, same_name_in_utf8
+from .files import (
+    atomic_write, expand_path, locked, parse_json, read_regular, repository_is_open, resolve_path, same_name_in_utf8,
+)
 from . import observations
 from .source_reads import appended_rows, file_stamp, kept
 from .state import check, claim
+from .trust import registered_store_usable
 from .validation import (
     AgRouteError,
     agent_id,
@@ -112,13 +114,12 @@ def _calibration_locked(config):
             return
         spool.mkdir(parents=True, exist_ok=True)
         with (spool / _LOCK_NAME).open("a+b") as handle:
-            fcntl.flock(handle, fcntl.LOCK_EX)
-            _HELD_SPOOL_LOCKS.add(spool)
-            try:
-                yield
-            finally:
-                _HELD_SPOOL_LOCKS.discard(spool)
-                fcntl.flock(handle, fcntl.LOCK_UN)
+            with locked(handle, spool / _LOCK_NAME):
+                _HELD_SPOOL_LOCKS.add(spool)
+                try:
+                    yield
+                finally:
+                    _HELD_SPOOL_LOCKS.discard(spool)
 
 
 @contextmanager
@@ -228,8 +229,8 @@ def _validate_calibration_store(payload: dict, path: Path) -> dict:
 def _read_legacy_pools(path: Path) -> dict[str, dict]:
     """Return the individually valid pools of a per-repository store, ignoring damaged evidence."""
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, RecursionError):
+        raw = parse_json(read_regular(path))
+    except (OSError, ValueError):
         return {}
     if not isinstance(raw, dict) or not isinstance(raw.get("pools"), dict):
         return {}
@@ -273,6 +274,7 @@ def _seed_spool_calibration_from_repositories(config) -> dict:
             item["state_root"]
             for item in registry["repositories"]
             if isinstance(item, dict) and isinstance(item.get("state_root"), str)
+            and registered_store_usable(str(item.get("capture_root")), item["state_root"])
         )
     store = _empty_calibration_store()
     for state_root in dict.fromkeys(state_roots):
@@ -295,8 +297,8 @@ def read_calibration_store(config) -> dict:
     if not path.exists():
         return _seed_spool_calibration_from_repositories(config) if shared else _empty_calibration_store()
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, UnicodeError) as exc:
+        raw = parse_json(read_regular(path))
+    except (OSError, ValueError) as exc:
         raise AgRouteError(f"credit calibration store: invalid JSON at {path}: {exc}") from exc
     return _validate_calibration_store(raw, path)
 
@@ -652,7 +654,10 @@ def _collect_telemetry_sources(config) -> tuple[dict[str, dict], list[dict], lis
                     sr, cr = item.get("state_root"), item.get("capture_root")
                     if not (isinstance(sr, str) and isinstance(cr, str) and same_name_in_utf8(sr + cr)):
                         continue
-                    if sr not in seen_states and os.path.exists(cr) and repository_is_open(cr, sr):
+                    if (
+                        sr not in seen_states and os.path.exists(cr)
+                        and repository_is_open(cr, sr) and registered_store_usable(cr, sr)
+                    ):
                         seen_states.add(sr)
                         repos.append({"capture_root": cr, "state_root": sr})
 
@@ -693,9 +698,17 @@ def _collect_telemetry_sources(config) -> tuple[dict[str, dict], list[dict], lis
         for decision_id, obs in dec_map.items():
             obs_by_decision[decision_id] = obs_by_id[obs["id"]]
 
+    from .route_store import RouteStoreError
+
     routes_by_id: dict[str, dict] = {}
     for rf in route_files:
-        for rec in _load_routes_file(rf):
+        try:
+            records = _load_routes_file(rf)
+        except RouteStoreError:
+            if rf.parent == config.state_root:
+                raise
+            continue  # another repository, which must not stop this one
+        for rec in records:
             routes_by_id[rec["route_id"]] = rec
             if (
                 rec.get("closed_dt") is None

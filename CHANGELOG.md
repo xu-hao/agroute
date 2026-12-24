@@ -77,9 +77,50 @@
   `state_dir` in your user configuration is resolved from the directory you selected, no longer
   from the target of a symbolic link named `agroute.toml`, and for `Router(config, project=P)`
   from `P`, no longer from the directory of the configuration file. The approval is a
-  record of consent, not a protection against a program that already runs as you. It covers a
-  `state_dir` setting, not a state directory that a copied directory ships in the default place
-  (#317).
+  record of consent, not a protection against a program that already runs as you.
+
+- **Do not run stored routes from a state directory that came with the files (#317).**
+  `agr exec` and resumed turns run the worker command stored in the state directory. An unpacked
+  archive with a `.agroute` directory, or a committed directory laid out as a bare Git repository,
+  could bring such a state directory in the default place, and `agr` used it. Now `agr` uses a
+  state directory outside Git, or inside a bare repository, only when it created it or you approved
+  it with `agr config trust`. When `agr` creates one, it records that in the approval file, and you
+  do nothing. Until you approve, commands that need the state directory stop with the error of #312,
+  `agr hook` stays fail-open, and lists and hooks in other repositories skip it.
+  `agr config trust` shows the directory in the new field `state_directory`. The error can name
+  `--no-user-config` in the command to run. Checkouts with their own `.git` directory, linked
+  worktrees, submodules, clones with a separate Git directory, and state directories you select
+  yourself need no step. `GIT_DIR` and `GIT_COMMON_DIR` do not make a committed Git directory
+  trusted.
+  `agr config trust --check` lists the stored worker commands of a state directory that waits, also
+  those of resumed turns with the files they write to, and says when it cannot show all of them. Then
+  `agr config trust` refuses, unless you add `--without-review`.
+  `--store-only` approves or withdraws only the state directory, also one that `--state-dir` names. Lists and
+  `scripts/migrate-routes.py --all-registered` print one line on standard error that names the state
+  directories they leave out; the script then exits 3. The script also no longer stops at a registered
+  checkout that was moved or removed, at a project with a broken `agroute.toml`, or at a damaged state
+  directory: it names it, exits 3 and migrates the others.
+  `agr config trust` and `untrust` print a clear error, not a traceback,
+  when the approval file cannot be written, and no longer wait without limit for its lock.
+  **After upgrading**, a state directory that an earlier version created outside Git, or inside a
+  bare repository, needs `agr config trust` once, because nothing proves who created it. A copied
+  or restored one needs it too, and so does one in a renamed or moved directory. Also changed: `agr` creates
+  no state directory in these places when it cannot write the approval file, for example in a
+  sandbox; use `--state-dir` there. An archive with a complete `.git` directory can still carry a
+  state directory that `agr` uses. See the limits in the reference.
+
+- **No endless waits and no hidden changes in a state directory (#317).** `agr` refuses a route
+  database with a view, a trigger or another part that it did not create, and a route ID that is not a
+  plain file name. A file of a state directory that is not a regular file, two lock files that are the same file,
+  a lock that another process keeps, and JSON that is nested too deeply give an error or are skipped.
+  Before, they made commands hang or stop with a traceback. A `codex` that ends at once while `agr`
+  reads its quota gives the error "ended without a quota response", no longer sometimes "Broken pipe".
+
+- **Damaged stores and busy locks stop less (#317).** `agr list`, `agr show` and `agr tui` leave out a
+  state directory of another repository that cannot be read, and name it. `agr exec` never stops a worker, or
+  changes its exit code, because it could not store something. `agr hook` waits at most four seconds for
+  locks. `agr send` uses only the socket path that it computes, and a stored route is found only under its
+  own route ID.
 
 - **Prefer the newest Claude model version, and record the version a native launch runs (#307).**
   The Claude Code `Agent` tool takes a family alias (`opus`, `sonnet`, `haiku`, `fable`), not a

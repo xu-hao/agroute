@@ -68,7 +68,7 @@ while `howhard` owns model/effort selection, execution accounting, and writable 
    - Attach caller-supplied route tags with repeatable `--meta KEY=VALUE`. A configured
      `[hooks] pre_plan` command checks the resolved plan and open routes before publication.
      Surface a refusal to the caller. Launch the worker only after a successful plan.
-     When `agr` stops because a project file "needs your approval", show the error to the user.
+     When `agr` stops because a project file or a state directory "needs your approval", show the error to the user.
      The approval is the user's: never run `agr config trust` yourself.
 4. Inspect `execution_mode`, `needs_review`, `invocation`, `fallback`, and `rate_card` (the
    target cell's price frozen at planning time, or `null`; `usd_per_mtok` appears for a blended
