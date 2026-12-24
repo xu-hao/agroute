@@ -974,7 +974,10 @@ class ClaudeAdapter(AgentAdapter):
         **kwargs: Any,
     ) -> list[dict]:
         from .discovery import discover_claude_candidates
-        return discover_claude_candidates(claude_home=kwargs.get("claude_home"))
+        return discover_claude_candidates(
+            claude_home=kwargs.get("claude_home"),
+            warnings=kwargs.get("warnings"),
+        )
 
     def build_native_invocation(
         self,

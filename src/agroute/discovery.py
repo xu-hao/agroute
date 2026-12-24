@@ -54,7 +54,8 @@ def _ordered_efforts(
     if not supported:
         if supports_effort is False:
             return [None]
-        return [default_effort or "medium"]
+        fallback = default_effort.strip() if isinstance(default_effort, str) and default_effort.strip() else "medium"
+        return [fallback]
     canonical = ["low", "medium", "high", "xhigh", "max"]
     return list(dict.fromkeys([e for e in canonical if e in supported] + supported))
 
@@ -141,33 +142,92 @@ def _infer_claude_tier(model_entry: dict) -> str | None:
     return parts[0] if parts else None
 
 
-def _claude_catalog(claude_home: Path | None = None) -> tuple[list[dict], dict]:
-    """The models and the whole `config` of the newest Claude Code model catalog that lists models."""
+_CLAUDE_NO_EFFORTS_FALLBACK_WARNING = (
+    "claude: no model catalog states effort levels, so only the default effort is offered; "
+    "run Claude Code to refresh the catalog or configure Claude candidates in agroute.toml"
+)
+_CLAUDE_NO_CATALOG_WARNING = (
+    "claude: no model catalog states effort levels; "
+    "run Claude Code to refresh the catalog or configure Claude candidates in agroute.toml"
+)
+
+
+def _select_claude_models(raw_models: list[dict]) -> list[dict]:
+    main_models = [m for m in raw_models if m.get("section") == "main" or m.get("quick_select") is True]
+    return main_models or raw_models
+
+
+def _claude_effort_levels(model: dict) -> tuple[list[str], bool | None]:
+    """Return `(supported, supports_effort)`; `supports_effort is None` when effort levels are unstated."""
+    runtime = model.get("runtime")
+    if not isinstance(runtime, dict):
+        return [], None
+    levels_raw = runtime.get("effort_levels")
+    if not isinstance(levels_raw, list):
+        return [], None
+    supported = [e.strip() for e in levels_raw if isinstance(e, str) and e.strip()]
+    if levels_raw and not supported:
+        return [], None
+    return supported, bool(supported)
+
+
+def _claude_catalog(claude_home: Path | None = None) -> tuple[list[dict], dict, str | None]:
+    """The models, `config`, and any warning from the newest Claude Code model catalog.
+
+    Files whose selected models carry no `runtime` (such as companion `.badges.json` files) are
+    never taken for the catalog. Among files with `runtime`, the newest one that states
+    `runtime.effort_levels` wins; damaged or unreadable files are skipped.
+    """
     home = claude_home or _claude_home()
     catalog_dir = home / "cache" / "model-catalog"
-    if not catalog_dir.is_dir():
-        return [], {}
     try:
-        files = sorted(
-            catalog_dir.glob("*.json"),
-            key=lambda p: p.stat().st_mtime_ns,
-            reverse=True,
-        )
+        if not catalog_dir.is_dir():
+            return [], {}, None
+        raw_paths = list(catalog_dir.glob("*.json"))
     except OSError:
-        return [], {}
+        return [], {}, None
+    if not raw_paths:
+        return [], {}, None
 
-    for path in files:
+    dated: list[tuple[int, Path]] = []
+    for path in raw_paths:
+        try:
+            st = path.stat()
+        except OSError:
+            continue
+        dated.append((st.st_mtime_ns, path))
+    dated.sort(key=lambda item: (item[0], item[1].name), reverse=True)
+
+    fallback: tuple[list[dict], dict] | None = None
+    for _, path in dated:
         try:
             data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-        except (OSError, ValueError):
+        except (OSError, ValueError, UnicodeError):
             continue
-        config = ((data.get("catalog") or {}).get("config") or {}) if isinstance(data, dict) else None
+        if not isinstance(data, dict):
+            continue
+        catalog = data.get("catalog")
+        config = catalog.get("config") if isinstance(catalog, dict) else None
         models = config.get("models") if isinstance(config, dict) else None
-        if isinstance(models, list) and models:
-            raw_models = [m for m in models if isinstance(m, dict) and isinstance(m.get("id"), str)]
-            if raw_models:
-                return raw_models, config
-    return [], {}
+        if not isinstance(models, list) or not models:
+            continue
+        raw_models = [
+            m for m in models
+            if isinstance(m, dict) and isinstance(m.get("id"), str) and m["id"].strip()
+        ]
+        if not raw_models:
+            continue
+        selected = _select_claude_models(raw_models)
+        if not any(isinstance(m.get("runtime"), dict) for m in selected):
+            continue
+        if any(_claude_effort_levels(m)[1] is not None for m in selected):
+            return raw_models, config, None
+        if fallback is None:
+            fallback = (raw_models, config)
+
+    if fallback is not None:
+        return fallback[0], fallback[1], _CLAUDE_NO_EFFORTS_FALLBACK_WARNING
+    return [], {}, _CLAUDE_NO_CATALOG_WARNING
 
 
 def claude_alias_targets(*, claude_home: Path | None = None, provider: str | None = None) -> dict[str, str]:
@@ -191,28 +251,28 @@ def claude_alias_targets(*, claude_home: Path | None = None, provider: str | Non
     return out
 
 
-def discover_claude_candidates(*, claude_home: Path | None = None) -> list[dict]:
+def discover_claude_candidates(
+    *,
+    claude_home: Path | None = None,
+    warnings: list[str] | None = None,
+) -> list[dict]:
     """Discover available Claude Code models and effort levels from ~/.claude/cache/model-catalog/."""
-    raw_models = _claude_catalog(claude_home)[0]
+    raw_models, _, warning = _claude_catalog(claude_home)
+    if warning and warnings is not None and warning not in warnings:
+        warnings.append(warning)
     if not raw_models:
         return []
 
-    main_models = [m for m in raw_models if m.get("section") == "main" or m.get("quick_select") is True]
-    selected_models = main_models or raw_models
+    selected_models = _select_claude_models(raw_models)
 
     candidates: list[dict] = []
     seen: set[tuple[str, str | None]] = set()
     for m in selected_models:
         model_id = str(m["id"]).strip()
         runtime = m.get("runtime") if isinstance(m.get("runtime"), dict) else {}
-        levels_raw = runtime.get("effort_levels")
-        supported = [
-            str(e)
-            for e in (levels_raw or [])
-            if isinstance(e, str) and e
-        ]
-        supports_effort = bool(supported) if isinstance(levels_raw, list) else None
-        default_eff = runtime.get("default_effort") if isinstance(runtime.get("default_effort"), str) else "medium"
+        supported, supports_effort = _claude_effort_levels(m)
+        raw_default = runtime.get("default_effort")
+        default_eff = raw_default.strip() if isinstance(raw_default, str) and raw_default.strip() else "medium"
         tier = _infer_claude_tier(m)
         raw_disp = m.get("display_name") or m.get("name") or m.get("short_name")
         disp = raw_disp.strip() if isinstance(raw_disp, str) and raw_disp.strip() else None
@@ -377,6 +437,7 @@ def discover_agent_candidates(
     refresh: bool = False,
     codex_home: Path | None = None,
     claude_home: Path | None = None,
+    warnings: list[str] | None = None,
 ) -> list[dict]:
     """Return dynamically discovered candidates for (agent, surface)."""
     from .adapters import get_adapter
@@ -390,4 +451,5 @@ def discover_agent_candidates(
         refresh=refresh,
         codex_home=codex_home,
         claude_home=claude_home,
+        warnings=warnings,
     )

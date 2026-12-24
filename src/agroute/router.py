@@ -817,7 +817,15 @@ class Router:
             surface_name = "native" if is_host else "cli"
             configured_list = cfg["native_candidates"] if is_host else cfg["cli_candidates"]
             is_discovered = not configured_list
-            source_list = configured_list if configured_list else discover_agent_candidates(name, surface_name)
+            discovery_warnings: list[str] = []
+            source_list = (
+                configured_list
+                if configured_list
+                else discover_agent_candidates(name, surface_name, warnings=discovery_warnings)
+            )
+            for message in discovery_warnings:
+                if message not in warnings:
+                    warnings.append(message)
             if not source_list:
                 excluded.append(
                     {
@@ -1054,6 +1062,7 @@ class Router:
             agent_order = [host] + [a for a in registered_agents() if a != host]
 
         snapshot, price_warning = read_effective_snapshot(self.config, now_dt)
+        warnings = [price_warning] if price_warning is not None else []
         pending_prices: dict[str, dict] = {}
         for name in agent_order:
             cfg = self.config.agents[name]
@@ -1065,7 +1074,11 @@ class Router:
             if configured_list:
                 continue
             adapter = get_adapter(name)
-            source_list = discover_agent_candidates(name, surface_name)
+            discovery_warnings: list[str] = []
+            source_list = discover_agent_candidates(name, surface_name, warnings=discovery_warnings)
+            for message in discovery_warnings:
+                if message not in warnings:
+                    warnings.append(message)
             # No quota is evaluated here, so the narrowing of `agr candidates` is applied to the
             # discovered list itself: the alias's version natively, and the newest of each family.
             families = _version_families(adapter, source_list)
@@ -1096,7 +1109,7 @@ class Router:
             "state_path": str(snapshot_path(self.config)),
             "pending_count": len(req["unpriced_models"]) if req else 0,
             "price_request": req,
-            "warnings": [price_warning] if price_warning is not None else [],
+            "warnings": warnings,
         }
 
     def prices_resolve(self, payload, *, now=None):
