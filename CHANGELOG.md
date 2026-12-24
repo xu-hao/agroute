@@ -7,13 +7,14 @@
   once and name the value to set. `agr exec` and `agr send` no longer end with a traceback for a stored
   route ID that is not text. `agr config trust --without-review` also prints why the stored commands could
   not be shown, and `--check` no longer prints a negative number of unreadable records while another
-  process writes. Lists no longer name a project outside Git whose `.agroute` has no permission. When that
-  directory links back to itself or to a missing directory, or is a file, a command that has to write now names it,
-  also with `--state-dir`. Lists say what is wrong with such a link to itself or file of another project
-  instead of asking for an approval. `scripts/migrate-routes.py --all-registered` names a state directory or
-  project without permission, exits 3 and migrates the others; it stopped with exit status 2. A `Router` for a project below a closed directory raises `AgRouteError`, not
-  `PermissionError`. The credit calibration also uses the state directory of a repository whose last used
-  checkout is gone, such as a removed worktree, as the lists do.
+  process writes. Lists no longer name a project outside Git whose `.agroute` has no permission. When
+  that directory links back to itself or to a missing directory, or is a file, a command that has to
+  write now names it, also with `--state-dir`. When `agr` cannot read a state directory of another
+  project or its Git metadata, lists give the reason, and no longer advise to approve or delete it.
+  `scripts/migrate-routes.py --all-registered` stopped at a state directory or project without
+  permission. It now names it, migrates the others and exits 3. A `Router` for a project below a closed
+  directory raises `AgRouteError`, not `PermissionError`. The credit calibration also uses the state
+  directory of a repository whose last used checkout is gone, such as a removed worktree, as the lists do.
 
 - **Honor options given before the command (#325).** `agr --state-dir DIR list` ignored the option
   without a message and used the default store; the same held for `--config`, `--no-user-config`,

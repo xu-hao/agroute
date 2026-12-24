@@ -20,7 +20,7 @@ import time
 
 import pytest
 
-from agroute import AgRouteError, Router, routes
+from agroute import AgRouteError, Router, exec_channel, liveness, routes
 from agroute.cli import main
 from agroute.exec_channel import EXEC_CHANNEL_FORMAT, channel_paths, load_channel_meta, write_channel_meta
 from agroute.liveness import capture_process_identity, is_process_alive
@@ -440,6 +440,15 @@ def test_a_shell_with_another_runtime_directory_is_told_which_one_to_set(harness
         assert rc == 1 and "has no live agr exec worker" in err, change
     record.write_text(json.dumps({**meta, "socket": str(place)}))
     assert "set XDG_RUNTIME_DIR=" in harness.cli("interrupt", rid)[2]
+    # On a system that does not tell when a process started, its number says nothing either.
+    unknown = {"pid": os.getpid(), "start_token": None, "boot_id": None}
+    monkeypatch.setattr(exec_channel, "capture_process_identity", lambda pid: dict(unknown))
+    record.write_text(json.dumps({**meta, "socket": str(place), "exec_process": unknown}))
+    assert "has no live agr exec worker" in harness.cli("interrupt", rid)[2]
+
+
+def test_a_number_too_large_for_a_process_is_no_process():
+    assert liveness._parse_ps_entry(10**30) is None
 
 
 def test_send_reads_message_from_stdin(harness, monkeypatch):

@@ -446,12 +446,45 @@ def registered_store_usable(capture_root, state_root) -> bool:
     return place == path and not guarded
 
 
-def store_fault(path) -> str | None:
-    """Why nothing can be a state directory at `path`, such as a link to itself or a plain file, or `None`."""
+def _is_closed(path) -> bool:
+    """Whether a permission is missing to read the file or to enter the directory `path`."""
     try:
-        return None if stat.S_ISDIR(os.stat(path).st_mode) else f"{path} is not a directory"
+        return not os.access(path, os.X_OK if stat.S_ISDIR(os.stat(path).st_mode) else os.R_OK)
+    except PermissionError:
+        return True
+    except (OSError, ValueError):
+        return False
+
+
+def _closed_git_place(checkout: Path, common: Path) -> Path | None:
+    """The first place that Git has to read for `checkout` and cannot for want of a permission."""
+    git_dir = next((place / ".git" for place in (checkout, *checkout.parents) if os.path.lexists(place / ".git")), common)
+    if _is_closed(git_dir):
+        return git_dir
+    if git_dir.is_file():
+        named = os.fsdecode(read_regular(git_dir)).removeprefix("gitdir:").strip()
+        git_dir = git_dir.parent / named
+    places = (git_dir / "HEAD", git_dir / "commondir", common / "config", common / "objects", common / "refs")
+    return next((place for place in places if _is_closed(place)), None)
+
+
+def store_fault(capture_root, state_root) -> str | None:
+    """Why `agr` cannot read a registered store or its checkout: a missing permission, a link to itself,
+    or a plain file in its place. `None` when it can, or when nothing is there."""
+    checkout, path = Path(capture_root), Path(state_root)
+    try:
+        if not stat.S_ISDIR(os.stat(path).st_mode):
+            return f"{path} is not a directory"
+    except (FileNotFoundError, ValueError):
+        return None
     except OSError as exc:
         return f"{path}: {exc.strerror}"
+    if not os.access(path, os.R_OK):  # the next line sees when it cannot be entered
+        return f"{path}: Permission denied"
+    closed = next((place for place in (path / "store.json", path / "routes.sqlite3", checkout) if _is_closed(place)), None)
+    if closed is None and path.name == "agroute":
+        closed = _closed_git_place(checkout, path.parent)
+    return f"{path}: Permission denied for {closed}" if closed is not None else None
 
 
 def waiting_stores_note(paths, what="not shown") -> str:
@@ -467,10 +500,10 @@ def waiting_stores_note(paths, what="not shown") -> str:
     )
 
 
-def unreadable_stores_note(stores: dict[str, str]) -> str:
+def unreadable_stores_note(stores: dict[str, str], what="not shown") -> str:
     """One line that names the stores a list leaves out because they cannot be read. `{path: error}`."""
     return _printable(
-        f"agroute: {len(stores)} state director{'ies' if len(stores) != 1 else 'y'} not shown, because agr cannot "
+        f"agroute: {len(stores)} state director{'ies' if len(stores) != 1 else 'y'} {what}, because agr cannot "
         f"read {'them' if len(stores) != 1 else 'it'}: {'; '.join(stores[path] for path in sorted(stores))}"
     )
 

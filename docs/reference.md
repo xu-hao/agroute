@@ -1736,6 +1736,8 @@ Two cases are left out without a message: a registered repository without permis
 the calibration, and an agent directory from `AGROUTE_CODEX_STATE_DIR` or `AGROUTE_AGY_STATE_DIR`, where
 no agents are then found. Lists also leave out a registered repository whose route database is damaged,
 or whose `.agroute` is a file or links back to itself, but they name it on standard error with the reason.
+They do the same when a missing permission hides whether a state directory has a record, for example when
+its `store.json` cannot be read.
 
 **Options for every command.** `--config`, `--state-dir`, `--no-user-config`, `--now` and `--json` have
 the same effect before the command, between a command and its subcommand, and after them. If an
@@ -2631,7 +2633,8 @@ each, with the number and the paths. The others get one line for each project or
   `GIT_WORK_TREE=. python /path/to/agroute/scripts/migrate-routes.py` there.
 - One whose path is not ASCII, when Python reads file names in another encoding than UTF-8. Start the script
   with `python -X utf8`.
-- One without permission, or whose project directory has none. Change the permissions.
+- One that `agr` cannot read: a permission is missing for it, for its project directory or for the Git
+  metadata, or a file or a link to itself is in its place. The line gives the reason.
 - One of a project whose `agroute.toml` or identity file cannot be used. Correct the file that the
   line names.
 - One that is damaged or that `agr` refuses, for example a `store.json` or database that cannot be read. The

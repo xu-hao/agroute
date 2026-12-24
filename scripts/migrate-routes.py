@@ -11,10 +11,10 @@ import sys
 import tempfile
 
 from agroute.config import load_config
-from agroute.files import same_name_in_utf8
+from agroute.files import parse_json, same_name_in_utf8
 from agroute.routes import _read_cached_json, _spool_dir
 from agroute.state import check
-from agroute.trust import registered_store_usable, waiting_stores_note
+from agroute.trust import registered_store_usable, store_fault, unreadable_stores_note, waiting_stores_note
 from agroute.usage import _usage_locked
 from agroute.validation import AgRouteError
 
@@ -101,7 +101,10 @@ def migrate_store(config) -> dict:
                 "raw_bytes": 0,
             }
 
-        db = sqlite3.connect(config.state_root / DATABASE, timeout=30, isolation_level=None)
+        try:
+            db = sqlite3.connect(config.state_root / DATABASE, timeout=30, isolation_level=None)
+        except sqlite3.Error as exc:
+            raise AgRouteError(f"route migration {config.state_root / DATABASE}: {exc}") from exc
         try:
             db.execute("PRAGMA busy_timeout = 30000")
             db.execute("BEGIN IMMEDIATE")
@@ -177,7 +180,7 @@ def migrate_store(config) -> dict:
 
 def _is_of_another_project(config) -> bool:
     try:
-        claimed = json.loads((config.state_root / "store.json").read_bytes())["project"]
+        claimed = parse_json((config.state_root / "store.json").read_bytes())["project"]
     except (OSError, ValueError, KeyError, TypeError):
         return False  # damaged: the migration says so
     return claimed != config.project_identity
@@ -202,29 +205,6 @@ def _other_encoding_note(paths) -> str:
     )
 
 
-def _is_closed(path, mode) -> bool:
-    """Whether a permission is missing for `path` or for a directory above it."""
-    try:
-        os.stat(path)
-    except PermissionError:
-        return True
-    except OSError:
-        return False
-    return not os.access(path, mode)
-
-
-def _closed_note(places) -> str:
-    """`places`: state directory -> the directory without permission."""
-    names = ", ".join(
-        json.dumps(store) + (f" (project directory {json.dumps(place)})" if place != store else "")
-        for store, place in sorted(places.items())
-    )
-    return (
-        f"agroute: {len(places)} state director{'ies' if len(places) != 1 else 'y'} not migrated, because you have no "
-        f"permission to use {'them' if len(places) != 1 else 'it'}: {names}. Change the permissions and migrate again."
-    )
-
-
 def _broken_store_note(root, exc) -> str:
     return (
         f"agroute: state directory {json.dumps(str(root))} not migrated, because it cannot be used: {json.dumps(str(exc))}. "
@@ -235,14 +215,14 @@ def _broken_store_note(root, exc) -> str:
 def _broken_project_note(project, exc) -> str:
     path = project / "agroute.toml"
     return (
-        f"agroute: {json.dumps(str(path if path.is_file() else project))} cannot be used, so the state directory of "
+        f"agroute: {json.dumps(str(path if os.path.isfile(path) else project))} cannot be used, so the state directory of "
         f"this project is not migrated: {json.dumps(str(exc))}. Correct it and migrate again."
     )
 
 
 def main(argv=None) -> int:
     args = parser().parse_args(argv)
-    waiting, lost, unreadable, closed = set(), set(), set(), {}
+    waiting, lost, unreadable, faults = set(), set(), set(), {}
     try:
         targets: list[tuple[Path, Path | str | None]] = [(args.directory, args.state_dir or None)]
         if args.all_registered and not args.state_dir:
@@ -261,10 +241,8 @@ def main(argv=None) -> int:
                         if not same_name_in_utf8(sr + cr):
                             if os.path.isdir(sr.encode("utf-8", "surrogateescape")):
                                 unreadable.add(sr)
-                        elif _is_closed(sr, os.R_OK | os.X_OK):
-                            closed[sr] = sr
-                        elif os.path.isdir(sr) and _is_closed(cr, os.X_OK):
-                            closed[sr] = cr
+                        elif (fault := store_fault(cr, sr)) is not None:
+                            faults[sr] = fault
                         elif sr not in seen and Path(sr).is_dir():
                             seen.add(sr)
                             if not Path(cr).is_dir():
@@ -274,7 +252,7 @@ def main(argv=None) -> int:
                                 waiting.add(sr)
                             else:
                                 targets.append((Path(cr), Path(sr)))
-                    if not (targets or waiting or lost or unreadable or closed):
+                    if not (targets or waiting or lost or unreadable or faults):
                         targets = [(args.directory, None)]
 
         user_config = not args.no_user_config
@@ -289,7 +267,7 @@ def main(argv=None) -> int:
         for proj_dir, st_dir in targets:
             try:
                 cfg = load_config(args.config, project=proj_dir, state_directory=st_dir, include_user_config=user_config)
-            except AgRouteError as exc:
+            except (AgRouteError, OSError) as exc:
                 if not args.all_registered:
                     raise
                 broken = True
@@ -308,8 +286,8 @@ def main(argv=None) -> int:
             print(_lost_checkouts_note(sorted(lost)), file=sys.stderr)
         if unreadable:
             print(_other_encoding_note(sorted(unreadable)), file=sys.stderr)
-        if closed:
-            print(_closed_note(closed), file=sys.stderr)
+        if faults:
+            print(unreadable_stores_note(faults, "not migrated"), file=sys.stderr)
         summaries = []
         for cfg in configs:
             try:
@@ -329,7 +307,7 @@ def main(argv=None) -> int:
                     f"Migrated {s['store']}: plans_files={s['plans_files']} "
                     f"routes_files={s['routes_files']} lines={s['lines']} raw_bytes={s['raw_bytes']}"
                 )
-        return SKIPPED if waiting or lost or unreadable or closed or broken else 0
+        return SKIPPED if waiting or lost or unreadable or faults or broken else 0
     except KeyboardInterrupt:
         print("migrate-routes: interrupted", file=sys.stderr)
         return 130

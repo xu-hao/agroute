@@ -1038,11 +1038,10 @@ def exec_meta_alive(meta: dict | None) -> bool:
 def _other_runtime(state_root: Path, route_id: str, meta: dict, socket_path: Path | None) -> str | None:
     """The `XDG_RUNTIME_DIR` with which a live `agr exec` serves another socket than `socket_path`, or `None`."""
     stored, process = meta.get("socket"), meta.get("exec_process")
-    if not isinstance(stored, str) or not exec_meta_alive(meta):
+    if not isinstance(stored, str) or not isinstance(process, dict):
         return None
     # The file can come from someone else. A number alone, without its start, can be any process.
-    live = capture_process_identity(process["pid"])
-    if live is None or not live["start_token"] or process.get("start_token") != live["start_token"]:
+    if not process.get("start_token") or capture_process_identity(process.get("pid")) != process:
         return None
     place = Path(stored)  # RUNTIME/agroute/DIGEST/ROUTE.sock
     if not place.is_absolute() or len(place.parents) < 3:

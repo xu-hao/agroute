@@ -178,7 +178,7 @@ def _parse_ps_entry(pid: int) -> dict | None:
         return None
     except PermissionError:
         pass
-    except OSError:
+    except (OSError, OverflowError):  # a stored number can be too large for any process
         return None
     try:
         res = subprocess.run(
