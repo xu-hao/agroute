@@ -27,7 +27,7 @@ import sys
 import threading
 import time
 
-from .files import atomic_write, locked, parse_json, read_regular
+from .files import atomic_write, locked, parse_json, read_regular, resolve_path
 from .liveness import capture_process_identity, is_process_alive
 from .validation import AgRouteError
 
@@ -785,6 +785,15 @@ def write_channel_meta(state_root: Path, route_id: str, meta: dict) -> None:
     atomic_write(meta_path, json.dumps(meta, indent=2, sort_keys=True) + "\n")
 
 
+def prepare_channel_meta(state_root: Path, route_id: str, meta: dict) -> tuple[Path, Path]:
+    """Write a record beside its place, as `(prepared, record)`. Renaming it there needs no more space or permission."""
+    record, _ = channel_paths(state_root, route_id)
+    _private_dir(record.parent)
+    prepared = record.with_suffix(f".{os.getpid()}.new")
+    atomic_write(prepared, json.dumps(meta, indent=2, sort_keys=True) + "\n")
+    return prepared, record
+
+
 def control_request(socket_path: str | Path | None, request: dict, *, timeout: float = 30.0) -> dict | None:
     """Send one control request; `None` when no live `agr exec` serves the socket."""
     if not socket_path:
@@ -1032,9 +1041,9 @@ def new_channel_meta(route_id: str, host: str, worker_argv: list[str], *, cwd, o
         "route_id": route_id,
         "host": host,
         "worker_argv": list(worker_argv),
-        "cwd": str(Path(cwd).resolve()) if cwd else os.getcwd(),
-        "output_file": str(Path(output_file).resolve()) if output_file else None,
-        "stderr_file": str(Path(stderr_file).resolve()) if stderr_file else None,
+        "cwd": str(resolve_path(cwd, "--cwd")) if cwd else os.getcwd(),
+        "output_file": str(resolve_path(output_file, "--output-file")) if output_file else None,
+        "stderr_file": str(resolve_path(stderr_file, "--stderr-file")) if stderr_file else None,
         "socket": str(socket_path) if socket_path is not None else None,
         "steerable": steerable,
         "reason": reason,

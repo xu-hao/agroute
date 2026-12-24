@@ -8,7 +8,7 @@ import re
 import secrets
 import subprocess
 
-from .files import TEMPORARY_NAME, atomic_write, expand_path, locked, parse_json, read_regular
+from .files import TEMPORARY_NAME, atomic_write, expand_path, locked, parse_json, read_regular, resolve_path
 from .validation import AgRouteError
 
 KNOWN_STORE_ENTRIES = {
@@ -122,7 +122,8 @@ def require_writable_store(config):
 
 
 def default_state_directory(project, common):
-    """`(path, delivered, guarded)` of the default store of `project`, a resolved path.
+    """`(path, delivered, guarded)` of the default store of `project`, a resolved path. A link that leads
+    back to itself stays as it is: `roots` reports it when this store is the selected one.
 
     Git never delivers a `.git` entry. `guarded`: this place was not reached through one, so its
     files may have come with a repository or an archive. That is a directory outside Git, a project
@@ -131,8 +132,8 @@ def default_state_directory(project, common):
     the same place in such a way.
     """
     if common is None:
-        return (project / ".agroute").resolve(), True, True
-    store = (common / "agroute").resolve()
+        return Path(os.path.realpath(project / ".agroute")), True, True
+    store = Path(os.path.realpath(common / "agroute"))
     if common.name == ".git":
         return store, False, False
     named = any(os.environ.get(name) for name in _GIT_PLACE_VARIABLES)
@@ -159,11 +160,11 @@ def roots(project, *, explicit=False, state_directory=None, validate=True):
     identity_path = common / "agroute-project.json" if common else project / ".agroute/project.json"
     env_state = os.environ.get("AGROUTE_STATE_DIR")
     if state_directory is not None:
-        store = expand_path(state_directory, "--state-dir").resolve()
+        store = resolve_path(expand_path(state_directory, "--state-dir"), "--state-dir")
     elif env_state is not None:
-        store = expand_path(env_state, "AGROUTE_STATE_DIR").resolve()
+        store = resolve_path(expand_path(env_state, "AGROUTE_STATE_DIR"), "AGROUTE_STATE_DIR")
     else:
-        store = default[0]
+        store = resolve_path(default[0], "state")
     if validate:
         validate_selected_store(project, store)
     return project, store, identity_path, read_identity(identity_path), default

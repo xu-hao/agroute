@@ -23,6 +23,7 @@ import pytest
 import agroute
 from agroute import AgRouteError, Router
 from agroute.cli import main
+from agroute.tui import _plain_cells
 
 RECEIPT = {"decision_id": "a" * 64, "chosen": {"model": "codex/gpt-5.4", "effort": "high"},
            "selection": {"cap_met": True, "needs_review": False}}
@@ -631,21 +632,43 @@ print("returned", code)
 """
 
 
-@pytest.mark.parametrize("start", ["file", "stdin", "captured", "no arguments known", "entry point"])
+@pytest.mark.parametrize("start", ["file", "stdin", "captured", "no arguments known", "entry point", "other name"])
 def test_a_program_that_calls_main_is_never_started_again(tmp_path, start):
     repo = make_repo(tmp_path / "plain")
     code = CALL_MAIN.replace("ARGUMENTS", repr([start]))
     if start == "no arguments known":  # as in a program that embeds Python
         code = "import sys\nsys.orig_argv = []\n" + code
-    if start == "entry point":
+    if start in ("entry point", "other name"):
         code = code.replace("cli import main", "cli import console_main as main")
+    if start == "other name":
+        code = code.replace('sys.argv = ["agr", "paths"]', "")
     (tmp_path / "program.py").write_text(code)
     command = [sys.executable, "-"] if start == "stdin" else [sys.executable, str(tmp_path / "program.py")]
+    command += ["paths"] if start == "other name" else []
     done = subprocess.run(command, cwd=repo, env={**os.environ, **ASCII}, input=code.encode(), capture_output=True)
     assert done.returncode == 0, done.stderr
     assert done.stderr == b"started\n"
     assert json.loads(done.stdout[:done.stdout.index(b"returned")])["capture_root"] == str(repo)
     assert done.stdout.endswith(b"returned 0\n")
+
+
+@pytest.mark.parametrize("name", ["plain", ACCENT])
+def test_agr_goes_on_when_it_cannot_start_again(tmp_path, own_programs, name):
+    # The interpreter that `agr` would start is gone; only a name that is not ASCII needs it.
+    program = (own_programs / "agr").read_text().replace("import sys\n", "import sys\nsys.executable = '/missing'\n", 1)
+    (own_programs / "agr").write_text(program)
+    repo = make_repo(tmp_path / name)
+    done = agr(repo, "paths", env=ASCII)
+    assert done.returncode == (0 if name == "plain" else 1)
+    assert name == "plain" or b"-X utf8" in done.stderr
+
+
+def test_agr_starts_again_with_a_closed_output(tmp_path):
+    repo = make_repo(tmp_path / ACCENT)
+    command = f"agr config set-plan codex auto >&- 2>{shlex.quote(str(tmp_path / 'errors'))}"
+    env = {"AGROUTE_USER_CONFIG": str(tmp_path / "user.toml")}
+    subprocess.run(["sh", "-c", command], cwd=repo, env={**os.environ, **ASCII, **env})
+    assert (tmp_path / "user.toml").exists(), (tmp_path / "errors").read_text()
 
 
 @pytest.mark.parametrize("options", [["-m"], ["-I", "-m"], ["-Pm"], ["-X", "utf8=0", "-m"]])
@@ -724,6 +747,22 @@ def test_the_terminal_view_draws_lines_that_the_terminal_has(tmp_path, capsys, m
         assert b"------" in screen and b"|" in screen
     else:
         assert "\N{BOX DRAWINGS LIGHT HORIZONTAL}" in screen.decode()
+
+
+def test_a_shared_directory_that_is_not_ascii_does_not_matter_beside_an_explicit_store(tmp_path):
+    code = "from agroute import Router\nprint(Router(state_directory='store').config.state_root)"
+    env = {**ASCII, "AGROUTE_SPOOL_DIR": str(tmp_path / ACCENT)}
+    repo = make_repo(tmp_path / "plain")
+    assert python(repo, code, env=env).strip() == str(repo / "store")
+
+
+def test_every_character_keeps_its_width_on_an_ascii_terminal():
+    text = (
+        "a\N{CJK UNIFIED IDEOGRAPH-4E2D}\N{FULL BLOCK}\N{LEFT HALF BLOCK}\N{LOWER ONE EIGHTH BLOCK}"
+        "\N{LATIN SMALL LETTER E WITH ACUTE}b"
+    )
+    error = UnicodeEncodeError("ascii", text, 1, len(text) - 1, "ordinal not in range")
+    assert _plain_cells(error) == ("??#|_?", len(text) - 1)
 
 
 @pytest.mark.parametrize("empty", ["XDG_DATA_HOME", "XDG_CONFIG_HOME"])

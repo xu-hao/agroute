@@ -10,6 +10,18 @@
   Antigravity, whatever `plan` your configuration sets. When another plan is reported, also
   one that `agr` does not know, such as a team plan, the agent is available again. A report without
   any plan name changes nothing, and neither does a report that is older than the last one.
+- **Honor options given before the command (#325).** `agr --state-dir DIR list` ignored the option
+  without a message and used the default store; the same held for `--config`, `--no-user-config`,
+  `--now` and `--json`, and between `agr config` or `agr usage` and their subcommands. These options
+  now have the same effect in every place. If one is given twice, the later one counts.
+- **Report files and directories that cannot be read (#324).** `agr` ended with a traceback for a
+  configuration, prompt or usage file that is not valid UTF-8, for a configuration, state, shared or
+  client directory whose symbolic link leads back to itself, and for a directory without permission.
+  It now stops with an error that names the path. Hooks still never fail. A registered repository
+  without permission is left out and no longer stops commands in the others. `agr exec` starts no
+  worker when it cannot write to the state directory, and returns the exit code of the worker when
+  the directory becomes closed later. A project `agroute.toml` that links to itself was ignored
+  without a message and is now an error.
 - **Handle repository paths that are not UTF-8 and paths that start with a tilde (#320).**
   `agr` ended with a traceback in a Git repository whose path is not valid UTF-8. Commands, hooks,
   quota probes and `agr models --refresh` now work there. JSON output and stored records keep such

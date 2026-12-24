@@ -22,7 +22,9 @@ from typing import NamedTuple
 
 from .adapters import get_adapter
 from .config import load_config
-from .files import atomic_write, locked, parse_json, read_regular, same_name_in_utf8, spool_root
+from .files import (
+    atomic_write, locked, parse_json, read_regular, read_stdin, repository_is_open, same_name_in_utf8, spool_root,
+)
 from .liveness import (
     capture_cli_attach_process,
     capture_process_identity,
@@ -228,7 +230,7 @@ def registered_repositories(config) -> list[dict]:
         cr = item.get("capture_root")
         if not (isinstance(sr, str) and isinstance(cr, str) and same_name_in_utf8(sr + cr)):
             continue
-        if (Path(cr).exists() or Path(sr).exists()) and registered_store_usable(cr, sr):
+        if repository_is_open(cr, sr) and registered_store_usable(cr, sr):
             by_state[sr] = {
                 "capture_root": cr,
                 "state_root": sr,
@@ -756,7 +758,7 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
             raise AgRouteError(f"exec: route '{route_id}' has no resumable agr exec session")
         command, cwd = stored["command"], stored["cwd"]
         output_file, stderr_file = stored["output_file"], stored["stderr_file"]
-        prompt = (stdin.read() if stdin is not None else sys.stdin.read()) or ""
+        prompt = read_stdin("exec", stdin) or ""
         if not prompt.strip():
             raise AgRouteError("exec: --resume needs the message on stdin")
         append = True
@@ -815,6 +817,10 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
             with suppress(OSError, ValueError):  # nobody may read standard error any more
                 print(f"agroute: exec: {text}", file=sys.stderr)
 
+        def discard(path) -> None:
+            with suppress(OSError):  # usually already renamed
+                path.unlink()
+
         def kept_running(record, *args) -> bool:
             """Store something about the worker. A store that fails now is no reason to stop it."""
             try:
@@ -840,6 +846,10 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
             with _usage_locked(config):
                 claim(config)
                 try:
+                    # Written before the worker starts, so that no worker starts without one, but in its place only
+                    # after that: until then `agr send` must not take this process for one with a worker.
+                    prepared, record = xc.prepare_channel_meta(config.state_root, route_id, channel_meta)
+                    files.callback(discard, prepared)
                     if channel is not None:
                         supervisor = xc.ExecSupervisor(
                             channel, None, child_stdout, socket_path if channel_meta["steerable"] else None,
@@ -864,7 +874,7 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
                 }
                 if session is not None:
                     attach["owner_session"] = session
-                kept_running(xc.write_channel_meta, route_id, channel_meta)
+                kept_running(lambda _: os.replace(prepared, record))
                 if not kept_running(append_route_records, [attach]):
                     unstored.append(attach)
 

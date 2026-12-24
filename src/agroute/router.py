@@ -20,7 +20,7 @@ from .config import (
     set_agent_plan_in_config,
 )
 from .discovery import discover_agent_candidates
-from .files import expand_path
+from .files import expand_path, resolve_path
 from .liveness import capture_process_identity, discover_owner_process, discover_owner_session
 from .price_store import (
     PENDING_FORMAT,
@@ -376,9 +376,11 @@ class Router:
         include_user_config=True,
     ):
         # What this router was built for, as absolute paths, so that a reload reads the same project.
+        if config_path is not None and not expand_path(config_path, "config").is_absolute():
+            resolve_path(".", "config", denied_ok=True)  # an error of its own when the working directory is gone
         self._selection = {
             "path": None if config_path is None else expand_path(config_path, "config").absolute(),
-            "project": None if project is None and config_path is not None else Path(project or ".").resolve(),
+            "project": None if project is None and config_path is not None else resolve_path(project or ".", "project", denied_ok=True),
         }
         try:
             self._selection["user_config_file"] = resolve_user_config_path()
