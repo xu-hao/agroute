@@ -13,8 +13,8 @@ import tempfile
 from agroute.config import load_config
 from agroute.files import parse_json, same_name_in_utf8
 from agroute.routes import _read_cached_json, _spool_dir
-from agroute.state import check, git_path
-from agroute.trust import registered_store_usable, store_fault, unreadable_stores_note, waiting_stores_note
+from agroute.state import check
+from agroute.trust import git_fault, registered_store_usable, store_fault, unreadable_stores_note, waiting_stores_note
 from agroute.usage import _usage_locked
 from agroute.validation import AgRouteError
 
@@ -186,14 +186,6 @@ def _is_of_another_project(config) -> bool:
     return claimed != config.project_identity
 
 
-def _git_fault(state_root) -> str | None:
-    """Why Git cannot tell whose state directory this is, when its Git directory is damaged."""
-    common = Path(state_root).parent
-    if Path(state_root).name != "agroute" or git_path(common, "--git-common-dir", environment=False) == common:
-        return None
-    return f"{state_root}: Git cannot use the repository {common}"
-
-
 def _lost_checkouts_note(paths) -> str:
     many = len(paths) != 1
     return (
@@ -257,7 +249,7 @@ def main(argv=None) -> int:
                                 if (Path(sr) / "store.json").is_file():
                                     lost.add(sr)
                             elif not registered_store_usable(cr, sr):
-                                if (fault := _git_fault(sr)) is not None:
+                                if (fault := git_fault(sr)) is not None:
                                     faults[sr] = fault
                                 else:
                                     waiting.add(sr)
@@ -285,10 +277,10 @@ def main(argv=None) -> int:
                 print(_broken_project_note(proj_dir, exc), file=sys.stderr)
                 continue
             marker = cfg.state_root / "store.json"
-            if args.all_registered and not marker.is_file() and not os.path.lexists(marker):
+            if args.all_registered and not os.path.lexists(marker):
                 continue
             if args.all_registered and st_dir is not None and _is_of_another_project(cfg):
-                if (fault := _git_fault(st_dir)) is not None:
+                if (fault := git_fault(st_dir)) is not None:
                     faults[str(st_dir)] = fault
                 else:
                     lost.add(str(st_dir))

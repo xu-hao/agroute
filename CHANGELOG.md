@@ -9,7 +9,19 @@
   When that catalog omits effort levels for any model, or no catalog carries runtime data,
   `agr candidates --json`, `agr inventory`, `agr plan`, and `agr prices pending` warn once
   instead of falling back silently.
-
+- **Clear a Claude rejection without a limit type, and keep internal probe times out of the shared
+  cache (#341).** When Claude rejects access without naming a limit window or an error message, only a
+  full probe or an explicit allowed event clears it, and `agr` starts that probe automatically once the
+  state is stale. Future data without a limit, free plan, or failed login no longer triggers an extra
+  probe on a fresh free plan, and `agr usage clear` and the shared cache no longer include internal
+  timestamps from clock-change checks.
+- **Give the right reason for a broken `store.json` or Git configuration (#340).** `agr list` now reports
+  when Git cannot use a bare repository without a record instead of saying that it has no record, and the
+  line now tells which `git -C ... status` command shows why. Outside Git, lists and
+  `scripts/migrate-routes.py --all-registered` now report when `store.json` links to a missing file or to
+  itself; the migration also reports such a link when a store's checkout is gone. The migration no longer
+  reports a Git error for a healthy state directory outside Git whose `.agroute` links to a directory named
+  `agroute`.
 - **Clearer errors around state directories (#327).** `agr send` and `agr interrupt` waited or said that
   there is no live worker when the worker was started with another `XDG_RUNTIME_DIR`. They now stop at
   once and name the value to set. `agr exec` and `agr send` no longer end with a traceback for a stored
