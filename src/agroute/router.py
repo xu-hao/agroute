@@ -64,6 +64,7 @@ from .usage import (
     parse_native_usage,
     probe_usage,
     read_store,
+    state_for_output,
     resolve_model_quota,
     routing_freshness_reason,
     usage_warnings,
@@ -504,7 +505,7 @@ class Router:
 
     def usage_show(self, agent=None, *, now=None):
         now_dt = _now_utc(now)
-        store = read_store(self.config)
+        store = read_store(self.config, now_dt)
         cal_store = read_calibration_store(self.config)
         names = [agent_id(agent, "agent")] if agent is not None else list(registered_agents())
         agents_out = {}
@@ -597,6 +598,7 @@ class Router:
                 "host_native_exclusion_reason": reason_host,
                 "models": models_map,
             }
+            agents_out[name] = state_for_output(agents_out[name])
         return {
             "format": "agroute-usage-snapshot-v1",
             "evaluated_at": format_timestamp(now_dt),
@@ -671,7 +673,7 @@ class Router:
         """Probe enabled providers, restricting automatic attempts to stale data."""
         from .usage import _now_utc, _refresh_trigger, read_store
 
-        store = read_store(self.config)
+        store = read_store(self.config, _now_utc(now))
         for name, cfg in self.config.agents.items():
             if not cfg["enabled"]:
                 continue
@@ -1212,7 +1214,7 @@ class Router:
                 host, decision, prompt=prompt, role=role, subagent_type=subagent_type, workspace=workspace,
                 include_agents=include_agents, profile=profile, route_meta=route_meta, pid=pid,
                 caller_pid=caller_pid, session_id=session_id, replaces=replaces, now=now,
-                pending_refresh=PendingUsageRefresh(self.config) if configured else None,
+                pending_refresh=PendingUsageRefresh(self.config, _now_utc(now)) if configured else None,
             )
 
     def _plan(self, host, decision, *, prompt, role, subagent_type, workspace, include_agents, profile,
@@ -1612,7 +1614,7 @@ class Router:
                 pending_refresh.commit_locked(self.config, now_dt)
             live_mq = None
             if needs_reservation or pending_refresh is not None:
-                live_store = _read_store_locked(self.config)
+                live_store = _read_store_locked(self.config, now_dt)
                 live_eff = visible_agent_state(
                     target_agent, live_store["agents"][target_agent], self.config.agents[target_agent], now_dt
                 )
@@ -1797,7 +1799,7 @@ class Router:
 
     def models(self, *, refresh=False, now=None):
         now_dt = _now_utc(now)
-        store = read_store(self.config)
+        store = read_store(self.config, now_dt)
         cal_store = read_calibration_store(self.config)
         out = {}
         for name in registered_agents():
@@ -1828,12 +1830,12 @@ class Router:
             }
         return {
             "format": "agroute-models-v1",
-            "agents": out,
+            "agents": state_for_output(out),
         }
 
     def config_show(self, *, now=None):
         now_dt = _now_utc(now)
-        store = read_store(self.config)
+        store = read_store(self.config, now_dt)
         agents_out = {}
         for name in registered_agents():
             cfg = {

@@ -298,6 +298,33 @@ def normalize_plan_slug(agent: str, raw: str | None) -> str | None:
     return None
 
 
+FREE_PLAN = "free"
+OTHER_PLAN = "other"  # a report names a plan that is not free and has no preset; it is never stored
+_FREE_PLAN_NAMES = frozenset({"free", "free-tier", "free-workspace"})
+
+
+def reported_plan_slug(agent: str, raw: str | None) -> str | None:
+    """The plan that a provider reports: a preset, `FREE_PLAN`, `OTHER_PLAN`, or `None` without a name."""
+    if not isinstance(raw, str) or not raw.strip():
+        return None
+    if re.sub(r"[\s_]+", "-", raw.strip().lower()) in _FREE_PLAN_NAMES:
+        return FREE_PLAN
+    return normalize_plan_slug(agent, raw) or OTHER_PLAN
+
+
+def newer_plan(known: str | None, reported: str | None) -> str | None:
+    """The plan after a newer report. `OTHER_PLAN` ends a free plan, but a known subscription stays."""
+    if reported is None or (reported == OTHER_PLAN and known not in (None, FREE_PLAN)):
+        return known
+    return reported
+
+
+def stored_plan(known: str | None, reported: str | None) -> str | None:
+    """`newer_plan` for the usage store, which knows no name for `OTHER_PLAN`."""
+    plan = newer_plan(known, reported)
+    return None if plan == OTHER_PLAN else plan
+
+
 def _merge_credit_dict(base_credit: dict, override_credit: dict) -> dict:
     effective = deepcopy(base_credit)
     effective.setdefault("tiers", {})

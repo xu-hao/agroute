@@ -983,6 +983,8 @@ def _record_usage_calibration_snapshot_unlocked(
     now_dt: datetime,
 ) -> dict | None:
     """Advance snapshot anchors and match intervals (caller holds `_calibration_locked`)."""
+    from .usage import EPOCH_TIMESTAMP
+
     agent_cfg = config.agents[agent_name]
     effective_plan, preset_credit, manual_credit, _ = resolve_plan_credit_sources(
         agent_name, agent_cfg, agent_state.get("detected_plan")
@@ -1018,6 +1020,8 @@ def _record_usage_calibration_snapshot_unlocked(
             or agent_state.get("updated_at")
             or format_timestamp(now_dt)
         )
+        if obs_iso == EPOCH_TIMESTAMP:  # data from before a clock change has no usable time
+            continue
         curr_snap = {
             "observed_at": format_timestamp(parse_timestamp(obs_iso, "calibration snapshot observed_at")),
             "used_pct": float(win["used_pct"]),

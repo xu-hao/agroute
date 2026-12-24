@@ -14,6 +14,7 @@ import unicodedata
 
 from . import frame
 from .adapters import get_adapter
+from .config import FREE_PLAN
 from .decision_trace import build_decision_trace, render_decision_inputs, render_decision_trace
 from .message_log import read_agent_messages
 from .routes import DETAIL_FIELDS, OBSERVED_STATUSES, load_route_detail
@@ -732,6 +733,7 @@ _QUOTA_STATUS_STYLES = {
     "OK": "bold green",
     "BLOCKED": "bold red",
     "LOGIN": "bold dark_orange",
+    "FREE": "bold dark_orange",
     "OFF": "dim",
     "EXCLUDED": "dim",
 }
@@ -746,6 +748,10 @@ def role_filter_cycle() -> tuple[str, ...]:
 
 def _auth_login_required(info: dict) -> bool:
     return (info.get("auth") or {}).get("status") in ("expired", "logged_out")
+
+
+def _on_free_plan(info: dict) -> bool:
+    return info.get("detected_plan") == FREE_PLAN
 
 
 def _roles_for_agent(agent: str, role_filter: str) -> tuple[str, ...]:
@@ -766,6 +772,8 @@ def _agent_status_summary(agents_info: dict) -> str:
             st = "OFF"
         elif _auth_login_required(info):
             st = "LOGIN"
+        elif _on_free_plan(info):
+            st = "FREE"
         elif info.get("eligible_as_target", True):
             st = "OK"
         else:
@@ -919,7 +927,8 @@ def _build_quota_rows(snapshot: dict, *, role_filter: str = "all", now: datetime
         for pool_name, base_pool_meta in pool_entries:
             pool_label = f"{name}/{pool_name}" if multi_named else name
             raw_plan = (
-                info.get("effective_plan")
+                (FREE_PLAN if _on_free_plan(info) else None)
+                or info.get("effective_plan")
                 or (base_pool_meta.get("plan") if isinstance(base_pool_meta, dict) else None)
                 or info.get("detected_plan")
                 or info.get("plan")
@@ -966,6 +975,8 @@ def _build_quota_rows(snapshot: dict, *, role_filter: str = "all", now: datetime
                     status_by_role[role] = "EXCLUDED"
                 elif _auth_login_required(info):
                     status_by_role[role] = "LOGIN"
+                elif _on_free_plan(info):
+                    status_by_role[role] = "FREE"
                 else:
                     pool_blocked = bool(
                         info.get("rate_limited")
@@ -1207,6 +1218,8 @@ def _agent_quota_badge(name: str, info: dict) -> str:
         return f"{name} off"
     if _auth_login_required(info):
         return f"{name} login"
+    if _on_free_plan(info):
+        return f"{name} free"
     if not info.get("eligible_as_target", True):
         return f"{name} lim"
     s5 = (info.get("session_5h") or {}).get("used_pct")
@@ -1293,6 +1306,8 @@ def _usage_modal_body(snapshot: dict) -> str:
                     lines.append(f"    {pool_name}: {' | '.join(parts)}")
         tiers = info.get("tiers") or {}
         if tiers:
+            tiers = {name: {k: "unknown" if v is None and k in ("observed_at", "measured_at") else v for k, v in win.items()}
+                     for name, win in tiers.items()}
             lines.append(f"  Tiers: {json.dumps(tiers, sort_keys=True)}")
         models = info.get("models") or {}
         if models:
@@ -2571,6 +2586,7 @@ def build_app(
                     + "\n  OK          within configured quota and credit reserves"
                     + "\n  BLOCKED     quota, rate-limit, or credit reserve exhausted"
                     + "\n  LOGIN       CLI authentication expired or logged out"
+                    + "\n  FREE        free plan without a subscription, not offered"
                     + "\n  EXCLUDED    quota pool excluded by configuration"
                     + "\n  OFF         agent disabled in configuration",
                 )

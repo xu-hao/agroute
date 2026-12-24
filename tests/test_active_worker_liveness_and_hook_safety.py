@@ -11,6 +11,7 @@ import re
 import shutil
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -94,7 +95,6 @@ def test_agr_exec_records_direct_subprocess_lifecycle_and_resume(tmp_path, monke
     environment["PATH"] = str(fake_bin) + os.pathsep + str(Path(sys.executable).parent) + os.pathsep + environment.get("PATH", "")
     proc = subprocess.Popen(plan["invocation"]["argv"], cwd=repo, env=environment, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     try:
-        import time
         deadline = time.monotonic() + 5
         while not ready.exists() and time.monotonic() < deadline:
             time.sleep(0.02)
@@ -644,12 +644,30 @@ def _write_fake_proc_entry(proc: Path, pid: int, ppid: int, argv: list[str], sta
     (pdir / "cmdline").write_bytes(b"\0".join(a.encode() for a in argv) + b"\0")
 
 
-def _clone_real_proc_entry(proc: Path, pid: int) -> None:
+def _wait_for_command_line(process: subprocess.Popen, timeout: float = 30) -> None:
+    """Wait until `/proc` shows the started program: just after `Popen` the command line can still be empty."""
+    if not Path("/proc").is_dir():
+        return
+    expected = [os.fsencode(arg) for arg in process.args]
+    deadline = time.monotonic() + timeout
+    while True:
+        shown = (Path("/proc") / str(process.pid) / "cmdline").read_bytes().split(b"\0")[:-1]
+        if shown[-len(expected):] == expected:  # the interpreter of a script comes first
+            return
+        assert process.poll() is None, f"{process.args} exited with {process.returncode} before its command line showed"
+        assert time.monotonic() < deadline, (
+            f"the command line of pid {process.pid} is {shown} after {timeout} s, expected {expected}"
+        )
+        time.sleep(0.01)
+
+
+def _clone_real_proc_entry(proc: Path, worker: subprocess.Popen) -> None:
     """Copy a real child worker and its ancestors into the fake root, so the owner tree is intact."""
+    _wait_for_command_line(worker)
     boot = proc / "sys" / "kernel" / "random"
     boot.mkdir(parents=True, exist_ok=True)
     (boot / "boot_id").write_bytes(Path("/proc/sys/kernel/random/boot_id").read_bytes())
-    cur = pid
+    cur = worker.pid
     while cur > 1 and not (proc / str(cur)).exists():
         pdir = proc / str(cur)
         pdir.mkdir(parents=True)
@@ -717,8 +735,8 @@ def test_cli_worker_background_pid_and_sync_exit_update_routed_count_and_support
     worker1 = subprocess.Popen(
         [str(fake_codex), "exec", "--json", "--model", "gpt-6.2-sol", "-c", "model_reasoning_effort=high", "Fix bug"]
     )
-    _clone_real_proc_entry(proc, worker1.pid)
     try:
+        _clone_real_proc_entry(proc, worker1)
         # 1. Backgrounded `codex exec`: `PostToolUse` fires while `worker1` is alive -> binds `worker_process`!
         rc1, _ = _run_hook(
             monkeypatch,
@@ -764,9 +782,9 @@ def test_cli_worker_background_pid_and_sync_exit_update_routed_count_and_support
     worker2 = subprocess.Popen(
         [str(fake_codex), "exec", "resume", "--json", "--model", "gpt-6.2-sol", "thread-1", "Follow-up"]
     )
-    shutil.rmtree(proc / str(worker1.pid))
-    _clone_real_proc_entry(proc, worker2.pid)
     try:
+        shutil.rmtree(proc / str(worker1.pid))
+        _clone_real_proc_entry(proc, worker2)
         _run_hook(
             monkeypatch,
             capsys,
@@ -922,6 +940,7 @@ def test_legacy_pid_recognizes_cli_worker_outside_owner_tree(attach_route_setup,
         _sleeping_process(str(fake_cli), subcommand, "test task") as worker,
     ):
         rid = plan(owner.pid)
+        _wait_for_command_line(worker)  # `attach --pid` tells a worker by its command line
         rc = main(["attach", rid, "--pid", str(worker.pid), "--config", str(cfg), "--no-user-config"])
         assert rc == 0
         assert capsys.readouterr().out.strip() == f"attached worker pid {worker.pid} to {rid}"

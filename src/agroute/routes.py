@@ -31,6 +31,8 @@ from .liveness import (
     discover_owner_process,
     discover_owner_session,
     is_process_alive,
+    is_same_process,
+    is_this_process_or_ancestor,
 )
 from . import observations
 from .observations import first_line as _first_line, label_hint, resolve_label
@@ -612,8 +614,11 @@ def _escape_like(prefix: str) -> str:
 
 def _resolve_plan_route_events(
     state_root: Path, needle: str, *, action: str
-) -> tuple[dict, dict | None, dict | None, dict | None]:
-    """Locate one planned route by exact ID or unique prefix via `indexed_store` and decode only its events."""
+) -> tuple[dict, dict | None, dict | None, dict | None, list[dict]]:
+    """Locate one planned route by exact ID or unique prefix via `indexed_store` and decode only its events.
+
+    Returns its plan, close record, latest owner process and session, and every attach record with a worker.
+    """
     routes_path = state_root / DATABASE
     with indexed_store(state_root) as db:
         if db is None:
@@ -652,6 +657,7 @@ def _resolve_plan_route_events(
     close_rec: dict | None = None
     owner_proc: dict | None = None
     owner_sess: dict | None = None
+    workers: list[dict] = []
     for seq in seqs:
         rec = events.get(seq)
         if rec is None:
@@ -665,17 +671,19 @@ def _resolve_plan_route_events(
                 owner_proc = rec["owner_process"]
             if isinstance(rec.get("owner_session"), dict):
                 owner_sess = rec["owner_session"]
+            if isinstance(rec.get("worker_process"), dict):
+                workers.append(rec)
         elif fmt not in (ROUTE_ENDED_FORMAT, ROUTE_STALE_FORMAT, AGENT_EVENT_FORMAT):
             target_rec = rec
     if target_rec is None:
         raise AgRouteError(f"{action}: unknown planned route '{needle}' in {routes_path}")
-    return target_rec, close_rec, owner_proc, owner_sess
+    return target_rec, close_rec, owner_proc, owner_sess, workers
 
 
 def resolve_open_plan_route(state_root: Path, identifier: str, *, action: str) -> dict:
     """Resolve an unclosed planned route with its latest owner process by ID or unique prefix."""
     needle = text(identifier, "route_id", max_length=128).strip()
-    target_rec, existing_close, owner_proc, owner_sess = _resolve_plan_route_events(
+    target_rec, existing_close, owner_proc, owner_sess, _ = _resolve_plan_route_events(
         state_root, needle, action=action
     )
     resolved_id = target_rec["route_id"]
@@ -689,6 +697,20 @@ def resolve_open_plan_route(state_root: Path, identifier: str, *, action: str) -
     if owner_sess is not None:
         resolved["owner_session"] = owner_sess
     return resolved
+
+
+def refuse_second_worker(state_root: Path, route_id: str, *, action: str = "exec") -> None:
+    """Stop when a worker of the route still runs, also one whose `agr exec` was killed.
+
+    Only `agr exec` and `agr attach` mark their records. The hook guesses its worker, and an unmarked record
+    of an earlier version can be such a guess. `agr attach` can name the shell that runs this command.
+    """
+    for record in _resolve_plan_route_events(state_root, route_id, action=action)[4]:
+        worker, source = record["worker_process"], record.get("recorded_by")
+        if source in ("exec", "attach") and is_same_process(worker) and not (
+                source == "attach" and is_this_process_or_ancestor(worker)):
+            raise AgRouteError(f"{action}: route '{route_id}' already has a running worker (process {worker['pid']}); "
+                               "wait until it ends or stop it")
 
 
 def _exec_adapter_host(command: list[str]) -> str | None:
@@ -809,13 +831,15 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
     if channel is not None and socket_path is None:
         channel_meta["reason"] = "no control socket path fits (set XDG_RUNTIME_DIR)"
 
-    with ExitStack() as files:
-        def destination(path, inherited):
-            if path is None:
-                return inherited
+    with ExitStack() as outputs, ExitStack() as files:  # the outputs close last: the supervisor writes to them
+        def destination(path):
             path = Path(path)
             path.parent.mkdir(parents=True, exist_ok=True)
-            return files.enter_context(path.open("ab" if append else "wb"))
+            return outputs.enter_context(path.open("ab" if append else "wb"))
+
+        def destination_that_waits(path):
+            """Open a pipe or device. A file is opened later, because opening it creates or empties it."""
+            return destination(path) if path is not None and Path(path).exists() and not Path(path).is_file() else None
 
         def say(text) -> None:
             with suppress(OSError, ValueError):  # nobody may read standard error any more
@@ -842,12 +866,14 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
         prior_handlers, unstored = {}, []
         started = time.monotonic()
         try:
+            refuse_second_worker(config.state_root, route_id)  # before waiting for the reader of a pipe
             try:  # not while the lock is held: opening a named pipe waits for its reader
-                child_stdout, child_stderr = destination(output_file, stdout), destination(stderr_file, stderr)
+                child_stdout, child_stderr = destination_that_waits(output_file), destination_that_waits(stderr_file)
             except OSError as exc:
                 raise AgRouteError(f"exec: failed to launch {command[0]!r}: {exc}") from exc
             # The lock and the claim come first: when they fail, no worker has started.
             with _usage_locked(config):
+                refuse_second_worker(config.state_root, route_id)  # again: one may have started since
                 claim(config)
                 try:
                     # Written before the worker starts, so that no worker starts without one, but in its place only
@@ -856,10 +882,20 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
                     files.callback(discard, prepared)
                     if channel is not None:
                         supervisor = xc.ExecSupervisor(
-                            channel, None, child_stdout, socket_path if channel_meta["steerable"] else None,
+                            channel, None, None, socket_path if channel_meta["steerable"] else None,
                         )
                         supervisor.bind_socket()
                         files.callback(supervisor.shutdown)
+                    # Only now is it certain that no other `agr exec` of this route writes to these files.
+                    if child_stdout is None:
+                        child_stdout = destination(output_file) if output_file is not None else stdout
+                    if child_stderr is None:
+                        child_stderr = destination(stderr_file) if stderr_file is not None else stderr
+                    if None not in (output_file, stderr_file) and os.path.sameopenfile(
+                            child_stdout.fileno(), child_stderr.fileno()):
+                        child_stderr = child_stdout  # one position in the file, so that neither overwrites the other
+                    if supervisor is not None:
+                        supervisor.output = child_stdout
                         proc = subprocess.Popen(channel.argv, cwd=cwd, stdin=subprocess.PIPE,
                                                 stdout=subprocess.PIPE, stderr=child_stderr)
                         supervisor.proc = proc
@@ -872,6 +908,7 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
                     "format": ROUTE_ATTACH_FORMAT,
                     "route_id": route_id,
                     "attached_at": format_timestamp(_now_utc(now)),
+                    "recorded_by": "exec",
                     "worker_process": capture_process_identity(proc.pid) or {
                         "pid": proc.pid, "start_token": None, "boot_id": None,
                     },
@@ -993,6 +1030,8 @@ def attach_plan_route(
             if worker_identity is None:
                 raise AgRouteError(f"attach: worker pid {worker_pid} is not a running process")
             attach_record["worker_process"] = worker_identity
+        if "worker_process" in attach_record:
+            attach_record["recorded_by"] = "attach"
         if sess_obj is not None:
             attach_record["owner_session"] = sess_obj
         append_route_records(config.state_root, [attach_record])
@@ -1045,7 +1084,7 @@ def close_plan_route(
 
     now_dt = _now_utc(now)
     closed_iso = format_timestamp(now_dt)
-    target_rec, _, attach_owner, attach_sess = _resolve_plan_route_events(
+    target_rec, _, attach_owner, attach_sess, _ = _resolve_plan_route_events(
         config.state_root, needle, action="close"
     )
     resolved_route_id = target_rec["route_id"]
