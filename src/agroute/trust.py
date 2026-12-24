@@ -481,7 +481,8 @@ def _closed_git_place(checkout: Path, common: Path) -> Path | None:
 
 def store_fault(capture_root, state_root) -> str | None:
     """Why `agr` cannot read a registered store or its checkout: a missing permission, a link to itself or
-    a plain file in its place, or a `store.json` that is no regular file. `None` when it can, or when nothing is there."""
+    a plain file in its place, or a `store.json` that is no regular file or is a broken link. `None` when
+    it can, or when nothing is there."""
     checkout, path = Path(capture_root), Path(state_root)
     try:
         if not stat.S_ISDIR(os.stat(path).st_mode):
@@ -498,7 +499,29 @@ def store_fault(capture_root, state_root) -> str | None:
     if closed is not None:
         return f"{path}: Permission denied for {closed}"
     marker = path / "store.json"
-    return f"{marker} is not a regular file" if marker.exists() and not marker.is_file() else None
+    try:
+        info = os.stat(marker)
+    except FileNotFoundError:
+        return f"{marker} is a link to a missing file" if marker.is_symlink() else None
+    except OSError as exc:
+        return f"{marker}: {exc.strerror}"
+    return f"{marker} is not a regular file" if not stat.S_ISREG(info.st_mode) else None
+
+
+def _is_git_dir(path: Path) -> bool:
+    """Whether `path` looks like a Git directory, also when it has lost its `HEAD`."""
+    return (path / "HEAD").is_file() or ((path / "objects").is_dir() and (path / "refs").is_dir())
+
+
+def git_fault(state_root) -> str | None:
+    """Why Git cannot tell whose state directory this is, when its Git directory is damaged."""
+    path = Path(state_root)
+    common = path.parent
+    if path.name != "agroute" or not _is_git_dir(common):
+        return None
+    if git_path(common, "--git-common-dir", environment=False) == Path(os.path.realpath(common)):
+        return None
+    return f"{state_root}: Git cannot use the repository {common}"
 
 
 def waiting_stores_note(paths, what="not shown") -> str:

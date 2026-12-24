@@ -63,7 +63,7 @@ from .route_store import (
 )
 from .source_reads import SourceReads, appended_rows, db_change_stamp
 from .state import StoreWriteError, check, claim, git_path, store_write_error
-from .trust import ConfigApprovalError, registered_store_usable, store_fault
+from .trust import ConfigApprovalError, git_fault, registered_store_usable, store_fault
 from .usage import _now_utc, _usage_locked, reconcile_reservation_on_close_locked
 from .validation import AgRouteError, effort_id, format_timestamp, number, registered_agents, text
 
@@ -241,12 +241,15 @@ def registered_repositories(config) -> list[dict]:
 
 def stores_without_record(config) -> dict[str, str | None]:
     """The registered stores that `registered_repositories` leaves out until the user approves them, each with
-    its `store_fault`."""
+    its `store_fault` or `git_fault`."""
     spool = None if getattr(config, "explicit_state", False) else _spool_dir()
     data = _read_cached_json(spool / "repositories.json") if spool is not None else None
     items = data.get("repositories") if data else None
     return {
-        item["state_root"]: store_fault(item["capture_root"], item["state_root"])
+        item["state_root"]: (
+            store_fault(item["capture_root"], item["state_root"])
+            or (git_fault(item["state_root"]) if Path(item["capture_root"]).is_dir() else None)
+        )
         for item in (items if isinstance(items, list) else [])
         if isinstance(item, dict) and isinstance(item.get("state_root"), str) and isinstance(item.get("capture_root"), str)
         and item["state_root"] != str(config.state_root)
