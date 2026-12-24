@@ -64,6 +64,7 @@ from .usage import (
     parse_native_usage,
     probe_usage,
     read_store,
+    state_for_output,
     resolve_model_quota,
     routing_freshness_reason,
     usage_warnings,
@@ -596,6 +597,7 @@ class Router:
                 "host_native_exclusion_reason": reason_host,
                 "models": models_map,
             }
+            agents_out[name] = state_for_output(agents_out[name])
         return {
             "format": "agroute-usage-snapshot-v1",
             "evaluated_at": format_timestamp(now_dt),
@@ -1827,7 +1829,7 @@ class Router:
             }
         return {
             "format": "agroute-models-v1",
-            "agents": out,
+            "agents": state_for_output(out),
         }
 
     def config_show(self, *, now=None):

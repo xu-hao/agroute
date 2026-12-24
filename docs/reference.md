@@ -732,8 +732,13 @@ in multi-bucket Antigravity state an absent or expired `3p` tier never falls bac
 `session_5h` or `weekly_7d` counters.
 
 A time later than now never wins against a new probe. After the computer clock is moved back, one
-successful `agr usage probe`, or the next automatic one, replaces the stored data. Session lines and
-shared data with a later time count only when that time has come.
+successful `agr usage probe`, or the next automatic one, replaces the stored data that it reports. Session
+lines and shared data with a later time count only when that time has come, with one exception: when they
+show an agent at its limit, on a free plan or logged out, the agent is left out until a probe
+settles it. A stored limit that a probe does not report stays, and only evidence later than that probe
+replaces it. So after a clock change an agent can be left out for too long, but it is not offered while its
+last known state is at its limit. Data from before the change has the time `unknown`, in JSON `null`.
+A session line with an invalid time is ignored.
 
 Window evaluation is time-aware: any window or cooldown with `now >= reset_at` expires
 automatically at evaluation time. When Antigravity reports a window with `100%` remaining

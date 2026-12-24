@@ -14,8 +14,11 @@
   moved back, stored quota data still counted as newer than a new probe. `agr candidates` left the
   agent out as an infrastructure incident, with two probes for each call, and an earlier plan stayed.
   Now one successful probe makes the agent available again. Session lines and shared data with a
-  later time count only when that time has come. An entry of the shared usage cache with an invalid
-  time is now ignored. It made `agr usage show` fail.
+  later time count only when that time has come, but a limit, a free plan or a failed login that they
+  show leaves the agent out until a probe settles it. A limit that the probe does not report stays,
+  and older session lines do not replace it. The time of such data is shown as `unknown`, in JSON as
+  `null`. An entry of the shared usage cache or a session line with an invalid time is now ignored. Such
+  an entry or Claude line made `agr usage show` fail.
 - **Honor options given before the command (#325).** `agr --state-dir DIR list` ignored the option
   without a message and used the default store; the same held for `--config`, `--no-user-config`,
   `--now` and `--json`, and between `agr config` or `agr usage` and their subcommands. These options

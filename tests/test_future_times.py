@@ -51,7 +51,7 @@ def test_a_failed_probe_counts_after_the_clock_went_back(codex, tmp_path):
     with pytest.raises(AgRouteError):
         router.usage_probe("codex", now=at(0))
     probe = shown(router, at(0))["probe"]
-    assert probe["failed_at"] == at(0) and probe["succeeded_at"] < at(0)
+    assert probe["failed_at"] == at(0) and probe["succeeded_at"] is None
     codex.report("plus")
     assert "codex" in offered(router, at(0))[0]
 
@@ -60,11 +60,11 @@ def test_a_session_dated_in_the_future_does_not_win_against_a_probe(codex, sessi
     router = codex()
     codex.report("plus")
     router.usage_probe("codex", now=at(0))
-    session("free", 600)
+    session("pro", 600)
     calls = counted(monkeypatch)
     assert shown(router, at(1))["detected_plan"] == "plus-20"
     assert "codex" in offered(router, at(1))[0] and calls == []
-    assert shown(router, at(600))["detected_plan"] == "free"  # the time has come
+    assert shown(router, at(600))["detected_plan"] == "pro-200"  # the time has come
 
 
 def test_shared_data_dated_in_the_future_does_not_win_against_a_probe(codex, tmp_path):
@@ -72,20 +72,10 @@ def test_shared_data_dated_in_the_future_does_not_win_against_a_probe(codex, tmp
     other = second_router(tmp_path)
     codex.report("plus")
     router.usage_probe("codex", now=at(0))
-    codex.report("free")
+    codex.report("pro")
     other.usage_probe("codex", now=at(60))
     info = shown(router, at(1))
     assert (info["detected_plan"], info["updated_at"]) == ("plus-20", at(0))
-
-
-def test_a_claude_session_dated_in_the_future_does_not_win_against_a_probe(claude, tmp_path):
-    transcript = tmp_path / "claude-home" / "projects" / "p" / "s.jsonl"
-    transcript.parent.mkdir(parents=True)
-    claude(at(0), subscriptionType="pro")
-    transcript.write_text(json.dumps({"timestamp": at(60), "type": "rate_limit_event", "rate_limit_info": {
-        "status": "rejected", "rateLimitType": "five_hour", "utilization": 1, "resetsAt": 1796162400}}) + "\n")
-    info = shown(claude.router, at(1), "claude")
-    assert info["eligible_as_target"] is True and info["session_5h"]["used_pct"] == 20
 
 
 def test_an_ingested_time_is_never_later_than_now(codex):
@@ -255,25 +245,20 @@ def test_a_new_repository_ignores_a_shared_claude_state_from_the_future(claude, 
     info = shown(other, at(1), "claude")
     assert (info["session_5h"]["used_pct"], info["updated_at"], info["detected_plan"]) == (None, None, None)
     assert "succeeded_at" not in info["probe"]
-    usage._write_shared_probe_cache("claude", {**usage._empty_agent_state(), "auth": {
-        "status": "expired", "observed_at": at(60), "error": "expired"}})
-    assert "status" not in shown(other, at(1), "claude")["auth"]
-    assert shown(other, at(60), "claude")["auth"]["status"] == "expired"
 
 
-def test_shared_plan_limits_and_scopes_from_the_future_do_not_count(codex, tmp_path):
+def test_shared_tiers_and_scopes_from_the_future_do_not_count(codex):
     router = codex()
-    late = {"used_pct": 100, "reset_at": at(300), "status": "rejected", "observed_at": at(60)}
-    state = {**usage._empty_agent_state(), "session_5h": {"used_pct": 1, "reset_at": None, "observed_at": at(0)}}
+    late = {"used_pct": 1, "reset_at": at(300), "status": "reported", "observed_at": at(60)}
     usage._write_shared_probe_cache("codex", {
-        **state, "tiers": {"spark": late}, "scope_availability": {"spark": late},
-        "detected_plan": "free", "plan_reported_at": at(60),
-        "rate_limited": True, "cooldown_until": at(300), "updated_at": at(60)})
+        **usage._empty_agent_state(), "session_5h": {"used_pct": 1, "reset_at": None, "observed_at": at(0)},
+        "tiers": {"spark": late}, "scope_availability": {"spark": late},
+        "detected_plan": "plus-20", "plan_reported_at": at(60), "updated_at": at(60)})
     info = shown(router, at(1))
     assert (info["tiers"], info["scope_availability"], info["detected_plan"]) == ({}, {}, None)
     assert info["session_5h"]["used_pct"] == 1 and info["eligible_as_target"] is True
     info = shown(router, at(60))
-    assert (set(info["tiers"]), info["detected_plan"], info["eligible_as_target"]) == ({"spark"}, "free", False)
+    assert (set(info["tiers"]), info["detected_plan"]) == ({"spark"}, "plus-20")
 
 
 @pytest.mark.parametrize("bad", ["garbage", "2026-12-01T12:00:00", [1], 1e30])
@@ -288,3 +273,197 @@ def test_a_shared_entry_with_an_invalid_time_is_ignored(claude, codex, agent, ba
     ):
         usage._write_shared_probe_cache(agent, broken)
         assert shown(router, at(1), agent)["session_5h"]["used_pct"] is None
+
+
+# After a clock change an agent whose last known state is at its limit is never offered. One probe that reports
+# the limited window settles it.
+
+
+def codex_line(when, session_pct, weekly_pct=None, plan="plus"):
+    limits = {"plan_type": plan, "primary": {"used_percent": session_pct, "window_minutes": 300}}
+    if weekly_pct is not None:
+        limits["secondary"] = {"used_percent": weekly_pct, "window_minutes": 10080}
+    return json.dumps({"timestamp": when, "type": "event_msg", "payload": {
+        "type": "token_count", "rate_limits": limits}}) + "\n"
+
+
+EARLY = "2026-12-01T11:50:00Z"
+ONLY_SESSION = json.dumps({"rate_limits": {"plan_type": "plus", "primary": {"used_percent": 1, "window_minutes": 300}}})
+
+
+@pytest.fixture
+def rollout(tmp_path):
+    folder = tmp_path / "codex-home" / "sessions" / "2026" / "12" / "01"
+    folder.mkdir(parents=True)
+
+    def write(name, text, minute):
+        path = folder / f"{name}.jsonl"
+        path.write_text(text)
+        seconds = datetime.fromisoformat("2026-12-01T12:00:00+00:00").timestamp() + minute * 60
+        os.utime(path, (seconds, seconds))
+
+    return write
+
+
+def claude_offered(router, now):
+    result = router.candidates("claude", include_agents=["claude", "codex"], now=now)
+    return "claude" in {c["agent"] for c in result["candidates"]}
+
+
+def test_a_file_from_the_future_with_an_old_line_does_not_end_the_search(codex, rollout):
+    router = codex()
+    codex.report("plus")
+    router.usage_probe("codex", now=at(0))
+    rollout("old", codex_line(EARLY, 4) + json.dumps({"timestamp": at(50), "type": "event_msg"}) + "\n", 50)
+    rollout("new", codex_line(at(1), 100), 1)
+    assert "codex" not in offered(router, at(2))[0]
+
+
+@pytest.mark.parametrize("source", ["session", "ingest"])
+def test_an_older_codex_line_does_not_replace_a_limit_that_the_probe_does_not_report(codex, tmp_path, rollout, source):
+    router = codex()
+    (tmp_path / "report.json").write_text(codex_line(at(60), 10, 100))
+    router.usage_probe("codex", now=at(60))
+    (tmp_path / "report.json").write_text(ONLY_SESSION)
+    if source == "session":
+        rollout("old", codex_line(EARLY, 4, 20), -10)
+    for minute in (0, 1):
+        assert "codex" not in offered(router, at(minute))[0]
+        if source == "ingest":
+            router.usage_ingest("codex", codex_line(EARLY, 4, 20), now=at(minute))
+    assert shown(router, at(1))["weekly_7d"]["used_pct"] == 100
+    rollout("new", codex_line(at(2), 4, 20), 2)  # later than the probe
+    assert "codex" in offered(router, at(2))[0]
+
+
+def test_an_older_line_that_shows_a_limit_still_counts(codex, tmp_path, rollout):
+    router = codex()
+    (tmp_path / "report.json").write_text(codex_line(at(60), 10, 20))
+    router.usage_probe("codex", now=at(60))
+    rollout("current", codex_line(at(1), 4, 100, "free"), 1)
+    (tmp_path / "report.json").write_text(json.dumps({"rate_limits": {"primary": {"used_percent": 1, "window_minutes": 300}}}))
+    router.usage_probe("codex", now=at(2))
+    info = shown(router, at(2))
+    assert (info["weekly_7d"]["used_pct"], info["detected_plan"]) == (100, "free")
+
+
+def test_an_older_plan_does_not_replace_a_free_plan_from_the_future(codex, tmp_path, rollout):
+    router = codex()
+    codex.report("free")
+    router.usage_probe("codex", now=at(60))
+    rollout("old", codex_line(EARLY, 4, 20), -10)
+    codex.report(None)
+    router.usage_probe("codex", now=at(0))
+    router.usage_ingest("codex", codex_line(EARLY, 4, 20), now=at(1))
+    assert shown(router, at(1))["detected_plan"] == "free" and "codex" not in offered(router, at(1))[0]
+
+
+def test_older_claude_evidence_does_not_end_a_refusal_from_the_future(claude, transcripts):
+    router = claude.router
+    router.usage_ingest("claude", json.dumps({
+        "timestamp": at(60), "type": "result", "is_error": True, "api_error_status": 402,
+        "result": "Your organization has disabled Claude subscription access"}), now=at(60))
+    refused = shown(router, at(60), "claude")
+    assert refused["availability"]["status"] == "rejected" and refused["eligible_as_target"] is False
+    transcripts("old", claude_line("allowed", EARLY), 0)
+    with pytest.raises(AgRouteError), pytest.MonkeyPatch.context() as patch:
+        patch.setattr(usage, "_builtin_probe_patch", lambda *args, **kwargs: None)
+        router.usage_probe("claude", now=at(1))
+    assert shown(router, at(1), "claude")["availability"]["status"] == "rejected"
+    claude(at(2), subscriptionType="pro")
+    assert shown(router, at(2), "claude")["eligible_as_target"] is True
+
+
+@pytest.mark.parametrize("source", ["session", "cache"])
+@pytest.mark.parametrize("weekly", [100, None], ids=["weekly limit", "free plan"])
+def test_a_limit_from_the_future_holds_until_one_probe(codex, tmp_path, monkeypatch, rollout, source, weekly):
+    router = codex()
+    other = second_router(tmp_path)
+    (tmp_path / "report.json").write_text(codex_line(EARLY, 1, 20))
+    router.usage_probe("codex", now=EARLY)
+    line = codex_line(at(60), 1, weekly or 20, "plus" if weekly else "free")
+    if source == "session":
+        rollout("late", line, 60)
+    else:
+        (tmp_path / "report.json").write_text(line)
+        other.usage_probe("codex", now=at(60))
+    assert shown(router, at(0))["eligible_as_target"] is False
+    if weekly:  # a probe that does not report the window does not settle it
+        (tmp_path / "report.json").write_text(ONLY_SESSION)
+        assert "codex" not in offered(router, at(0))[0] and "codex" not in offered(router, at(1))[0]
+    (tmp_path / "report.json").write_text(codex_line(at(2), 1, 20))
+    calls = counted(monkeypatch)
+    assert "codex" in offered(router, at(2))[0] and "codex" in offered(router, at(3))[0]
+    assert len(calls) == 1
+
+
+@pytest.mark.parametrize("line", [claude_line("rejected", at(60)), login_failure(at(60))], ids=["rejection", "login"])
+def test_a_claude_line_from_the_future_holds_until_one_probe(claude, transcripts, line):
+    claude(EARLY, subscriptionType="pro")
+    transcripts("late", line, 60)
+    assert shown(claude.router, at(0), "claude")["eligible_as_target"] is False
+    info = claude(at(1), subscriptionType="pro")
+    assert info["eligible_as_target"] is True and "status" not in info["auth"]
+
+
+def test_a_line_that_is_a_few_seconds_ahead_changes_nothing(claude, transcripts):
+    claude(at(0), subscriptionType="pro")
+    transcripts("s", claude_line("rejected", "2026-12-01T12:01:03Z"), 1)
+    assert shown(claude.router, at(1), "claude")["eligible_as_target"] is True
+    assert shown(claude.router, "2026-12-01T12:01:03Z", "claude")["eligible_as_target"] is False
+
+
+def test_the_year_1970_is_never_shown(codex, tmp_path):
+    from agroute.tui import _usage_modal_body
+
+    router = codex()
+    codex.report("plus")
+    router.usage_probe("codex", now=at(60))
+    store = json.loads(store_file(router).read_text())
+    store["agents"]["codex"]["tiers"] = {"spark": {"used_pct": 1, "reset_at": at(300), "observed_at": at(60)}}
+    store_file(router).write_text(json.dumps(store))
+    (tmp_path / "report.json").write_text("nothing")
+    with pytest.raises(AgRouteError):
+        router.usage_probe("codex", now=at(0))
+    failed = router.usage_show("codex", now=at(0))
+    assert any("usage snapshot stale since unknown" in warning for warning in failed["warnings"])
+    (tmp_path / "report.json").write_text(ONLY_SESSION)
+    result = router.usage_probe("codex", now=at(0))
+    show = router.usage_show("codex", now=at(0))
+    window = show["agents"]["codex"]["weekly_7d"]
+    assert (window["used_pct"], window["observed_at"], window["measured_at"]) == (20, None, None)
+    excluded = offered(router, at(0))[1]["codex"]
+    assert "stale since unknown" in excluded
+    (tmp_path / "report.json").write_text("nothing")
+    texts = [json.dumps(result), json.dumps(show), excluded, json.dumps(router.models(now=at(0))), offered(router, at(1))[1]["codex"]]
+    show = router.usage_show("codex", now=at(1))
+    snapshot = router.snapshot(all_repos=False, now=at(1))
+    body = _usage_modal_body(snapshot)
+    assert '"observed_at": "unknown"' in body
+    texts += [body, json.dumps(failed), json.dumps(show), json.dumps(snapshot, default=str)]
+    assert all("1970" not in text and "seen_until" not in text for text in texts)
+    assert "1970" in store_file(router).read_text()  # only stored, where it orders the data
+
+
+@pytest.mark.parametrize("bad", ["x", [1], {"a": 1}, True, -5, 1e30, "2026-12-01T12:00:00"])
+def test_a_session_line_with_an_invalid_time_is_ignored(claude, codex, transcripts, rollout, bad):
+    router = codex()
+    codex.report("plus")
+    router.usage_probe("codex", now=at(0))
+    rollout("s", codex_line(at(1), 100) + codex_line(bad, 4), 1)
+    assert shown(router, at(2))["session_5h"]["used_pct"] == 100
+    claude(at(0), subscriptionType="pro")
+    transcripts("s", claude_line("rejected", at(1)) + claude_line("allowed", bad), 1)
+    assert shown(claude.router, at(2), "claude")["eligible_as_target"] is False
+
+
+@pytest.mark.parametrize("line", [claude_line("rejected", at(60)), login_failure(at(60))], ids=["rejection", "login"])
+def test_a_settled_line_from_the_future_does_not_count_again(claude, transcripts, line):
+    router = claude.router
+    claude(EARLY, subscriptionType="pro")
+    for minute, text in ((60, line), (90, line + line.replace(at(60), at(90)))):
+        transcripts("late", text, minute)
+        assert shown(router, at(0), "claude")["eligible_as_target"] is False
+        assert claude(at(1), subscriptionType="pro")["eligible_as_target"] is True
+    transcripts("late", line, 120)
+    assert shown(router, at(2), "claude")["eligible_as_target"] is True

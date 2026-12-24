@@ -47,7 +47,12 @@ REFRESH_ATTEMPTS = 2
 COMPLETE_REPORT = "complete_report"
 # `plan_reported_at` is stored as this scope without evidence, because an older release refuses a new key.
 PLAN_REPORT = "plan-report"
+# `seen_until` is stored in the same way: evidence dated up to this future time was known to the last good probe.
+SEEN_UNTIL = "seen-until"
+# Evidence that is so much later than now is not from a clock change but from another process or computer.
+CLOCK_TOLERANCE_SECONDS = 5
 EPOCH_TIMESTAMP = "1970-01-01T00:00:00Z"
+INVALID_TIME_ERRORS = (ValueError, TypeError, AttributeError, OverflowError, OSError)
 
 
 def _empty_window():
@@ -65,6 +70,7 @@ def _empty_agent_state():
         "source": None,
         "detected_plan": None,
         "plan_reported_at": None,
+        "seen_until": None,
         "availability": _empty_window(),
         "scope_availability": {},
         "probe": {},
@@ -189,7 +195,8 @@ def _validate_store_payload(payload):
         keys(
             raw,
             ["session_5h", "weekly_7d", "rate_limited", "cooldown_until", "tiers", "updated_at", "source"],
-            ["availability", "scope_availability", "probe", "detected_plan", "plan_reported_at", "auth"],
+            ["availability", "scope_availability", "probe", "detected_plan", "plan_reported_at", "seen_until",
+             "late_until", "auth"],
             where=where,
         )
         s5 = _validate_window(raw["session_5h"], f"{where}.session_5h")
@@ -224,6 +231,9 @@ def _validate_store_payload(payload):
         entry = scoped.pop(PLAN_REPORT, None)
         if entry is not None and entry.get("event_id") == (det_plan or "none"):  # else an older release changed the plan
             plan_time = entry.get("observed_at")
+        seen_until = raw.get("seen_until") or scoped.pop(SEEN_UNTIL, {}).get("event_id")
+        if seen_until is not None:
+            seen_until = format_timestamp(parse_timestamp(seen_until, f"{where}.seen_until"))
         normalized["agents"][name] = {
             "session_5h": s5,
             "weekly_7d": w7,
@@ -234,6 +244,7 @@ def _validate_store_payload(payload):
             "source": src,
             "detected_plan": det_plan,
             "plan_reported_at": plan_time,
+            "seen_until": seen_until,
             "availability": _validate_window(raw.get("availability", _empty_window()), f"{where}.availability"),
             "scope_availability": scoped,
             "probe": _validate_probe(raw.get("probe", {}), f"{where}.probe"),
@@ -366,7 +377,7 @@ def _discover_codex_live_patch(now_dt=None) -> dict:
     except OSError:
         return {}
 
-    found = []
+    found, late_found = [], []
     for path in late[:3] + candidates[:3]:
         try:
             with path.open("rb") as f:
@@ -377,33 +388,36 @@ def _discover_codex_live_patch(now_dt=None) -> dict:
                 tail = f.read().decode("utf-8", errors="replace")
         except OSError:
             continue
-        skipped = False
+        late_seen = False
         for line in reversed(tail.splitlines()):
             if '"rate_limits"' not in line:
                 continue
             patch: dict = {}
-            observed = None
-            if _parse_json_events(line, patch) and patch:
+            observed = EPOCH_TIMESTAMP
+            try:
+                if not _parse_json_events(line, patch) or not patch:
+                    continue
                 # File touches do not refresh an old quota measurement.
-                try:
-                    stamp = json.loads(line).get("timestamp")
-                    if stamp is not None:
-                        observed = format_timestamp(parse_timestamp(stamp, "codex event timestamp"))
-                        if parse_timestamp(observed) > now_dt:
-                            skipped = True
-                            continue
-                        for _, win in _patch_windows(patch):
-                            win.setdefault("observed_at", observed)
-                            if win.get("used_pct") is not None:
-                                win.setdefault("measured_at", observed)
-                except (ValueError, AgRouteError):
-                    pass
-                found.append((observed or EPOCH_TIMESTAMP, patch))
+                stamp = json.loads(line).get("timestamp")
+                if stamp is not None:
+                    observed = format_timestamp(parse_timestamp(stamp, "codex event timestamp"))
+                    for _, win in _patch_windows(patch):
+                        win.setdefault("observed_at", observed)
+                        if win.get("used_pct") is not None:
+                            win.setdefault("measured_at", observed)
+            except INVALID_TIME_ERRORS:
+                continue
+            if parse_timestamp(observed) <= now_dt:
+                found.append((observed, patch))
                 break
-        if found and not skipped:
-            break
-    # After a file with skipped lines, a later file can hold the newer evidence.
-    return max(found, key=lambda item: parse_timestamp(item[0]))[1] if found else {}
+            if not late_seen:
+                late_seen = True
+                late_found.append((observed, patch))
+
+    def newest(items):
+        return max(items, key=lambda item: parse_timestamp(item[0]))[1] if items else {}
+
+    return {**newest(found), **({"_late": newest(late_found)} if late_found else {})}
 
 
 def _is_valid_claude_assistant_turn(obj: dict) -> bool:
@@ -433,7 +447,7 @@ def _discover_claude_live_patch(now_dt=None) -> dict:
     # The result follows from the newest transcripts alone, so it is kept while they are unchanged.
     patch, latest = kept(("claude-live-patch", str(projects_dir)), stamp, lambda: _claude_live_patch(files))
     if latest is not None and latest > now_dt:  # rare, and the result then depends on the time too
-        patch, _ = _claude_live_patch(files, now_dt)
+        patch = {**_claude_live_patch(files, now_dt)[0], "_late": patch}
     return deepcopy(patch)
 
 
@@ -507,15 +521,16 @@ def _claude_live_patch(files: list[Path], now_dt=None) -> tuple[dict, datetime |
                         obj = parsed
                 except ValueError:
                     pass
+            event_patch = {}
             try:
                 line_time = parse_timestamp((obj or {}).get("timestamp") or fallback_time)
-            except AgRouteError:
-                line_time = parse_timestamp(fallback_time)
+                recognized = _parse_json_events(line, event_patch, agent="claude")
+            except INVALID_TIME_ERRORS:
+                continue
             latest = max(latest or line_time, line_time)
             if now_dt is not None and line_time > now_dt:
                 continue
-            event_patch = {}
-            if _parse_json_events(line, event_patch, agent="claude"):
+            if recognized:
                 ev_id = hashlib.sha256(f"{path}:{line_offset}:{line}".encode()).hexdigest()
                 if isinstance(event_patch.get("auth"), dict):
                     auth_entry = deepcopy(event_patch["auth"])
@@ -619,7 +634,8 @@ def _read_shared_probe_cache(agent_name: str) -> dict:
     if not isinstance(entry, dict):
         return {}
     if isinstance(entry.get("scope_availability"), dict):
-        entry["scope_availability"].pop(PLAN_REPORT, None)  # an older release copies it from the store
+        for key in (PLAN_REPORT, SEEN_UNTIL):  # an older release copies them from the store
+            entry["scope_availability"].pop(key, None)
     try:
         for key, win in _patch_windows(entry):
             _validate_window(win, key)
@@ -627,7 +643,7 @@ def _read_shared_probe_cache(agent_name: str) -> dict:
             _future_keys(part, _now_utc())
         if entry.get("cooldown_until") is not None:
             parse_timestamp(entry["cooldown_until"], "cooldown_until")
-    except (ValueError, TypeError, AttributeError, OverflowError, OSError):
+    except INVALID_TIME_ERRORS:
         return {}  # it is only a cache
     return entry
 
@@ -721,9 +737,13 @@ def _dated_parts(state):
     yield from (win for _, win in _patch_windows(state))
 
 
+OBSERVATION_TIMES = (
+    "observed_at", "measured_at", "updated_at", "plan_reported_at", "attempted_at", "succeeded_at", "failed_at",
+)
+
+
 def _future_keys(part, now_dt):
-    keys = ("observed_at", "measured_at", "updated_at", "plan_reported_at", "attempted_at", "succeeded_at", "failed_at")
-    return [key for key in keys if part.get(key) and parse_timestamp(part[key]) > now_dt]
+    return [key for key in OBSERVATION_TIMES if part.get(key) and parse_timestamp(part[key]) > now_dt]
 
 
 def _age_future_data(state, now_dt):
@@ -732,15 +752,99 @@ def _age_future_data(state, now_dt):
         part.update(dict.fromkeys(_future_keys(part, now_dt), EPOCH_TIMESTAMP))
 
 
+def _order_time(state, value):
+    """The time that stored evidence has against passive evidence. Aged data was still known at the last probe."""
+    return state.get("probe", {}).get("attempted_at") or value if value == EPOCH_TIMESTAMP else value
+
+
+def _at_limit(win, cfg, now_dt):
+    if win.get("reset_at") and now_dt >= parse_timestamp(win["reset_at"]):
+        return False
+    limit = min(cfg[key] for key in ("max_session_used_pct", "max_weekly_used_pct", "max_tier_used_pct"))
+    used = win.get("used_pct")
+    return win.get("status") == "rejected" or bool(win.get("error")) or (
+        used is not None and used >= limit - cfg["host_reserve_pct"]
+    )
+
+
+def _without_replaced(state, patch, cfg, now_dt):
+    """Passive evidence that may replace `state`: no older window replaces an aged one, unless it is at its limit."""
+    result = deepcopy(patch)
+    for key, win in list(_patch_windows(result)):
+        own, seen = _get_window(state, key).get("observed_at"), win.get("observed_at")
+        if own != EPOCH_TIMESTAMP or not seen or _at_limit(win, cfg, now_dt):
+            continue
+        if parse_timestamp(seen) <= parse_timestamp(_order_time(state, own)):
+            container, _, name = key.rpartition(".")
+            del (result[container] if container else result)[name]
+    return result
+
+
+def _with_retired_events(part, known):
+    """`part` with the events that a probe already ended, so that none of them counts again."""
+    events = list(dict.fromkeys(known.get("superseded_events", []) + part.get("superseded_events", [])))[-256:]
+    return {**part, "superseded_events": events} if events else part
+
+
+def _keep_late_limits(name, state, patch, cfg, now_dt):
+    """Take over limits that are dated later than now, as aged data. After a clock change they are the last known state.
+
+    One successful probe settles them: `seen_until` then covers their time.
+    """
+    from .config import FREE_PLAN
+
+    def counts(value, event=None, known=None):
+        if event and event in (known or {}).get("superseded_events", []):
+            return False
+        if not value or (parse_timestamp(value) - now_dt).total_seconds() <= CLOCK_TOLERANCE_SECONDS:
+            return False
+        if state["seen_until"] and parse_timestamp(value) <= parse_timestamp(state["seen_until"]):
+            return False
+        state["late_until"] = _latest(state.get("late_until"), value)
+        return True
+
+    patch = deepcopy(patch)
+    if name == "codex":
+        _migrate_codex_limit(patch)
+    for key, win in _patch_windows(patch):
+        known = _get_window(state, key)
+        if (counts(win.get("observed_at"), win.get("event_id"), known)
+                and _at_limit(win, cfg, now_dt) and not _at_limit(known, cfg, now_dt)):
+            win = _validate_window(win, f"late.{name}.{key}")
+            win["observed_at"] = EPOCH_TIMESTAMP
+            if win.get("used_pct") is not None:
+                win["measured_at"] = EPOCH_TIMESTAMP
+            _put_window(state, key, _with_retired_events(win, known))
+    if counts(patch.get("plan_reported_at")) and patch.get("detected_plan") == FREE_PLAN != state["detected_plan"]:
+        state["detected_plan"], state["plan_reported_at"] = FREE_PLAN, EPOCH_TIMESTAMP
+    auth, known = patch.get("auth") or {}, state.get("auth") or {}
+    if counts(auth.get("observed_at"), auth.get("event_id"), known) and auth.get("status") and not known.get("status"):
+        auth = {**_validate_auth(auth, f"late.{name}.auth"), "observed_at": EPOCH_TIMESTAMP}
+        state["auth"] = _with_retired_events(auth, known)
+
+
+def _date(value):
+    return "unknown" if value in (None, EPOCH_TIMESTAMP) else value
+
+
+def state_for_output(value):
+    """A state for a user: the oldest possible time is an unknown one."""
+    if isinstance(value, list):
+        return [state_for_output(item) for item in value]
+    if not isinstance(value, dict):
+        return value
+    return {
+        key: None if key in OBSERVATION_TIMES and item == EPOCH_TIMESTAMP else state_for_output(item)
+        for key, item in value.items() if key not in ("seen_until", "late_until")
+    }
+
+
 def _without_future(patch, now_dt):
     """Passive evidence without the parts that are dated later than now. They count when their time has come."""
     result = deepcopy(patch)
     late = _future_keys(result, now_dt)
     if "plan_reported_at" in late:
         result.pop("detected_plan", None)
-    if "updated_at" in late:
-        result.pop("rate_limited", None)
-        result.pop("cooldown_until", None)
     for key in late:
         del result[key]
     for key in ("probe", "auth", "session_5h", "weekly_7d", "availability"):
@@ -760,7 +864,7 @@ def _window_time(patch):
     return _latest(*(win.get("observed_at") for _, win in _patch_windows(patch)))
 
 
-def _take_plan_report(state, plan, reported_at, *, passive=False):
+def _take_plan_report(state, plan, reported_at, *, passive=False, probed=False):
     """Take over the plan of a report, unless the state already has a newer one. `passive` also leaves an equal one."""
     from .config import FREE_PLAN, stored_plan
 
@@ -770,6 +874,8 @@ def _take_plan_report(state, plan, reported_at, *, passive=False):
     known = state.get("plan_reported_at")
     if known is None and (state["detected_plan"] is not None or plan == FREE_PLAN):
         known = state.get("probe", {}).get("succeeded_at") or state["updated_at"]
+    if not probed and plan != FREE_PLAN:
+        known = _order_time(state, known)
     if known is not None:
         if reported_at is None or parse_timestamp(reported_at) < parse_timestamp(known):
             return
@@ -798,10 +904,12 @@ def _read_reconciled_store(config, raw_store=None, *, now_dt=None):
     store = _read_raw_store(config) if raw_store is None else deepcopy(raw_store)
     stored_claude = deepcopy(store["agents"]["claude"])
     for name in registered_agents():
-        ag = store["agents"][name]
+        ag, cfg = store["agents"][name], config.agents[name]
         if name == "claude":
             patch = _discover_claude_live_patch(now_dt)
-            cached = _without_future(_read_shared_probe_cache(name), now_dt)
+            late = [patch.pop("_late", {}), _read_shared_probe_cache(name)]
+            patch = _without_replaced(ag, patch, cfg, now_dt)
+            cached = _without_future(late[1], now_dt)
             # A cache is fallback data, never a new successful probe.
             if ag["updated_at"] is None and not patch:
                 if cached:
@@ -809,7 +917,7 @@ def _read_reconciled_store(config, raw_store=None, *, now_dt=None):
                     local_auth = ag.get("auth") or {}
                     local_fail = ag.get("probe", {}).get("failed_at")
                     cached_success = (cached.get("probe") or {}).get("succeeded_at") or cached.get("updated_at")
-                    local_block_time = local_auth.get("observed_at") or local_fail
+                    local_block_time = _order_time(ag, local_auth.get("observed_at") or local_fail)
                     if not local_block_time or (
                         cached_success
                         and not cached_auth.get("status")
@@ -861,15 +969,21 @@ def _read_reconciled_store(config, raw_store=None, *, now_dt=None):
                 ag["updated_at"] = max(times + ([ag["updated_at"]] if ag["updated_at"] else []), key=parse_timestamp)
             if patch and list(_patch_windows(patch)):
                 ag["source"] = "discovered" if ag["updated_at"] is None else ag["source"]
+            for patch in late:
+                _keep_late_limits(name, ag, patch, cfg, now_dt)
             _clear_superseded_scoped_refresh_warning(name, ag)
             continue
         # Passive evidence has its own window clocks and never represents a
         # local probe attempt. Reconcile both sources independently, allowing
         # passive windows to advance only strictly newer local windows.
-        for patch in (_read_shared_probe_cache(name), discover_live_usage_patch(name, now_dt)):
+        live = dict(discover_live_usage_patch(name, now_dt))
+        cached = _read_shared_probe_cache(name)
+        late = [live.pop("_late", {}), cached, live]
+        for patch in (cached, live):
             patch = _without_future(patch, now_dt)
             if name == "codex":
                 _migrate_codex_limit(patch)
+            patch = _without_replaced(ag, patch, cfg, now_dt)
             for key, win in _patch_windows(patch):
                 validated = _validate_window(win, f"discovered.{name}.{key}")
                 previous = _get_window(ag, key)
@@ -888,6 +1002,8 @@ def _read_reconciled_store(config, raw_store=None, *, now_dt=None):
                 if "cooldown_until" in patch and ag["cooldown_until"] is None:
                     ag["cooldown_until"] = patch["cooldown_until"]
             _take_passive_plan(ag, patch)
+        for patch in late:
+            _keep_late_limits(name, ag, patch, cfg, now_dt)
         times = [win["observed_at"] for _, win in _patch_windows(ag) if win.get("observed_at")]
         if times:
             ag["updated_at"] = max(times + ([ag["updated_at"]] if ag["updated_at"] else []), key=parse_timestamp)
@@ -910,6 +1026,9 @@ def write_store(config, store):
             state["scope_availability"][PLAN_REPORT] = {
                 **_empty_window(), "observed_at": reported_at, "event_id": state["detected_plan"] or "none",
             }
+        seen_until = state.pop("seen_until")
+        if seen_until is not None:
+            state["scope_availability"][SEEN_UNTIL] = {**_empty_window(), "event_id": seen_until}
     atomic_write(path, json.dumps(stored, indent=2, sort_keys=True) + "\n")
     return validated
 
@@ -990,8 +1109,11 @@ def _merge_window(previous, incoming):
     return result
 
 
-def _reconcile_claude_access(state):
-    """Supersede account-wide subscription failures with newer quota or allowance evidence."""
+def _reconcile_claude_access(state, probed=None):
+    """Supersede account-wide subscription failures with newer quota or allowance evidence.
+
+    `probed` holds the windows of a direct probe. Against an aged failure only they or later evidence count.
+    """
     availability = state["availability"]
     probe = state["probe"]
     subscription_unavailable = availability.get("status") in ("rejected", "invalid") and availability.get("error")
@@ -1002,6 +1124,9 @@ def _reconcile_claude_access(state):
     if not valid_at:
         return
     refusal_at = availability.get("observed_at")
+    probed_at = _claude_access_evidence_time(probed) if probed is not None else None
+    if refusal_at == EPOCH_TIMESTAMP and probed_at is None:
+        refusal_at = _order_time(state, refusal_at) if probed is None else valid_at
     if subscription_unavailable and (not refusal_at or parse_timestamp(valid_at) > parse_timestamp(refusal_at)):
         # Retain the refusal's identity without creating a separate quota freshness obligation.
         recovered = _merge_window(availability, {**_empty_window(), "status": "allowed", "observed_at": valid_at})
@@ -1101,7 +1226,7 @@ def usage_warnings(agent, state, cfg, now_dt):
     if auth_reason and not (failed and auth_reason in str(probe.get("error", ""))):
         warnings.append(auth_reason)
     if stale or failed:
-        message = f"{agent} usage snapshot stale since {reference or 'unknown'}" if stale else f"{agent} usage snapshot uncertain"
+        message = f"{agent} usage snapshot stale since {_date(reference)}" if stale else f"{agent} usage snapshot uncertain"
         if failed:
             message += f"; last probe failed at {probe['failed_at']}: {probe.get('error', 'unknown error')}"
         warnings.append(message)
@@ -1116,7 +1241,8 @@ def visible_agent_state(agent, state, cfg, now_dt):
         for _, win in _patch_windows(result):
             measured_at = win.get("measured_at") or win.get("observed_at") or result.get("updated_at")
             if measured_at is None or (now_dt - parse_timestamp(measured_at)).total_seconds() > cfg["usage_stale_after_seconds"]:
-                win["used_pct"] = None
+                if win.get("observed_at") != EPOCH_TIMESTAMP or not _at_limit(win, cfg, now_dt):
+                    win["used_pct"] = None
     return result
 
 
@@ -1180,7 +1306,7 @@ def _window_freshness_issue(key, win, state, cfg, now_dt, *, is_host=False, incl
             return win.get("error") or f"{key} failed to parse"
         observed = win.get("observed_at") or state.get("updated_at")
         if observed is None or not 0 <= (now_dt - parse_timestamp(observed)).total_seconds() <= cfg["usage_stale_after_seconds"]:
-            return f"{key} evidence stale since {observed or 'unknown'}"
+            return f"{key} evidence stale since {_date(observed)}"
         return None
     if win.get("reset_at") and now_dt >= parse_timestamp(win["reset_at"]):
         return f"{key} evidence expired at {win['reset_at']}"
@@ -1195,7 +1321,7 @@ def _window_freshness_issue(key, win, state, cfg, now_dt, *, is_host=False, incl
     observed = _window_observed_at(win, state)
     max_age = effective_stale_after_seconds(key, win, cfg, is_host=is_host)
     if observed is None or not 0 <= (now_dt - parse_timestamp(observed)).total_seconds() <= max_age:
-        return f"{key} evidence stale since {observed or 'unknown'}"
+        return f"{key} evidence stale since {_date(observed)}"
     return None
 
 
@@ -1265,7 +1391,7 @@ def _agent_wide_freshness_reason(agent_name, state, cfg, now_dt, *, is_host=Fals
     if failure:
         return failure
     if _access_failure_reason(agent_name, state) and not _fresh_free_plan(state, cfg, now_dt):
-        return f"report of the free plan stale since {state.get('plan_reported_at') or 'unknown'}"
+        return f"report of the free plan stale since {_date(state.get('plan_reported_at'))}"
     avail = state.get("availability", {})
     avail_issue = _window_freshness_issue("availability", avail, state, cfg, now_dt, is_host=is_host)
     if avail_issue:
@@ -1279,7 +1405,7 @@ def _agent_wide_freshness_reason(agent_name, state, cfg, now_dt, *, is_host=Fals
         if state.get("cooldown_until") and now_dt >= parse_timestamp(state["cooldown_until"]):
             return "rate-limit evidence expired"
         if observed is None or not 0 <= (now_dt - parse_timestamp(observed)).total_seconds() <= cfg["usage_stale_after_seconds"]:
-            return f"quota evidence stale since {observed or 'unknown'}"
+            return f"quota evidence stale since {_date(observed)}"
         if not found_valid:
             for key, win in _patch_windows(state):
                 if win.get("status") == "invalid":
@@ -1447,7 +1573,7 @@ def _fresh_free_plan(state, cfg, now_dt):
     from .config import FREE_PLAN
 
     reported_at = state.get("plan_reported_at")
-    if state.get("detected_plan") != FREE_PLAN or reported_at is None:
+    if state.get("detected_plan") != FREE_PLAN or reported_at is None or state.get("late_until"):
         return False
     # A probe that names no plan does not renew the report, but it is not repeated at once either.
     checked = _latest(reported_at, state.get("probe", {}).get("succeeded_at"))
@@ -3492,6 +3618,8 @@ def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pendin
         if agent == "codex" and ("rate_limited" in patch or "cooldown_until" in patch):
             patch = dict(patch)
             _normalize_codex_limit(patch)
+        if source == "ingest":
+            patch = _without_replaced(current, patch, config.agents[agent], now_dt)
         for key, win in _patch_windows(patch):
             incoming = _validate_window(win, key)
             if source in ("ingest", "probe", "set"):
@@ -3503,7 +3631,11 @@ def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pendin
                     incoming.setdefault("measured_at", incoming["observed_at"])
             _put_window(current, key, _merge_window(_get_window(current, key), incoming))
         if agent == "claude":
-            _reconcile_claude_access(current)
+            probed = {} if source == "probe" else None
+            if probed is not None:
+                for key, _ in _patch_windows(patch):
+                    _put_window(probed, key, _get_window(current, key))
+            _reconcile_claude_access(current, probed)
         if "rate_limited" in patch and patch["rate_limited"] is not None:
             current["rate_limited"] = boolean(patch["rate_limited"], "rate_limited")
             if not current["rate_limited"] and "cooldown_until" not in patch:
@@ -3519,7 +3651,7 @@ def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pendin
         if reported is not None:
             seen = patch.get("plan_reported_at") or (_window_time(patch) if source == "ingest" else None)
             seen = min(parse_timestamp(seen), now_dt) if seen else now_dt
-            _take_plan_report(current, reported, format_timestamp(seen))
+            _take_plan_report(current, reported, format_timestamp(seen), probed=source == "probe")
         elif source == "probe" and current["detected_plan"] == FREE_PLAN and current["plan_reported_at"] is None:
             # The state of an older release: the free plan was known when the state was last updated.
             current["plan_reported_at"] = current["updated_at"] or format_timestamp(now_dt)
@@ -3561,7 +3693,7 @@ def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pendin
                     patch_times.append(patch["plan_reported_at"])
                 if patch_times:
                     newest_patch_ts = max(patch_times, key=parse_timestamp)
-                    if parse_timestamp(newest_patch_ts) < parse_timestamp(current["auth"]["observed_at"]):
+                    if parse_timestamp(newest_patch_ts) < parse_timestamp(_order_time(current, current["auth"]["observed_at"])):
                         should_clear_auth = False
             if should_clear_auth:
                 prev_auth = current.get("auth") or {}
@@ -3590,13 +3722,15 @@ def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pendin
                                     warnings=patch.get("warnings", []))
             current["probe"].pop("error", None)
             current["probe"].pop("failed_at", None)
+            seen_until = _latest(current["seen_until"], current.pop("late_until", None))
+            current["seen_until"] = seen_until if seen_until and parse_timestamp(seen_until) > now_dt else None
         _clear_superseded_scoped_refresh_warning(agent, current)
         store["agents"][agent] = current
         if pending_refresh is not None:
             pending_refresh.dirty = True
             pending_refresh.probes.append((agent, patch))
             pending_refresh.cache_agents.add(agent)
-            return effective_agent_state(current, now_dt)
+            return state_for_output(effective_agent_state(current, now_dt))
         write_store(config, store)
         if source in ("probe", "ingest", "set"):
             _release_reservations_for_patch(config, agent, patch)
@@ -3605,7 +3739,7 @@ def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pendin
             record_usage_calibration_snapshot(config, agent, current, now_dt)
         if source in ("probe", "ingest"):
             _write_shared_probe_cache(agent, current)
-        return effective_agent_state(current, now_dt)
+        return state_for_output(effective_agent_state(current, now_dt))
 
 
 def clear_usage(config, agent=None):
@@ -3725,7 +3859,7 @@ def _record_probe_failure(config, name, exc, now, *, pending_refresh=None, conta
         # A login can name its plan although its quota cannot be read.
         was_free = ag["detected_plan"] == FREE_PLAN
         report = getattr(exc, "plan_report", None) or {}
-        _take_plan_report(ag, report.get("detected_plan"), report.get("plan_reported_at") or now_iso)
+        _take_plan_report(ag, report.get("detected_plan"), report.get("plan_reported_at") or now_iso, probed=True)
         share = isinstance(exc, AgRouteAuthError) or (was_free and ag["detected_plan"] != FREE_PLAN)
         if share and pending_refresh is not None:
             pending_refresh.cache_agents.add(name)

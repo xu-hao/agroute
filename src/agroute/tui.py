@@ -1306,6 +1306,8 @@ def _usage_modal_body(snapshot: dict) -> str:
                     lines.append(f"    {pool_name}: {' | '.join(parts)}")
         tiers = info.get("tiers") or {}
         if tiers:
+            tiers = {name: {k: "unknown" if v is None and k in ("observed_at", "measured_at") else v for k, v in win.items()}
+                     for name, win in tiers.items()}
             lines.append(f"  Tiers: {json.dumps(tiers, sort_keys=True)}")
         models = info.get("models") or {}
         if models:
