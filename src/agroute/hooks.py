@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import suppress
 from dataclasses import dataclass
 import json
 import os
@@ -16,7 +17,8 @@ from .liveness import discover_live_cli_worker_process
 from .native_agy import AgyNativeTracker, agent_event, roster_route_id, route_token, valid_conversation_id
 from .native_codex import agent_path_route_id
 from .native_claude import agent_event as claude_agent_event, route_token as claude_route_token
-from .route_store import append_route_records, read_route_records, writable_store
+from .files import waiting_at_most
+from .route_store import RouteStoreError, append_route_records, indexed_store, read_route_records, writable_store
 from .route_token import route_tokens_in
 from .routes import (
     AGENT_EVENT_FORMAT,
@@ -85,6 +87,15 @@ def _nonneg_int(value: object) -> int:
         return 0
 
 
+def _readable(state_root: str) -> bool:
+    """Whether a route store can be read. One that cannot must not keep the others from an event."""
+    try:
+        with indexed_store(Path(state_root)) as db:
+            return db is not None
+    except RouteStoreError:
+        return False
+
+
 def _candidate_repositories(config, payload: dict) -> list[dict]:
     by_state: dict[str, dict] = {
         str(config.state_root): {
@@ -125,7 +136,7 @@ def _candidate_repositories(config, payload: dict) -> list[dict]:
     return [
         entry
         for entry in by_state.values()
-        if (Path(entry["state_root"]) / "routes.sqlite3").is_file()
+        if _readable(entry["state_root"])
     ]
 
 
@@ -302,7 +313,7 @@ def _append_records_by_state_root(
         repo_cfg = _repo_config_for(config, cr, sr)
         if repo_cfg is None:
             continue
-        with _usage_locked(repo_cfg):
+        with suppress(AgRouteError, OSError), _usage_locked(repo_cfg):  # the other stores still get theirs
             if filter_records is not None:
                 records = filter_records(sr, records)
             if records:
@@ -339,7 +350,7 @@ def _mark_routes_stale(
             }
             for r in routes
         ]
-        with _usage_locked(repo_cfg):
+        with suppress(AgRouteError, OSError), _usage_locked(repo_cfg):
             claim(repo_cfg)
             append_route_records(sr, records)
             for r in routes:
@@ -1226,6 +1237,7 @@ def _handle_session_end(config, payload: dict, now_dt) -> dict:
     return {}
 
 
+@waiting_at_most(4.0)  # for all locks together: a host stops a hook after 10 seconds
 def run_hook(config, event: str, raw_stdin: str, *, host: str | None = None, now=None) -> dict:
     """Process one host lifecycle hook event; always fail open (`{}`) on invalid payloads or I/O errors."""
     try:

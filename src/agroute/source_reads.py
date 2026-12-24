@@ -90,7 +90,7 @@ def _file_stamp(path: Path, head: int, tail: int, with_mtime: bool) -> tuple | N
     try:
         if stat.S_ISLNK(os.lstat(path).st_mode):
             return None  # a symlinked file is never followed, so its stamp says nothing
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))  # a FIFO: no wait, no stamp
         st = os.fstat(fd)
         first = os.pread(fd, head, 0)
         last = os.pread(fd, tail, max(0, st.st_size - tail)) if tail and st.st_size else b""
@@ -187,6 +187,8 @@ def appended_rows(key: Hashable, path: Path | str, fields: Callable[[dict], Any]
     held = KEPT.get(key)
     try:
         st = os.stat(path)
+        if not stat.S_ISREG(st.st_mode):
+            raise OSError("not a regular file")  # opening a FIFO would wait for its writer
     except OSError:
         with _KEPT_LOCK:
             return [], KEPT.pop(key, None) is not None

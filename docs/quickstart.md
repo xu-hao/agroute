@@ -169,6 +169,7 @@ decisions across registered repositories, while `agr list` and `agr show <id>`
 provide scriptable CLI access.
 
 Git worktrees share repository state in `<git-common-dir>/agroute` while each task
-captures its current checkout. Plain folders use local `.agroute`. `paths` shows the
+captures its current checkout. Plain folders use local `.agroute`. One that `agr` did not create
+needs {ref}`your approval <default-store-approval>` first. `paths` shows the
 resolved locations; the {ref}`worktree state contract <worktree-state-contract>`
 explains project identity checks and explicit `--state-dir` selection.

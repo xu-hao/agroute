@@ -53,6 +53,15 @@ def approvals_file():
     return Path(os.environ["XDG_CONFIG_HOME"]) / "agroute" / "approvals.json"
 
 
+def approved_settings():
+    """The recorded approvals of settings. Any other entry must be a store that agroute created itself (#317)."""
+    if not approvals_file().exists():
+        return []
+    entries = json.loads(approvals_file().read_text())["approvals"]
+    assert all(entry.get("created") is True for entry in entries if "settings" not in entry)
+    return [entry for entry in entries if "settings" in entry]
+
+
 def hook_project(root, script, *, timeout=10):
     (root / "admit.py").write_text(script)
     (root / "agroute.toml").write_text(
@@ -181,7 +190,7 @@ def test_the_users_own_configuration_needs_no_approval(tmp_path, capsys, monkeyp
     user_config.write_text(PROBE_CONFIG)
     monkeypatch.chdir(project)
     assert run(capsys, "usage", "probe", "--agent", "codex")[0] == 0
-    assert (project / "probe-ran").exists() and not approvals_file().exists()
+    assert (project / "probe-ran").exists() and not approved_settings()
 
 
 def test_project_state_dir_is_not_used_or_replaced_before_approval(tmp_path, capsys, monkeypatch):
@@ -436,7 +445,7 @@ def test_user_configuration_needs_no_approval_beside_a_project_file(tmp_path, ca
     code, _, err = run(capsys, "plan", "--host", "agy", "--include-agents", "codex",
                        "--pid", str(os.getpid()), "--decision", "decision.json", "--json")
     assert code == 0, err
-    assert (project / "hook-ran").exists() and not approvals_file().exists()
+    assert (project / "hook-ran").exists() and not approved_settings()
     code, out, _ = run(capsys, "config", "trust", "--check")
     assert json.loads(out)["status"] == "not_needed" and json.loads(out)["settings"] == {}
 

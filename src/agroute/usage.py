@@ -1,9 +1,8 @@
 """Lightweight native quota and rate-limit tracking across Codex, Claude Code, and Antigravity."""
 
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
-import fcntl
 import hashlib
 import inspect
 import json
@@ -17,7 +16,7 @@ import time
 
 from .adapters import get_adapter
 from .discovery import _claude_home, _codex_home
-from .files import atomic_write, spool_root
+from .files import atomic_write, locked, parse_json, read_regular, spool_root
 from .source_reads import file_stamp, kept
 from .route_store import append_route_records, read_reservation_snapshot
 from .state import StoreWriteError, _is_writable_dir, check, claim, identity_locked, store_write_error
@@ -312,13 +311,9 @@ def _usage_locked(config):
             handle = lock_path.open("a+b")
         except OSError as exc:
             raise store_write_error(config, lock_path, exc) from exc
-        with handle:
-            fcntl.flock(handle, fcntl.LOCK_EX)
-            try:
-                check(config)
-                yield
-            finally:
-                fcntl.flock(handle, fcntl.LOCK_UN)
+        with handle, locked(handle, lock_path):
+            check(config)
+            yield
 
 
 def _discover_codex_live_patch() -> dict:
@@ -640,8 +635,8 @@ def _read_raw_store(config):
     if not path.exists():
         return _empty_store()
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, UnicodeError) as exc:
+        raw = parse_json(read_regular(path))
+    except (OSError, ValueError) as exc:
         raise AgRouteError(f"usage store: invalid JSON at {path}: {exc}") from exc
     return _validate_store_payload(raw)
 
@@ -1619,8 +1614,8 @@ def read_reservations(config) -> list[dict]:
     if snapshot is None and not path.exists():
         return []
     try:
-        raw = json.loads(snapshot if snapshot is not None else path.read_bytes())
-    except (OSError, ValueError, UnicodeError) as exc:
+        raw = parse_json(snapshot if snapshot is not None else read_regular(path))
+    except (OSError, ValueError) as exc:
         raise AgRouteError(f"reservations store: invalid JSON at {path}: {exc}") from exc
     table(raw, "reservations store")
     keys(raw, ["format", "reservations"], where="reservations store")
@@ -3459,7 +3454,7 @@ def _probe_codex_app_server(cwd: Path) -> dict | None:
             text=True,
         )
         assert proc.stdin is not None and proc.stdout is not None
-        for msg in (
+        messages = (
             {
                 "jsonrpc": "2.0",
                 "id": 1,
@@ -3468,9 +3463,12 @@ def _probe_codex_app_server(cwd: Path) -> dict | None:
             },
             {"jsonrpc": "2.0", "method": "initialized", "params": {}},
             {"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}},
-        ):
-            proc.stdin.write(json.dumps(msg) + "\n")
-            proc.stdin.flush()
+        )
+        # A `codex` that has already ended reads nothing. The end of its output then says so.
+        with suppress(BrokenPipeError):
+            for msg in messages:
+                proc.stdin.write(json.dumps(msg) + "\n")
+                proc.stdin.flush()
         deadline = time.monotonic() + PROBE_TIMEOUT_SECONDS
         pending = b""
         with selectors.DefaultSelector() as selector:
@@ -3511,7 +3509,8 @@ def _probe_codex_app_server(cwd: Path) -> dict | None:
             finally:
                 for handle in (proc.stdin, proc.stdout):
                     if handle is not None:
-                        handle.close()
+                        with suppress(BrokenPipeError):  # closing sends what is still buffered
+                            handle.close()
     return None
 
 

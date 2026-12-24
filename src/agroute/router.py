@@ -390,6 +390,7 @@ class Router:
             state_directory=state_directory,
             include_user_config=include_user_config,
         )
+        self.unreadable_stores = {}  # what the last list left out: {state directory: error}
 
     def paths(self):
         return {
@@ -400,26 +401,25 @@ class Router:
             "config_path": str(self.config.config_path) if self.config.config_path else None,
             "user_config_path": str(self.config.user_config_path) if self.config.user_config_path else None,
             "config_approval": (
-                self.config.approval.report()["status"]
-                if self.config.approval is not None and self.config.approval.settings
-                else "not_needed"
+                self.config.approval.report()["status"] if self.config.approval is not None else "not_needed"
             ),
         }
 
-    def config_trust(self, *, check=False):
-        """Approve the covered settings of the project or `--config` file; `check` only reports."""
+    def config_trust(self, *, check=False, store_only=False, without_review=False):
+        """Approve the covered settings of the project or `--config` file, and a default state directory
+        that agroute did not create. `check` only reports, with the commands stored in a directory that
+        waits. `store_only` approves the state directory, or the one given as `state_directory`, and
+        leaves the settings waiting. A directory whose commands cannot all be shown is approved only
+        `without_review`."""
         approval = self.config.approval
-        if approval is None:
-            return {"format": "agroute-config-approval-v1", "status": "not_needed", "config_path": None, "settings": {}}
-        return approval.report() if check else approval.approve()
+        if check:
+            return approval.report(commands=True, store_only=store_only)
+        return approval.approve(store_only=store_only, without_review=without_review)
 
-    def config_untrust(self):
-        """Withdraw every approval recorded for this file in this repository."""
-        approval = self.config.approval
-        if approval is None:
-            return {"format": "agroute-config-approval-v1", "status": "not_needed", "config_path": None,
-                    "settings": {}, "removed": 0}
-        return approval.withdraw()
+    def config_untrust(self, *, store_only=False):
+        """Withdraw every approval recorded for this file in this repository and for its default state
+        directory, or with `store_only` only the latter."""
+        return self.config.approval.withdraw(store_only=store_only)
 
     @staticmethod
     def _exhausted_pool_reason(pool_meta: dict) -> str:
@@ -1883,4 +1883,6 @@ class Router:
         self.config.explicit_state = before.explicit_state
         if before.approval is not None and self.config.approval is not None:
             self.config.approval.path = before.approval.path
+        if before.default_store is not None and self.config.default_store is not None:
+            self.config.default_store.approvals = before.default_store.approvals
         return res

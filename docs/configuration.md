@@ -19,6 +19,10 @@ A project file comes with its repository. Three of its settings can run a comman
   `AGROUTE_STATE_DIR` when your user configuration sets no `state_dir`. A `state_dir` in your
   user configuration needs no approval; an approved project value replaces it.
 
+The same approval covers a default state directory that may have come with the files: `.agroute` in a
+directory outside Git, or `agroute` in a bare repository, unless `agr` created it itself. See
+{ref}`the rules for this directory <default-store-approval>`.
+
 Until then, a command that needs one of them stops and names the file, the settings and the
 command to run. The same holds for a `--config` file. Your user configuration never needs
 approval, and empty commands (`[]`) run nothing and need none. A changed value needs a new
