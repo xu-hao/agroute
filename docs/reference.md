@@ -30,15 +30,16 @@ from the locally installed agents at runtime:
   (`supported_reasoning_levels`).
 - **Claude Code (`claude`)**: reads the newest readable catalog in
   `${CLAUDE_CONFIG_DIR:-~/.claude}/cache/model-catalog/*.json` whose selected models carry
-  `runtime` and state `runtime.effort_levels` (skipping damaged or unreadable files and never
-  taking companion files such as `*.badges.json` whose models carry no `runtime`), selects
-  `main` (`quick_select`) models (falling back to all catalog models only when none are
-  marked), infers quota tier (`opus`, `fable`, `sonnet`, `haiku`), and emits every
-  `runtime.effort_levels` value (`[]` emits fixed-effort `effort = null`). When the directory
-  contains `*.json` files but none state effort levels, `agr candidates`, `agr inventory`,
-  `agr plan`, and `agr prices pending` add one entry to `warnings` explaining how to refresh
-  the catalog or configure explicit candidates (falling back to the declared default effort or
-  `medium` only when a catalog with `runtime` is present).
+  `runtime` (skipping damaged or unreadable files and never taking companion files such as
+  `*.badges.json` whose models carry no `runtime`), selects `main` (`quick_select`) models
+  (falling back to all catalog models only when none are marked), infers quota tier
+  (`opus`, `fable`, `sonnet`, `haiku`), and emits every `runtime.effort_levels` value (`[]`
+  emits fixed-effort `effort = null`). When the newest catalog omits `runtime.effort_levels`
+  for any selected model, those models fall back to their declared default effort (or
+  `medium`); when that happens, or when the directory contains `*.json` files but none is a
+  readable catalog with `runtime`, `agr candidates --json`, `agr inventory`, `agr plan`, and
+  `agr prices pending` add one entry to `warnings` explaining how to refresh the catalog or
+  configure explicit candidates (plain `agr candidates` emits only the candidate array).
 - **Antigravity (`agy`)**: queries `agy models` (cached in
   `${AGROUTE_SPOOL_DIR:-~/.local/share/agroute}/agy_models_cache.json`, refreshable via
   `agr models --refresh`) for both surfaces, retaining every listed model. Each listed slug
@@ -128,10 +129,11 @@ stores this label; it is not part of the cell's identity. Earlier `howhard` rele
 cell that has it.
 The emitted list is the full eligible inventory with no model-count or cell-count cap.
 Efforts appear in canonical order (`low`, `medium`, `high`, `xhigh`, `max`), followed by
-additional efforts in their declared order. Missing effort lists on a catalog that otherwise
-carries `runtime` retain the declared default effort (or `medium`), and Claude discovery adds
-a `warnings` entry when no catalog file states effort levels. Use `--include-agents` to restrict
-agents by policy.
+additional efforts in their declared order. Models in a catalog carrying `runtime` that omit
+`runtime.effort_levels` fall back to the declared default effort (or `medium`), and Claude
+discovery adds a `warnings` entry (visible in `agr candidates --json`, `agr inventory`,
+`agr plan`, and `agr prices pending`; plain `agr candidates` emits only the candidate array).
+Use `--include-agents` to restrict agents by policy.
 Quota and per-bucket freshness or parse exclusions remain visible in `excluded` with their
 reasons (whole-agent exclusions carry `model = null` and `effort = null`; per-candidate and
 per-bucket exclusions name the candidate `model`, `effort`, and `quota_group '<group>'

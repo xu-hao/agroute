@@ -118,10 +118,11 @@ def _efforts_by_model(candidates: list[dict]) -> dict[str, list[str | None]]:
     ("catalog_name", "badges_name", "badges_delta_ns"),
     [
         ("prod-cc.json", "prod-cc.badges.json", 1_000_000),
+        ("prod-cc.json", "prod-cc.badges.json", -1_000_000),
         ("prod-cc.json", "prod-cc.badges.json", 0),
         ("aaa-cc.json", "zzz-cc.badges.json", 0),
     ],
-    ids=["badges-newer", "same-age-default-names", "same-age-badges-sorts-first"],
+    ids=["badges-newer", "badges-older", "same-age-default-names", "same-age-badges-sorts-first"],
 )
 def test_catalog_with_badges_companion_offers_every_effort_level(
     tmp_path, capsys, catalog_name, badges_name, badges_delta_ns
@@ -355,7 +356,134 @@ def test_fixed_effort_and_no_effort_models_are_offered_without_warning(tmp_path,
     assert _efforts_by_model(payload["candidates"]) == expected
 
 
-def test_several_catalogs_newest_with_efforts_wins_and_bad_files_are_skipped(tmp_path, capsys):
+def test_newer_catalog_without_efforts_wins_over_older_complete_catalog(tmp_path, capsys):
+    cat_dir = _catalog_dir()
+    base_ns = 1_760_000_000_000_000_000
+    _write_json(
+        cat_dir / "older-cc.json",
+        _catalog_payload(
+            [{"id": "claude-opus-5-5", "section": "main", "runtime": {"family": "opus", "effort_levels": FIVE_EFFORTS}}],
+            alias_targets={"opus": {"default": "claude-opus-5-5"}},
+        ),
+        mtime_ns=base_ns,
+    )
+    _write_json(
+        cat_dir / "newer-cc.json",
+        _catalog_payload(
+            [{"id": "claude-opus-5-6", "section": "main", "runtime": {"family": "opus"}}],
+            alias_targets={"opus": {"default": "claude-opus-5-6"}},
+        ),
+        mtime_ns=base_ns + 10_000_000,
+    )
+
+    rc, payload, _ = _run_candidates_json(tmp_path, capsys)
+    assert rc == 0
+    assert _efforts_by_model(payload["candidates"]) == {"claude/claude-opus-5-6": ["medium"]}
+    assert claude_alias_targets() == {"opus": "claude-opus-5-6"}
+    assert len(payload["warnings"]) == 1
+    warning = payload["warnings"][0]
+    assert len(warning) <= 220
+    assert "\n" not in warning
+    assert "effort" in warning.lower()
+    assert "claude code" in warning.lower() or "agroute.toml" in warning.lower()
+
+
+@pytest.mark.parametrize(
+    ("models", "expected"),
+    [
+        (
+            [
+                {"id": "claude-opus-5-6", "section": "main", "runtime": {"family": "opus", "effort_levels": FIVE_EFFORTS}},
+                {"id": "claude-sonnet-5-6", "section": "main", "runtime": {"family": "sonnet"}},
+            ],
+            {"claude/claude-opus-5-6": FIVE_EFFORTS, "claude/claude-sonnet-5-6": ["medium"]},
+        ),
+        (
+            [
+                {"id": "claude-haiku-5-5", "section": "main", "runtime": {"family": "haiku", "effort_levels": []}},
+                {"id": "claude-opus-5-6", "section": "main", "runtime": {"family": "opus"}},
+            ],
+            {"claude/claude-haiku-5-5": [None], "claude/claude-opus-5-6": ["medium"]},
+        ),
+        (
+            [
+                {"id": "claude-opus-5-6", "section": "main", "runtime": {"family": "opus", "effort_levels": FIVE_EFFORTS}},
+                {"id": "claude-sonnet-5-6", "section": "main"},
+            ],
+            {"claude/claude-opus-5-6": FIVE_EFFORTS, "claude/claude-sonnet-5-6": ["medium"]},
+        ),
+    ],
+    ids=["multi-and-missing", "no-effort-and-missing", "multi-and-missing-runtime"],
+)
+def test_partial_missing_effort_levels_warns_truthfully_once(tmp_path, capsys, models, expected):
+    cat_dir = _catalog_dir()
+    _write_json(cat_dir / "partial-cc.json", _catalog_payload(models))
+
+    rc, payload, _ = _run_candidates_json(tmp_path, capsys)
+    assert rc == 0
+    assert _efforts_by_model(payload["candidates"]) == expected
+    assert len(payload["warnings"]) == 1
+    warning = payload["warnings"][0]
+    assert len(warning) <= 220
+    assert "\n" not in warning
+    assert "effort" in warning.lower()
+    assert "only the default effort is offered" not in warning.lower()
+    assert "states no effort levels" not in warning.lower()
+    assert "claude code" in warning.lower() or "agroute.toml" in warning.lower()
+
+
+def test_no_warning_when_claude_is_excluded_disabled_or_configured(tmp_path, capsys):
+    cat_dir = _catalog_dir()
+    _write_json(
+        cat_dir / "no-efforts-cc.json",
+        _catalog_payload(_four_family_models(with_runtime=True, efforts=None)),
+    )
+
+    # 1. Excluded via --include-agents.
+    rc_incl, payload_incl, _ = _run_candidates_json(tmp_path / "incl", capsys, host="codex", include_agents="codex")
+    assert rc_incl == 0
+    assert payload_incl["warnings"] == []
+
+    # 2. Excluded via profile.
+    proj_profile = tmp_path / "proj-profile"
+    proj_profile.mkdir()
+    cfg_profile = proj_profile / "agroute.toml"
+    cfg_profile.write_text('[profiles.codex_only]\nexclude_agents = ["claude"]\n', encoding="utf-8")
+    r_profile = Router(cfg_profile, project=proj_profile, state_directory=proj_profile / "state", include_user_config=False)
+    assert r_profile.candidates("codex", include_agents=["codex", "claude"], profile="codex_only", now=NOW)["warnings"] == []
+
+    # 3. Disabled in configuration.
+    proj_disabled = tmp_path / "proj-disabled"
+    proj_disabled.mkdir()
+    cfg_disabled = proj_disabled / "agroute.toml"
+    cfg_disabled.write_text("[agents.claude]\nenabled = false\n", encoding="utf-8")
+    r_disabled = Router(cfg_disabled, project=proj_disabled, state_directory=proj_disabled / "state", include_user_config=False)
+    r_disabled.usage_set("claude", session_used_pct=5.0, weekly_used_pct=10.0, now=NOW)
+    assert r_disabled.candidates("codex", include_agents=["codex", "claude"], now=NOW)["warnings"] == []
+    assert r_disabled.prices_pending("codex", include_agents=["codex", "claude"], now=NOW)["warnings"] == []
+
+    # 4. Explicit native_candidates and cli_candidates configured.
+    proj_cfg = tmp_path / "proj-configured"
+    proj_cfg.mkdir()
+    cfg_explicit = proj_cfg / "agroute.toml"
+    cfg_explicit.write_text(
+        '[[agents.claude.native_candidates]]\nmodel = "claude-opus-5-6"\neffort = "high"\n'
+        '[[agents.claude.cli_candidates]]\nmodel = "claude-sonnet-5-6"\neffort = "low"\n',
+        encoding="utf-8",
+    )
+    r_explicit = Router(cfg_explicit, project=proj_cfg, state_directory=proj_cfg / "state", include_user_config=False)
+    nat_res = r_explicit.candidates("claude", include_agents=["claude"], now=NOW)
+    assert nat_res["warnings"] == []
+    assert _efforts_by_model(nat_res["candidates"]) == {"claude/claude-opus-5-6": ["high"]}
+    assert r_explicit.prices_pending("claude", include_agents=["claude"], now=NOW)["warnings"] == []
+
+    cli_res = r_explicit.candidates("codex", include_agents=["claude"], now=NOW)
+    assert cli_res["warnings"] == []
+    assert _efforts_by_model(cli_res["candidates"]) == {"claude/claude-sonnet-5-6": ["low"]}
+    assert r_explicit.prices_pending("codex", include_agents=["claude"], now=NOW)["warnings"] == []
+
+
+def test_several_catalogs_newest_wins_and_bad_files_are_skipped(tmp_path, capsys):
     cat_dir = _catalog_dir()
     base_ns = 1_760_000_000_000_000_000
 
@@ -373,14 +501,6 @@ def test_several_catalogs_newest_with_efforts_wins_and_bad_files_are_skipped(tmp
             {"id": "claude-opus-5-6", "section": "main", "runtime": {"family": "opus", "effort_levels": FIVE_EFFORTS}},
         ]),
         mtime_ns=base_ns + 10_000_000,
-    )
-    # Even newer catalog with `runtime` but NO `effort_levels`: must lose to `newer-cc.json`.
-    _write_json(
-        cat_dir / "newest-no-efforts-cc.json",
-        _catalog_payload([
-            {"id": "claude-opus-5-6", "section": "main", "runtime": {"family": "opus"}},
-        ]),
-        mtime_ns=base_ns + 20_000_000,
     )
     # Even newer badges companion without `runtime`.
     _write_json(

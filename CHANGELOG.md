@@ -2,13 +2,13 @@
 
 ## Unreleased
 
-- **Read the Claude model catalog, not the badges companion file (#339).** Claude Code writes a
-  companion `*-cc.badges.json` file beside `*-cc.json` in `~/.claude/cache/model-catalog/` whose
-  models omit `runtime`. When that companion sorted first, `agr candidates` offered every Claude
-  model at `medium` only, without warning. Discovery now skips damaged or unreadable files, never
-  takes a file whose selected models carry no `runtime`, picks the newest catalog that states
-  `runtime.effort_levels` (offering models with one fixed effort or none without warning), and adds
-  one `warnings` entry per command when no file states effort levels.
+- **Offer all Claude effort levels when a badges file sits beside the model catalog (#339).**
+  `agr candidates` could offer every Claude model at `medium` only after Claude Code wrote a
+  companion `.badges.json` file alongside the catalog. `agr` now skips damaged or unreadable
+  files and ignores files without model runtime data, always reading the newest readable catalog.
+  When that catalog omits effort levels for any model, or no catalog carries runtime data,
+  `agr candidates --json`, `agr inventory`, `agr plan`, and `agr prices pending` warn once
+  instead of falling back silently.
 
 - **Clearer errors around state directories (#327).** `agr send` and `agr interrupt` waited or said that
   there is no live worker when the worker was started with another `XDG_RUNTIME_DIR`. They now stop at

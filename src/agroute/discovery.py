@@ -54,8 +54,7 @@ def _ordered_efforts(
     if not supported:
         if supports_effort is False:
             return [None]
-        fallback = default_effort.strip() if isinstance(default_effort, str) and default_effort.strip() else "medium"
-        return [fallback]
+        return [default_effort or "medium"]
     canonical = ["low", "medium", "high", "xhigh", "max"]
     return list(dict.fromkeys([e for e in canonical if e in supported] + supported))
 
@@ -142,8 +141,12 @@ def _infer_claude_tier(model_entry: dict) -> str | None:
     return parts[0] if parts else None
 
 
-_CLAUDE_NO_EFFORTS_FALLBACK_WARNING = (
-    "claude: no model catalog states effort levels, so only the default effort is offered; "
+_CLAUDE_NO_EFFORTS_WARNING = (
+    "claude: the model catalog states no effort levels, so only the default effort is offered; "
+    "run Claude Code to refresh the catalog or configure Claude candidates in agroute.toml"
+)
+_CLAUDE_PARTIAL_EFFORTS_WARNING = (
+    "claude: the model catalog omits effort levels for some models, so they fall back to the default effort; "
     "run Claude Code to refresh the catalog or configure Claude candidates in agroute.toml"
 )
 _CLAUDE_NO_CATALOG_WARNING = (
@@ -175,8 +178,9 @@ def _claude_catalog(claude_home: Path | None = None) -> tuple[list[dict], dict, 
     """The models, `config`, and any warning from the newest Claude Code model catalog.
 
     Files whose selected models carry no `runtime` (such as companion `.badges.json` files) are
-    never taken for the catalog. Among files with `runtime`, the newest one that states
-    `runtime.effort_levels` wins; damaged or unreadable files are skipped.
+    never taken for the catalog. Damaged or unreadable files are skipped. The newest readable
+    catalog whose selected models carry `runtime` wins; if any selected model omits
+    `runtime.effort_levels`, a warning is returned.
     """
     home = claude_home or _claude_home()
     catalog_dir = home / "cache" / "model-catalog"
@@ -198,11 +202,10 @@ def _claude_catalog(claude_home: Path | None = None) -> tuple[list[dict], dict, 
         dated.append((st.st_mtime_ns, path))
     dated.sort(key=lambda item: (item[0], item[1].name), reverse=True)
 
-    fallback: tuple[list[dict], dict] | None = None
     for _, path in dated:
         try:
             data = json.loads(path.read_text(encoding="utf-8", errors="replace"))
-        except (OSError, ValueError, UnicodeError):
+        except (OSError, ValueError):
             continue
         if not isinstance(data, dict):
             continue
@@ -220,13 +223,15 @@ def _claude_catalog(claude_home: Path | None = None) -> tuple[list[dict], dict, 
         selected = _select_claude_models(raw_models)
         if not any(isinstance(m.get("runtime"), dict) for m in selected):
             continue
-        if any(_claude_effort_levels(m)[1] is not None for m in selected):
-            return raw_models, config, None
-        if fallback is None:
-            fallback = (raw_models, config)
+        missing = [_claude_effort_levels(m)[1] is None for m in selected]
+        if all(missing):
+            warning = _CLAUDE_NO_EFFORTS_WARNING
+        elif any(missing):
+            warning = _CLAUDE_PARTIAL_EFFORTS_WARNING
+        else:
+            warning = None
+        return raw_models, config, warning
 
-    if fallback is not None:
-        return fallback[0], fallback[1], _CLAUDE_NO_EFFORTS_FALLBACK_WARNING
     return [], {}, _CLAUDE_NO_CATALOG_WARNING
 
 
