@@ -7,6 +7,8 @@
   and `agr send` now escape such text and show at most 500 characters. `agr send` waits up to 5 seconds
   for a worker that is ending before it refuses. Without `/proc`, an old start time in another language
   could make a running process look ended.
+  When Codex refused a message, `agr send` reported success and the message was lost. It now waits for
+  the answer and reports the refusal, or that no answer came.
 - **Run only one worker on a route (#328).** Several `agr exec` commands started at once on one route
   all ran the worker. Now one runs it. The others stop with an error that names the process number of
   the running worker, and leave its output files alone. If `agr exec` was killed and its worker still

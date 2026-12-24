@@ -35,6 +35,7 @@ EXEC_CHANNEL_FORMAT = "agroute-exec-channel-v1"
 CONTROL_FORMAT = "agroute-exec-control-v1"
 _MAX_REQUEST_BYTES = 1 << 20
 _RESPONSE_TIMEOUT_S = 15.0
+_SEND_TIMEOUT_S = 25.0  # for all answers that one message needs; `control_request` waits 30 seconds
 _SOCKET_PATH_LIMIT = 100
 _STDIN_PROMPT_WAIT_S = 3.0
 # After Claude's background tasks end, how long to wait for the follow-up turn it starts before
@@ -107,9 +108,10 @@ class WorkerChannel:
             self.eof = True
             self.cond.notify_all()
 
-    def wait_for(self, predicate, what: str):
-        if not self.cond.wait_for(lambda: predicate() or self.eof, timeout=_RESPONSE_TIMEOUT_S):
-            raise AgRouteError(f"worker did not answer {what} within {_RESPONSE_TIMEOUT_S:.0f}s")
+    def wait_for(self, predicate, what: str, until: float = math.inf):
+        timeout = max(0.0, min(_RESPONSE_TIMEOUT_S, until - time.monotonic()))
+        if not self.cond.wait_for(lambda: predicate() or self.eof, timeout=timeout):
+            raise AgRouteError(f"worker did not answer {what} within {timeout:.0f}s")
         if not predicate():
             raise AgRouteError(f"worker exited before answering {what}")
 
@@ -525,6 +527,7 @@ class CodexChannel(WorkerChannel):
 
         def on_started(msg):
             self.inflight -= 1
+            self._responses[msg["id"]] = msg  # for `send`
             turn = (msg.get("result") or {}).get("turn") or {}
             if isinstance(turn.get("id"), str) and turn["id"] not in self.done_turns:
                 self.open_turns.add(turn["id"])
@@ -616,14 +619,15 @@ class CodexChannel(WorkerChannel):
             return self._out({"type": "error", "message": err.get("message") if isinstance(err, dict) else str(err)})
         return None
 
-    def _await(self, rid: int, what: str) -> dict:
-        self.wait_for(lambda: rid in self._responses, what)
+    def _await(self, rid: int, what: str, until: float = math.inf) -> dict:
+        self.wait_for(lambda: rid in self._responses, what, until)
         return self._responses.pop(rid)
 
     def send(self, message):
+        until = time.monotonic() + _SEND_TIMEOUT_S
         with self.cond:
             # Let a pending thread or turn/start settle so the message steers the turn it started.
-            self.wait_for(lambda: self.ready and self.inflight == 0, "its pending start request")
+            self.wait_for(lambda: self.ready and self.inflight == 0, "its pending start request", until)
             if self.thread_id is None:
                 raise AgRouteError("codex worker has no open thread")
             if self.active_turn is not None:
@@ -631,15 +635,18 @@ class CodexChannel(WorkerChannel):
                 try:
                     rid = self._request("turn/steer", {"threadId": self.thread_id, "expectedTurnId": self.active_turn,
                                                        "input": [{"type": "text", "text": message}]})
-                    resp = self._await(rid, "turn/steer")
+                    resp = self._await(rid, "turn/steer", until)
                     if "error" not in resp:
                         return {"delivery": "turn/steer", "protocol": "codex-app-server"}
                     # The turn ended before the steer landed: start a new turn instead.
-                    self._start_turn(message)
+                    rid = self._start_turn(message)
                 finally:
                     self.inflight -= 1
             else:
-                self._start_turn(message)
+                rid = self._start_turn(message)
+            resp = self._await(rid, "turn/start", until)
+            if "error" in resp:
+                raise AgRouteError(f"codex refused turn/start: {resp['error']}")
             return {"delivery": "turn/start", "protocol": "codex-app-server"}
 
     def interrupt(self):
@@ -808,13 +815,16 @@ def control_request(socket_path: str | Path | None, request: dict, *, timeout: f
             client.connect(str(socket_path))
         except (FileNotFoundError, ConnectionRefusedError, OSError):
             return None
-        client.sendall(json.dumps({"format": CONTROL_FORMAT, **request}).encode("utf-8") + b"\n")
-        data = b""
-        while not data.endswith(b"\n"):
-            chunk = client.recv(65536)
-            if not chunk:
-                break
-            data += chunk
+        try:
+            client.sendall(json.dumps({"format": CONTROL_FORMAT, **request}).encode("utf-8") + b"\n")
+            data = b""
+            while not data.endswith(b"\n"):
+                chunk = client.recv(65536)
+                if not chunk:
+                    break
+                data += chunk
+        except OSError as exc:  # too late, or it ended; the worker may have the message
+            raise AgRouteError(f"agr exec did not answer: {exc}") from exc
     finally:
         client.close()
     try:
@@ -1121,24 +1131,29 @@ def deliver(config, target: dict, op: str, message: str | None, *, exec_command:
         meta = load_channel_meta(state_root, route_id) or meta
     if exec_meta_alive(meta):
         raise AgRouteError(f"send: route '{route_id}' agr exec is still finishing; retry")
-    with _route_lock(state_root, route_id):
-        meta = load_channel_meta(state_root, route_id) or meta
-        reply = control_request(socket_path, request)
-        if reply is not None and reply.get("ok"):
-            return {"route_id": route_id, "action": op, "mode": "live", **{k: v for k, v in reply.items() if k != "ok"}}
-        if reply is not None and not reply.get("closing"):
-            raise AgRouteError(f"send: {_shown(reply.get('error'))}")  # the worker may have the message already
-        ending = time.monotonic() + _ENDING_WAIT_S
+    ending = time.monotonic() + _ENDING_WAIT_S
+    closed = None  # the `agr exec` that takes no more messages; asking it again could meet its end
+    with contextlib.ExitStack() as held:
         while True:
+            held.enter_context(_route_lock(state_root, route_id))
             meta = load_channel_meta(state_root, route_id) or meta
+            reply = control_request(socket_path, request) if closed is None or meta.get("exec_process") != closed else None
+            if reply is not None and reply.get("ok"):
+                return {"route_id": route_id, "action": op, "mode": "live",
+                        **{k: v for k, v in reply.items() if k != "ok"}}
+            if reply is not None and not reply.get("closing"):
+                raise AgRouteError(f"send: {_shown(reply.get('error'))}")  # the worker may have the message already
+            if reply is not None:
+                closed = meta.get("exec_process")
             try:
+                refuse_second_worker(state_root, route_id, action="send")  # `agr exec` only logs the reason
                 if exec_meta_alive(meta):
                     raise AgRouteError(f"send: route '{route_id}' agr exec is still finishing; retry")
-                refuse_second_worker(state_root, route_id, action="send")  # `agr exec` only logs the reason
                 break
             except AgRouteError:
                 if time.monotonic() >= ending:
                     raise
+            held.close()  # other commands can go on
             time.sleep(0.1)
         if not meta.get("session_id"):
             raise AgRouteError(f"send: route '{route_id}' worker reported no session id to resume")

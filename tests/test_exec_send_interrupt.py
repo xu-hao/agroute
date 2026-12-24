@@ -14,6 +14,7 @@ from pathlib import Path
 import shlex
 import shutil
 import signal
+import socket
 import stat
 import subprocess
 import sys
@@ -1638,9 +1639,10 @@ def test_send_waits_for_a_worker_that_is_ending(harness, monkeypatch):
 
     @contextlib.contextmanager
     def lock(*args):  # another command resumes the route first, and its worker is ending when this one goes on
-        ends = len(harness.entries("stdin_eof"))
-        started.append(harness.exec(rid))
-        _wait(lambda: len(harness.entries("stdin_eof")) > ends, what="worker to end")
+        if not started:
+            ends = len(harness.entries("stdin_eof"))
+            started.append(harness.exec(rid))
+            _wait(lambda: len(harness.entries("stdin_eof")) > ends, what="worker to end")
         with real(*args):
             yield
 
@@ -1676,3 +1678,141 @@ def test_send_reports_the_error_of_a_live_worker_and_does_not_send_twice(harness
     rc, _, err = harness.cli("send", rid, "hello")
     assert rc == 1 and err == "agroute: error: send: no answer\\x1b[31m\n"
     assert harness.entries("turn_started") == ["first task"]
+
+
+def _finished_route(harness, monkeypatch) -> str:
+    monkeypatch.setenv("FAKE_STEPS", "1")
+    rid = harness.plan("claude", "claude-opus-5-5", "high")
+    assert harness.exec(rid).wait(timeout=30) == 0
+    return rid
+
+
+def _at_each_lock(monkeypatch, action) -> list:
+    """Call `action(number)` before each time that `agr send` takes the lock of the route."""
+    real, taken = exec_channel._route_lock, []
+
+    @contextlib.contextmanager
+    def lock(*args):
+        taken.append(args)
+        action(len(taken))
+        with real(*args):
+            yield
+
+    monkeypatch.setattr(exec_channel, "_route_lock", lock)
+    return taken
+
+
+def test_sends_that_wait_for_the_same_worker_do_not_wait_for_each_other(harness, monkeypatch):
+    rid = _finished_route(harness, monkeypatch)
+    monkeypatch.setattr(exec_channel, "_ENDING_WAIT_S", 1.0)
+    other, refused = subprocess.Popen(["sleep", "60"]), []
+
+    def send():
+        with pytest.raises(AgRouteError, match="already has a running worker"):
+            harness.router.send_route(rid, "hello")
+        refused.append(time.monotonic() - start)
+
+    try:
+        assert harness.cli("attach", rid, "--worker-pid", str(other.pid))[0] == 0
+        threads = [threading.Thread(target=send) for _ in range(5)]
+        start = time.monotonic()
+        for thread in threads:
+            thread.start()
+        for thread in threads:
+            thread.join(timeout=30)
+        assert len(refused) == 5 and min(refused) >= 1 and max(refused) < 3
+    finally:
+        other.kill()
+        other.wait()
+
+
+def test_send_reaches_a_worker_that_starts_while_it_waits(harness, monkeypatch):
+    rid = _finished_route(harness, monkeypatch)
+    monkeypatch.setenv("FAKE_STEPS", "40")
+    other = subprocess.Popen(["sleep", "60"])
+
+    def start_worker(number):
+        if number == 2:
+            other.kill()
+            other.wait()
+            harness.exec(rid)
+            _wait(lambda: len(harness.entries("turn_started")) == 2, what="new worker")
+
+    try:
+        assert harness.cli("attach", rid, "--worker-pid", str(other.pid))[0] == 0
+        _at_each_lock(monkeypatch, start_worker)
+        rc, sent, err = harness.cli("send", rid, "hello")
+        assert rc == 0 and sent["mode"] == "live", err
+    finally:
+        other.kill()
+        other.wait()
+
+
+def test_send_waits_for_an_exec_whose_worker_has_ended(harness, monkeypatch):
+    rid = _finished_route(harness, monkeypatch)
+    folder = harness.router.config.state_root
+    other = subprocess.Popen(["sleep", "60"])
+
+    def change(number):
+        if number == 1:
+            write_channel_meta(folder, rid, {**load_channel_meta(folder, rid),
+                                             "exec_process": capture_process_identity(other.pid)})
+        elif number == 3:
+            other.kill()
+            other.wait()
+
+    try:
+        taken = _at_each_lock(monkeypatch, change)
+        rc, resumed, err = harness.cli("send", rid, "hello")
+        assert rc == 0 and resumed["mode"] == "resumed" and len(taken) == 3, err
+        harness.wait_resumed(rid, resumed, 2)
+    finally:
+        other.kill()
+        other.wait()
+
+
+def test_send_escapes_the_stored_reason(harness):
+    rid = harness.plan("claude", "claude-opus-5-5", "high")
+    write_channel_meta(harness.router.config.state_root, rid, {
+        "format": EXEC_CHANNEL_FORMAT, "steerable": False, "reason": "\x1b[31mred" + "x" * 1000})
+    rc, _, err = harness.cli("send", rid, "hello")
+    assert rc == 1 and "without an input channel (\\x1b[31mredxxx" in err
+    assert err.endswith("...)\n") and err[:-1].isprintable() and len(err) < 700
+
+
+def test_send_reports_that_codex_refused_the_message(harness, monkeypatch):
+    monkeypatch.setenv("FAKE_STEPS", "20")
+    codex = harness.bin / "codex"
+    codex.write_text(codex.read_text().replace("import fake_host_worker\n", """import fake_host_worker
+plain = fake_host_worker.out
+def out(message):
+    result = message.get("result") or {}
+    if "turnId" in result or (result.get("turn") or {}).get("id") == "turn-2":
+        message = {"id": message["id"], "error": {"message": "x"} if "turnId" in result else "no\\x1b[31m"}
+    plain(message)
+fake_host_worker.out = out
+"""))
+    rid = harness.plan("codex", "gpt-6.2-sol", "high")
+    harness.exec(rid)
+    _wait(lambda: harness.entries("turn_started"), what="first turn")
+    rc, _, err = harness.cli("send", rid, "hello")
+    assert rc == 1 and err == "agroute: error: send: codex refused turn/start: no\\x1b[31m\n"
+    assert [entry["method"] for entry in harness.entries("stdin")][-2:] == ["turn/steer", "turn/start"]
+
+
+def test_codex_send_without_an_answer_claims_nothing_and_sends_once(monkeypatch):
+    monkeypatch.setattr(exec_channel, "_RESPONSE_TIMEOUT_S", 0.2)
+    channel, written = exec_channel.CodexChannel([], "first"), []
+    channel.bind(written.append)
+    channel.ready, channel.thread_id = True, "thread"
+    with pytest.raises(AgRouteError, match="did not answer turn/start") as error:
+        channel.send("hello")
+    assert "refused" not in str(error.value) and len(written) == 1
+
+
+def test_a_control_request_without_an_answer_gives_a_clear_error(tmp_path):
+    with socket.socket(socket.AF_UNIX) as server:
+        server.bind(str(tmp_path / "s"))
+        server.listen(1)
+        with pytest.raises(AgRouteError, match="agr exec did not answer"):
+            exec_channel.control_request(tmp_path / "s", {"op": "ping"}, timeout=0.1)
