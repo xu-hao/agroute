@@ -610,7 +610,7 @@ class AgyAdapter(AgentAdapter):
         except ImportError:
             return None
 
-        from .config import normalize_plan_slug
+        from .config import reported_plan_slug
 
         def _extract_plan(lines: list[str]) -> str | None:
             for line in lines:
@@ -622,7 +622,7 @@ class AgyAdapter(AgentAdapter):
                 except ValueError:
                     continue
                 if isinstance(obj, dict) and isinstance(obj.get("plan_tier"), str) and obj["plan_tier"].strip():
-                    canonical = normalize_plan_slug("agy", obj["plan_tier"])
+                    canonical = reported_plan_slug("agy", obj["plan_tier"])
                     if canonical is not None:
                         return canonical
             return None
@@ -1181,7 +1181,8 @@ class ClaudeAdapter(AgentAdapter):
     def probe_usage(self, cwd: Path, *, now=None) -> dict | None:
         if not shutil.which("claude"):
             raise AgRouteError("usage probe: Claude CLI is not installed")
-        from .usage import _CLAUDE_NO_RATE_LIMITS, _now_utc
+        from .config import FREE_PLAN
+        from .usage import _now_utc
 
         now_dt = _now_utc(now) if now is not None else None
         auth_info = self._probe_auth_status(cwd, now_dt=now_dt)
@@ -1191,6 +1192,18 @@ class ClaudeAdapter(AgentAdapter):
                 auth_status=auth_info["status"],
                 auth_reason=auth_info["error"],
             )
+        if auth_info is not None and auth_info.get("detected_plan") == FREE_PLAN:
+            return {"detected_plan": FREE_PLAN}
+        try:
+            return self._probe_quota(cwd, now, auth_info)
+        except AgRouteError as exc:
+            exc.plan_report = {"detected_plan": auth_info.get("detected_plan")} if auth_info is not None else None
+            raise
+
+    def _probe_quota(self, cwd: Path, now, auth_info) -> dict:
+        """The quota windows and the plan of a login that can have a subscription."""
+        from .usage import _CLAUDE_NO_RATE_LIMITS
+
         try:
             patch = self._run_quota_command(
                 CLAUDE_USAGE_ARGV, cwd, CLAUDE_PROBE_TIMEOUT_SECONDS, now, auth_info

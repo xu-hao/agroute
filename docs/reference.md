@@ -548,6 +548,18 @@ proportion to their calibrated weekly credit ceilings. Each pool reports its all
 cost divided by calibrated weekly credit). A free plan reports `0.0`; a pay-as-you-go agent
 without a subscription plan reports `1.0`.
 
+**Free plans.** When Codex, Claude or Antigravity reports a free plan, the account has no
+subscription and the agent is not available, as a target or as the host. `agr candidates` and
+`agr plan` leave it out with the reason `free plan, no subscription`, and `agr tui` shows `FREE`.
+The report decides, whatever `plan` your configuration sets. The newest report counts, also with
+`agr usage ingest` and for reports of another repository. A free report is checked again when it is
+older than `usage_stale_after_seconds`, also while the account is in use, or at once with `agr usage probe --agent AGENT`. When a paid plan
+is reported, the agent is available again. This holds for every plan name that is not free, also one
+that `agr` does not know, such as a team plan: its credit is then unknown. A Claude account counts
+as free only with a claude.ai login whose status names no other plan, so a login by API key ends the
+free plan too. A report without any plan name changes nothing, and an unknown name does not replace
+a known subscription.
+
 (credit-calibration-store)=
 Plan credit ceilings are calibrated empirically per `(agent, effective_plan, pool_group,
 window)` in `credit_calibration.json` (`format = "agroute-credit-calibration-v2"`).
@@ -707,6 +719,8 @@ candidate cells with the fields supported by the current `howhard` candidate con
 - `models`: resolved per-model quota windows and eligibility (`session_5h`, `weekly_7d`,
   `quota_group`, `eligible`, `exclusion_reason`) for every available native and CLI model.
 - `rate_limited` and `cooldown_until`: active rate-limit state and expiry timestamp.
+- `scope_availability.plan-report`: `observed_at` is the time of the newest report that named a plan.
+  This entry is not a quota window. It stands there so that older releases can still read the file.
 
 An agent adapter can resolve more than one consumed quota pool for a model, such as
 a Claude model-specific pool and a shared pool, or independent multi-provider pools such as
@@ -1791,7 +1805,7 @@ not create a howhard capability observation. JSON exposes `route_status`, `outco
   or `Tab`:
   - **`ROUTES` view (default)**: full-height `#routes` `DataTable` of active and historical model
     routes with `#route-detail` summary pane, `Enter` route detail modal, `d` decision trace, and concise per-agent
-    target status (`codex OK|BLOCKED|LOGIN|OFF · claude ... · agy ...`) in `#route-status`. `h` hides
+    target status (`codex OK|BLOCKED|LOGIN|FREE|OFF · claude ... · agy ...`) in `#route-status`. `h` hides
     non-active rows (`stale`, terminal `done`/`switched`/`cancelled`, unplanned `hh-*` receipts, and
     standalone raw rows). Filter pickers select repository (`p`), target agent
     (`a`), model (`m`), and route lifecycle, `waiting` or outcome (`s`); `?` explains keybindings, both
@@ -1905,7 +1919,7 @@ not create a howhard capability observation. JSON exposes `route_status`, `outco
     `%LEFT`, `$CAP`, `$USED`, `$RSV(nom)`, `$LIVE`, `$RSV(eff)`, `$LEFT`, and `RESETS`) across multi-pool
     quotas (`codex`, `claude/shared`, `claude/fable`, `agy/gemini`, `agy/3p`), where `STATUS`
     distinguishes `OK`, `BLOCKED` (quota, rate-limit, or credit reserve exhausted), `LOGIN` (CLI
-    authentication expired or logged out), `EXCLUDED`, and `OFF`. Rows are ordered
+    authentication expired or logged out), `FREE` (free plan without a subscription), `EXCLUDED`, and `OFF`. Rows are ordered
     left-to-right across `POOL -> ROLE -> WIN`: by default (`role filter: all`), within each
     pool `#quotas` emits `target` rows (`5h`, then `7d`) followed by `host` rows (`5h`, then
     `7d`) without a `*` suffix on `POOL`; `H` cycles the role filter across `all`, `target`
