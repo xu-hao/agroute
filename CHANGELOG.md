@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Fast lists of large route stores (#365).** With 3,000 routes the first `agr list --all` took about three
+  minutes and each later one about half a minute; both now take about three seconds, with the same output.
+  Several `agr list` and `agr tui` at once no longer stop each other with `database is locked`: reading writes
+  only when there is something new to store.
 - **Each Antigravity agent counts on the right route (#385).** An agent started without a route token was
   listed as started outside agr while its route stayed `planned`, and an agent could end up on a cancelled
   or graded route or on one of another session. A launch now belongs to one route or, when none fits, is

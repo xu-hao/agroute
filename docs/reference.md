@@ -2957,11 +2957,18 @@ The `decision_summaries` table caches lightweight `howhard` 4.0 metadata extract
 `<howhard_root>/payloads.sqlite3` (`decisions` table, refusing symlinks): a 4,000-character
 task excerpt, task/risk classification, review flags, chosen cell costs, and the first eight
 forecasts. Cell and forecast entries keep `agent`, `credit_p80_usd`, `tier`, and `pi` when
-the receipt's rows have them, and the summary keeps the receipt's `host` when it names one. A writable-store cache miss is serialized across processes, so each immutable
-`zstd`-compressed receipt blob is inflated at most once (falling back to uncompressed
-`decisions` summary columns if decompression is unavailable). Raw `decision.semantic` objects
-are released immediately and never retained in memory. Read-only cache misses are extracted
-in memory without requiring a write.
+the receipt's rows have them, and the summary keeps the receipt's `host` when it names one. Missing
+summaries are first looked up in `payloads.sqlite3` without holding a write lock, so a read makes
+no decision-cache write transaction when no new or upgraded summary would be stored (including
+absent receipts, and summary-only or un-inflatable receipts once their fallback summary is stored).
+On a writable store, new receipts are stored inside at most one write transaction. A
+`zstd`-compressed receipt that inflates is stored and never inflated again; for one that cannot be
+inflated, the uncompressed `decisions` summary columns are stored and each new process tries it again. Absent and fallback decisions are
+remembered in memory while `payloads.sqlite3` (and the decompressor) is unchanged. A process checks
+`route_index` at most once while the store is unchanged, and after its own write only when another
+process wrote in between. Raw `decision.semantic` objects are
+released immediately and never retained in memory. Read-only cache misses are extracted in memory
+without requiring a write.
 
 Beside `route_events` and `decision_summaries`, `<state_root>/routes.sqlite3` maintains small
 derived indexes for bounded list reads and direct single-route lookups: `route_index` and

@@ -491,10 +491,13 @@ def test_failed_route_commit_keeps_prior_reservations(
     original_connect = sqlite3.connect
 
     class FailedCommit(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            if isinstance(sql, str) and "INSERT INTO route_events" in sql:
+                self.saw_route_insert = True
+            return super().execute(sql, parameters)
+
         def commit(self):
-            count = getattr(self, "commit_count", 0) + 1
-            self.commit_count = count
-            if count == 2:
+            if getattr(self, "saw_route_insert", False):
                 raise sqlite3.OperationalError("injected route commit failure")
             return super().commit()
 
@@ -541,9 +544,13 @@ def test_readonly_transition_during_commit_preserves_effective_credit(
     original_connect = sqlite3.connect
 
     class ReadonlyCommit(sqlite3.Connection):
+        def execute(self, sql, parameters=()):
+            if isinstance(sql, str) and "INSERT INTO route_events" in sql:
+                self.saw_route_insert = True
+            return super().execute(sql, parameters)
+
         def commit(self):
-            self.commits = getattr(self, "commits", 0) + 1
-            if self.commits == 2:
+            if getattr(self, "saw_route_insert", False):
                 selected.chmod(0o555)
                 raise sqlite3.OperationalError("attempt to write a readonly database")
             return super().commit()
