@@ -689,18 +689,25 @@ def test_an_amended_grade_does_not_hide_an_agent_that_works_again(world, amendme
     assert world.state_of(route) == amendment["outcome"]
 
 
-@pytest.mark.parametrize("status, after", [("switched", "switched"), ("cancelled", "called_off"), ("done", "ungraded")])
+@pytest.mark.parametrize("status, after", [
+    ("switched", "switched"), ("cancelled", "called_off"), ("done", "ungraded"), ("stale", "abandoned"),
+])
 def test_a_close_does_not_hide_a_wrapped_worker_that_still_runs(world, status, after):
     route = world.plan()
     worker = world.process()
     world.attach(route, worker_process=worker)
-    world.close(route, status)
-    for limit in (None, 0):  # a bounded read loads the closed route of a live worker too
-        doc = world.snapshot(limit=limit)
-        assert doc["state_counts"]["states"]["working"] == 1, limit
-        assert [row["state"] for row in doc["routes"] if row["route_id"] == route] == ["working"], limit
+    if status == "stale":  # nor does the end of the session that planned it
+        world.record({"format": ROUTE_STALE_FORMAT, "route_id": route, "stale_at": CLOSE_AT, "reason": "exit"})
+    else:
+        world.close(route, status)
+    # A bounded read loads the closed route of a live worker too.
+    for doc in (json.loads(world.cli("list", "--json")), world.snapshot(limit=0)):
+        assert (doc["state_counts"]["states"]["working"], doc["running_verified_count"]) == (1, 1)
+        assert [(row["state"], row["run_state"], row["running_verified"]) for row in doc["routes"]
+                if row["route_id"] == route] == [("working", "running", True)]
     world.kill(worker["pid"])
     assert world.state_of(route) == after
+    assert world.snapshot()["running_verified_count"] == 0
 
 
 @pytest.mark.parametrize("host, reason", [("claude", "completed"), ("agy", "subagent_kill")])

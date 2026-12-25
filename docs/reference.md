@@ -1964,8 +1964,10 @@ and target directory) that correct it (`--status done` if the route actually ran
     contradiction with its count, then the agents started outside agr. Every route that `agr`
     planned is counted exactly once there. `Enter` on a line shows the agents that it counts.
     The `s` filter offers the same names, `Cancelled and graded` and `Started outside agr`. A route
-    with several running agents is one row. The agents started outside agr are listed while they
-    work or wait, marked `outside agr` in the `OUTCOME` column.
+    with several running agents is one row and counts once in its state. `running_verified_count`
+    counts agents, so it can differ from the `working` numbers only for such a route, and for a
+    route whose records contradict each other, which is marked. The agents started outside agr are
+    listed while they work or wait, marked `outside agr` in the `OUTCOME` column.
     Repository, agent, and model filters apply to both kinds of row, including repositories and
     models represented only by unlinked workers. The same unlinked worker seen in multiple
     repository stores appears once and remains visible when either repository is selected.
@@ -2161,29 +2163,31 @@ running state, and snapshots (`agr list --json`, `agr tui`) count running agents
     which no runtime reports. Only an open route (`routed` or `review`) is `waiting`, and only when
     runtime state shows that its native worker finished its turn and can still be messaged. Today that
     is Antigravity ({ref}`antigravity-native-agent-tracking`).
-  - `ended`: cannot continue: killed, its owning process gone, or the route settled or stale. A Codex or
-    Claude Code worker that finished its turn is also `ended`, because their runtime state does not show
-    that it can be resumed ({ref}`why <codex-claude-not-waiting>`).
+  - `ended`: cannot continue: killed, its owning process gone, or the route settled or stale with
+    no wrapped worker of it still running. A Codex or Claude Code worker that finished its turn is
+    also `ended`, because their runtime state does not show that it can be resumed
+    ({ref}`why <codex-claude-not-waiting>`).
   - `planned`: no launch linked.
   - `unknown`.
 - `run_evidence`: `deterministic` when the state comes from process identity or runtime-emitted
   host instrumentation (`agroute-agent-event-v1` records linked by `route_id`, or adapter
   tracker scans of runtime state); `model` when it rests only on model-performed steps (no launch
   recorded, a recorded `subagent_id` or worker name, an `ended` marker, or `agr close`), and `null`
-  only when `run_state` is `unknown`. Linked agent events take precedence over `agr close`.
+  only when `run_state` is `unknown`. Linked agent events, and a wrapped worker that still runs,
+  take precedence over `agr close`.
 - `run_source`: the source behind `run_state` (`process`, `hook:<event>[:<tool>]`,
   `state:<what was read>`, `agr close`, `agr attach`, or `hook`).
-- `running_verified_count`: live wrapped (`agr exec`) workers plus native agents whose latest
-  event (by `at`, `ended` winning a tie) is `started`, including agents that no route links, while
-  their session can still be alive ({ref}`agent-states`). A `started` later than an `ended` means
-  the agent resumed and counts again. When a hook recorded the end of a route and no end of its
-  agent, an agent that started before that end does not count either.
+- `running_verified_count`: live wrapped (`agr exec`) workers, also those of a closed, graded or
+  stale route, plus native agents whose latest event (by `at`, `ended` winning a tie) is
+  `started`, including agents that no route links, while their session can still be alive
+  ({ref}`agent-states`). A `started` later than an `ended` means the agent resumed and counts
+  again. When a hook recorded the end of a route and no end of its agent, an agent that started
+  before that end does not count either.
 - `running_reported_count`: open routes whose running state is model-reported only.
 - `waiting_count`: routes whose `run_state` is `waiting`. A waiting worker is never in a running count,
   and one that no route links is not in `waiting_count`.
 - `running_verified`: on every route row, `true` when `running_verified_count` rests on that route:
-  a live wrapped worker on a `routed` or `review` route, or a running native agent linked to it,
-  whatever the route's status.
+  a live wrapped worker or a running native agent linked to it, whatever the route's status.
 - `unrouted_agents`: the running native agents no route links (`host`, `agent_id`, `source`, `at`,
   `state`); `waiting_unrouted_agents` holds those that wait.
 
