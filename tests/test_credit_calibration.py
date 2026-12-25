@@ -407,6 +407,86 @@ def test_amends_measurement_corrections_and_execution_usage_fallback(tmp_path):
     assert s5["calibrated_credit_usd"] == pytest.approx((0.20 * 18.0 + 2.00) / (0.20 + 0.10))
 
 
+def test_a_correction_of_a_correction_counts_in_calibration(tmp_path):
+    _seed_models()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    state_dir = repo / ".git" / "agroute"
+    hh_dir = repo / ".git" / "howhard"
+    hh_dir.mkdir(parents=True)
+
+    cfg = repo / "agroute.toml"
+    cfg.write_text('[agents.claude]\nplan = "pro-20"\nhost_reserve_pct = 0.0\n', encoding="utf-8")
+    router = Router(cfg, project=repo, state_directory=state_dir, include_user_config=False)
+
+    # The run is graded at 12:10 without a cost; its correction names the grade and carries 0.30, and a
+    # correction of that correction carries 1.20. The last correction counts: the run costs 1.20 + 0.80.
+    router.usage_set(
+        "claude", session_used_pct=5.0, session_reset_at="2026-11-12T17:00:00Z", now="2026-11-12T12:00:00Z",
+    )
+    _append_jsonl(hh_dir / "pending.jsonl", {
+        "id": "claude-obs-1", "model": "claude/claude-sonnet-5-5", "effort": "high",
+        "outcome": "clean", "observed_at": "2026-11-12T12:10:00Z",
+    })
+    _append_jsonl(hh_dir / "pending.jsonl", {
+        "id": "claude-obs-1-fix-1", "amends": "claude-obs-1", "observed_at": "2026-11-12T12:20:00Z",
+        "measurement_corrections": {"cost_usd": 0.30},
+    })
+    _append_jsonl(hh_dir / "pending.jsonl", {
+        "id": "claude-obs-1-fix-2", "amends": "claude-obs-1-fix-1", "observed_at": "2026-11-12T12:22:00Z",
+        "measurement_corrections": {"cost_usd": 1.20},
+    })
+    _append_jsonl(hh_dir / "pending.jsonl", {
+        "id": "claude-obs-2", "model": "claude/claude-sonnet-5-5", "effort": "high",
+        "outcome": "clean", "observed_at": "2026-11-12T12:15:00Z",
+        "execution_usage": {"provenance": {"completed": True}, "segments": [{"estimated_cost": {"usd": 0.80}}]},
+    })
+
+    router.usage_set(
+        "claude", session_used_pct=15.0, session_reset_at="2026-11-12T17:00:00Z", now="2026-11-12T12:25:00Z",
+    )
+    shown = router.usage_show(agent="claude", now="2026-11-12T12:25:00Z")
+    s5 = shown["agents"]["claude"]["credit_calibration"]["shared"]["session_5h"]
+    assert s5["matched_intervals"] == 1
+    assert s5["calibrated_credit_usd"] == pytest.approx((0.20 * 18.0 + 2.00) / (0.20 + 0.10))
+
+
+def test_a_correction_read_before_its_row_counts_in_calibration(tmp_path):
+    _seed_models()
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    state_dir = repo / ".git" / "agroute"
+    hh_dir = repo / ".git" / "howhard"
+    hh_dir.mkdir(parents=True)
+
+    cfg = repo / "agroute.toml"
+    cfg.write_text('[agents.claude]\nplan = "pro-20"\nhost_reserve_pct = 0.0\n', encoding="utf-8")
+    router = Router(cfg, project=repo, state_directory=state_dir, include_user_config=False)
+
+    # outcomes.jsonl is read before pending.jsonl, so the correction comes first. It names the graded row
+    # that has no cost; the row is priced by the correction, and the total is 1.20 + 0.80.
+    router.usage_set("claude", session_used_pct=5.0, session_reset_at="2026-11-12T17:00:00Z", now="2026-11-12T12:00:00Z")
+    _append_jsonl(hh_dir / "outcomes.jsonl", {
+        "id": "claude-obs-1-fix", "amends": "claude-obs-1", "observed_at": "2026-11-12T12:25:00Z",
+        "measurement_corrections": {"cost_usd": 1.20},
+    })
+    _append_jsonl(hh_dir / "pending.jsonl", {
+        "id": "claude-obs-1", "model": "claude/claude-sonnet-5-5", "effort": "high",
+        "outcome": "clean", "observed_at": "2026-11-12T12:10:00Z",
+    })
+    _append_jsonl(hh_dir / "pending.jsonl", {
+        "id": "claude-obs-2", "model": "claude/claude-sonnet-5-5", "effort": "high",
+        "outcome": "clean", "observed_at": "2026-11-12T12:15:00Z",
+        "execution_usage": {"provenance": {"completed": True}, "segments": [{"estimated_cost": {"usd": 0.80}}]},
+    })
+
+    router.usage_set("claude", session_used_pct=15.0, session_reset_at="2026-11-12T17:00:00Z", now="2026-11-12T12:30:00Z")
+    shown = router.usage_show(agent="claude", now="2026-11-12T12:30:00Z")
+    s5 = shown["agents"]["claude"]["credit_calibration"]["shared"]["session_5h"]
+    assert s5["matched_intervals"] == 1
+    assert s5["calibrated_credit_usd"] == pytest.approx((0.20 * 18.0 + 2.00) / (0.20 + 0.10))
+
+
 def test_straddling_routes_unpriced_observations_and_outliers_are_skipped(tmp_path):
     _seed_models()
     repo = tmp_path / "repo"
