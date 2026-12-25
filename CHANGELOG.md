@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Link Claude subagents from the first transcript message when no hook record exists (#351).**
+  `ClaudeNativeTracker` now reads the first `user` record of `agent-<id>.jsonl` (up to 1 MB, cached
+  by file identity) and links the agent when it names one unquoted route token for a known route
+  owned by the same session.
 - **Flag cancelled routes that carry a graded observation and block reusing a cancelled route's decision (#352).**
   `agr plan` without `--replaces` now refuses to reuse a `decision_id` from a `cancelled` route
   (checking other registered stores read-only without waiting before taking the usage lock, and
