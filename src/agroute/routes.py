@@ -1331,6 +1331,7 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
                 "host": host,
                 "agent_id": agent_id,
                 "route_id": route_id,
+                "route_from_first_message": route_id is not None and rec.get("route_source") == "first_message",
                 "owner_session_id": None,
                 "model": None,
                 "max_turn": 0,
@@ -1342,6 +1343,9 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
             buckets[key] = bucket
         if bucket["route_id"] is None and route_id is not None:
             bucket["route_id"] = route_id
+            bucket["route_from_first_message"] = rec.get("route_source") == "first_message"
+        elif route_id is not None and route_id == bucket["route_id"] and rec.get("route_source") != "first_message":
+            bucket["route_from_first_message"] = False
         for field in ("owner_session_id", "model"):
             if bucket[field] is None and isinstance(rec.get(field), str):
                 bucket[field] = rec[field]
@@ -2328,15 +2332,19 @@ def load_repository_routes(
 
 
 def _validate_agent_routes(agent_states: dict[tuple[str, str], dict], records: _RouteRecords) -> None:
-    """Drop `route_id` on any agent whose route is unknown, owned by another session, or already linked."""
+    """Apply strict linking rules only to first-message-only links; recorded links stay as-is."""
     plan_by_route = {
         rec["route_id"]: rec for rec in records.plans if isinstance(rec.get("route_id"), str)
     }
-    claimed_by_route: dict[str, tuple[str, str]] = {}
-    for key in sorted(agent_states):
-        state = agent_states[key]
+    recorded_routes = {
+        state["route_id"]
+        for state in agent_states.values()
+        if state.get("route_id") and not state.get("route_from_first_message")
+    }
+    candidates_by_route: dict[str, list[dict]] = {}
+    for state in agent_states.values():
         route_id = state.get("route_id")
-        if not route_id:
+        if not route_id or not state.get("route_from_first_message"):
             continue
         plan_rec = plan_by_route.get(route_id)
         if plan_rec is None:
@@ -2350,13 +2358,14 @@ def _validate_agent_routes(agent_states: dict[tuple[str, str], dict], records: _
             state["route_id"] = None
             continue
         attached = records.subagent_by_route.get(route_id)
-        if attached is not None and attached != state.get("agent_id"):
+        if (attached is not None and attached != state.get("agent_id")) or route_id in recorded_routes:
             state["route_id"] = None
             continue
-        if route_id in claimed_by_route and claimed_by_route[route_id] != key:
-            state["route_id"] = None
-            continue
-        claimed_by_route[route_id] = key
+        candidates_by_route.setdefault(route_id, []).append(state)
+    for states in candidates_by_route.values():
+        if len(states) > 1:
+            for state in states:
+                state["route_id"] = None
 
 
 def _report_agents(agent_states, capture_root, state_root, repository_id, agents_out, agents_detail_out) -> None:
@@ -2696,6 +2705,7 @@ class _Repository:
 
     def build(self, alive, *, detail: bool) -> list[dict]:
         records = self.records(detail=detail)
+        _validate_agent_routes(self.agent_states, records)
         decision_ids = [rec.get("decision_id") for rec in records.plans if isinstance(rec.get("decision_id"), str)]
         decision_ids.extend(ev["decision_id"] for ev in self.shown_decisions)
         c = _Correlation(

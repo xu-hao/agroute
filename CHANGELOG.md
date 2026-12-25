@@ -3,10 +3,10 @@
 ## Unreleased
 
 - **Link Claude subagents from the first transcript message when no hook record exists (#351).**
-  `ClaudeNativeTracker` now reads the single `agroute-route: route-<12 hex>` line from the first
-  `user` record of `agent-<id>.jsonl` (bounded to the first line, once per refresh), and route
-  correlation enforces that the route is known, its owner session matches the session that started
-  the agent, and no other agent is already linked to it.
+  `ClaudeNativeTracker` now reads the first complete `user` record of `agent-<id>.jsonl` (cached by
+  file identity) when no hook record links the agent. A first-message link applies only when one
+  unquoted route token is named, the route is known, its owner session matches, and no recorded link
+  or competing first-message agent claims the same route.
 
 ## 0.17.0 — 2026-12-25
 

@@ -1140,7 +1140,7 @@ def test_first_message_route_links_without_hook_and_enforces_strict_rules(
 
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(runtime.projects.parent))
     monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(runtime.state))
-    _, _, router, _ = repo
+    root, _, router, _ = repo
 
     dec = {"decision_id": "b" * 64, "chosen": {"model": "claude/claude-opus-5-5", "effort": "high"}}
     r_ok = router.plan("claude", dec, prompt="ok", session_id=SESSION)["route_id"]
@@ -1174,4 +1174,64 @@ def test_first_message_route_links_without_hook_and_enforces_strict_rules(
     assert by_route[r_taken]["route_status"] == "routed"
     assert by_route[r_taken]["run_state"] == "ended"
     assert snap["unrouted_agents"] == []
+
+    # Also verify via build_snapshot and `agr list --json`
+    from agroute.routes import build_snapshot
+    bsnap = build_snapshot(router, all_repos=False)
+    b_by_route = {r["route_id"]: r for r in bsnap["routes"]}
+    assert b_by_route[r_ok]["run_state"] == "ended"
+    assert b_by_route[r_quoted]["run_state"] == "ended"
+    assert bsnap["unrouted_agents"] == []
+
+    # Competing first-message agents: neither links
+    from agroute.routes import load_repository_routes
+    agents_detail: list[dict] = []
+    load_repository_routes(root, router.config.state_root, "repo", agents_detail_out=agents_detail)
+    by_agent = {a["agent_id"]: a for a in agents_detail}
+    assert by_agent["ag_ok"]["route_id"] == r_ok
+    assert by_agent["ag_quoted"]["route_id"] == r_quoted
+    assert by_agent["ag_two"]["route_id"] is None
+    assert by_agent["ag_unknown"]["route_id"] is None
+    assert by_agent["ag_wrong_sess"]["route_id"] is None
+    assert by_agent["ag_taken_1"]["route_id"] is None
+    assert by_agent["ag_taken_2"]["route_id"] is None
+
+
+def test_recorded_hook_and_other_host_links_preserved_without_owner_session(repo, monkeypatch, capsys):
+    from agroute.routes import load_repository_routes
+    root, _, router, _ = repo
+    dec = {"decision_id": "c" * 64, "chosen": {"model": "claude/claude-opus-5-5", "effort": "high"}}
+    r_hook = router.plan("claude", dec, prompt="hook")["route_id"]
+    _hook(monkeypatch, capsys, repo, "post-tool", _agent_post("async_launched", agent_id="ag_hook", token=r_hook))
+    agents_detail: list[dict] = []
+    load_repository_routes(root, router.config.state_root, "repo", agents_detail_out=agents_detail)
+    by_agent = {a["agent_id"]: a for a in agents_detail}
+    assert by_agent["ag_hook"]["route_id"] == r_hook
+
+
+def test_first_message_route_cached_across_refreshes_and_incomplete_line_retried(runtime):
+    meta_path = runtime.meta("ag_cache", session=SESSION)
+    transcript = meta_path.parent / "agent-ag_cache.jsonl"
+    # Incomplete first line (no trailing newline) must not be cached as "no route"
+    transcript.write_text('{"type": "user", "message": {"content": "hi', encoding="utf-8")
+    events_1 = runtime.tracker().scan([SESSION])
+    assert events_1[0]["route_id"] is None
+
+    # Complete the first line
+    transcript.write_text(
+        json.dumps({"type": "user", "message": {"role": "user", "content": "hi\n\nagroute-route: route-1234567890ab"}}) + "\n",
+        encoding="utf-8",
+    )
+    with _counted_reads(transcript) as read:
+        events_2 = runtime.tracker().scan([SESSION])
+    assert events_2[0]["route_id"] == "route-1234567890ab"
+    assert read[0] > 0
+
+    # Append to transcript and rescan: first line must not be re-read
+    with transcript.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"type": "assistant", "message": {"content": "done"}}) + "\n")
+    with _counted_reads(transcript) as read:
+        events_3 = runtime.tracker().scan([SESSION])
+    assert events_3[0]["route_id"] == "route-1234567890ab"
+    assert read[0] == 0
 
