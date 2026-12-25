@@ -2492,7 +2492,9 @@ def _plan_routes(c: _Correlation, plans: list[dict]) -> list[dict]:
         waiting_agents = [a for a in route_agents if a.get("resumable")]
         if ended_record is not None and not _ends_one_agent(ended_record, route_agents, c.agent_ends, c.agent_starts):
             ended_at = _event_time(ended_record.get("ended_at"))
-            route_agents = [a for a in route_agents if a["state"] != "running" or _event_time(a.get("at")) > ended_at]
+            past = [a for a in route_agents if a["state"] == "running" and _event_time(a.get("at")) <= ended_at]
+            c.stopped.update((a["host"], a["agent_id"]) for a in past)  # they count in no running number either
+            route_agents = [a for a in route_agents if a not in past]
             # A scan time says when the agent was looked at, not that it ran after the recorded end.
             waiting_agents = [
                 a for a in waiting_agents if not isinstance(a.get("at"), ScanTime) and _event_time(a.get("at")) > ended_at
@@ -3651,6 +3653,9 @@ def _selected_routes(
     agent_states: list[dict] = []
     for repository in repositories:
         routes.extend(repository.build(alive, detail=detail))
+    # The hooks copy an agent's events to each repository of its session: what one of them stops, all do.
+    stopped = set().union(*(repository.stopped for repository in repositories))
+    for repository in repositories:
         reported: list[dict] = []
         _report_agents(
             repository.agent_states, repository.capture_root, repository.state_root, repository.repository_id,
@@ -3658,7 +3663,7 @@ def _selected_routes(
         )
         agent_states.extend(
             a for a in reported
-            if a["state"] != "running" or (a["host"], a["agent_id"]) not in repository.stopped
+            if a["state"] != "running" or (a["host"], a["agent_id"]) not in stopped
         )
     routes.sort(key=lambda r: (r["created_at"], r["route_id"]), reverse=True)
     wrapped_live = _wrapped_live(routes)

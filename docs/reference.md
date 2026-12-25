@@ -2176,7 +2176,8 @@ running state, and snapshots (`agr list --json`, `agr tui`) count running agents
 - `running_verified_count`: live wrapped (`agr exec`) workers plus native agents whose latest
   event (by `at`, `ended` winning a tie) is `started`, including agents that no route links, while
   their session can still be alive ({ref}`agent-states`). A `started` later than an `ended` means
-  the agent resumed and counts again.
+  the agent resumed and counts again. When a hook recorded the end of a route and no end of its
+  agent, an agent that started before that end does not count either.
 - `running_reported_count`: open routes whose running state is model-reported only.
 - `waiting_count`: routes whose `run_state` is `waiting`. A waiting worker is never in a running count,
   and one that no route links is not in `waiting_count`.

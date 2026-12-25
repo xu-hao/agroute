@@ -22,6 +22,8 @@
     graded ones among them, no longer count as running. `SessionEnd` records the end of the
     session's open agents, and a hook names the session's process on a `started` record.
   - A finished second launch of a route no longer ends it while the first agent works.
+  - Once a hook records the end of a route, an agent that started before it is no longer counted as
+    running, also when the hook names no agent, as Codex `close_agent` by path.
 - **No state or outcome word is cut in 80 columns (#367).** `agr list` cut `cancelled` to `cancelle`
   and `agr tui` cut `interrupted!` to `interru…`; both now show every word whole with its mark.
 - **Start a hanging or failing `agy models` once per command, not up to four times (#388).**
