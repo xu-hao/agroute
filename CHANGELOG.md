@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **`agr` no longer drops its own locks (#398).** When `agr tui` and other commands with several threads
+  checked whether a store had changed, they could lose the lock of a write in progress. A second program
+  could then write at the same time and damage the store. The check now leaves the lock in place.
 - **Antigravity agents keep their right state after an end or a kill (#399).** A finished agent could read
   `working` again when the report of its start came late, a kill ended routes whose agent had never
   started, and the route of a killed agent could stay open when it named no session. All three now

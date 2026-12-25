@@ -30,7 +30,6 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import sqlite3
 import stat
 import tempfile
@@ -39,7 +38,9 @@ from typing import BinaryIO, TypeVar
 from .files import expand_path
 from .proc_locks import ProcLocksSnapshot, lock_held, read_proc_locks
 from .routes import AGENT_EVENT_FORMAT, ScanTime
-from .source_reads import KEPT, SourceReads, _KEPT_LOCK, db_change_stamp, file_stamp, kept, listing
+from .source_reads import (
+    KEPT, SourceReads, _KEPT_LOCK, connect_db, copy_db_file, db_change_stamp, file_stamp, kept, listing, read_db_file,
+)
 from .validation import format_timestamp
 
 T = TypeVar("T")
@@ -230,27 +231,11 @@ def _highest_numbered_sqlite(directory: Path, pattern: re.Pattern[str]) -> Path 
 
 def _file_version_stamp(path: Path, *, head_bytes: int, tail_bytes: int = 0) -> tuple[object, ...] | None:
     """Capture `(dev, ino, size, mtime_ns, head, tail)` of a regular non-symlink file."""
-    if path.is_symlink() or not path.is_file():
-        return None
-    fd = -1
     try:
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(path, flags)
-        st = os.fstat(fd)
-        head = os.read(fd, head_bytes) if head_bytes > 0 else b""
-        tail = b""
-        if tail_bytes > 0 and st.st_size > 0:
-            os.lseek(fd, max(0, st.st_size - tail_bytes), os.SEEK_SET)
-            tail = os.read(fd, tail_bytes)
-        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, head, tail)
+        st, head, tail = read_db_file(path, head=head_bytes, tail=tail_bytes, follow_symlinks=False)
     except OSError:
         return None
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, head, tail)
 
 
 def _sqlite_state_fingerprint(
@@ -310,19 +295,11 @@ def _query_sqlite_zero_write(
         pre_stamp, active_sidecars, shm_present = pre
 
         if not active_sidecars:
-            con: sqlite3.Connection | None = None
             try:
-                con = sqlite3.connect(
-                    f"{db_path.resolve().as_uri()}?mode=ro&immutable=1",
-                    uri=True,
-                    timeout=2.0,
-                )
-                result = query_fn(con)
+                with connect_db(db_path, f"{db_path.resolve().as_uri()}?mode=ro&immutable=1", uri=True, timeout=2.0) as con:
+                    result = query_fn(con)
             except (sqlite3.Error, OSError):
                 return None
-            finally:
-                if con is not None:
-                    con.close()
             post = _sqlite_state_fingerprint(db_path)
             if post is None:
                 return None
@@ -332,15 +309,10 @@ def _query_sqlite_zero_write(
 
         active_suffixes = {suffix for suffix, _, _ in active_sidecars}
         if active_suffixes == {"-wal"} and shm_present:
-            con = None
             try:
-                con = sqlite3.connect(
-                    f"{db_path.resolve().as_uri()}?mode=ro",
-                    uri=True,
-                    timeout=2.0,
-                )
-                con.execute("PRAGMA query_only = ON")
-                return query_fn(con)
+                with connect_db(db_path, f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0) as con:
+                    con.execute("PRAGMA query_only = ON")
+                    return query_fn(con)
             except sqlite3.OperationalError:
                 # If a live WAL writer checkpoints, closes, and unlinks -wal/-shm between
                 # _sqlite_state_fingerprint() and query_fn(con)'s first statement, SQLite's Unix
@@ -351,9 +323,6 @@ def _query_sqlite_zero_write(
                 continue
             except (sqlite3.Error, OSError):
                 return None
-            finally:
-                if con is not None:
-                    con.close()
 
         db_size = pre_stamp[0][2]
         sidecars_size = sum(size for _, _, size in active_sidecars)
@@ -364,28 +333,19 @@ def _query_sqlite_zero_write(
         ):
             if "-wal" in active_suffixes:
                 return None
-            con = None
             try:
-                con = sqlite3.connect(
-                    f"{db_path.resolve().as_uri()}?mode=ro",
-                    uri=True,
-                    timeout=2.0,
-                )
-                con.execute("PRAGMA query_only = ON")
-                return query_fn(con)
+                with connect_db(db_path, f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0) as con:
+                    con.execute("PRAGMA query_only = ON")
+                    return query_fn(con)
             except (sqlite3.Error, OSError):
                 return None
-            finally:
-                if con is not None:
-                    con.close()
 
         with tempfile.TemporaryDirectory(prefix="agroute-codex-ro-") as tmp_dir:
             snap_db = Path(tmp_dir) / db_path.name
-            con = None
             try:
-                shutil.copyfile(db_path, snap_db)
+                copy_db_file(db_path, snap_db)
                 for suffix, sidecar, _ in active_sidecars:
-                    shutil.copyfile(sidecar, Path(tmp_dir) / (db_path.name + suffix))
+                    copy_db_file(sidecar, Path(tmp_dir) / (db_path.name + suffix))
             except FileNotFoundError:
                 # A sidecar disappeared during checkpoint truncation; retry for a fresh stamp.
                 continue
@@ -399,14 +359,11 @@ def _query_sqlite_zero_write(
                 continue
 
             try:
-                con = sqlite3.connect(f"{snap_db.as_uri()}?mode=ro", uri=True, timeout=2.0)
-                con.execute("PRAGMA query_only = ON")
-                return query_fn(con)
+                with connect_db(snap_db, f"{snap_db.as_uri()}?mode=ro", uri=True, timeout=2.0) as con:
+                    con.execute("PRAGMA query_only = ON")
+                    return query_fn(con)
             except (sqlite3.Error, OSError):
                 return None
-            finally:
-                if con is not None:
-                    con.close()
     return None
 
 

@@ -10,10 +10,13 @@ stamp is the one the result was read under, so a changed source is read again.
 from __future__ import annotations
 
 from collections.abc import Callable, Hashable
+from contextlib import contextmanager
+import errno
 import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import stat
 import threading
 import time
@@ -84,24 +87,113 @@ class SourceReads:
         return self.once(("fresh", key), lambda: kept(key, stamp, load))
 
 
+_DB_LOCK = threading.Lock()
+_HELD_DBS: dict[str, list[Any]] = {}  # resolved db path -> [open_connections, {(dev, ino): fd}, [extra_fds]]
+
+
+def _db_key(path: Path) -> str:
+    resolved = os.path.realpath(path)
+    return resolved[:-4] if resolved.endswith("-shm") else resolved
+
+
+def _pread(fd: int, head: int, tail: int) -> tuple[os.stat_result, bytes, bytes]:
+    st = os.fstat(fd)
+    return (
+        st,
+        os.pread(fd, head, 0) if head else b"",
+        os.pread(fd, tail, max(0, st.st_size - tail)) if tail and st.st_size else b"",
+    )
+
+
+@contextmanager
+def hold_db(path: Path):
+    """Hold `path` so direct opens of it or its `-shm` are not closed while a SQLite connection is open."""
+    key = _db_key(path)
+    with _DB_LOCK:
+        entry = _HELD_DBS.setdefault(key, [0, {}, []])
+        entry[0] += 1
+    try:
+        yield entry
+    finally:
+        with _DB_LOCK:
+            entry[0] -= 1
+            if entry[0] == 0:
+                _HELD_DBS.pop(key)
+                # Close under _DB_LOCK so every fd closes before any new connection can take a lock.
+                for fd in (*entry[1].values(), *entry[2]):
+                    try:
+                        os.close(fd)
+                    except OSError:
+                        pass
+
+
+@contextmanager
+def connect_db(path: Path, database: str | Path | None = None, **kwargs):
+    """Open a SQLite connection on `path` while holding its registry count."""
+    with hold_db(path):
+        con = sqlite3.connect(path if database is None else database, **kwargs)
+        try:
+            yield con
+        finally:
+            con.close()
+
+
+@contextmanager
+def _db_fd(path: Path, *, follow_symlinks: bool = False):
+    st = os.stat(path) if follow_symlinks else os.lstat(path)
+    if not follow_symlinks and stat.S_ISLNK(st.st_mode):
+        raise OSError(errno.ELOOP, "symbolic link", str(path))
+    if not stat.S_ISREG(st.st_mode):
+        raise OSError(errno.EINVAL, "not a regular file", str(path))
+    ino_key = (st.st_dev, st.st_ino)
+    with hold_db(path) as entry:
+        with _DB_LOCK:
+            fd = entry[1].get(ino_key)
+        if fd is None:
+            flags = os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | (0 if follow_symlinks else getattr(os, "O_NOFOLLOW", 0))
+            fd = os.open(path, flags)
+            try:
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode):
+                    raise OSError(errno.EINVAL, "not a regular file", str(path))
+            except BaseException:
+                os.close(fd)
+                raise
+            actual_key = (fst.st_dev, fst.st_ino)
+            with _DB_LOCK:
+                if actual_key not in entry[1]:
+                    entry[1][actual_key] = fd
+                else:
+                    entry[2].append(fd)
+        yield fd
+
+
+def read_db_file(
+    path: Path, *, head: int = 0, tail: int = 0, follow_symlinks: bool = False,
+) -> tuple[os.stat_result, bytes, bytes]:
+    """Read `(fstat, head_bytes, tail_bytes)` of a regular DB/sidecar file without closing it while held."""
+    with _db_fd(path, follow_symlinks=follow_symlinks) as fd:
+        return _pread(fd, head, tail)
+
+
+def copy_db_file(src: Path, dst: Path) -> None:
+    """Copy a regular DB/sidecar file via `pread` without closing `src` while a connection is open."""
+    with _db_fd(src, follow_symlinks=False) as fd, open(dst, "wb") as out:
+        offset = 0
+        while chunk := os.pread(fd, 65536, offset):
+            out.write(chunk)
+            offset += len(chunk)
+
+
 def _file_stamp(path: Path, head: int, tail: int, with_mtime: bool) -> tuple | None | bool:
     """`(dev, ino, size, mtime, head, tail)` of one file; `False` when absent, `None` when unreadable."""
-    fd = -1
     try:
-        if stat.S_ISLNK(os.lstat(path).st_mode):
-            return None  # a symlinked file is never followed, so its stamp says nothing
-        fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | getattr(os, "O_NOFOLLOW", 0))  # a FIFO: no wait, no stamp
-        st = os.fstat(fd)
-        first = os.pread(fd, head, 0)
-        last = os.pread(fd, tail, max(0, st.st_size - tail)) if tail and st.st_size else b""
+        st, first, last = read_db_file(path, head=head, tail=tail, follow_symlinks=False)
         return (st.st_dev, st.st_ino, st.st_size, (st.st_mtime_ns, st.st_ctime_ns) if with_mtime else None, first, last)
     except FileNotFoundError:
         return False
     except OSError:
         return None
-    finally:
-        if fd >= 0:
-            os.close(fd)
 
 
 def db_change_stamp(db_path: Path) -> tuple | None:
