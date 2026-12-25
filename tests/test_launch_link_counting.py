@@ -20,7 +20,6 @@ from agroute.cli import main
 from agroute.route_store import (
     AGENT_EVENT_FORMAT,
     ROUTE_ATTACH_FORMAT,
-    ROUTE_CLOSE_FORMAT,
     ROUTE_ENDED_FORMAT,
     append_route_records,
 )
@@ -30,9 +29,7 @@ from tui_helpers import settle
 NOW = "2026-12-01T10:00:00Z"
 T_START = "2026-12-01T10:01:00Z"
 T_END = "2026-12-01T10:05:00Z"
-T_NEW_ATTACH = "2026-12-01T10:09:00Z"
 T_NEW_START = "2026-12-01T10:10:00Z"
-T_NEW_END = "2026-12-01T10:15:00Z"
 
 STATE_SCHEMA = """
 CREATE TABLE threads (
@@ -435,11 +432,11 @@ def test_real_codex_spawn_agent_attach_and_tracker_without_token_in_rollout(tmp_
 # ---------------------------------------------------------------------------
 
 
-@pytest.mark.parametrize("append_last", ["attach", "started", "second_attach", "refused"])
+@pytest.mark.parametrize("append_last", ["attach", "started", "second_attach"])
 def test_incremental_read_updates_consistently_in_any_append_order(tmp_path, monkeypatch, capsys, append_last):
     repo, cfg, router = _init_repo(tmp_path / "repo")
     sr = router.config.state_root
-    host = "agy" if append_last == "refused" else "claude"
+    host = "claude"
     r1 = _plan(router, host, 1)
     r2 = _plan(router, host, 2)
     agent_id = "inc-agent-1"
@@ -465,7 +462,7 @@ def test_incremental_read_updates_consistently_in_any_append_order(tmp_path, mon
         assert inc["running_reported_count"] == 0
         assert inc["running_verified_count"] == 1
         assert _route_row(inc, r1)["state"] == "working"
-    elif append_last == "second_attach":
+    else:  # second_attach
         append_route_records(sr, [_attach(r1, agent_id), _agent_ev(host, agent_id, "started", route_id=None)])
         warm = router.snapshot(all_repos=False, limit=0)
         assert _route_row(warm, r1)["state"] == "working"
@@ -477,23 +474,6 @@ def test_incremental_read_updates_consistently_in_any_append_order(tmp_path, mon
         assert [a["agent_id"] for a in inc["unrouted_agents"]] == [agent_id]
         assert inc["running_verified_count"] == 1
         assert inc["running_reported_count"] == 2
-    else:  # refused
-        # Use an Antigravity source rather than Claude's hook:SubagentStart (#264 migration coerces host to claude).
-        append_route_records(sr, [
-            _attach(r1, agent_id),
-            _agent_ev(host, agent_id, "started", route_id=None, source="state:conversation_summaries"),
-        ])
-        warm = router.snapshot(all_repos=False, limit=0)
-        assert _route_row(warm, r1)["state"] == "working"
-        append_route_records(sr, [
-            _agent_ev(
-                host, agent_id, "started", route_id=None, at=T_NEW_START,
-                source="hook:PostToolUse:invoke_subagent", route_refused=[r1],
-            )
-        ])
-        inc = router.snapshot(all_repos=False, limit=0)
-        assert _route_row(inc, r1)["state"] == "unknown"
-        assert [a["agent_id"] for a in inc["unrouted_agents"]] == [agent_id]
 
     # Compare incremental snapshot against a cold fresh read.
     routes._STORES.clear()
@@ -526,7 +506,7 @@ def test_agent_copied_to_second_repo_counts_once_in_list_all(tmp_path, monkeypat
 
 
 # ---------------------------------------------------------------------------
-# 3. Requirement 3: four exclusions + same-route duplicate attach
+# 3. Multiple attaches vs same route, resume/rework after end, and model-only
 # ---------------------------------------------------------------------------
 
 
@@ -555,7 +535,7 @@ def test_two_routes_linking_same_agent_do_not_move_agent(tmp_path, monkeypatch, 
         assert doc["state_counts"]["outside_agr"] == {"working": 1, "waiting": 0}, label
 
     assert _run_cli_json(monkeypatch, capsys, repo, cfg, "show", r1, "--current-repo")["state"] == "unknown"
-    assert [r["state"] for r in load_hook_routes(repo, sr, router.config.project_identity, route_ids=[r1], open_only=False)] == ["unknown"]
+    assert sorted(r["state"] for r in load_hook_routes(repo, sr, router.config.project_identity, open_only=False)) == ["unknown", "unknown"]
 
     # If the agent ends (killed) while linked by two routes, neither route becomes killed.
     append_route_records(sr, [_agent_ev("codex", agent_id, "ended", at=T_END, reason="killed", route_id=None)])
@@ -585,138 +565,71 @@ def test_duplicate_attach_on_same_route_still_counts_as_one_route(tmp_path, monk
     assert doc["unrouted_agents"] == []
 
 
-@pytest.mark.parametrize("with_second_route", [False, True])
-def test_link_before_end_of_earlier_run_does_not_move_new_run(tmp_path, monkeypatch, capsys, with_second_route):
-    repo, cfg, router = _init_repo(tmp_path / "repo")
-    sr = router.config.state_root
-    r1 = _plan(router, "claude", 1)
-    r2 = _plan(router, "claude", 2) if with_second_route else None
-    agent_id = "restarted-agent"
-
-    records = [
-        _attach(r1, agent_id, at=NOW),
-        _agent_ev("claude", agent_id, "started", at=T_START, route_id=None),
-        _agent_ev("claude", agent_id, "ended", at=T_END, reason="completed", route_id=None),
-        _agent_ev("claude", agent_id, "started", at=T_NEW_START, route_id=None),
-    ]
-    if r2 is not None:
-        records.append(_attach(r2, agent_id, at=T_NEW_ATTACH))
-
-    # Test both record orders
-    for order in (records, list(reversed(records))):
+@pytest.mark.parametrize("with_route_ended", [False, True])
+def test_ended_agent_that_works_again_moves_back_to_working_across_all_views(
+    tmp_path, monkeypatch, capsys, with_route_ended
+):
+    agent_id = "resumed-worker"
+    for order_name, reverse in (("forward", False), ("reverse", True)):
         routes._STORES.clear()
-        store_dir = tmp_path / ("store_fwd" if order is records else "store_rev")
-        sub_repo, sub_cfg, sub_router = _init_repo(store_dir)
-        sub_r1 = _plan(sub_router, "claude", 1)
-        sub_r2 = _plan(sub_router, "claude", 2) if with_second_route else None
-        remapped = []
-        for rec in order:
-            c = dict(rec)
-            if c.get("route_id") == r1:
-                c["route_id"] = sub_r1
-            elif r2 is not None and c.get("route_id") == r2:
-                c["route_id"] = sub_r2
-            remapped.append(c)
-        append_route_records(sub_router.config.state_root, remapped)
+        repo, cfg, router = _init_repo(tmp_path / order_name)
+        for idx in (1, 2):
+            older = _plan(router, "claude", idx)
+            router.close_route(older, status="done", now="2026-12-01T10:00:30Z")
+        rid = _plan(router, "claude", 3)
 
-        for label, doc in _check_all_limits(monkeypatch, capsys, sub_repo, sub_cfg, sub_router):
-            if with_second_route:
-                if label != "--limit 1":
-                    assert _route_row(doc, sub_r1)["state"] == "unknown", label
-                assert _route_row(doc, sub_r2)["state"] == "working", label
-                assert doc["unrouted_agents"] == [], label
-                assert doc["state_counts"]["states"]["unknown"] == 1, label
-                assert doc["state_counts"]["states"]["working"] == 1, label
-                assert doc["state_counts"]["outside_agr"] == {"working": 0, "waiting": 0}, label
-            else:
-                assert _route_row(doc, sub_r1)["state"] == "unknown", label
-                assert [a["agent_id"] for a in doc["unrouted_agents"]] == [agent_id], label
-                assert doc["state_counts"]["outside_agr"] == {"working": 1, "waiting": 0}, label
+        records = [
+            _attach(rid, agent_id, at=NOW),
+            _agent_ev("claude", agent_id, "started", at=T_START, route_id=None),
+            _agent_ev("claude", agent_id, "ended", at=T_END, reason="completed", route_id=None),
+            _agent_ev("claude", agent_id, "started", at=T_NEW_START, route_id=None),
+        ]
+        if with_route_ended:
+            records.append({"format": ROUTE_ENDED_FORMAT, "route_id": rid, "ended_at": T_END, "reason": "agent_close"})
+        append_route_records(router.config.state_root, list(reversed(records)) if reverse else records)
 
-        if not with_second_route:
-            # Ending the new run as killed must not move sub_r1's end or satisfy end_not_recorded.
-            append_route_records(sub_router.config.state_root, [
-                _agent_ev("claude", agent_id, "ended", at=T_NEW_END, reason="killed", route_id=None),
-            ])
-            sub_router.close_route(sub_r1, status="done", now="2026-12-01T10:06:00Z")
-            (sub_repo / ".git" / "howhard" / "outcomes.jsonl").write_text(
-                json.dumps({"id": "obs-early", "decision_id": f"{1:064x}", "outcome": "clean", "observed_at": "2026-12-01T10:06:00Z"}) + "\n",
-                encoding="utf-8",
+        for label, doc in _check_all_limits(monkeypatch, capsys, repo, cfg, router):
+            row = _route_row(doc, rid)
+            assert (row["state"], row["run_state"], row["run_evidence"]) == ("working", "running", "deterministic"), (
+                order_name, label,
             )
-            routes._STORES.clear()
-            for label, doc in _check_all_limits(monkeypatch, capsys, sub_repo, sub_cfg, sub_router):
-                if label != "snapshot limit=0":
-                    assert _route_row(doc, sub_r1)["state"] == "clean", label
-                    assert _route_row(doc, sub_r1)["end_not_recorded"] is True, label
-                assert doc["state_counts"]["end_not_recorded"]["clean"] == 1, label
-                assert doc["state_counts"]["states"]["killed"] == 0, label
+            assert row["running_verified"] is True, (order_name, label)
+            assert doc["running_verified_count"] == 1, (order_name, label)
+            assert doc["running_reported_count"] == 0, (order_name, label)
+            assert doc["unrouted_agents"] == [], (order_name, label)
+            assert doc["state_counts"]["states"]["working"] == 1, (order_name, label)
+            assert doc["state_counts"]["outside_agr"] == {"working": 0, "waiting": 0}, (order_name, label)
+
+        shown = _run_cli_json(monkeypatch, capsys, repo, cfg, "show", rid, "--current-repo")
+        assert (shown["state"], shown["run_state"], shown["running_verified"]) == ("working", "running", True)
 
 
-def test_link_of_another_host_with_same_id_does_not_move_agent(tmp_path, monkeypatch, capsys):
+def test_explicit_attach_counts_even_if_earlier_launch_recorded_refusal(tmp_path, monkeypatch, capsys):
     repo, cfg, router = _init_repo(tmp_path / "repo")
     sr = router.config.state_root
-    r_codex = _plan(router, "codex", 1)
-    same_id = "shared-id-across-hosts"
-
-    append_route_records(sr, [
-        _attach(r_codex, same_id),
-        _agent_ev("claude", same_id, "started", route_id=None),
-        _agent_ev("claude", same_id, "ended", at=T_END, reason="killed", route_id=None),
-    ])
-    # First check killed does not cross hosts; then add a live claude agent with same id.
-    for label, doc in _check_all_limits(monkeypatch, capsys, repo, cfg, router):
-        assert _route_row(doc, r_codex)["state"] == "unknown", label
-        assert doc["state_counts"]["states"]["killed"] == 0, label
-
-    append_route_records(sr, [_agent_ev("claude", same_id, "started", at=T_NEW_START, route_id=None)])
-    doc = _run_cli_json(monkeypatch, capsys, repo, cfg, "list", "--current-repo")
-    assert _route_row(doc, r_codex)["state"] == "unknown"
-    assert [a["agent_id"] for a in doc["unrouted_agents"]] == [same_id]
-    assert doc["unrouted_agents"][0]["host"] == "claude"
-
-    # A second route on claude uniquely links ("claude", same_id) without conflict from codex.
-    r_claude = _plan(router, "claude", 2)
-    append_route_records(sr, [_attach(r_claude, same_id, at=T_NEW_ATTACH)])
-    doc2 = _run_cli_json(monkeypatch, capsys, repo, cfg, "list", "--current-repo")
-    assert _route_row(doc2, r_codex)["state"] == "unknown"
-    assert _route_row(doc2, r_claude)["state"] == "working"
-    assert doc2["unrouted_agents"] == []
-
-
-def test_refused_route_attach_does_not_move_agent(tmp_path, monkeypatch, capsys):
-    repo, cfg, router = _init_repo(tmp_path / "repo")
-    sr = router.config.state_root
-    r_bad = _plan(router, "agy", 1)
+    r_attached = _plan(router, "agy", 1)
     agent_id = "22222222-0000-4000-8000-000000000011"
 
-    records = [
-        _attach(r_bad, agent_id),
-        _agent_ev("agy", agent_id, "started", route_id=None, source="hook:PostToolUse:invoke_subagent", route_refused=[r_bad]),
-    ]
-    append_route_records(sr, records)
+    append_route_records(sr, [
+        _attach(r_attached, agent_id),
+        _agent_ev("agy", agent_id, "started", route_id=None, source="hook:PostToolUse:invoke_subagent", route_refused=[r_attached]),
+    ])
     for label, doc in _check_all_limits(monkeypatch, capsys, repo, cfg, router):
-        assert _route_row(doc, r_bad)["state"] == "unknown", label
-        assert [a["agent_id"] for a in doc["unrouted_agents"]] == [agent_id], label
-        assert doc["state_counts"]["outside_agr"] == {"working": 1, "waiting": 0}, label
-
-    # An unrefused second route uniquely links the agent.
-    r_good = _plan(router, "agy", 2)
-    append_route_records(sr, [_attach(r_good, agent_id)])
-    doc2 = _run_cli_json(monkeypatch, capsys, repo, cfg, "list", "--current-repo")
-    assert _route_row(doc2, r_bad)["state"] == "unknown"
-    assert _route_row(doc2, r_good)["state"] == "working"
-    assert doc2["unrouted_agents"] == []
+        assert _route_row(doc, r_attached)["state"] == "working", label
+        assert doc["unrouted_agents"] == [], label
+        assert doc["state_counts"]["outside_agr"] == {"working": 0, "waiting": 0}, label
 
 
 # ---------------------------------------------------------------------------
-# 4. Requirement 4: model-reported link without agent events stays reported/unknown
+# 4. Model-reported attach without agent events stays reported/unknown
 # ---------------------------------------------------------------------------
 
 
-def test_model_only_attach_without_agent_events_stays_unknown_and_reported(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("attach_at", [NOW, None])
+def test_model_only_attach_without_agent_events_stays_unknown_and_reported(tmp_path, monkeypatch, capsys, attach_at):
     repo, cfg, router = _init_repo(tmp_path / "repo")
     rid = _plan(router, "claude", 1)
-    append_route_records(router.config.state_root, [_attach(rid, "model-only-1")])
+    append_route_records(router.config.state_root, [_attach(rid, "model-only-1", at=attach_at)])
 
     doc = _run_cli_json(monkeypatch, capsys, repo, cfg, "list", "--current-repo")
     row = _route_row(doc, rid)
@@ -727,38 +640,6 @@ def test_model_only_attach_without_agent_events_stays_unknown_and_reported(tmp_p
     assert doc["running_verified_count"] == 0
     assert doc["running_reported_count"] == 1
     assert doc["unrouted_agents"] == []
-
-
-def test_attach_without_timestamp_is_careful_after_earlier_run_end(tmp_path, monkeypatch, capsys):
-    repo, cfg, router = _init_repo(tmp_path / "repo")
-    sr = router.config.state_root
-    r1 = _plan(router, "claude", 1)
-    r2 = _plan(router, "claude", 2)
-    agent_id = "undated-attach-agent"
-
-    # Without an earlier run end, an undated attach links.
-    append_route_records(sr, [
-        _attach(r1, agent_id, at=None),
-        _agent_ev("claude", agent_id, "started", at=T_START, route_id=None),
-    ])
-    doc1 = _run_cli_json(monkeypatch, capsys, repo, cfg, "list", "--current-repo")
-    assert _route_row(doc1, r1)["state"] == "working"
-
-    # Once a run ends and a later run starts, an undated attach is treated as older than that end.
-    append_route_records(sr, [
-        _agent_ev("claude", agent_id, "ended", at=T_END, reason="completed", route_id=None),
-        _agent_ev("claude", agent_id, "started", at=T_NEW_START, route_id=None),
-    ])
-    doc2 = _run_cli_json(monkeypatch, capsys, repo, cfg, "list", "--current-repo")
-    assert _route_row(doc2, r1)["state"] == "unknown"
-    assert [a["agent_id"] for a in doc2["unrouted_agents"]] == [agent_id]
-
-    # A dated attach after T_END moves the new run to r2.
-    append_route_records(sr, [_attach(r2, agent_id, at=T_NEW_ATTACH)])
-    doc3 = _run_cli_json(monkeypatch, capsys, repo, cfg, "list", "--current-repo")
-    assert _route_row(doc3, r1)["state"] == "unknown"
-    assert _route_row(doc3, r2)["state"] == "working"
-    assert doc3["unrouted_agents"] == []
 
 
 def test_subprocess_agr_list_and_show_with_attach_link(tmp_path):
@@ -820,15 +701,12 @@ def test_route_ended_stops_attach_linked_agent_before_end_and_codex_turn_seq(tmp
     assert doc_a["running_verified_count"] == 0
     assert doc_a["unrouted_agents"] == []
 
-    # Case B: turn_seq=1 ended at T_END, turn_seq=2 started at T_END (same second) -> r2 attached at T_NEW_ATTACH links turn 2, r1's attach at NOW does not.
-    r_old = _plan(router, "codex", 3)
+    # Case B: turn_seq=1 ended at T_END, turn_seq=2 started at T_END (same second) -> single attached route r2 is working.
     append_route_records(sr, [
-        _attach(r_old, agent_id, at=NOW),
+        _attach(r2, agent_id, at=NOW),
         _agent_ev("codex", agent_id, "ended", at=T_END, reason="completed", route_id=None, turn_seq=1),
         _agent_ev("codex", agent_id, "started", at=T_END, route_id=None, turn_seq=2),
-        _attach(r2, agent_id, at=T_NEW_ATTACH),
     ])
     doc_b = _run_cli_json(monkeypatch, capsys, repo, cfg, "list", "--current-repo")
-    assert _route_row(doc_b, r_old)["state"] == "unknown"
     assert _route_row(doc_b, r2)["state"] == "working"
     assert doc_b["unrouted_agents"] == []

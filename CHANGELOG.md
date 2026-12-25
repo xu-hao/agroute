@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **An agent linked only at launch counts on its route (#396).** When an agent started without a route on
+  its events, `agr` listed it as started outside agr while its route showed `unknown` or `running?`.
+  When only one route links that launch, the route now follows `working`, `waiting` and the end of
+  the agent, and the agent no longer appears outside agr. When several routes link the same agent,
+  neither counts it and the agent stays outside agr.
 - **Each Antigravity agent counts on the right route (#385).** An agent started without a route token was
   listed as started outside agr while its route stayed `planned`, and an agent could end up on a cancelled
   or graded route or on one of another session. A launch now belongs to one route or, when none fits, is

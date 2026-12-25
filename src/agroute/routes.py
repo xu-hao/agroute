@@ -1656,63 +1656,11 @@ def _is_agy_launch_hook_source(source: str | None) -> bool:
     return source == "hook:PostToolUse:invoke_subagent"
 
 
-def _earlier_run_end(start_dt: datetime, start_turn: int, ends) -> datetime | None:
-    """Latest end of an earlier run of one agent, or `None` when no run started after an end."""
-    earlier: datetime | None = None
-    for end_dt, end_turn, resumable in ends:
-        if resumable:
-            continue
-        if end_dt < start_dt or (end_turn > 0 and start_turn > end_turn and end_dt <= start_dt):
-            if earlier is None or end_dt > earlier:
-                earlier = end_dt
-    return earlier
-
-
-def _attach_route_for_agent(
-    candidates: dict[str, datetime] | None,
-    refused: set[str],
-    earlier_end: datetime | None,
-) -> str | None:
-    """The single route linking an agent by its launch, or `None` when zero or several match."""
-    if not candidates:
-        return None
-    valid = [
-        rid for rid, attached_dt in candidates.items()
-        if rid not in refused and (earlier_end is None or attached_dt > earlier_end)
-    ]
-    return valid[0] if len(valid) == 1 else None
-
-
-def _collect_hosts_and_attaches(
-    records, route_hosts=None, attach_links=None
-) -> tuple[dict[str, str], dict[str, dict[str, datetime]]]:
-    """Build `{route_id: host_agent}` overrides and `{agent_id: {route_id: max_attached_dt}}` from records."""
-    hosts: dict[str, str] = {}
-    attaches: dict[str, dict[str, datetime]] = {
-        agent_id: dict(by_route) for agent_id, by_route in attach_links.items()
-    } if attach_links else {}
-    for rec in records:
-        fmt = rec.get("format")
-        rid = rec.get("route_id")
-        if not isinstance(rid, str) or not rid:
-            continue
-        if fmt == ROUTE_ATTACH_FORMAT:
-            sub = rec.get("subagent_id")
-            if isinstance(sub, str) and sub:
-                slot = attaches.setdefault(sub, {})
-                dt = _event_time(rec.get("attached_at"))
-                if rid not in slot or dt > slot[rid]:
-                    slot[rid] = dt
-        elif fmt not in (ROUTE_CLOSE_FORMAT, ROUTE_ENDED_FORMAT, ROUTE_STALE_FORMAT, AGENT_EVENT_FORMAT):
-            hosts[rid] = str(rec.get("host_agent") or "agy")
-    return hosts, attaches
-
-
 def _agent_events_by_agent(
-    records: list[dict], *, route_hosts=None, attach_links=None
+    records: list[dict], *, attached_routes: dict[str, set[str]] | None = None
 ) -> dict[tuple[str, str], dict]:
     """Collapse agent events to one state per (host, agent_id)."""
-    rec_hosts, attaches = _collect_hosts_and_attaches(records, route_hosts, attach_links)
+    attached_to = _attached_routes(records, attached_routes)
     buckets: dict[tuple[str, str], dict] = {}
     for rec in records:
         if rec.get("format") != AGENT_EVENT_FORMAT:
@@ -1739,9 +1687,6 @@ def _agent_events_by_agent(
                 "unseq_timed": None,
                 "unseq_scan": None,
                 "hook_start": None,  # (time, host process) of the latest start a hook recorded
-                "start_dt": _NO_TIME,
-                "start_turn": 0,
-                "ends": [],
             }
             buckets[key] = bucket
         if route_id is not None:
@@ -1766,13 +1711,6 @@ def _agent_events_by_agent(
             bucket["hook_start"] = (rank_dt, rec.get("owner_process"))
         raw_turn = rec.get("turn_seq")
         rec_turn = raw_turn if type(raw_turn) is int and raw_turn > 0 else None
-        if is_ended:
-            bucket["ends"].append((event_dt, rec_turn or 0, resumable))
-        elif not _is_agy_launch_hook_source(source):
-            if event_dt > bucket["start_dt"]:
-                bucket["start_dt"] = event_dt
-            if rec_turn is not None and rec_turn > bucket["start_turn"]:
-                bucket["start_turn"] = rec_turn
         time_rank = (rank_dt, is_ended)
         cand_rank = (rank_dt, is_ended, str(reason or ""), source)
 
@@ -1823,14 +1761,8 @@ def _agent_events_by_agent(
             ((r, s) for r, s in bucket["routes"] if s != "agy" or r not in bucket["refused"]),
             (None, None),
         )
-        if route_id is None and bucket["agent_id"] in attaches:
-            candidates = {
-                rid: dt
-                for rid, dt in attaches[bucket["agent_id"]].items()
-                if (rec_hosts.get(rid) or (route_hosts.get(rid) if route_hosts else None)) == bucket["host"]
-            }
-            earlier = _earlier_run_end(bucket["start_dt"], bucket["start_turn"], bucket["ends"])
-            route_id = _attach_route_for_agent(candidates, bucket["refused"], earlier)
+        if route_id is None:
+            route_id = _attached_route(bucket["agent_id"], attached_to)
         state_entry: dict = {
             "host": bucket["host"],
             "agent_id": bucket["agent_id"],
@@ -2123,65 +2055,49 @@ def _settle_agents(states: dict, events: list[dict], processes: dict, alive, *, 
     return settled
 
 
-def _agent_ends(records, *, route_hosts=None, attach_links=None) -> tuple[dict, dict, dict]:
+def _agent_ends(records, *, attached_routes: dict[str, set[str]] | None = None) -> tuple[dict, dict, dict]:
     """`({agent: [(time, reason, None)]}, {agent: time}, {route id: agents})` of the stored `records`: the ends of
     each `(host, agent id)`, when its latest run started, and the agents that a record links to each route, by an
-    event that names the route or by a single valid attach that names the agent.
+    event that names the route or by an attach that names only that route (#396).
     """
     ends: dict[tuple[str, str], list[tuple]] = {}
     starts: dict[tuple[str, str], datetime] = {}
-    start_turns: dict[tuple[str, str], int] = {}
-    end_meta: dict[tuple[str, str], list[tuple[datetime, int, bool]]] = {}
-    refused: dict[tuple[str, str], set[str]] = {}
-    event_routes: dict[tuple[str, str], list[tuple[str, str | None]]] = {}
     linked: dict[str, set[tuple[str, str]]] = {}
-    keys: set[tuple[str, str]] = set()
-    rec_hosts, attaches = _collect_hosts_and_attaches(records, route_hosts, attach_links)
+    by_id: dict[str, set[tuple[str, str]]] = {}
     for item in records:
-        if item.get("format") != AGENT_EVENT_FORMAT:
-            continue
-        key = (item.get("host"), item.get("agent_id"))
-        if not (isinstance(key[0], str) and key[0] and isinstance(key[1], str) and key[1]):
-            continue
-        keys.add(key)
-        rid = item.get("route_id")
-        if isinstance(rid, str) and rid:
-            event_routes.setdefault(key, []).append((rid, item.get("route_source")))
-        if isinstance(item.get("route_refused"), list):
-            refused.setdefault(key, set()).update(r for r in item["route_refused"] if isinstance(r, str) and r)
-        raw_turn = item.get("turn_seq")
-        rec_turn = raw_turn if type(raw_turn) is int and raw_turn > 0 else 0
-        at = item.get("at")
-        dt = _event_time(at)
-        if item.get("event") == "ended":
-            ends.setdefault(key, []).append((at, item.get("reason"), None))
-            end_meta.setdefault(key, []).append(
-                (dt, rec_turn, item.get("reason") == "completed" and item.get("resumable") is True)
-            )
-        elif item.get("event") == "started" and not _is_agy_launch_hook_source(item.get("source")):
-            if dt > starts.get(key, _NO_TIME):
-                starts[key] = dt
-            if rec_turn > start_turns.get(key, 0):
-                start_turns[key] = rec_turn
-    for key in keys:
-        host, agent_id = key
-        ag_refused = refused.get(key, set())
-        valid_event_routes = [r for r, s in event_routes.get(key, ()) if s != "agy" or r not in ag_refused]
-        if valid_event_routes:
-            for r in valid_event_routes:
-                linked.setdefault(r, set()).add(key)
-            continue
-        if agent_id in attaches:
-            candidates = {
-                rid: dt
-                for rid, dt in attaches[agent_id].items()
-                if (rec_hosts.get(rid) or (route_hosts.get(rid) if route_hosts else None)) == host
-            }
-            earlier = _earlier_run_end(starts.get(key, _NO_TIME), start_turns.get(key, 0), end_meta.get(key, ()))
-            attached_rid = _attach_route_for_agent(candidates, ag_refused, earlier)
-            if attached_rid is not None:
-                linked.setdefault(attached_rid, set()).add(key)
+        if item.get("format") == AGENT_EVENT_FORMAT:
+            key = (item.get("host"), item.get("agent_id"))
+            if not (isinstance(key[0], str) and isinstance(key[1], str)):
+                continue
+            by_id.setdefault(key[1], set()).add(key)
+            if isinstance(item.get("route_id"), str) and item["route_id"]:
+                linked.setdefault(item["route_id"], set()).add(key)
+            if item.get("event") == "ended":
+                ends.setdefault(key, []).append((item.get("at"), item.get("reason"), None))
+            elif item.get("event") == "started" and not _is_agy_launch_hook_source(item.get("source")):
+                starts[key] = max(starts.get(key, _NO_TIME), _event_time(item.get("at")))
+    attached_to = _attached_routes(records, attached_routes)
+    for agent_id, agents in by_id.items():
+        if (route_id := _attached_route(agent_id, attached_to)) is not None:
+            linked.setdefault(route_id, set()).update(agents)
     return ends, starts, linked
+
+
+def _attached_route(agent_id: str, attached_to: dict[str, set[str]]) -> str | None:
+    """The one route whose attach record names `agent_id`, or `None` when zero or several do."""
+    routes = attached_to.get(agent_id)
+    return next(iter(routes)) if routes and len(routes) == 1 else None
+
+
+def _attached_routes(records, base: dict[str, set[str]] | None = None) -> dict[str, set[str]]:
+    """`{agent_id: {route_id, ...}}` from attach records in `records`, merged over `base` when needed."""
+    pairs = _attached_agents(records)
+    if not pairs:
+        return base or {}
+    by_agent = {ag: set(rids) for ag, rids in (base or {}).items()}
+    for route_id, agent_id in pairs:
+        by_agent.setdefault(agent_id, set()).add(route_id)
+    return by_agent
 
 
 def _attached_agents(records) -> list[tuple[str, str]]:
@@ -3146,18 +3062,14 @@ class _Store:
         self.running_agents: set[tuple[str, str]] = set()
         self.route_agents: dict[str, set[tuple[str, str]]] = {}
         self.agents_by_id: dict[str, set[tuple[str, str]]] = {}
+        self.attached_routes: dict[str, set[str]] = {}
         self.session_agents: dict[tuple[str, str], set[tuple[str, str]]] = {}
         self.sessions: set[tuple[str, str]] = set()
         self.attached: list[tuple[str, str]] = []
         # What the state of a route that a list read does not load is derived from; `load_state_facts` fills it.
         self.facts: dict[str, dict] = {}
-        self.attach_links: dict[str, dict[str, datetime]] = {}
         self.agent_ends: dict[int, tuple] = {}
         self.agent_starts: dict[tuple[str, str], datetime] = {}  # the latest recorded start of each agent
-        self.agent_start_turns: dict[tuple[str, str], int] = {}
-        self.agent_end_meta: dict[tuple[str, str], list[tuple[datetime, int]]] = {}
-        self.agent_refused: dict[tuple[str, str], set[str]] = {}
-        self.agent_event_routes: dict[tuple[str, str], set[tuple[str, bool]]] = {}
         self.hook_started: set[tuple[str, str]] = set()
         self.hook_ended: set[tuple[str, str]] = set()
         self.session_processes: dict[tuple[str, str], list[dict]] = {}  # as `_session_processes` of all records
@@ -3267,21 +3179,12 @@ class _Store:
                 if "owner" in fact:
                     self.facts.setdefault(route_id, {})["plan_owner"] = fact["owner"]
             elif kind == "agent":
-                turn_txt, _, ev_name = (extra or "0:ended").partition(":")
-                t_num = int(turn_txt) if turn_txt.isdigit() else 0
-                ended = ev_name == "ended"
-                key = (host, agent)
+                ended = (extra or "0:ended").partition(":")[2] == "ended"
                 if ended:
                     self.agent_ends[sequence] = (at, fact.get("reason"), None)
-                    self.agent_end_meta.setdefault(key, []).append((_event_time(at), t_num))
                 elif not _is_agy_launch_hook_source(fact.get("source")):
+                    key = (host, agent)
                     self.agent_starts[key] = max(self.agent_starts.get(key, _NO_TIME), _event_time(at))
-                    if t_num > self.agent_start_turns.get(key, 0):
-                        self.agent_start_turns[key] = t_num
-                if "refused" in fact:
-                    self.agent_refused.setdefault(key, set()).update(fact["refused"])
-                if route_id:
-                    self.agent_event_routes.setdefault(key, set()).add((route_id, bool(fact.get("agy_source"))))
                 if fact.get("hook") and route_id:
                     (self.hook_ended if ended else self.hook_started).add((route_id, at))
             elif kind == "close":
@@ -3295,12 +3198,8 @@ class _Store:
                 if "owner" in fact:
                     known["attach_owner"] = fact["owner"]
                 if "subagent" in fact:
-                    sub = fact["subagent"]
-                    known.setdefault("subagents", set()).add(sub)
-                    slot = self.attach_links.setdefault(sub, {})
-                    att_dt = _event_time(fact.get("at"))
-                    if route_id not in slot or att_dt > slot[route_id]:
-                        slot[route_id] = att_dt
+                    known.setdefault("subagents", set()).add(fact["subagent"])
+                    self.attached_routes.setdefault(fact["subagent"], set()).add(route_id)
                 known["launch"] = known.get("launch") or fact.get("launch", False)
             elif kind == "ended":
                 known = self.facts.setdefault(route_id, {})
@@ -3310,37 +3209,10 @@ class _Store:
 
     def linked_agents(self, route_id: str) -> set[tuple[str, str]]:
         """The agents that a record links to the route, as `_agent_ends` finds them in all records."""
-        found = {
-            ag_key
-            for ag_key in self.route_agents.get(route_id, ())
-            if not (
-                (route_id, True) in self.agent_event_routes.get(ag_key, ())
-                and (route_id, False) not in self.agent_event_routes.get(ag_key, ())
-                and route_id in self.agent_refused.get(ag_key, ())
-            )
-        }
-        host = self.hosts.get(route_id)
-        if host is None:
-            return found
+        found = set(self.route_agents.get(route_id, ()))
         for agent_id in self.facts.get(route_id, {}).get("subagents", ()):
-            key = (host, agent_id)
-            if key not in self.agents:
-                continue
-            refused = self.agent_refused.get(key, set())
-            if any(not agy_src or r not in refused for r, agy_src in self.agent_event_routes.get(key, ())):
-                continue
-            candidates = {
-                rid: dt
-                for rid, dt in self.attach_links.get(agent_id, {}).items()
-                if self.hosts.get(rid) == host
-            }
-            earlier = _earlier_run_end(
-                self.agent_starts.get(key, _NO_TIME),
-                self.agent_start_turns.get(key, 0),
-                ((end_dt, end_turn, False) for end_dt, end_turn in self.agent_end_meta.get(key, ())),
-            )
-            if _attach_route_for_agent(candidates, refused, earlier) == route_id:
-                found.add(key)
+            if _attached_route(agent_id, self.attached_routes) == route_id:
+                found.update(self.agents_by_id.get(agent_id, ()))
         return found
 
     def named_sessions(self) -> dict[str, list[dict]]:
@@ -3583,12 +3455,7 @@ class _Repository:
             agents.update(store.session_agents.get(session, ()))
         agents.update(agent for agent in store.agents if agent[0] not in bounded)
         stored = store.load_summaries(sequence for agent in agents for sequence in store.agents.get(agent, ()))
-        relevant_attaches = {
-            ag_id: store.attach_links[ag_id]
-            for _, ag_id in agents
-            if ag_id in store.attach_links
-        }
-        states = _agent_events_by_agent(stored + events, route_hosts=store.hosts, attach_links=relevant_attaches)
+        states = _agent_events_by_agent(stored + events, attached_routes=store.attached_routes)
         # Before `_selected_routes` looks for running agents, so that it loads the route of each.
         self.agent_states = _resume_seen_agents(states, _agent_events_by_agent(events))
         self.seen, self.stored_agent_records, self.runtime = _running_agents(events), stored, events
@@ -3605,21 +3472,12 @@ class _Repository:
         _validate_agent_routes(self.agent_states, records)
         decision_ids = [rec.get("decision_id") for rec in records.plans if isinstance(rec.get("decision_id"), str)]
         decision_ids.extend(ev["decision_id"] for ev in self.shown_decisions)
-        relevant_attaches = {
-            ag_id: self.store.attach_links[ag_id]
-            for _, ag_id in self.agent_states
-            if ag_id in self.store.attach_links
-        }
         c = _Correlation(
             self.capture_root, self.state_root, self.repository_id, records, self.agent_states,
             self.hh_root, self.journal, self.obs_by_decision, self.observations_by_id,
             _Summaries(self.state_root, self.hh_root, self.cache_decisions, decision_ids, detail=detail),
             alive=alive, detail=detail, seen=self.seen,
-            agent_ends=_agent_ends(
-                records.raw + self.stored_agent_records,
-                route_hosts=self.store.hosts,
-                attach_links=relevant_attaches,
-            ),
+            agent_ends=_agent_ends(records.raw + self.stored_agent_records, attached_routes=self.store.attached_routes),
         )
         routes = (
             _plan_routes(c, records.plans)
@@ -4241,45 +4099,6 @@ def live_bound_worker_pids(state_root: Path) -> set[int]:
     }
 
 
-def _conflicting_attach_links(
-    db: sqlite3.Connection, attached_ids, exclude_seqs: set[int]
-) -> tuple[dict[str, str], dict[str, dict[str, datetime]]]:
-    """Return `(hosts, attach_links)` for other routes in `db` that also attach any id in `attached_ids`."""
-    wanted = set(attached_ids)
-    if not wanted:
-        return {}, {}
-    other_seqs = [
-        seq for (seq,) in db.execute(
-            "SELECT i.sequence FROM indexed i JOIN indexed_summaries s ON s.sequence = i.sequence "
-            "WHERE i.kind = 'attach' AND instr(s.summary, 'subagent_id') > 0"
-        )
-        if seq not in exclude_seqs
-    ]
-    if not other_seqs:
-        return {}, {}
-    hosts: dict[str, str] = {}
-    attach_links: dict[str, dict[str, datetime]] = {}
-    conflict_rids: set[str] = set()
-    for rec in read_event_summaries(db, other_seqs).values():
-        sub = rec.get("subagent_id")
-        rid = rec.get("route_id")
-        if isinstance(sub, str) and sub in wanted and isinstance(rid, str) and rid:
-            conflict_rids.add(rid)
-            slot = attach_links.setdefault(sub, {})
-            dt = _event_time(rec.get("attached_at"))
-            if rid not in slot or dt > slot[rid]:
-                slot[rid] = dt
-    if conflict_rids:
-        marks = ",".join("?" for _ in conflict_rids)
-        for rid, rhost in db.execute(
-            f"SELECT route_id, host FROM indexed WHERE kind='plan' AND route_id IN ({marks}) ORDER BY sequence",
-            sorted(conflict_rids),
-        ):
-            if isinstance(rid, str) and rid:
-                hosts[rid] = rhost or "agy"
-    return hosts, attach_links
-
-
 def _select_hook_records_by_ids(
     state_root: Path,
     route_ids,
@@ -4289,13 +4108,13 @@ def _select_hook_records_by_ids(
     open_only: bool,
     model_matcher,
     detail: bool,
-) -> tuple[_Records | None, set[int], dict[str, str], dict[str, dict[str, datetime]]]:
+) -> tuple[_Records | None, set[int]]:
     wanted_ids = sorted({rid for rid in route_ids if isinstance(rid, str) and rid})
     if not wanted_ids:
-        return None, set(), {}, {}
+        return None, set()
     with indexed_store(state_root) as db:
         if db is None:
-            return None, set(), {}, {}
+            return None, set()
         marks = ",".join("?" for _ in wanted_ids)
         ix_rows = db.execute(
             f"SELECT sequence, kind, route_id, host, target_agent, model FROM indexed "
@@ -4322,7 +4141,7 @@ def _select_hook_records_by_ids(
         if open_only:
             matched_rids -= closed_or_stale
         if not matched_rids:
-            return None, set(), {}, {}
+            return None, set()
         wanted_seqs = [seq for rid in matched_rids for seq in seqs_by_rid.get(rid, ())]
         loaded_map = read_events(db, wanted_seqs) if detail else read_event_summaries(db, wanted_seqs)
         agent_ids = {
@@ -4333,13 +4152,10 @@ def _select_hook_records_by_ids(
             and isinstance(rec.get("agent_id"), str)
         }
         attached = sorted({agent_id for _, agent_id in _attached_agents(loaded_map.values())})
-        extra_hosts: dict[str, str] = {}
-        extra_attaches: dict[str, dict[str, datetime]] = {}
-        if attached:  # one scan for all of them: the index has none for agents
+        if attached:  # Bounded hook reads load only the requested routes, so another route's attach is not seen.
             marks = ",".join("?" for _ in attached)
             agent_ids.update(db.execute(
                 f"SELECT host, agent FROM indexed WHERE kind='agent' AND agent IN ({marks})", attached))
-            extra_hosts, extra_attaches = _conflicting_attach_links(db, attached, set(loaded_map))
         if agent_ids:
             extra_agent_seqs: list[int] = []
             for ag_host, ag_id in sorted(agent_ids):
@@ -4351,7 +4167,7 @@ def _select_hook_records_by_ids(
                         extra_agent_seqs.append(seq)
             if extra_agent_seqs:
                 loaded_map.update(read_event_summaries(db, extra_agent_seqs))
-    return _sort_route_records([loaded_map[seq] for seq in sorted(loaded_map)]), set(loaded_map), extra_hosts, extra_attaches
+    return _sort_route_records([loaded_map[seq] for seq in sorted(loaded_map)]), set(loaded_map)
 
 
 def _select_hook_records_from_store(
@@ -4365,7 +4181,7 @@ def _select_hook_records_from_store(
     model_matcher,
     detail: bool,
     obs_loader,
-) -> tuple[_Records | None, set[int], dict[str, str], dict[str, dict[str, datetime]]]:
+) -> tuple[_Records | None, set[int]]:
     store.sync()
     attached_sessions: dict[str, set[str]] = {}
     for rid, sess in store.attached:
@@ -4393,7 +4209,7 @@ def _select_hook_records_from_store(
         candidate_seqs.append(seq)
         candidate_rids.add(rid)
     if not candidate_seqs:
-        return None, set(), {}, {}
+        return None, set()
 
     obs_by_decision, _ = obs_loader()
     if open_only and obs_by_decision:
@@ -4408,7 +4224,7 @@ def _select_hook_records_from_store(
             filtered_rids.add(rid)
         candidate_seqs, candidate_rids = filtered_seqs, filtered_rids
         if not candidate_seqs:
-            return None, set(), {}, {}
+            return None, set()
 
     wanted_seqs = set(candidate_seqs)
     for rid in candidate_rids:
@@ -4416,25 +4232,14 @@ def _select_hook_records_from_store(
         for ag_key in store.route_agents.get(rid, ()):
             wanted_seqs.update(store.agents.get(ag_key, ()))
     loaded = store.load_events(wanted_seqs) if detail else store.load_summaries(wanted_seqs)
-    attached_ids = {agent_id for _, agent_id in _attached_agents(loaded)}
     attached = {
-        seq for agent_id in attached_ids
+        seq for _, agent_id in _attached_agents(loaded)
         for key in store.agents_by_id.get(agent_id, ()) for seq in store.agents[key]
     } - wanted_seqs
     if attached:  # the events of an agent that only an attach links to its route
         wanted_seqs |= attached
         loaded = store.load_events(wanted_seqs) if detail else store.load_summaries(wanted_seqs)
-    extra_hosts: dict[str, str] = {}
-    extra_attaches: dict[str, dict[str, datetime]] = {}
-    if attached_ids:
-        if not store.untold:
-            extra_hosts = store.hosts
-            extra_attaches = {ag_id: store.attach_links[ag_id] for ag_id in attached_ids if ag_id in store.attach_links}
-        else:
-            with indexed_store(store.state_root) as db:
-                if db is not None:
-                    extra_hosts, extra_attaches = _conflicting_attach_links(db, attached_ids, wanted_seqs)
-    return _sort_route_records(loaded), wanted_seqs, extra_hosts, extra_attaches
+    return _sort_route_records(loaded), wanted_seqs
 
 
 def load_hook_routes(
@@ -4482,7 +4287,7 @@ def load_hook_routes(
 
     store: _Store | None = None
     if route_ids is not None:
-        records, wanted_seqs, extra_hosts, extra_attaches = _select_hook_records_by_ids(
+        records, wanted_seqs = _select_hook_records_by_ids(
             state_root,
             route_ids,
             host=host,
@@ -4493,7 +4298,7 @@ def load_hook_routes(
         )
     else:
         store = _STORES.setdefault(str(state_root), _Store(state_root))
-        records, wanted_seqs, extra_hosts, extra_attaches = _select_hook_records_from_store(
+        records, wanted_seqs = _select_hook_records_from_store(
             store,
             session_id=session_id,
             include_unowned=include_unowned,
@@ -4523,7 +4328,7 @@ def load_hook_routes(
     if not plans:
         return []
 
-    agent_records = list(records.raw)
+    agent_records = [r for r in records.raw if r.get("format") in (AGENT_EVENT_FORMAT, ROUTE_ATTACH_FORMAT)]
     scanned_events: list[dict] = []  # what the runtime scan shows now
     if run_trackers and (not skip_trackers_unless_ended or _needs_hook_tracker(records, plans, alive)):
         tracked = _hook_tracked_sessions(records, plans)
@@ -4554,8 +4359,7 @@ def load_hook_routes(
             agent_records.extend(scanned_events)
 
     agent_states = _settle_agents(
-        _agent_events_by_agent(agent_records, route_hosts=extra_hosts, attach_links=extra_attaches),
-        scanned_events, _session_processes(records), alive,
+        _agent_events_by_agent(agent_records), scanned_events, _session_processes(records), alive,
         recorded=lru_cache(maxsize=None)(lambda session: _recorded_session_processes(state_root, session)),
     )
     _validate_agent_routes(agent_states, records)
@@ -4563,7 +4367,6 @@ def load_hook_routes(
         capture_root, state_root, repository_id, records, agent_states, hh_root, journal,
         obs_by_decision, observations_by_id, _NullSummaries(), alive=alive, detail=detail,
         # as a list read, so that a hook does not decide differently than agr list
-        seen=_running_agents(scanned_events),
-        agent_ends=_agent_ends(records.raw, route_hosts=extra_hosts, attach_links=extra_attaches),
+        seen=_running_agents(scanned_events), agent_ends=_agent_ends(records.raw),
     )
     return _plan_routes(c, plans)

@@ -745,19 +745,14 @@ def state_fact(record: dict) -> dict:
         fact = {"at": _text(record.get("ended_at")), "reason": _text(record.get("reason")),
                 "exit_code": code if type(code) is int else None}
     elif fmt == AGENT_EVENT_FORMAT:
-        raw_refused = record.get("route_refused")
-        refused = [r for r in raw_refused if isinstance(r, str) and r] if isinstance(raw_refused, list) else None
         fact = {"reason": _text(record.get("reason")) if record.get("event") == "ended" else None,
                 "source": _text(record.get("source")) if record.get("event") == "started" else None,
-                "hook": record.get("source") == "hook:PostToolUse:Agent",
-                "refused": refused or None,
-                "agy_source": record.get("route_source") == "agy" or None}
+                "hook": record.get("source") == "hook:PostToolUse:Agent"}
     else:  # a plan or an attach
         owner, worker = record.get("owner_process"), record.get("worker_process")
         fact = {"owner": owner if isinstance(owner, dict) else None,
                 "worker": worker if isinstance(worker, dict) else None,
-                "subagent": _text(record.get("subagent_id")),
-                "at": _text(record.get("attached_at")) if fmt == ROUTE_ATTACH_FORMAT else None}
+                "subagent": _text(record.get("subagent_id"))}
         fact["launch"] = bool(
             _text(record.get("subagent_id")) or _text(record.get("worker_name")) or fact["worker"]
         )
