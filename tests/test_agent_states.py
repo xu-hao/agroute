@@ -710,6 +710,32 @@ def test_a_close_does_not_hide_a_wrapped_worker_that_still_runs(world, status, a
     assert world.snapshot()["running_verified_count"] == 0
 
 
+def test_a_worker_whose_process_runs_is_working_though_its_end_is_recorded(world):
+    route = world.plan()
+    worker = world.process()
+    world.attach(route, worker_process=worker)
+    world.ended(route, "cli_exit")  # as the hook of a plain `claude -p` command of the session once wrote
+
+    def told() -> list[tuple]:
+        docs = [json.loads(world.cli("list", "--json")), world.snapshot(limit=0)]  # and a bounded read
+        return [(doc["state_counts"]["states"]["working"], doc["running_verified_count"]) for doc in docs]
+
+    assert told() == [(1, 1), (1, 1)]
+    [row] = json.loads(world.cli("list", "--json", "--all"))["routes"]
+    assert (row["state"], row["run_state"], row["running_verified"]) == ("working", "running", True)
+    assert (row["route_status"], row["status"]) == ("done", "done")  # as the record left them
+    world.kill(worker["pid"])
+    assert (world.state_of(route), told()) == ("exited", [(0, 0), (0, 0)])
+
+
+def test_an_end_counts_against_a_worker_record_that_cannot_tell_its_process_apart(world):
+    route = world.plan()
+    # `agr exec` records no start token when the worker had already exited: its pid can be another process now.
+    world.attach(route, worker_process={"pid": world.process()["pid"], "start_token": None, "boot_id": None})
+    world.ended(route, "cli_exit", exit_code=1)
+    assert (world.state_of(route), world.snapshot()["running_verified_count"]) == ("failed", 0)
+
+
 @pytest.mark.parametrize("host, reason", [("claude", "completed"), ("agy", "subagent_kill")])
 def test_an_agent_that_started_before_its_route_ended_counts_in_no_running_number(world, host, reason):
     """Some hooks record the end of a route and no end of its agent."""

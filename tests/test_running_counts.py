@@ -265,7 +265,7 @@ def test_equal_at_tie_resolves_to_ended_in_either_order(setup):
         assert snap["running_verified_count"] == 0
 
 
-def test_wrapped_worker_with_ended_record_is_ended_even_if_process_alive(setup, capsys):
+def test_wrapped_worker_with_ended_record_runs_until_its_process_is_gone(setup, capsys):
     from agroute.routes import ROUTE_ENDED_FORMAT
     router, cfg, plan = setup
     rid = plan("wrapped-ended")
@@ -275,6 +275,11 @@ def test_wrapped_worker_with_ended_record_is_ended_even_if_process_alive(setup, 
                      "--no-user-config", "--state-dir", str(router.config.state_root)]) == 0
         capsys.readouterr()
         append_route_records(router.config.state_root, [{"format": ROUTE_ENDED_FORMAT, "route_id": rid}])
+        snap = router.snapshot(all_repos=False)
+        assert _route(snap, rid)["run_state"] == "running"  # a process that runs, whatever was recorded (#353)
+        assert snap["running_verified_count"] == 1
+        worker.kill()
+        worker.wait()
         snap = router.snapshot(all_repos=False)
         assert _route(snap, rid)["run_state"] == "ended"
         assert snap["running_verified_count"] == 0
