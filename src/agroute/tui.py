@@ -248,6 +248,8 @@ def _elapsed(start: datetime | None, end: datetime | None, *, compact: bool = Fa
     if hours < 48:
         return f"{hours}h" if compact else f"{hours}h{minutes:02d}m"
     days, hours = divmod(hours, 24)
+    if days >= 10000:
+        return f"{days // 365}y"
     return f"{days}d" if compact or days >= 1000 else f"{days}d{hours:02d}h"
 
 
@@ -1834,7 +1836,14 @@ def build_app(
         def action_close(self) -> None:
             self.dismiss(None)
 
-    class RouteTable(DataTable):
+    class _ResizingTable(DataTable):
+        resize_callback: Callable[[], None] | None = None
+
+        def on_resize(self, _event: Resize) -> None:
+            if self.resize_callback is not None:
+                self.call_after_refresh(self.resize_callback)
+
+    class RouteTable(_ResizingTable):
         BINDINGS = [
             Binding("d", "app.decision_trace", "decision trace", show=False),
             Binding("g", "app.messages", "agent messages", show=False),
@@ -1842,13 +1851,8 @@ def build_app(
             Binding("tab", "app.toggle_view", "switch view", show=False),
             *DataTable.BINDINGS[1:],
         ]
-        resize_callback: Callable[[], None] | None = None
 
-        def on_resize(self, _event: Resize) -> None:
-            if self.resize_callback is not None:
-                self.call_after_refresh(self.resize_callback)
-
-    class QuotaTable(DataTable):
+    class QuotaTable(_ResizingTable):
         BINDINGS = [
             Binding("enter", "select_cursor", "breakdown"),
             Binding("tab", "app.toggle_view", "switch view", show=False),
@@ -1976,6 +1980,7 @@ def build_app(
             for label, width in _route_columns(_table_width(table, 0)):
                 table.add_column(label, width=width)
             quotas.display = False
+            quotas.resize_callback = self._render_resized_table
             quotas.cell_padding = 1
             quotas.add_columns(
                 "POOL",
@@ -2500,7 +2505,6 @@ def build_app(
                 routes_table.focus()
             if self._snapshot is not None:
                 self._update_subject_and_status(self._snapshot)
-                self.call_after_refresh(self._render_resized_table)
             self._update_detail()
 
         def action_cycle_role_filter(self) -> None:
@@ -2516,8 +2520,6 @@ def build_app(
 
         def on_resize(self, _event: Resize) -> None:
             self._update_detail()
-            if self._view == "quotas":
-                self.call_after_refresh(self._render_resized_table)
 
         def on_data_table_row_highlighted(
             self, event: DataTable.RowHighlighted

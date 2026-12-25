@@ -1726,6 +1726,15 @@ async def test_route_table_keeps_headers_and_short_columns_whole(size, extra_row
         created_at="2023-07-27T21:00:00Z",
     )
     snap["routes"].append(conflict_row)
+    epoch_row = deepcopy(snap["routes"][2])
+    epoch_row.update(
+        route_id="route-epoch-001",
+        state="finished",
+        outcome="clean",
+        effort="low",
+        created_at="1970-01-01T00:00:00Z",
+    )
+    snap["routes"].append(epoch_row)
     for idx in range(extra_rows):
         row = deepcopy(snap["routes"][0])
         row["route_id"] = f"route-extra-{idx:04d}"
@@ -1746,6 +1755,7 @@ async def test_route_table_keeps_headers_and_short_columns_whole(size, extra_row
             ("called off", "cancelled", "xhigh", "23h" if compact_age else "23h59m"),
             ("cancelled", "cancelled", "std", "364d" if compact_age else "364d00h"),
             ("conflict", "interrupted!?", "high", "1200d"),
+            ("finished", "clean", "low", "56y"),
             *[("interrupted*", "interrupted!", "medium", "59s")] * extra_rows,
         ]
 
@@ -2075,6 +2085,7 @@ async def test_scrollbar_width_and_single_resize_render_at_78_to_84_columns():
         orig = app._render_resized_table
         app._render_resized_table = lambda: (calls.append(app._view), orig())[1]
         table.resize_callback = app._render_resized_table
+        quotas.resize_callback = app._render_resized_table
 
         for width in range(78, 85):
             calls.clear()
@@ -2097,3 +2108,53 @@ async def test_scrollbar_width_and_single_resize_render_at_78_to_84_columns():
             assert quotas.show_vertical_scrollbar
             assert quotas.virtual_size.width <= quotas.scrollable_content_region.width
             assert quotas.max_scroll_x == 0
+
+
+@pytest.mark.asyncio
+async def test_quota_table_resize_100_to_60_and_back_matches_fresh_widths():
+    snap = _make_snapshot()
+    snap["agents"]["codex"].update(
+        effective_plan="plus-20",
+        session_5h={"used_pct": 42.0, "reset_at": "2026-11-09T01:00:00Z"},
+        weekly_7d={"used_pct": 18.0, "reset_at": "2026-11-15T00:00:00Z"},
+        credit_calibration={
+            "shared": {
+                "plan": "plus-20",
+                "available_credit_usd": 1.6,
+                "session_5h": {"pool_group": "shared", "calibrated_credit_usd": 20.0, "used_pct": 42.0},
+                "weekly_7d": {"pool_group": "shared", "calibrated_credit_usd": 50.0, "used_pct": 18.0},
+            }
+        },
+    )
+
+    async def fresh_cols(width: int) -> list[tuple[str, int]]:
+        fresh = build_app(lambda: deepcopy(snap), refresh_interval=3600)
+        async with fresh.run_test(size=(width, 24)) as pilot:
+            await settle(fresh, pilot)
+            await pilot.press("u")
+            await settle(fresh, pilot)
+            q = fresh.query_one("#quotas", DataTable)
+            return [(str(c.label), c.width) for c in q.ordered_columns]
+
+    cols_60 = await fresh_cols(60)
+    cols_100 = await fresh_cols(100)
+
+    app = build_app(lambda: deepcopy(snap), refresh_interval=3600)
+    async with app.run_test(size=(100, 24)) as pilot:
+        await settle(app, pilot)
+        await pilot.press("u")
+        await settle(app, pilot)
+        quotas = app.query_one("#quotas", DataTable)
+        assert [(str(c.label), c.width) for c in quotas.ordered_columns] == cols_100
+
+        await pilot.resize_terminal(60, 24)
+        await settle(app, pilot)
+        assert quotas.virtual_size.width <= quotas.scrollable_content_region.width
+        assert quotas.max_scroll_x == 0
+        assert [(str(c.label), c.width) for c in quotas.ordered_columns] == cols_60
+
+        await pilot.resize_terminal(100, 24)
+        await settle(app, pilot)
+        assert quotas.virtual_size.width <= quotas.scrollable_content_region.width
+        assert quotas.max_scroll_x == 0
+        assert [(str(c.label), c.width) for c in quotas.ordered_columns] == cols_100

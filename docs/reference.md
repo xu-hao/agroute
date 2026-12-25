@@ -1969,13 +1969,14 @@ and target directory) that correct it (`--status done` if the route actually ran
     route whose records contradict each other, which is marked. The agents started outside agr are
     listed while they work or wait, marked `outside agr` in the `OUTCOME` column.
     When the terminal is narrow, `#routes` shortens `MODEL` (dropping a leading `claude-`,
-    `gemini-`, or `gpt-` prefix first and then cutting the middle so both ends stay visible and
-    sibling models stay distinct) and `LABEL` (cut at the end), uses one-unit `AGE` (and always
-    days-only `1000d+`) when the table width without its vertical scroll bar is below 92 columns,
-    and omits optional columns as a whole (`MODE` below 92 usable columns, then `REPO`, `AGENT`,
-    `EFFORT`, `LABEL`, `OUTCOME` as needed, always keeping `STATE`, `MODEL`, and `AGE`) so every
-    shown header and `STATE`, `OUTCOME`, `EFFORT`, and `AGE` value stays whole; the detail pane and
-    `Enter` modal always show the full model name and label.
+    `gemini-`, or `gpt-` prefix first and then cutting the middle so the end of the name stays
+    visible) and `LABEL` (cut at the end), uses one-unit `AGE` when the table width without its
+    vertical scroll bar is below 92 columns (and days-only for `1000d+`, whole years `days // 365`
+    such as `32y` for `10000d+`, at every width), and omits optional columns as a whole (`MODE`
+    below 92 usable columns, then `REPO`, `AGENT`, `EFFORT`, `LABEL`, `OUTCOME` as needed, always
+    keeping `STATE`, `MODEL`, and `AGE`) so every shown header and `STATE`, `OUTCOME`, `EFFORT`,
+    and `AGE` value stays whole; the detail pane and `Enter` modal always show the whole model name
+    and label.
     Repository, agent, and model filters apply to both kinds of row, including repositories and
     models represented only by unlinked workers. The same unlinked worker seen in multiple
     repository stores appears once and remains visible when either repository is selected.
