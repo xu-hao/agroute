@@ -461,6 +461,7 @@ def record_plan_route(
     owner_session: dict | None = None,
     switched_from: str | None = None,
     close_record: dict | None = None,
+    launch_link: dict | None = None,  # see `scanned_launch_link`, stored before `close_record`
     reservation_snapshot: bytes | None = None,
 ) -> str:
     """Persist an agr plan execution record (plus optional atomic close record) and return its route_id."""
@@ -526,7 +527,7 @@ def record_plan_route(
     for key in ("rate_card", "usd_per_mtok"):
         if plan.get(key) is not None:
             record[key] = deepcopy(plan[key])
-    batch = [close_record, record] if close_record is not None else [record]
+    batch = [item for item in (launch_link, close_record, record) if item is not None]
     with (nullcontext() if locked else _usage_locked(config)):
         claim(config)
         record["repository_id"] = config.project_identity or config.capture_root.name
@@ -882,6 +883,33 @@ def cancelled_route_in_other_stores(config, decision_id: str) -> tuple[Path, Pat
         if rid is not None:
             return Path(repo["capture_root"]), sr, rid
     return None
+
+
+def _launched(*, settled: bool, stored: bool, linked: bool) -> bool:
+    """Whether a launch is on record, the same for every read (#353).
+
+    A bounded read derives a route that a close or the end of its session settled without a runtime scan,
+    so only stored records count for such a route; `scanned_launch_link` stores what only the scan shows.
+    """
+    return stored or (linked and not settled)
+
+
+def scanned_launch_link(
+    capture_root: Path, state_root: Path, repository_id: str, route_id: str, at: str, route: dict | None = None,
+) -> dict | None:
+    """The attach record that keeps the link to an agent that only the runtime scan shows, or `None`.
+
+    Store it before the record that settles the route (`_launched`). `route` is its row if one is at hand.
+    """
+    if _route_has_launch_evidence(state_root, route_id):
+        return None
+    if route is None:
+        route = next(iter(load_hook_routes(
+            capture_root, state_root, repository_id, route_ids={route_id}, open_only=False, need_observations=False,
+        )), {})
+    if not route.get("agent_id"):
+        return None
+    return {"format": ROUTE_ATTACH_FORMAT, "route_id": route_id, "attached_at": at, "subagent_id": route["agent_id"]}
 
 
 def _route_has_launch_evidence(state_root: Path, route_id: str) -> bool:
@@ -1456,6 +1484,13 @@ def close_plan_route(
         if isinstance(cont_sess, dict):
             continuation_record["owner_session"] = cont_sess
 
+    launch_link = None
+    if close_status in ("switched", "cancelled"):  # these two states depend on whether a launch is on record
+        launch_link = scanned_launch_link(
+            config.capture_root, config.state_root, config.project_identity or config.capture_root.name,
+            resolved_route_id, closed_iso,
+        )
+
     close_record: dict = {
         "format": ROUTE_CLOSE_FORMAT,
         "route_id": resolved_route_id,
@@ -1532,7 +1567,7 @@ def close_plan_route(
                     f"observation ({existing_obs.get('id') or 'receipt'}); cancelling creates a contradiction until "
                     f"corrected with `{done_cmd}` or `{switched_cmd}`"
                 )
-        elif _route_has_launch_evidence(config.state_root, resolved_route_id):
+        elif launch_link is not None or _route_has_launch_evidence(config.state_root, resolved_route_id):
             done_cmd = format_close_command(
                 resolved_route_id, status="done", state_root=config.state_root, repository=config.capture_root
             )
@@ -1544,7 +1579,7 @@ def close_plan_route(
     effective_res_credit = cred_val if cred_val is not None else linked_obs_credit
     with _usage_locked(config):
         claim(config)
-        records = [close_record]
+        records = [close_record] if launch_link is None else [launch_link, close_record]
         if continuation_record is not None:
             continuation_record["repository_id"] = config.project_identity or config.capture_root.name
             records.append(continuation_record)
@@ -2498,7 +2533,10 @@ def _plan_routes(c: _Correlation, plans: list[dict]) -> list[dict]:
             or (worker_alive is True and not ended),  # work wins over a close
             grade=hh_outcome,
             close_status=str(close_rec["close_status"]) if close_rec is not None else None,
-            launched=route_id in launched or bool(linked_agents),
+            launched=_launched(
+                settled=close_rec is not None or stale is not None, stored=route_id in launched,
+                linked=bool(linked_agents),
+            ),
             gone=gone,
             waiting=run_fields["run_state"] == "waiting",
             ends=ends,

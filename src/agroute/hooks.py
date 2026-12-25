@@ -32,6 +32,7 @@ from .routes import (
     load_hook_routes,
     open_session_agents,
     registered_repositories,
+    scanned_launch_link,
 )
 from .state import claim
 from .usage import _now_utc, _usage_locked
@@ -445,7 +446,11 @@ def _mark_routes_stale(
         repo_cfg = _repo_config_for(config, cr, sr)
         if repo_cfg is None:
             continue
-        records = [
+        links = [
+            scanned_launch_link(cr, sr, repo_cfg.project_identity or cr.name, r["route_id"], stale_iso, route=r)
+            for r in routes
+        ]
+        records = [link for link in links if link is not None] + [
             {
                 "format": ROUTE_STALE_FORMAT,
                 "route_id": r["route_id"],

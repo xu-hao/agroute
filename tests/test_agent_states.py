@@ -74,8 +74,9 @@ class World:
         world = self
 
         class Tracker:
-            def scan(self, owner_sessions):
-                return [dict(event) for event in world.runtime]
+            def scan(self, owner_sessions):  # a runtime scan shows only the sessions it was asked about
+                asked = {session["session_id"] for session in owner_sessions}
+                return [dict(event) for event in world.runtime if event.get("owner_session_id") in asked]
 
         monkeypatch.setattr(
             type(adapters.get_adapter("claude")), "native_agent_tracker", lambda self: Tracker(), raising=False
@@ -88,13 +89,14 @@ class World:
 
     # -- records ----------------------------------------------------------
 
-    def plan(self, *, session: str | None = None, pid: int | None = None) -> str:
+    def plan(self, *, session: str | None = None, pid: int | None = None, replaces: str | None = None) -> str:
         self.planned += 1
         decision = f"{self.planned:064x}"
         route_id = self.router.plan(
             "claude",
             {"decision_id": decision, "chosen": {"model": "claude/claude-opus-5-5", "effort": "high"}},
-            prompt=f"task {self.planned}", session_id=session, pid=pid, now=PLAN_AT.format(self.planned),
+            prompt=f"task {self.planned}", session_id=session, pid=pid, replaces=replaces,
+            now=PLAN_AT.format(self.planned),
         )["route_id"]
         self.decisions[route_id] = decision
         return route_id
@@ -617,6 +619,57 @@ def test_a_close_does_not_hide_a_wrapped_worker_that_still_runs(world, status, a
         assert [row["state"] for row in doc["routes"] if row["route_id"] == route] == ["working"], limit
     world.kill(worker["pid"])
     assert world.state_of(route) == after
+
+
+EVIDENCE = ("none", "hook", "scan", "attach", "end record")
+SETTLEMENTS = ("open", "done", "switched", "cancelled", "session end", "owner gone", "graded", "graded then cancelled",
+               "replaced")
+
+
+def _generate(world) -> dict[tuple[str, str], str]:
+    """One route for every kind of launch evidence and every way a route is settled."""
+    owner = world.process()["pid"]
+    gone = world.process()["pid"]
+    routes = {}
+    for n, (evidence, settlement) in enumerate((e, s) for e in EVIDENCE for s in SETTLEMENTS):
+        session, agent = f"session-{n}", f"agent-{n}"
+        route = world.plan(session=session, pid=gone if settlement == "owner gone" else owner)
+        routes[evidence, settlement] = route
+        launch = [world.event(route, agent, "started", session=session),
+                  world.event(route, agent, "ended", reason="completed", session=session)]
+        if evidence == "hook":
+            world.record(*launch)
+        elif evidence == "scan":
+            world.see(*[{**event, "source": "state:tasks"} for event in launch])
+        elif evidence == "attach":
+            world.attach(route, subagent_id=agent)
+        elif evidence == "end record":
+            world.ended(route, "completed")
+        if settlement in ("done", "switched", "cancelled"):
+            world.close(route, settlement)
+        elif settlement == "session end":
+            world.session_end(session)
+        elif settlement.startswith("graded"):
+            world.grade(route, "clean")
+            if settlement == "graded then cancelled":
+                world.close(route, "cancelled")
+        elif settlement == "replaced":
+            world.plan(session=f"other-{n}", pid=owner, replaces=route)
+    world.kill(gone)
+    return routes
+
+
+def test_the_state_counts_do_not_depend_on_the_limit(world):
+    routes = _generate(world)
+    everything = world.snapshot(limit=None)
+    for limit in (0, 1, 200):
+        states = world.snapshot(limit=limit)["state_counts"]["states"]
+        assert states == everything["state_counts"]["states"], limit
+        assert world.snapshot(limit=limit)["state_counts"] == everything["state_counts"], limit
+    states = {row["route_id"]: row["state"] for row in everything["routes"]}
+    for settlement, state in (("switched", "switched"), ("cancelled", "called_off"), ("session end", "abandoned"),
+                              ("replaced", "switched"), ("done", "ungraded")):
+        assert states[routes["scan", settlement]] == state, settlement
 
 
 def test_an_abandoned_agent_is_not_counted_as_running(world):
