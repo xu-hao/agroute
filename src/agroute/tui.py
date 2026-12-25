@@ -17,7 +17,7 @@ from .adapters import get_adapter
 from .config import FREE_PLAN
 from .decision_trace import build_decision_trace, render_decision_inputs, render_decision_trace
 from .message_log import read_agent_messages
-from .routes import DETAIL_FIELDS, OBSERVED_STATUSES, load_route_detail
+from .routes import DETAIL_FIELDS, OBSERVED_STATUSES, format_close_command, load_route_detail
 from .trust import shell_quote, shown_path
 from .validation import AgRouteError, displayable, registered_agents
 
@@ -258,14 +258,21 @@ def _row_outcome_label(row: dict) -> str:
 
 
 def _outcome_cell_label(row: dict, width: int | None = None) -> str:
-    """The outcome as shown in a table: `!` marks one recorded for a model that did not run.
+    """The outcome as shown in a table: `!` marks a mismatched receipt and `?` marks a contradiction.
 
     Within `width` the label is cut and the mark kept.
     """
     label = _row_outcome_label(row)
-    if row.get("outcome_source") != "mismatched_receipt":
+    mark = (
+        ("!" if row.get("outcome_source") == "mismatched_receipt" else "")
+        + ("?" if row.get("contradictions") else "")
+    )
+    if not mark:
         return label if width is None else label[:width]
-    return f"{label}!" if width is None else f"{label[: width - 1]}!"
+    if width is None:
+        return f"{label}{mark}"
+    keep = max(0, width - len(mark))
+    return f"{label[:keep]}{mark}"[:width]
 
 
 def _run_label(row: dict) -> str:
@@ -442,6 +449,8 @@ def _detail_text(row: dict) -> str:
         outcome_text += " [linked --native]"
     if row.get("outcome_source") == "mismatched_receipt":
         outcome_text += f" [receipt of the planned model; the launch ran {row.get('actual_model')}]"
+    if "cancelled_and_graded" in (row.get("contradictions") or ()):
+        outcome_text += " [contradicts cancelled route]"
     exec_id = row.get("execution_id") or "—"
     tokens = f"{row['tokens']:,}" if isinstance(row.get("tokens"), int) else "—"
     cost = f"${row['cost_usd']:.4f}" if type(row.get("cost_usd")) in (int, float) else "—"
@@ -530,6 +539,9 @@ def _modal_detail(row: dict) -> str:
         f"Weekly subscription cost USD: {row.get('weekly_cost_usd', '—')}",
         f"Invocation: {json.dumps(row['invocation'], sort_keys=True) if row.get('invocation') else '—'}",
     ]
+    contradictions = row.get("contradictions") or []
+    if contradictions:
+        lines.append(f"Contradictions: {', '.join(contradictions)}")
     if row.get("model_mismatch"):
         lines.append(
             f"Warning: the launch reported {row['actual_model']}, not the planned {row['model']}; "
@@ -540,6 +552,26 @@ def _modal_detail(row: dict) -> str:
             f"Warning: this outcome was recorded with the plan's matched receipt, so it scores the planned "
             f"{row['model']}, which did not run; it is not an outcome of {row['actual_model']}. To correct it, "
             f"record the raw native feedback below and link it with the close command"
+        )
+    if "cancelled_and_graded" in contradictions:
+        exec_hint = row.get("execution_id") or "observation"
+        done_cmd = format_close_command(
+            row["route_id"],
+            status="done",
+            state_root=row.get("state_root"),
+            repository=row.get("repository"),
+        )
+        switched_cmd = format_close_command(
+            row["route_id"],
+            status="switched",
+            superseded_by="<ROUTE_ID>",
+            state_root=row.get("state_root"),
+            repository=row.get("repository"),
+        )
+        lines.append(
+            f"Warning: this route is cancelled, yet its decision has a '{outcome_disp}' observation "
+            f"({exec_hint}). To correct it: if this route actually ran, run `{done_cmd}`; if another "
+            f"route replaced it on the same decision, run `{switched_cmd}`"
         )
     feedback = row.get("feedback") or {}
     for label, key in (("Feedback", "command_template"), ("Feedback close", "close_command_template")):
@@ -2010,7 +2042,7 @@ def build_app(
                     ),
                     _compact_cell(
                         _outcome_cell_label(row),
-                        style=_OUTCOME_STYLES.get(out_lbl),
+                        style="bold red" if row.get("contradictions") else _OUTCOME_STYLES.get(out_lbl),
                     ),
                     _compact_cell(row["execution_mode"]),
                     _compact_cell(shown_path(_repository_label(row["repository"]))),
@@ -2582,6 +2614,8 @@ def build_app(
                     + "\n  silent      observed execution had an escaped defect"
                     + "\n  interrupted observed execution stopped operationally (e.g. usage_limit)"
                     + "\n  unscored    route closed as done in agroute without scoring howhard"
+                    + "\n  ! (clean!)  outcome recorded with the plan's receipt for a model that did not run"
+                    + "\n  ? (clean?)  contradiction: cancelled route whose decision has a graded outcome"
                     + "\n\nQUOTA STATUS (#route-status / #quotas):"
                     + "\n  OK          within configured quota and credit reserves"
                     + "\n  BLOCKED     quota, rate-limit, or credit reserve exhausted"
