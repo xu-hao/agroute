@@ -41,8 +41,6 @@ _AGR_PLAN_RE = re.compile(r"\bplan\b")
 _MODEL_FLAG_RE = re.compile(r"(?:--model(?:=|\s+)|-m\s+)['\"]?([A-Za-z0-9._:/-]+)['\"]?")
 _AGR_EXEC_RE = re.compile(r"(?:^|[\s/\"'])ag(?:r|route)\s+exec\b")
 _REMINDER_MAX_ROUTES = 8
-_CONVERSATION_ID_RE = re.compile(r'"conversationId"\s*:\s*"([^"\\]+)"')
-_CHILD_ID_RE = re.compile(r'"conversation_?[iI]d"\s*:\s*"([^"\\]+)"')
 
 
 def _infer_host(host: str | None, payload: dict) -> str:
@@ -911,6 +909,18 @@ def _tool_result_dicts(result: object) -> list[dict]:
     return dicts
 
 
+def _launched_subagent_ids(payload: dict, sid: str) -> list[str]:
+    """Return validated child conversation IDs from an invoke_subagent tool result."""
+    from .native_agy import valid_conversation_id
+
+    return list(dict.fromkeys(
+        c
+        for d in _tool_result_dicts(_tool_result(payload))
+        for c in (d.get("conversationId") or d.get("conversation_id"),)
+        if isinstance(c, str) and valid_conversation_id(c) and c != sid
+    ))
+
+
 def _append_agent_events(config, payload: dict, sid: str, events: list[dict], *, db_killed: set[str]) -> None:
     """Append agent events to the stores holding this session's routes, else to the configured store."""
     if not events:
@@ -962,13 +972,7 @@ def _record_agy_post_tool_agent_events(
     result = _tool_result(payload)
     db_killed: set[str] = set()
     if tool_name == "invoke_subagent":
-        child_ids = [
-            c
-            for d in _tool_result_dicts(result)
-            for c in (d.get("conversationId") or d.get("conversation_id"),)
-            if isinstance(c, str) and valid_conversation_id(c) and c != sid
-        ]
-        child_ids = list(dict.fromkeys(child_ids))
+        child_ids = _launched_subagent_ids(payload, sid)
         token = route_token(json.dumps(tool_args)) if len(child_ids) == 1 else None
         events = [
             agent_event(agent_id=c, owner_session_id=sid, event="started", source=source, at=now_iso,
@@ -1060,17 +1064,10 @@ def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[s
         return {}
 
     if tool_name == "invoke_subagent":
-        child_id = next(
-            (
-                c.strip()
-                for d in _tool_result_dicts(_tool_result(payload))
-                for c in (d.get("conversationId") or d.get("conversation_id"),)
-                if isinstance(c, str) and c.strip()
-            ),
-            None,
-        )
-        if not child_id:
+        child_ids = _launched_subagent_ids(payload, sid)
+        if not child_ids:
             return {}
+        child_id = child_ids[0]
         link = link_native_launch(
             config,
             payload,

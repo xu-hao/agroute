@@ -1471,31 +1471,89 @@ def test_agy_post_tool_hook_reads_documented_result_field(owned_repo, agy_state,
         "cwd": str(repo),
         "error": "",
     }
-    # 1. invoke_subagent with documented `result` as plain text + JSON, plus `error: ""`
+    # 1. invoke_subagent with documented `result` (exact real form with time lines) and `error: ""`
     _hook(monkeypatch, capsys, cfg, {
         **base,
         "toolCall": {"name": "invoke_subagent", "args": {
             "TypeName": "self", "Model": "flash", "Role": "Worker",
             "Prompt": f"Do work.\nagroute-route: {route['route_id']}",
         }},
-        "result": "Subagent launched.\n" + json.dumps({"conversationId": RUNNING}),
+        "result": (
+            "Created At: 2026-12-09T18:00:00Z\n"
+            "Completed At: 2026-12-09T18:00:01Z\n"
+            "Created the following subagent:\n"
+            + json.dumps({
+                "conversationId": RUNNING,
+                "logAbsoluteUri": "file:///workspace/logs/transcript.jsonl",
+                "workspaceUris": ["file:///workspace/project"],
+            }, indent=2)
+            + "\nThe subagent will send you a message when it has completed its task or requires guidance. "
+            "There is no need to poll for its response."
+        ),
     })
-    # 2. swarm add with documented `result` as plain text + JSON
+    # 2. swarm add with documented `result` (exact real form with time lines)
     _hook(monkeypatch, capsys, cfg, {
         **base,
         "toolCall": {"name": "swarm", "args": {"action": "add", "name": f"w-{ROSTER_ROUTE}"}},
-        "result": "Created At: 2026-12-09T18:00:00Z\n" + json.dumps({
-            "status": "added", "name": f"w-{ROSTER_ROUTE}", "model": "gemini-4-hydrogen-medium",
-            "conversation_id": PARKED,
-        }),
+        "result": (
+            "Created At: 2026-12-09T18:00:00Z\n"
+            "Completed At: 2026-12-09T18:00:01Z\n"
+            + json.dumps({
+                "status": "added",
+                "name": f"w-{ROSTER_ROUTE}",
+                "model": "gemini-4-hydrogen-medium",
+                "model_display_name": "Gemini 4 Hydrogen (Medium)",
+                "conversation_id": PARKED,
+                "open_board": "board",
+                "note": "added",
+            }, separators=(",", ":"))
+        ),
     })
-    # 3. invoke_subagent where `result` is plain text without a launch JSON (e.g. an answer quoting an id)
+    # 2b. Same forms without the two time lines
+    no_time_sub = "22222222-0000-4000-8000-000000000099"
+    _hook(monkeypatch, capsys, cfg, {
+        **base,
+        "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "self", "Prompt": "no time lines"}},
+        "result": (
+            "Created the following subagent:\n"
+            + json.dumps({
+                "conversationId": no_time_sub,
+                "logAbsoluteUri": "file:///workspace/logs/transcript2.jsonl",
+                "workspaceUris": ["file:///workspace/project"],
+            }, indent=2)
+            + "\nThe subagent will send you a message when it has completed its task or requires guidance. "
+            "There is no need to poll for its response."
+        ),
+    })
+    _hook(monkeypatch, capsys, cfg, {
+        **base,
+        "toolCall": {"name": "swarm", "args": {"action": "add", "name": "worker-no-time"}},
+        "result": json.dumps({
+            "status": "added",
+            "name": "worker-no-time",
+            "model": "gemini-4-hydrogen-medium",
+            "model_display_name": "Gemini 4 Hydrogen (Medium)",
+            "conversation_id": KILLED,
+            "open_board": "board",
+            "note": "added",
+        }, separators=(",", ":")),
+    })
+    # 3. manage_subagents list also contains conversationId, but must start no agent
+    _hook(monkeypatch, capsys, cfg, {
+        **base,
+        "toolCall": {"name": "manage_subagents", "args": {"Action": "list"}},
+        "result": "You have 2 active subagent(s):\n" + json.dumps([
+            {"role": "worker", "type": "worker", "conversationId": FINISHED, "state": "idle"},
+            {"role": "reviewer", "type": "reviewer", "conversationId": BACKGROUND, "state": "running"},
+        ], separators=(",", ":")),
+    })
+    # 4. invoke_subagent where `result` is plain text without a launch JSON (e.g. an answer quoting an id)
     _hook(monkeypatch, capsys, cfg, {
         **base,
         "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "self", "Prompt": "echo"}},
         "result": f'The agent answered: "conversationId": "{FINISHED}"',
     })
-    # 4. invoke_subagent where an earlier hook replaced `result` with ""
+    # 5. invoke_subagent where an earlier hook replaced `result` with ""
     _hook(monkeypatch, capsys, cfg, {
         **base,
         "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "self", "Prompt": "replaced"}},
@@ -1508,4 +1566,65 @@ def test_agy_post_tool_hook_reads_documented_result_field(owned_repo, agy_state,
     assert events == [
         (RUNNING, "started", "hook:PostToolUse:invoke_subagent", route["route_id"], None),
         (PARKED, "started", "hook:PostToolUse:swarm", ROSTER_ROUTE, "gemini-4-hydrogen-medium"),
+        (no_time_sub, "started", "hook:PostToolUse:invoke_subagent", None, None),
+        (KILLED, "started", "hook:PostToolUse:swarm", None, "gemini-4-hydrogen-medium"),
     ]
+
+
+def test_agy_post_tool_and_subagent_hooks_user_visible_state(owned_repo, agy_state, monkeypatch, capsys):
+    """agr list --json and running counts deduplicate SubagentStart/PostToolUse and respect SubagentStop."""
+    import io
+    import sys
+    from agroute import cli
+
+    repo, cfg, router, route = owned_repo
+    monkeypatch.chdir(repo)
+
+    def run_hook(subcmd: str, payload: dict) -> None:
+        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+        assert cli.main(["hook", subcmd, "--host", "agy", "--config", str(cfg)]) == 0
+        capsys.readouterr()
+
+    base = {
+        "conversationId": ROOT,
+        "workspacePaths": [str(repo)],
+        "cwd": str(repo),
+        "error": "",
+    }
+    sub_start = {**base, "hookEventName": "SubagentStart", "agent_id": RUNNING, "agent_type": "self"}
+    post_tool = {
+        **base,
+        "hookEventName": "PostToolUse",
+        "toolCall": {"name": "invoke_subagent", "args": {
+            "TypeName": "self", "Prompt": f"Work.\nagroute-route: {route['route_id']}",
+        }},
+        "result": "Created the following subagent:\n" + json.dumps({"conversationId": RUNNING}),
+    }
+    # Order 1: SubagentStart then PostToolUse for routed agent RUNNING -> 1 running agent
+    run_hook("subagent-start", sub_start)
+    _hook(monkeypatch, capsys, cfg, post_tool)
+
+    # Order 2: PostToolUse then SubagentStart for unrouted agent PARKED -> 1 unrouted running agent
+    _hook(monkeypatch, capsys, cfg, {
+        **base,
+        "hookEventName": "PostToolUse",
+        "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "self", "Prompt": "Outside agr"}},
+        "result": "Created the following subagent:\n" + json.dumps({"conversationId": PARKED}),
+    })
+    run_hook("subagent-start", {**base, "hookEventName": "SubagentStart", "agent_id": PARKED, "agent_type": "self"})
+
+    # Order 3: SubagentStop before late PostToolUse for FINISHED -> stays ended, not running again
+    run_hook("subagent-start", {**base, "hookEventName": "SubagentStart", "agent_id": FINISHED, "agent_type": "self"})
+    run_hook("subagent-stop", {**base, "hookEventName": "SubagentStop", "agent_id": FINISHED, "agent_type": "self"})
+    _hook(monkeypatch, capsys, cfg, {
+        **base,
+        "hookEventName": "PostToolUse",
+        "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "self", "Prompt": "Late answer"}},
+        "result": "Created the following subagent:\n" + json.dumps({"conversationId": FINISHED}),
+    })
+
+    capsys.readouterr()
+    assert cli.main(["list", "--json"]) == 0
+    listed = json.loads(capsys.readouterr().out)
+    # 3 from agy_state + RUNNING + PARKED = 5; FINISHED stays ended
+    assert listed["running_verified_count"] == 5
