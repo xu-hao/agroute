@@ -9,6 +9,7 @@ from contextlib import contextmanager
 import errno
 import json
 import os
+from pathlib import Path
 import pty
 import select
 import signal
@@ -22,7 +23,7 @@ import pytest
 
 from conftest import trusted_router
 
-from agroute import AgRouteError, Router, adapters, usage, usage_process
+from agroute import AgRouteError, Router, adapters, discovery, usage, usage_process
 from agroute.adapters import get_adapter
 from agroute.cli import main as cli_main
 
@@ -118,7 +119,17 @@ def main():
         time.sleep(300)
         return
     if ARGS[:1] == ["models"]:
-        return  # agy's model listing is not a usage command
+        mode = os.environ.get("AGR359_AGY_MODELS")
+        if mode == "answer":
+            start_child(KIND)
+            print("gemini-4-carbon-high Gemini 4 Carbon (High)", flush=True)
+            return
+        if mode == "nonzero":
+            start_child(KIND)
+            sys.exit(1)
+        if mode == "hang":
+            hang()
+        return  # agy's model listing is not exercised unless asked
     if NAME == "codex" and ARGS[:1] == ["app-server"]:
         if not os.environ.get("AGR359_CODEX_ANSWER"):
             hang()
@@ -852,3 +863,74 @@ def _wait_dead(pids, timeout=5):
     while any(_alive(pid) for pid in pids) and time.monotonic() < deadline:
         time.sleep(0.05)
     return not any(_alive(pid) for pid in pids)
+
+
+def _clear_agy_models_cache():
+    discovery._MEM_CACHE.clear()
+    spool_dir = os.environ.get("AGROUTE_SPOOL_DIR")
+    if spool_dir:
+        (Path(spool_dir) / "agy_models_cache.json").unlink(missing_ok=True)
+
+
+@pytest.mark.parametrize("kind", KINDS)
+def test_agy_models_past_its_limit_ends_what_it_started(request, tmp_path, monkeypatch, kind):
+    _, work = _install(request, tmp_path, monkeypatch, kind, AGR359_AGY_MODELS="hang")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(discovery, "AGY_MODELS_TIMEOUT_SECONDS", LIMIT)
+    _clear_agy_models_cache()
+    with pytest.raises(AgRouteError):
+        Router(project=tmp_path).candidates("agy", include_agents=["agy"], now=T0)
+    _assert_ended(work, timeout=30)
+    _assert_no_leftovers(work)
+
+
+def test_forking_threads_inside_a_timed_out_agy_models_leave_nothing_behind(request, tmp_path, monkeypatch):
+    _, work = _install(request, tmp_path, monkeypatch, "forks_threads", AGR359_AGY_MODELS="hang")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(discovery, "AGY_MODELS_TIMEOUT_SECONDS", LIMIT)
+    _clear_agy_models_cache()
+    result = Router(project=tmp_path).models(refresh=True, now=T0)
+    assert result["agents"]["agy"]["native_candidates"] == []
+    _assert_ended(work, timeout=30)
+    _assert_no_leftovers(work)
+    assert len(_children(work)) >= 2
+
+
+def test_ctrl_c_in_a_terminal_ends_agy_models(request, tmp_path, monkeypatch):
+    _, work = _install(request, tmp_path, monkeypatch, "ignores", AGR359_AGY_MODELS="hang", AGR359_IGNORE_INT="1")
+    term = _Terminal(_agr("models", "--refresh"), _env(tmp_path), tmp_path)
+    request.addfinalizer(term.reap)
+    _wait_children(work)
+    term.send(b"\x03")
+    assert term.exited(), term.output[-400:]
+    _assert_ended(work, timeout=30)
+
+
+@pytest.mark.parametrize("mode", ["answer", "nonzero"])
+def test_agy_models_that_ends_in_time_keeps_its_child(request, tmp_path, monkeypatch, mode):
+    _, work = _install(request, tmp_path, monkeypatch, "exits", AGR359_AGY_MODELS=mode)
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    _clear_agy_models_cache()
+    result = Router(project=tmp_path).models(refresh=True, now=T0)
+    models = [c["model"] for c in result["agents"]["agy"]["native_candidates"]]
+    assert models == (["gemini-4-carbon-high"] if mode == "answer" else [])
+    _assert_alive(work)
+
+
+def test_agy_bystander_lives_on_when_agy_models_times_out(request, tmp_path, monkeypatch):
+    bindir, work = _install(request, tmp_path, monkeypatch, "exits", AGR359_AGY_MODELS="hang")
+    monkeypatch.setenv("HOME", str(tmp_path / "home"))
+    monkeypatch.setattr(discovery, "AGY_MODELS_TIMEOUT_SECONDS", LIMIT)
+    bystander = subprocess.Popen([str(bindir / "agy"), "--bystander"],
+                                 stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+    def stop_bystander():
+        bystander.kill()
+        bystander.wait()
+
+    request.addfinalizer(stop_bystander)
+    _clear_agy_models_cache()
+    with pytest.raises(AgRouteError):
+        Router(project=tmp_path).candidates("agy", include_agents=["agy"], now=T0)
+    _assert_ended(work, timeout=30)
+    assert bystander.poll() is None

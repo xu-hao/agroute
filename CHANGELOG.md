@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **End the programs that a timed-out `agy models` command started (#376).**
+  `discover_agy_cli_candidates` now runs `agy models` through `usage_process.run`, ending the
+  command and its `/proc` descendants on timeout, read failure, or interruption while keeping the
+  existing timeout, error, and nonzero-exit behavior.
 - **End the programs that a timed-out usage check started (#359).** A usage command (the built-in
   codex, Antigravity and Claude probes, the Claude login checks, and a custom `usage_probe_cmd`) runs in
   agr's own process group and session with agr's stdin and terminal, as before. When it runs past its time
