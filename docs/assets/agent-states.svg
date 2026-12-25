@@ -9,10 +9,10 @@
 <path d="M595 222H748" marker-end="url(#a)"/><path d="M750 246H597" marker-end="url(#a)"/>
 <path d="M730 165H560V198" stroke-dasharray="7 6" marker-end="url(#a)"/>
 <path d="M500 266V340M845 266V340M155 340H845"/><path d="M155 340V388" marker-end="url(#a)"/><path d="M385 340V388" marker-end="url(#a)"/><path d="M615 340V388" marker-end="url(#a)"/><path d="M845 340V388" marker-end="url(#a)"/>
-<path d="M155 456V482"/><path d="M385 456V482"/><path d="M615 456V482"/><path d="M845 456V482"/><path d="M845 482H30" marker-end="url(#a)"/><path d="M500 482V522M155 522H845"/><path d="M155 522V568" marker-end="url(#a)"/><path d="M385 522V568" marker-end="url(#a)"/><path d="M615 522V568" marker-end="url(#a)"/><path d="M845 522V568" marker-end="url(#a)"/>
-<path d="M155 636V662"/><path d="M385 636V662"/><path d="M615 636V662"/><path d="M845 636V662"/><path d="M845 662H30" marker-end="url(#a)"/><path d="M845 482H965V704H155"/><path d="M155 704V748" marker-end="url(#a)"/><path d="M385 704V748" marker-end="url(#a)"/><path d="M615 704V748" marker-end="url(#a)"/><path d="M845 704V748" marker-end="url(#a)"/>
-<path d="M155 816V842"/><path d="M385 816V842"/><path d="M615 816V842"/><path d="M845 816V842"/><path d="M845 842H30" marker-end="url(#a)"/><path d="M595 93H985V884H155"/><path d="M155 884V928" marker-end="url(#a)"/><path d="M385 884V928" marker-end="url(#a)"/><path d="M615 884V928" marker-end="url(#a)"/>
-<path d="M28 842V165H440V198" marker-end="url(#a)"/>
+<path d="M155 456V482"/><path d="M385 456V482"/><path d="M615 456V482"/><path d="M845 456V482"/><path d="M845 482H28"/><path d="M500 482V522M155 522H845"/><path d="M155 522V568" marker-end="url(#a)"/><path d="M385 522V568" marker-end="url(#a)"/><path d="M615 522V568" marker-end="url(#a)"/><path d="M845 522V568" marker-end="url(#a)"/>
+<path d="M155 636V662"/><path d="M385 636V662"/><path d="M615 636V662"/><path d="M845 636V662"/><path d="M845 662H28"/><path d="M845 482H965V704H155"/><path d="M155 704V748" marker-end="url(#a)"/><path d="M385 704V748" marker-end="url(#a)"/><path d="M615 704V748" marker-end="url(#a)"/><path d="M845 704V748" marker-end="url(#a)"/>
+<path d="M155 816V842"/><path d="M385 816V842"/><path d="M615 816V842"/><path d="M845 816V842"/><path d="M595 93H985V884H155"/><path d="M155 884V928" marker-end="url(#a)"/><path d="M385 884V928" marker-end="url(#a)"/><path d="M615 884V928" marker-end="url(#a)"/>
+<path d="M845 842H28V165H440V198" marker-end="url(#a)"/>
 </g>
 <circle cx="500" cy="28" r="7"/><circle cx="737" cy="165" r="7"/>
 <rect x="405" y="60" width="190" height="66" rx="9" fill="#ffffff" stroke="#000000" stroke-width="2.6"/>
