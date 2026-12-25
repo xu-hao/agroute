@@ -583,6 +583,47 @@ def test_a_hook_sees_the_processes_of_a_session_that_it_does_not_load(world):
     assert (listed, hook[0]["state"]) == ("working", "working")
 
 
+def test_an_end_that_only_the_end_of_a_session_shows_is_not_a_recorded_end(world):
+    route = world.plan(session="s1")
+    world.record(world.event(route, "a1", "started"))
+    world.session_end("s1")
+    world.grade(route, "clean")
+    for limit in (None, 0):
+        assert world.snapshot(limit=limit)["state_counts"]["end_not_recorded"]["clean"] == 1, limit
+
+
+def test_a_bounded_read_reads_an_antigravity_start_that_names_no_route(world):
+    """Only the start's source says that it is a late launch answer, which is no new run (#379)."""
+    route = world.plan(host="agy", session="s1")
+    world.attach(route, subagent_id="c1")
+    same = {"route_id": None, "agent": "c1", "session": "s1", "host": "agy"}
+    world.record(
+        world.event(**same, event="ended", reason="killed", at="2026-12-01T11:00:01Z",
+                    source="hook:PostToolUse:manage_subagents"),
+        world.event(**same, event="started", at="2026-12-01T11:00:03Z", source="hook:PostToolUse:invoke_subagent"),
+    )
+    world.grade(route, "clean")
+    for limit in (None, 0):
+        assert world.snapshot(limit=limit)["state_counts"]["states"]["clean"] == 1, limit
+
+
+def test_a_hook_decides_by_every_process_of_a_session(world):
+    """The latest plan of a session can name no process; the older ones still say whether the session lives."""
+    old = world.process()["pid"]
+    world.plan(session="s1", pid=old)
+    world.monkeypatch.setattr("agroute.router.discover_owner_process", lambda *a, **k: None)
+    route = world.plan(session="s1")
+    world.record(world.event(route, "done-1", "started"), world.event(route, "done-1", "ended", reason="completed"),
+                 world.event(route, "open-1", "started"))
+    world.ended(route, "completed")  # the end of one agent: the other one can still work
+    world.kill(old)
+    config = world.router.config
+    read = (config.capture_root, config.state_root, config.project_identity or config.capture_root.name)
+    listed = next(row for row in load_repository_routes(*read) if row["route_id"] == route)
+    hook = load_hook_routes(*read, open_only=False, route_ids=[route])[0]
+    assert [(row["state"], row["route_status"]) for row in (listed, hook)] == [("finished", "done")] * 2
+
+
 def test_a_hook_follows_an_attach_to_the_ends_of_an_agent(world):
     route = world.plan(session="s1")
     world.attach(route, subagent_id="attached-1")  # no event of the agent names the route

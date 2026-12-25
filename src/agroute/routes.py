@@ -1975,6 +1975,20 @@ def latest_session_process(state_root: Path, session_id: str) -> dict | None:
     return process if isinstance(process, dict) else None
 
 
+def _recorded_session_processes(state_root: Path, session_id: str) -> dict[tuple[str, str], list[dict]]:
+    """`_session_processes` of the routes that a plan or attach of one session names, for a read that holds only
+    some of them.
+    """
+    with indexed_store(state_root) as db:
+        if db is None:
+            return {}
+        found = read_event_summaries(db, [row[0] for row in db.execute(
+            "SELECT sequence FROM indexed WHERE kind IN ('plan', 'attach') AND route_id IN "
+            "(SELECT route_id FROM indexed WHERE kind IN ('plan', 'attach') AND session = ?)", (session_id,),
+        )])
+    return _session_processes(_sort_route_records([found[seq] for seq in sorted(found)]))
+
+
 def open_session_agents(state_root: Path, session_id: str) -> list[dict]:
     """The agents of a session, of any host, that its records still show working or waiting."""
     with indexed_store(state_root) as db:
@@ -2004,10 +2018,11 @@ def _resume_seen_agents(states: dict, runtime: dict) -> dict:
     }
 
 
-def _settle_agents(states: dict, events: list[dict], processes: dict, alive, *, latest=None) -> dict:
+def _settle_agents(states: dict, events: list[dict], processes: dict, alive, *, recorded=None) -> dict:
     """The agents as they are now (#353). A start record counts as work, and a recorded end as waiting, only
     while its session can still be alive; what the runtime scan `events` show decides over the records.
-    `latest(session id)` gives a session's latest recorded process to a read that holds only some of its routes.
+    A read that holds only some routes of a session gives `recorded(session id)`, the `_session_processes` of
+    all of them, so that it decides as a read of every route does.
     """
     runtime = _agent_events_by_agent(events)
     settled = {}
@@ -2016,10 +2031,10 @@ def _settle_agents(states: dict, events: list[dict], processes: dict, alive, *, 
         if (state["state"] == "running" or state.get("resumable")) and not (
             seen and (seen["state"] == "running" or seen.get("resumable"))
         ):
-            own = state.get("owner_process")
-            known = [own] if own else list(processes.get((key[0], state.get("owner_session_id")), ()))
-            if latest and not own and not any(map(alive, known)):  # a later plan of the session may not be loaded
-                known += filter(None, [latest(state.get("owner_session_id"))])
+            own, session = state.get("owner_process"), (key[0], state.get("owner_session_id"))
+            known = [own] if own else list(processes.get(session, ()))
+            if recorded and not own and not any(map(alive, known)):  # a plan of the session may not be loaded
+                known = recorded(session[1]).get(session, [])
             if known and not any(map(alive, known)):
                 state = {name: value for name, value in state.items() if name != "resumable"}
                 state.update(state="ended", reason="owner_gone", source="state:process")
@@ -4282,7 +4297,7 @@ def load_hook_routes(
 
     agent_states = _settle_agents(
         _agent_events_by_agent(agent_records), scanned_events, _session_processes(records), alive,
-        latest=lru_cache(maxsize=None)(lambda session: latest_session_process(state_root, session)),
+        recorded=lru_cache(maxsize=None)(lambda session: _recorded_session_processes(state_root, session)),
     )
     _validate_agent_routes(agent_states, records)
     c = _Correlation(
