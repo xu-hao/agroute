@@ -13,7 +13,7 @@ import subprocess
 from typing import Any
 
 from .route_token import append_route_token, quote_route_tokens, route_token_line
-from .validation import AgRouteAuthError, AgRouteError, AgRouteNoQuotaWindowsError
+from .validation import AgRouteAuthError, AgRouteError, AgRouteNoQuotaWindowsError, AgRouteProbeTimeoutError
 
 _CODEX_EXEC_RE = re.compile(r"(?:^|[\s/\"'])codex\s+exec\b")
 _CLAUDE_PRINT_RE = re.compile(r"(?:^|[\s/\"'])claude\b[^\n;|&]*(?:\s(?:-p|--print)\b)")
@@ -1214,21 +1214,27 @@ class ClaudeAdapter(AgentAdapter):
             patch = self._run_quota_command(
                 CLAUDE_USAGE_ARGV, cwd, CLAUDE_PROBE_TIMEOUT_SECONDS, now, auth_info
             )
-        except AgRouteNoQuotaWindowsError as no_windows:
-            # A zero-turn headless /usage reports null windows for every account, so null cannot tell an
-            # active subscription from a stopped one. Only a real response can: it carries the live windows
-            # or the billing refusal. A key-billed account has no subscription windows and must never be
-            # charged for the call.
+        except (AgRouteNoQuotaWindowsError, AgRouteProbeTimeoutError) as fallback:
+            # A zero-turn headless /usage reports null windows for every account, and on large session
+            # histories it can also time out scanning transcripts. For a claude.ai subscription login,
+            # one minimal exchange returns live rate_limit_event windows (or the billing refusal).
+            # A key-billed account has no subscription windows and must never be charged for the call.
             if auth_info is None or auth_info.get("auth_method") != "claude.ai":
                 raise
             try:
                 patch = self._run_quota_command(
                     CLAUDE_ONE_TURN_ARGV, cwd, CLAUDE_PROBE_TIMEOUT_SECONDS, now, auth_info
                 )
+                if isinstance(fallback, AgRouteProbeTimeoutError) and isinstance(patch, dict):
+                    patch["_usage_timeout_fallback"] = str(fallback)
             except AgRouteAuthError:
                 raise
             except AgRouteError as one_turn:
-                raise AgRouteError(f"usage probe: {_CLAUDE_NO_RATE_LIMITS}; one-turn quota probe failed: {one_turn}") from no_windows
+                if isinstance(fallback, AgRouteProbeTimeoutError):
+                    raise AgRouteProbeTimeoutError(
+                        f"{fallback}; one-turn quota probe failed: {one_turn}"
+                    ) from fallback
+                raise AgRouteError(f"usage probe: {_CLAUDE_NO_RATE_LIMITS}; one-turn quota probe failed: {one_turn}") from fallback
         if patch.get("detected_plan") is None:
             detected = self.probe_plan_tier(cwd)
             if detected is None and auth_info is not None:
@@ -1245,7 +1251,44 @@ class ClaudeAdapter(AgentAdapter):
             proc = subprocess.run(
                 argv, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False, stdin=subprocess.DEVNULL,
             )
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except subprocess.TimeoutExpired as exc:
+            stdout = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            stderr = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            combined = "\n".join(part for part in (stdout, stderr) if part).strip()
+            if combined:
+                logged_in = auth_info is not None and auth_info.get("logged_in") is True
+                try:
+                    patch = parse_native_usage("claude", combined, now=now, claude_logged_in=logged_in)
+                except AgRouteError:
+                    pass
+                else:
+                    if isinstance(patch.get("auth"), dict) and patch["auth"].get("status"):
+                        auth = patch["auth"]
+                        raise AgRouteAuthError(
+                            f"usage probe: {auth['error']}",
+                            auth_status=auth["status"],
+                            auth_reason=auth["error"],
+                        ) from exc
+                    has_shared = all(
+                        isinstance(patch.get(k), dict) and patch[k].get("status") != "invalid" and _window_has_evidence(patch[k])
+                        for k in ("session_5h", "weekly_7d")
+                    )
+                    is_refusal = (
+                        patch.get("rate_limited") is True
+                        or any(
+                            isinstance(patch.get(k), dict) and patch[k].get("status") == "rejected"
+                            for k in ("session_5h", "weekly_7d")
+                        )
+                        or bool(patch.get("cooldown_until"))
+                    )
+                    is_usage = argv is CLAUDE_USAGE_ARGV or "/usage" in argv
+                    if is_refusal or (has_shared if is_usage else any(
+                        win.get("status") != "invalid" and _window_has_evidence(win) for _, win in _patch_windows(patch)
+                    )):
+                        return patch
+            label = "claude /usage" if (argv is CLAUDE_USAGE_ARGV or "/usage" in argv) else "one-turn call"
+            raise AgRouteProbeTimeoutError(f"usage probe: {label} timed out after {timeout:g} seconds") from exc
+        except OSError as exc:
             raise AgRouteError(f"usage probe: Claude command failed: {exc}") from exc
         combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
         logged_in = auth_info is not None and auth_info.get("logged_in") is True

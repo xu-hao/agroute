@@ -15,6 +15,10 @@ class AgRouteNoQuotaWindowsError(AgRouteError):
     """A Claude usage report carried no subscription quota windows (`usage_report.rate_limits` is null)."""
 
 
+class AgRouteProbeTimeoutError(AgRouteError):
+    """A usage probe command exceeded its timeout."""
+
+
 class AgRouteAuthError(AgRouteError):
     """Authentication expired or missing for an agent CLI."""
 
