@@ -2,11 +2,10 @@
 
 ## Unreleased
 
-- **Make `agr list` and `agr tui` fast on large route stores (#365).** Reading a store of 3,000
-  routes took 9–170 seconds on the first `agr list` (and 8–12 seconds on every read without
-  `howhard` data) and could stop with `database is locked` when readers overlapped; reads now
-  finish in around a second or less without blocking each other, with the same output.
-
+- **Fast lists of large route stores (#365).** With 3,000 routes the first `agr list --all` took about three
+  minutes and each later one about half a minute; both now take about three seconds, with the same output.
+  Several `agr list` and `agr tui` at once no longer stop each other with `database is locked`: reading writes
+  only when there is something new to store.
 - **One state for every agent, and a states screen (#353).** Every route that `agr` planned now has one
   of 19 states, such as `working`, `finished`, `clean`, `abandoned` or `expired`, derived in one place
   from the stored records and a live check; records that contradict each other read `conflict` and are

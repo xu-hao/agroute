@@ -2883,11 +2883,12 @@ the receipt's rows have them, and the summary keeps the receipt's `host` when it
 summaries are first looked up in `payloads.sqlite3` without holding a write lock, so a read makes
 no decision-cache write transaction when no new or upgraded summary would be stored (including
 absent receipts, and summary-only or un-inflatable receipts once their fallback summary is stored).
-On a writable store, new receipts are serialized inside at most one write transaction so each
-immutable `zstd`-compressed receipt blob is inflated at most once (falling back to uncompressed
-`decisions` summary columns if decompression is unavailable). Absent and fallback decisions are
-remembered in memory while `payloads.sqlite3` (and the decompressor) is unchanged, and
-`route_index` is checked at most once per unchanged store stamp. Raw `decision.semantic` objects are
+On a writable store, new receipts are stored inside at most one write transaction. A
+`zstd`-compressed receipt that inflates is stored and never inflated again; for one that cannot be
+inflated, the uncompressed `decisions` summary columns are stored and each new process tries it again. Absent and fallback decisions are
+remembered in memory while `payloads.sqlite3` (and the decompressor) is unchanged. A process checks
+`route_index` at most once while the store is unchanged, and after its own write only when another
+process wrote in between. Raw `decision.semantic` objects are
 released immediately and never retained in memory. Read-only cache misses are extracted in memory
 without requiring a write.
 
