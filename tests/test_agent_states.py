@@ -659,8 +659,8 @@ def test_a_close_does_not_hide_a_wrapped_worker_that_still_runs(world, status, a
 
 
 # "scan link": the agent's stored events name no route, so only the runtime scan (or an attach) links them.
-EVIDENCE = ("none", "hook", "scan", "attach", "end record", "scan link", "scan link, two hosts",
-            "scan link after end", "attach link")
+EVIDENCE = ("none", "hook", "hook, still running", "scan", "attach", "end record", "scan link", "scan link, two hosts",
+            "scan link after end", "scan link, still running", "scan link, waiting", "attach link")
 # "old ...": only the record that settles the route, as stored before agr kept the links that the scan shows.
 SETTLEMENTS = ("open", "done", "switched", "cancelled", "session end", "owner gone", "graded", "graded then cancelled",
                "replaced", "old done", "old switched", "old cancelled", "old stale")
@@ -679,6 +679,9 @@ def _generate(world) -> dict[tuple[str, str], str]:
                   world.event(route, agent, "ended", reason="completed", session=session)]
         if evidence == "hook":
             world.record(*launch)
+        elif evidence == "hook, still running":
+            world.record(launch[0])
+            world.see({**launch[0], "source": "state:tasks"})
         elif evidence == "scan":
             world.see(*[{**event, "source": "state:tasks"} for event in launch])
         elif evidence == "attach":
@@ -687,6 +690,7 @@ def _generate(world) -> dict[tuple[str, str], str]:
             world.ended(route, "completed")
         elif evidence.endswith("link") or evidence.startswith("scan link"):
             stored = [{**event, "route_id": None} for event in launch]
+            scanned = [{**event, "source": "state:tasks", "route_source": "first_message"} for event in launch]
             if evidence == "scan link, two hosts":
                 stored[0]["host"] = "agy"  # an old mistake of a hook: the start names another host than the end
             elif evidence == "scan link after end":  # the agent ran again after the route's end, and was lost
@@ -694,11 +698,17 @@ def _generate(world) -> dict[tuple[str, str], str]:
                 stored = [world.event(None, agent, "started", session=session, at="2026-12-01T11:10:00Z"),
                           world.event(None, agent, "ended", reason="owner_gone", session=session,
                                       at="2026-12-01T11:15:00Z", source="hook:SessionEnd")]
+            elif evidence == "scan link, still running":
+                stored, scanned = stored[:1], scanned[:1]
+            elif evidence == "scan link, waiting":  # an Antigravity worker that a message can wake
+                stored = [{**event, "host": "agy"} for event in stored]
+                scanned = [{**event, "host": "agy", "source": "state:conversation"} for event in launch]
+                scanned[1]["resumable"] = True
             world.record(*stored)
             if evidence == "attach link":
                 world.attach(route, subagent_id=agent)
             else:
-                world.see(*[{**event, "source": "state:tasks", "route_source": "first_message"} for event in launch])
+                world.see(*scanned)
         if settlement in ("done", "switched", "cancelled"):
             world.close(route, settlement)
         elif settlement == "old stale":
@@ -735,6 +745,11 @@ def test_the_state_counts_do_not_depend_on_the_limit(world):
                               ("attach link", False)):
         row = rows[routes[evidence, "graded"]]
         assert (row["state"], row["end_not_recorded"]) == ("clean", missing), evidence
+    # Work that the runtime scan shows wins at every limit: the route of a running agent is always read.
+    for evidence in ("hook, still running", "scan link, still running"):
+        for settlement in ("graded", "session end", "old done", "old cancelled", "old stale"):
+            assert rows[routes[evidence, settlement]]["state"] == "working", (evidence, settlement)
+    assert rows[routes["scan link, waiting", "open"]]["state"] == "waiting"
     for settlement, state in (("old done", "ungraded"), ("old switched", "replaced"), ("old cancelled", "cancelled"),
                               ("old stale", "expired")):
         assert rows[routes["scan link", settlement]]["state"] == state, settlement
@@ -857,6 +872,18 @@ def test_an_agent_that_runs_after_its_session_ended_counts_again(world):
     assert world.outside_agents() == (0, 0)
     world.see(world.event(None, "out-1", "started", source="state:subagent-meta"))  # yet the runtime sees it run
     assert world.outside_agents() == (1, 0)
+
+
+@pytest.mark.parametrize("link", ["hook", "scan"])
+def test_the_route_of_an_agent_seen_after_its_session_ended_is_read_at_every_limit(world, link):
+    route = world.plan(session="s1")
+    started = world.event(route if link == "hook" else None, "seen-1", "started")
+    world.record(started)
+    world.session_end("s1")
+    world.see({**started, "route_id": route, "source": "state:tasks"})  # yet the runtime sees it run
+    for limit in (None, 0):
+        counts = world.snapshot(limit=limit)["state_counts"]
+        assert (counts["states"]["working"], counts["outside_agr"]["working"]) == (1, 0), limit
 
 
 def test_a_resumed_session_counts_as_long_as_its_new_process_lives(world):

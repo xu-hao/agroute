@@ -1985,6 +1985,18 @@ def open_session_agents(state_root: Path, session_id: str) -> list[dict]:
     ]
 
 
+def _resume_seen_agents(states: dict, runtime: dict) -> dict:
+    """`states` where an end that only the end of a session showed yields to a `runtime` scan that sees the agent
+    run: it was assumed then, not reported (#353).
+    """
+    return {
+        key: {**state, "state": "running", "reason": None, "source": seen["source"], "at": seen["at"]}
+        if state["source"] == SESSION_END_SOURCE and (seen := runtime.get(key)) and seen["state"] == "running"
+        else state
+        for key, state in states.items()
+    }
+
+
 def _settle_agents(states: dict, events: list[dict], processes: dict, alive, *, latest=None) -> dict:
     """The agents as they are now (#353). A start record counts as work, and a recorded end as waiting, only
     while its session can still be alive; what the runtime scan `events` show decides over the records.
@@ -1992,12 +2004,11 @@ def _settle_agents(states: dict, events: list[dict], processes: dict, alive, *, 
     """
     runtime = _agent_events_by_agent(events)
     settled = {}
-    for key, state in states.items():
+    for key, state in _resume_seen_agents(states, runtime).items():
         seen = runtime.get(key)
-        if seen is not None and seen["state"] == "running":
-            if state["source"] == SESSION_END_SOURCE:  # assumed when the session ended, yet the scan sees it run
-                state = {**state, "state": "running", "reason": None, "source": seen["source"], "at": seen["at"]}
-        elif (state["state"] == "running" or state.get("resumable")) and not (seen and seen.get("resumable")):
+        if (state["state"] == "running" or state.get("resumable")) and not (
+            seen and (seen["state"] == "running" or seen.get("resumable"))
+        ):
             own = state.get("owner_process")
             known = [own] if own else list(processes.get((key[0], state.get("owner_session_id")), ()))
             if latest and not own and not any(map(alive, known)):  # a later plan of the session may not be loaded
@@ -3365,7 +3376,9 @@ class _Repository:
             agents.update(store.session_agents.get(session, ()))
         agents.update(agent for agent in store.agents if agent[0] not in bounded)
         stored = store.load_summaries(sequence for agent in agents for sequence in store.agents.get(agent, ()))
-        self.agent_states = _agent_events_by_agent(stored + events)
+        states = _agent_events_by_agent(stored + events)
+        # Before `_selected_routes` looks for running agents, so that it loads the route of each.
+        self.agent_states = _resume_seen_agents(states, _agent_events_by_agent(events))
         self.seen, self.stored_agent_records, self.runtime = _running_agents(events), stored, events
         return {
             (host, state["owner_session_id"])
