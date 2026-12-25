@@ -131,7 +131,8 @@ def _own_repository_entries(config, payload: dict) -> list[dict]:
     return list(by_state.values())
 
 
-def _candidate_repositories(config, payload: dict) -> list[dict]:
+def _ordered_repositories(config, payload: dict) -> list[dict]:
+    """Own repositories first, then registered repositories without opening their stores."""
     entries = _own_repository_entries(config, payload)
     if not getattr(config, "explicit_state", False):
         seen = {entry["state_root"] for entry in entries}
@@ -140,9 +141,13 @@ def _candidate_repositories(config, payload: dict) -> list[dict]:
             if isinstance(sr, str) and sr and sr not in seen:
                 seen.add(sr)
                 entries.append(item)
+    return entries
+
+
+def _candidate_repositories(config, payload: dict) -> list[dict]:
     return [
         entry
-        for entry in entries
+        for entry in _ordered_repositories(config, payload)
         if _readable(entry["state_root"])
     ]
 
@@ -546,15 +551,7 @@ def _session_matches_or_unowned(route: dict, sid: str) -> bool:
 
 def _swarm_roster_name(route: dict) -> str | None:
     wn = route.get("worker_name")
-    if isinstance(wn, str) and wn.strip():
-        return wn.strip()
-    inv = route.get("invocation")
-    if isinstance(inv, dict) and inv.get("tool_name") == "swarm":
-        params = inv.get("parameters") or {}
-        nm = params.get("name")
-        if isinstance(nm, str) and nm.strip():
-            return nm.strip()
-    return None
+    return wn.strip() if isinstance(wn, str) and wn.strip() else None
 
 
 def _store_holds_route_if_readable(sr: Path, route_id: str) -> bool | None:
@@ -1099,47 +1096,242 @@ def _handle_agy_swarm_add(
     )
 
 
-def _record_agy_post_tool_agent_events(
-    config, tool_name: str, tool_args: dict, payload: dict, sid: str, now_iso: str
-) -> None:
-    """Record Antigravity native kills seen by PostToolUse."""
-    from .native_agy import AgyNativeTracker, agent_event, valid_conversation_id
+def _inspect_agy_kill_store(
+    sr: Path,
+    sid: str,
+    agent_ids: list[str],
+    *,
+    worker_name: str | None = None,
+    hint_rids: set[str] = frozenset(),
+    check_attach_subagents: bool = False,
+    check_open_subagent_routes: bool = False,
+) -> dict | None:
+    """One indexed read of `sr` for an Antigravity kill; returns None if unreadable or absent."""
+    try:
+        with indexed_store(sr) as db:
+            if db is None:
+                return None
+            own_agents: dict[str, set[str]] = {}
+            foreign_agents: set[str] = set()
+            if agent_ids:
+                marks = ",".join("?" for _ in agent_ids)
+                for agent, sess, rid in db.execute(
+                    f"SELECT DISTINCT agent, session, route_id FROM indexed "
+                    f"WHERE kind='agent' AND host='agy' AND agent IN ({marks})",
+                    agent_ids,
+                ):
+                    if sess == sid:
+                        own_agents.setdefault(agent, set())
+                        if isinstance(rid, str) and rid:
+                            own_agents[agent].add(rid)
+                    elif isinstance(sess, str) and sess:
+                        foreign_agents.add(agent)
+            has_session_route = (
+                db.execute(
+                    "SELECT 1 FROM indexed WHERE kind IN ('plan', 'attach') AND session=? LIMIT 1",
+                    (sid,),
+                ).fetchone()
+                is not None
+            )
+            candidate_rids: set[str] = {rid for rids in own_agents.values() for rid in rids}
+            if hint_rids:
+                marks = ",".join("?" for _ in hint_rids)
+                for (rid,) in db.execute(
+                    f"SELECT DISTINCT route_id FROM indexed WHERE kind='plan' AND host='agy' AND route_id IN ({marks})",
+                    sorted(hint_rids),
+                ):
+                    candidate_rids.add(rid)
+            attach_agents: dict[str, set[str]] = {}
+            if (check_attach_subagents and agent_ids) or worker_name or check_open_subagent_routes:
+                open_attach_seqs = [
+                    seq
+                    for (seq,) in db.execute(
+                        "SELECT a.sequence FROM indexed a "
+                        "JOIN indexed p ON p.route_id = a.route_id "
+                        "WHERE a.kind='attach' AND p.kind='plan' AND p.host='agy' "
+                        "AND p.route_id NOT IN ("
+                        "  SELECT route_id FROM indexed WHERE kind IN ('close', 'ended', 'stale') AND route_id IS NOT NULL"
+                        ")"
+                    )
+                ]
+                if open_attach_seqs:
+                    id_set = set(agent_ids)
+                    for rec in read_events(db, open_attach_seqs).values():
+                        rid = rec.get("route_id")
+                        if not isinstance(rid, str) or not rid:
+                            continue
+                        sub_id = rec.get("subagent_id")
+                        wn = rec.get("worker_name")
+                        if (
+                            check_attach_subagents
+                            and isinstance(sub_id, str)
+                            and sub_id in id_set
+                            and sub_id not in foreign_agents
+                        ):
+                            candidate_rids.add(rid)
+                            attach_agents.setdefault(sub_id, set()).add(rid)
+                        if worker_name and isinstance(wn, str) and wn.strip() == worker_name:
+                            candidate_rids.add(rid)
+                        if check_open_subagent_routes and isinstance(sub_id, str) and sub_id:
+                            candidate_rids.add(rid)
+            foreign_routes: set[str] = set()
+            own_routes: set[str] = set()
+            if candidate_rids:
+                marks = ",".join("?" for _ in candidate_rids)
+                for rid, sess in db.execute(
+                    f"SELECT DISTINCT route_id, session FROM indexed "
+                    f"WHERE kind='agent' AND host='agy' AND route_id IN ({marks}) AND session IS NOT NULL",
+                    sorted(candidate_rids),
+                ):
+                    if sess == sid:
+                        own_routes.add(rid)
+                    else:
+                        foreign_routes.add(rid)
+            return {
+                "own_agents": own_agents,
+                "foreign_agents": foreign_agents,
+                "attach_agents": attach_agents,
+                "has_session_route": has_session_route,
+                "candidate_rids": candidate_rids - foreign_routes,
+                "own_routes": own_routes,
+            }
+    except RouteStoreError:
+        return None
 
-    source = f"hook:PostToolUse:{tool_name}"
-    db_killed: set[str] = set()
-    if tool_name == "swarm":
-        action = str(tool_args.get("action") or "").strip().lower()
-        name = str(tool_args.get("name") or "").strip()
-        if action == "kill" and name:
-            members = AgyNativeTracker().swarm_members(sid)
-            events = [
-                agent_event(agent_id=cid, owner_session_id=sid, event="ended", reason="killed", source=source,
-                            at=now_iso, route_id=None, model=m["model"])
-                for cid, m in members.items()
-                if m["name"] == name
-            ]
-        else:
-            return
-    elif tool_name == "manage_subagents":
-        action = str(tool_args.get("Action") or tool_args.get("action") or "").strip().lower()
-        if action == "kill_all":
-            tracker = AgyNativeTracker()
-            killable = tracker.kill_all_children(sid)
-            ids = [c for c in tracker.subagent_states(sid) if c in killable]
-            db_killed = {c for c in ids if killable[c]}
-        elif action == "kill":
-            raw = tool_args.get("ConversationIds") or tool_args.get("conversationIds") or []
-            ids = [v for v in raw if isinstance(v, str)] if isinstance(raw, list) else []
-        else:
-            return
-        events = [
-            agent_event(agent_id=c, owner_session_id=sid, event="ended", reason="killed", source=source, at=now_iso)
-            for c in dict.fromkeys(ids)
-            if valid_conversation_id(c) and c != sid
-        ]
-    else:
+
+def _handle_agy_kill(
+    config,
+    host: str,
+    payload: dict,
+    sid: str,
+    now_iso: str,
+    *,
+    route_tool: str,
+    end_reason: str,
+    events_by_agent: dict[str, dict],
+    db_killed: set[str],
+    worker_name: str | None = None,
+    hint_rids: set[str] = frozenset(),
+    check_open_subagent_routes: bool = False,
+) -> None:
+    """Record Antigravity kill agent events and route ends in the route's own store, opening only needed stores."""
+    agent_ids = list(events_by_agent)
+    id_set = set(agent_ids)
+    if not agent_ids and not worker_name and not check_open_subagent_routes:
         return
-    _append_agent_events(config, payload, sid, events, db_killed=db_killed)
+
+    repos = _ordered_repositories(config, payload)
+    own_count = len(_own_repository_entries(config, payload))
+    by_sr: dict[Path, tuple[Path, list[dict]]] = {}
+    placed_stores: dict[str, list[tuple[Path, Path]]] = {}
+    all_foreign_agents: set[str] = set()
+    session_repos: list[tuple[Path, Path]] = []
+    first_readable: tuple[Path, Path] | None = None
+
+    for idx, repo in enumerate(repos):
+        if idx >= own_count and agent_ids and len(placed_stores) == len(agent_ids):
+            break
+        cr, sr = Path(repo["capture_root"]), Path(repo["state_root"])
+        info = _inspect_agy_kill_store(
+            sr,
+            sid,
+            agent_ids,
+            worker_name=worker_name,
+            hint_rids=hint_rids,
+            check_attach_subagents=route_tool == "invoke_subagent",
+            check_open_subagent_routes=check_open_subagent_routes,
+        )
+        if info is None:
+            continue
+        if first_readable is None:
+            first_readable = (cr, sr)
+        if info["has_session_route"]:
+            session_repos.append((cr, sr))
+        all_foreign_agents.update(info["foreign_agents"])
+        for cid in info["own_agents"]:
+            placed_stores.setdefault(cid, []).append((cr, sr))
+        for cid in info["attach_agents"]:
+            if (cr, sr) not in placed_stores.get(cid, ()):
+                placed_stores.setdefault(cid, []).append((cr, sr))
+
+        if info["candidate_rids"]:
+            for r in load_hook_routes(
+                cr,
+                sr,
+                str(repo["repository_id"]),
+                route_ids=info["candidate_rids"],
+                open_only=True,
+                detail=True,
+                need_observations=True,
+                run_trackers=True,
+                skip_trackers_unless_ended=True,
+            ):
+                if r.get("route_status") not in ("routed", "review"):
+                    continue
+                if (r.get("invocation") or {}).get("tool_name") != route_tool:
+                    continue
+                if not _session_matches_or_unowned(r, sid):
+                    continue
+                rid = r["route_id"]
+                if route_tool == "swarm":
+                    matched = _swarm_roster_name(r) == worker_name or (r.get("agent_id") in id_set)
+                    matched_cid = r.get("agent_id") if r.get("agent_id") in id_set else None
+                else:
+                    sub_id, ag_id = r.get("subagent_id"), r.get("agent_id")
+                    if check_open_subagent_routes:
+                        sess_id = (r.get("owner_session") or {}).get("session_id")
+                        matched_cid = sub_id if sub_id in id_set else (ag_id if ag_id in id_set else None)
+                        owned_by_sid = (
+                            sess_id == sid
+                            or rid in info["own_routes"]
+                            or (matched_cid is not None and matched_cid not in info["foreign_agents"])
+                        )
+                        matched = bool(sub_id or ag_id) and owned_by_sid and (
+                            matched_cid is not None or r.get("run_state") == "running"
+                        )
+                    else:
+                        matched_cid = sub_id if sub_id in id_set else (ag_id if ag_id in id_set else None)
+                        matched = matched_cid is not None and matched_cid not in info["foreign_agents"]
+                if not matched:
+                    continue
+                by_sr.setdefault(sr, (cr, []))[1].append({
+                    "format": ROUTE_ENDED_FORMAT,
+                    "route_id": rid,
+                    "ended_at": now_iso,
+                    "reason": end_reason,
+                })
+                if matched_cid is not None and (cr, sr) not in placed_stores.get(matched_cid, ()):
+                    placed_stores.setdefault(matched_cid, []).append((cr, sr))
+
+    if host == "agy" and events_by_agent:
+        fallback_targets = session_repos or ([first_readable] if first_readable is not None else [])
+        for cid, ev in events_by_agent.items():
+            targets = placed_stores.get(cid)
+            if targets is None:
+                if cid in all_foreign_agents:
+                    continue
+                targets = fallback_targets
+            for cr, sr in targets:
+                by_sr.setdefault(sr, (cr, []))[1].append(dict(ev))
+
+    def filter_repeated_kills(state_root: Path, records: list[dict]) -> list[dict]:
+        from .route_store import read_route_records
+        from .routes import _agent_events_by_agent
+
+        states = _agent_events_by_agent([
+            record for record in read_route_records(state_root)
+            if record.get("host") == "agy" and record.get("owner_session_id") == sid
+        ])
+        repeated = {
+            cid for (_, cid), state in states.items()
+            if cid in db_killed and state["state"] == "ended" and state["reason"] == "killed"
+        }
+        return [
+            record for record in records
+            if record.get("format") != AGENT_EVENT_FORMAT or record.get("agent_id") not in repeated
+        ]
+
+    _append_records_by_state_root(config, by_sr, filter_records=filter_repeated_kills if db_killed else None)
 
 
 def _handle_post_tool(config, host: str, payload: dict, now_dt) -> dict:
@@ -1168,9 +1360,6 @@ def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[s
             warnings.append(warning)
         if tool_name == "TaskStop":
             return {}
-
-    if host == "agy" and tool_name in ("swarm", "manage_subagents"):
-        _record_agy_post_tool_agent_events(config, tool_name, tool_args, payload, sid, now_iso)
 
     if tool_name == "spawn_agent":
         _handle_codex_spawn_agent(config, payload, tool_args, sid, now_iso)
@@ -1252,77 +1441,76 @@ def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[s
         name = str(tool_args.get("name") or "").strip()
         if action not in ("add", "kill") or (action == "kill" and not name):
             return {}
-        by_sr: dict[Path, tuple[Path, list[dict]]] = {}
         if action == "kill":
-            for repo in _candidate_repositories(config, payload):
-                cr, sr = Path(repo["capture_root"]), Path(repo["state_root"])
-                for r in load_hook_routes(
-                    cr,
-                    sr,
-                    str(repo["repository_id"]),
-                    session_id=sid,
-                    include_unowned=True,
-                    open_only=True,
-                    detail=True,
-                    need_observations=True,
-                    run_trackers=True,
-                    skip_trackers_unless_ended=True,
-                ):
-                    if r.get("route_status") not in ("routed", "review"):
-                        continue
-                    if (r.get("invocation") or {}).get("tool_name") != "swarm":
-                        continue
-                    if _swarm_roster_name(r) == name and _session_matches_or_unowned(r, sid):
-                        by_sr.setdefault(sr, (cr, []))[1].append(
-                            {
-                                "format": ROUTE_ENDED_FORMAT,
-                                "route_id": r["route_id"],
-                                "ended_at": now_iso,
-                                "reason": "swarm_kill",
-                            }
-                        )
-        else:
-            _handle_agy_swarm_add(config, host, tool_args, payload, sid, now_iso, name)
+            events_by_agent: dict[str, dict] = {}
+            hint_rids: set[str] = set()
+            if host == "agy":
+                from .native_agy import AgyNativeTracker, agent_event, roster_route_id
+
+                members = AgyNativeTracker().swarm_members(sid)
+                events_by_agent = {
+                    cid: agent_event(
+                        agent_id=cid, owner_session_id=sid, event="ended", reason="killed",
+                        source="hook:PostToolUse:swarm", at=now_iso, route_id=None, model=m["model"],
+                    )
+                    for cid, m in members.items()
+                    if m["name"] == name
+                }
+                hint = roster_route_id(name)
+                if hint:
+                    hint_rids.add(hint)
+            _handle_agy_kill(
+                config, host, payload, sid, now_iso,
+                route_tool="swarm", end_reason="swarm_kill",
+                events_by_agent=events_by_agent, db_killed=set(),
+                worker_name=name, hint_rids=hint_rids,
+            )
             return {}
-        _append_records_by_state_root(config, by_sr)
+        _handle_agy_swarm_add(config, host, tool_args, payload, sid, now_iso, name)
         return {}
 
     if tool_name == "manage_subagents":
         sub_action = str(tool_args.get("Action") or tool_args.get("action") or "").strip().lower()
         if sub_action not in ("kill_all", "kill"):
             return {}
-        ids = tool_args.get("ConversationIds") or tool_args.get("conversationIds") or []
-        ids = {value for value in ids if isinstance(value, str)} if isinstance(ids, list) else set()
-        by_sr = {}
-        for repo in _candidate_repositories(config, payload):
-            cr, sr = Path(repo["capture_root"]), Path(repo["state_root"])
-            routes = load_hook_routes(
-                cr,
-                sr,
-                str(repo["repository_id"]),
-                session_id=sid,
-                open_only=True,
-                detail=True,
-                need_observations=True,
-                run_trackers=True,
-                skip_trackers_unless_ended=True,
+        from .native_agy import AgyNativeTracker, agent_event, valid_conversation_id
+
+        db_killed: set[str] = set()
+        check_open_subagent_routes = False
+        hint_rids = set()
+        if sub_action == "kill_all":
+            check_open_subagent_routes = True
+            if host == "agy":
+                tracker = AgyNativeTracker()
+                killable = tracker.kill_all_children(sid)
+                raw_ids = [c for c in tracker.subagent_states(sid) if c in killable]
+                db_killed = {c for c in raw_ids if killable[c]}
+            else:
+                raw_ids = []
+        else:
+            raw = tool_args.get("ConversationIds") or tool_args.get("conversationIds") or []
+            raw_ids = [v for v in raw if isinstance(v, str)] if isinstance(raw, list) else []
+        valid_ids = [c for c in dict.fromkeys(raw_ids) if valid_conversation_id(c) and c != sid]
+        events_by_agent = {
+            c: agent_event(
+                agent_id=c, owner_session_id=sid, event="ended", reason="killed",
+                source="hook:PostToolUse:manage_subagents", at=now_iso,
             )
-            for r in routes:
-                if (
-                    r.get("route_status") in ("routed", "review")
-                    and (r.get("invocation") or {}).get("tool_name") == "invoke_subagent"
-                    and (r.get("owner_session") or {}).get("session_id") == sid
-                    and (sub_action == "kill_all" or r.get("subagent_id") in ids)
-                ):
-                    by_sr.setdefault(sr, (cr, []))[1].append(
-                        {
-                            "format": ROUTE_ENDED_FORMAT,
-                            "route_id": r["route_id"],
-                            "ended_at": now_iso,
-                            "reason": "subagent_kill_all" if sub_action == "kill_all" else "subagent_kill",
-                        }
-                    )
-        _append_records_by_state_root(config, by_sr)
+            for c in valid_ids
+        }
+        if host == "agy" and valid_ids:
+            tracker = AgyNativeTracker()
+            for c in valid_ids:
+                tok, _ = tracker._transcript_head(c)
+                if tok:
+                    hint_rids.add(tok)
+        _handle_agy_kill(
+            config, host, payload, sid, now_iso,
+            route_tool="invoke_subagent",
+            end_reason="subagent_kill_all" if sub_action == "kill_all" else "subagent_kill",
+            events_by_agent=events_by_agent, db_killed=db_killed,
+            hint_rids=hint_rids, check_open_subagent_routes=check_open_subagent_routes,
+        )
         return {}
 
     if tool_name not in ("Bash", "run_command", ""):

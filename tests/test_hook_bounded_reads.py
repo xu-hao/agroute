@@ -355,6 +355,53 @@ def test_agy_token_launch_opens_only_owning_repo_and_skips_unrelated_repos(tmp_p
         assert counts["read_events_rows"] + counts["read_summaries_rows"] <= 4
 
 
+def test_agy_kill_opens_only_owning_repo_and_skips_unrelated_repos(tmp_path, monkeypatch, capsys):
+    """Issue #399: manage_subagents kill for a launched child in the current repo never opens unrelated stores."""
+    session_id = "sess-agy-kill-bound-1"
+    child_id = "11111111-1111-1111-1111-111111111122"
+    seeded = _seed_repos(tmp_path, session_id)
+    repo0 = seeded["repos"][0]["capture_root"]
+    sr0 = str(seeded["repos"][0]["state_root"])
+    tok_sub = "route-009900000011"
+    route_store.append_route_records(Path(sr0), [
+        {
+            "format": "agroute-route-v1", "route_id": tok_sub, "created_at": "2026-12-25T08:00:00Z",
+            "host_agent": "agy", "target_agent": "agy", "execution_mode": "native",
+            "resolved_target": {"agent": "agy", "model": "flash", "effort": "standard"},
+            "model": "flash", "qualified_model": "agy/flash", "effort": "standard",
+            "decision_id": "a" * 64, "owner_session": None,
+            "invocation": {"kind": "native_tool", "tool_name": "invoke_subagent",
+                           "parameters": {"Model": "flash", "Prompt": f"p\n\nagroute-route: {tok_sub}"}},
+        },
+        {
+            "format": "agroute-agent-event-v1", "host": "agy", "agent_id": child_id,
+            "owner_session_id": session_id, "event": "started", "reason": None,
+            "source": "hook:PostToolUse:invoke_subagent", "at": "2026-12-25T08:00:05Z",
+            "route_id": tok_sub, "model": None,
+        },
+        {
+            "format": "agroute-route-attach-v1", "route_id": tok_sub,
+            "attached_at": "2026-12-25T08:00:05Z", "subagent_id": child_id,
+        },
+    ])
+
+    counts = _instrument_reads(monkeypatch)
+    route_store._VERIFIED_STORES.clear()
+    routes._STORES.clear()
+    monkeypatch.chdir(repo0)
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({
+        "hookEventName": "PostToolUse", "conversationId": session_id,
+        "workspacePaths": [str(repo0)], "cwd": str(repo0), "error": "",
+        "toolCall": {"name": "manage_subagents", "args": {"Action": "kill", "ConversationIds": [child_id]}},
+    })))
+    assert main(["hook", "post-tool", "--host", "agy"]) == 0
+    assert capsys.readouterr().out.strip() in ("", "{}")
+    assert counts["opened_roots"] == {sr0}
+    assert counts["load_repository_routes"] == 0
+    assert counts["read_route_records"] == 0
+    assert counts["decision_summary_ex"] == 0
+
+
 def test_untokenized_agent_launch_skips_closed_and_unrelated_repos(tmp_path, monkeypatch, capsys):
     session_id = "sess-hook-notok-1"
     seeded = _seed_repos(tmp_path, session_id)

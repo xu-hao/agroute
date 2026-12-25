@@ -1648,9 +1648,9 @@ def _combine_timed_and_scan(timed_cand: dict | None, scan_cand: dict | None) -> 
 
 
 def _is_agy_launch_hook_source(source: str | None) -> bool:
-    """Return True when source is an Antigravity PostToolUse invoke_subagent hook."""
-    # Every invoke_subagent creates a new conversation; swarm add can bring one back.
-    return source == "hook:PostToolUse:invoke_subagent"
+    """Return True when source is an Antigravity PostToolUse launch hook."""
+    # Both invoke_subagent and swarm add create a new conversation; a late hook never revives one.
+    return source in ("hook:PostToolUse:invoke_subagent", "hook:PostToolUse:swarm")
 
 
 def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
@@ -2464,11 +2464,7 @@ def _plan_routes(c: _Correlation, plans: list[dict]) -> list[dict]:
         worker_alive = alive(worker_proc) if worker_proc is not None else None
         if worker_alive and route_id in ended_by_route and not worker_proc.get("start_token"):
             worker_alive = False  # the end stands: without a start token, another process may have the pid now
-        worker_name = worker_name_by_route.get(route_id) or rec.get("_inv_worker_name")
-        if not worker_name and isinstance(rec.get("invocation"), dict):
-            inv_p = rec["invocation"].get("parameters") or {}
-            if isinstance(inv_p.get("name"), str) and inv_p["name"].strip():
-                worker_name = inv_p["name"].strip()
+        worker_name = worker_name_by_route.get(route_id)
         owner_sess = session_by_route.get(route_id, rec.get("owner_session"))
         owner_sess = deepcopy(owner_sess) if isinstance(owner_sess, dict) else None
         route_agents = agents_by_route.get(route_id, [])
