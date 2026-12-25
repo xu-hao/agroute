@@ -182,17 +182,24 @@ def require_own_schema(db: sqlite3.Connection, root: Path) -> None:
         ))
 
 
-def _is_non_regular_file(path: Path) -> bool:
-    """Whether `path` exists (following symbolic links) and is not a regular file."""
+def _look(path: Path) -> os.stat_result | None:
+    """One look at `path` (following symbolic links), `None` when nothing is there.
+
+    `exists()` and then a second look can disagree: SQLite removes the journal at the end of a write.
+    """
     try:
-        mode = os.stat(path).st_mode
+        return os.stat(path)
     except OSError as exc:
         if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP):
-            return False
+            return None
         raise
     except ValueError:
-        return False
-    return not stat.S_ISREG(mode)
+        return None
+
+
+def _is_non_regular_file(path: Path) -> bool:
+    info = _look(path)
+    return info is not None and not stat.S_ISREG(info.st_mode)
 
 
 @contextmanager
@@ -248,7 +255,8 @@ def review_route_records(root: Path) -> tuple[list[dict], int]:
     path = root / DATABASE
     for suffix in ("-wal", "-journal"):
         sidecar = path.with_name(path.name + suffix)
-        if sidecar.exists() and sidecar.stat().st_size:
+        info = _look(sidecar)
+        if info is not None and info.st_size:
             raise AgRouteError(f"{sidecar} holds an unfinished change")
     if path.exists():
         # The bytes that name the write and read version: 2 means write-ahead logging.

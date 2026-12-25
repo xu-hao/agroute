@@ -2,12 +2,9 @@
 
 ## Unreleased
 
-- **Do not refuse a route store whose journal disappears mid-check (#386).**
-  `open_sqlite_readonly` and writable `_connect` now check `routes.sqlite3` and its `-journal`,
-  `-wal`, and `-shm` sidecars with a single `os.stat` call instead of separate `exists()` and
-  `is_file()` calls, so a concurrent SQLite commit removing the rollback journal no longer triggers
-  a spurious `is not a regular file` error while non-regular entries (FIFOs, directories, sockets,
-  devices) are still refused immediately.
+- **Do not refuse a route store whose journal disappears while agr checks it (#386).**
+  A command could stop with "routes.sqlite3-journal is not a regular file" when another agr command
+  finished a write at the same moment. agr now looks at each file of the store once.
 - **End the programs that a timed-out usage check started (#359).** A usage command (the built-in
   codex, Antigravity and Claude probes, the Claude login checks, and a custom `usage_probe_cmd`) runs in
   agr's own process group and session with agr's stdin and terminal, as before. When it runs past its time

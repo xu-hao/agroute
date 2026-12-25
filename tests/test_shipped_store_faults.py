@@ -1110,7 +1110,7 @@ def test_a_fifo_stops_no_command_for_ever(tmp_path, name):
         assert done.returncode == 1 and b"not a regular file" in done.stderr
 
 
-@pytest.mark.parametrize("mode", ["read", "write"])
+@pytest.mark.parametrize("mode", ["read", "write", "review"])
 def test_a_journal_that_disappears_mid_check_is_not_refused(tmp_path, monkeypatch, mode):
     repo = make_repo(tmp_path / "repo")
     route = plan_route(repo)
@@ -1133,6 +1133,9 @@ def test_a_journal_that_disappears_mid_check_is_not_refused(tmp_path, monkeypatc
         records = route_store.read_route_records(store)
         assert removed and not journal.exists()
         assert any(rec.get("route_id") == route for rec in records)
+    elif mode == "review":
+        route_store.review_route_records(store)
+        assert removed and not journal.exists()
     else:
         close_rec = {
             "format": "agroute-route-close-v1",
