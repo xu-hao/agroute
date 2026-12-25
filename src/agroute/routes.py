@@ -4068,8 +4068,11 @@ def _select_hook_records_by_ids(
             and isinstance(rec.get("host"), str)
             and isinstance(rec.get("agent_id"), str)
         }
-        for _, agent_id in _attached_agents(loaded_map.values()):
-            agent_ids.update(db.execute("SELECT host, agent FROM indexed WHERE kind='agent' AND agent=?", (agent_id,)))
+        attached = sorted({agent_id for _, agent_id in _attached_agents(loaded_map.values())})
+        if attached:  # one scan for all of them: the index has none for agents
+            marks = ",".join("?" for _ in attached)
+            agent_ids.update(db.execute(
+                f"SELECT host, agent FROM indexed WHERE kind='agent' AND agent IN ({marks})", attached))
         if agent_ids:
             extra_agent_seqs: list[int] = []
             for ag_host, ag_id in sorted(agent_ids):
