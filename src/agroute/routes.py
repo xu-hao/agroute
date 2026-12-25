@@ -2464,7 +2464,11 @@ def _plan_routes(c: _Correlation, plans: list[dict]) -> list[dict]:
         worker_alive = alive(worker_proc) if worker_proc is not None else None
         if worker_alive and route_id in ended_by_route and not worker_proc.get("start_token"):
             worker_alive = False  # the end stands: without a start token, another process may have the pid now
-        worker_name = worker_name_by_route.get(route_id)
+        worker_name = worker_name_by_route.get(route_id) or rec.get("_inv_worker_name")
+        if not worker_name and isinstance(rec.get("invocation"), dict):
+            inv_p = rec["invocation"].get("parameters") or {}
+            if isinstance(inv_p.get("name"), str) and inv_p["name"].strip():
+                worker_name = inv_p["name"].strip()
         owner_sess = session_by_route.get(route_id, rec.get("owner_session"))
         owner_sess = deepcopy(owner_sess) if isinstance(owner_sess, dict) else None
         route_agents = agents_by_route.get(route_id, [])

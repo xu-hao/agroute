@@ -2,13 +2,10 @@
 
 ## Unreleased
 
-- **Keep late or unplaced Antigravity hooks from reviving finished workers, ending unlaunched routes, or splitting kills from their route's store (#399).**
-  A late `swarm` `add` hook now ranks with `invoke_subagent` as an initial launch so it never
-  revives a worker whose end the runtime scan already saw, while a real new launch still counts as
-  work. `swarm` `kill` and `manage_subagents` `kill` / `kill_all` now end only launched routes
-  (never a planned route that was never started), include linked routes with no `owner_session`
-  without touching another session's route, and write each killed agent's `ended` record to its
-  route's store while opening only needed stores.
+- **Stop late or unplaced Antigravity hooks from misreporting workers (#399).** A finished swarm
+  worker no longer flips back to `working` when its launch hook arrives late, killing a planned
+  worker that never started leaves it `planned`, and killing a subagent on a route with no session
+  now marks that route `killed` instead of leaving it open.
 - **Match each Antigravity worker to at most one right route in `agr list` and `agr tui` (#385).**
   Workers started without a token when one route fit appeared outside `agr` while the route stayed
   `planned`, and workers on another session's, cancelled, graded, or wrong-tool route or failed
