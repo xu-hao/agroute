@@ -1572,59 +1572,129 @@ def test_agy_post_tool_hook_reads_documented_result_field(owned_repo, agy_state,
 
 
 def test_agy_post_tool_and_subagent_hooks_user_visible_state(owned_repo, agy_state, monkeypatch, capsys):
-    """agr list --json and running counts deduplicate SubagentStart/PostToolUse and respect SubagentStop."""
-    import io
-    import sys
+    """agr list --json and running_verified_count deduplicate PostToolUse and tracker state."""
+    import time
     from agroute import cli
 
     repo, cfg, router, route = owned_repo
     monkeypatch.chdir(repo)
-
-    def run_hook(subcmd: str, payload: dict) -> None:
-        monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
-        assert cli.main(["hook", subcmd, "--host", "agy", "--config", str(cfg)]) == 0
-        capsys.readouterr()
-
     base = {
+        "hookEventName": "PostToolUse",
         "conversationId": ROOT,
         "workspacePaths": [str(repo)],
         "cwd": str(repo),
         "error": "",
     }
-    sub_start = {**base, "hookEventName": "SubagentStart", "agent_id": RUNNING, "agent_type": "self"}
-    post_tool = {
+    # 1. Tracker sees RUNNING as running, and PostToolUse also reports RUNNING -> appears once.
+    agy_state.hold(ROOT)
+    agy_state.conversation(ROOT, status=IDLE, not_fully_idle=True)
+    agy_state.conversation(RUNNING, status=IDLE, not_fully_idle=True, parent=ROOT)
+    agy_state.subagent(ROOT, RUNNING, state="SUBAGENT_STATE_RUNNING")
+    _hook(monkeypatch, capsys, cfg, {
         **base,
-        "hookEventName": "PostToolUse",
         "toolCall": {"name": "invoke_subagent", "args": {
             "TypeName": "self", "Prompt": f"Work.\nagroute-route: {route['route_id']}",
         }},
         "result": "Created the following subagent:\n" + json.dumps({"conversationId": RUNNING}),
-    }
-    # Order 1: SubagentStart then PostToolUse for routed agent RUNNING -> 1 running agent
-    run_hook("subagent-start", sub_start)
-    _hook(monkeypatch, capsys, cfg, post_tool)
+    })
 
-    # Order 2: PostToolUse then SubagentStart for unrouted agent PARKED -> 1 unrouted running agent
+    # 2. Unrouted agent PARKED started via PostToolUse and also seen by tracker -> counted once.
+    agy_state.conversation(PARKED, status=IDLE, not_fully_idle=True, parent=ROOT)
+    agy_state.subagent(ROOT, PARKED, state="SUBAGENT_STATE_RUNNING")
     _hook(monkeypatch, capsys, cfg, {
         **base,
-        "hookEventName": "PostToolUse",
         "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "self", "Prompt": "Outside agr"}},
         "result": "Created the following subagent:\n" + json.dumps({"conversationId": PARKED}),
     })
-    run_hook("subagent-start", {**base, "hookEventName": "SubagentStart", "agent_id": PARKED, "agent_type": "self"})
 
-    # Order 3: SubagentStop before late PostToolUse for FINISHED -> stays ended, not running again
-    run_hook("subagent-start", {**base, "hookEventName": "SubagentStart", "agent_id": FINISHED, "agent_type": "self"})
-    run_hook("subagent-stop", {**base, "hookEventName": "SubagentStop", "agent_id": FINISHED, "agent_type": "self"})
+    # 3. Tracker has already seen FINISHED ended; late PostToolUse must not make it run again.
+    agy_state.conversation(FINISHED, status=IDLE, parent=ROOT)
+    agy_state.subagent(ROOT, FINISHED, state="SUBAGENT_STATE_COMPLETED")
     _hook(monkeypatch, capsys, cfg, {
         **base,
-        "hookEventName": "PostToolUse",
         "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "self", "Prompt": "Late answer"}},
         "result": "Created the following subagent:\n" + json.dumps({"conversationId": FINISHED}),
     })
 
     capsys.readouterr()
-    assert cli.main(["list", "--json"]) == 0
+    assert cli.main(["list", "--config", str(cfg), "--json", "--now", "2026-12-09T18:00:05Z"]) == 0
     listed = json.loads(capsys.readouterr().out)
-    # 3 from agy_state + RUNNING + PARKED = 5; FINISHED stays ended
-    assert listed["running_verified_count"] == 5
+    # RUNNING + PARKED = 2; FINISHED stays ended.
+    assert listed["running_verified_count"] == 2
+
+    # 4. 1 MB of "{" and '{"a":1,' must finish in < 1s; 1,500 open braces before a valid launch still works.
+    for bad in ("{" * (1024 * 1024), '{"a":1,' * (128 * 1024)):
+        t0 = time.monotonic()
+        _hook(monkeypatch, capsys, cfg, {
+            **base,
+            "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "self", "Prompt": "bad"}},
+            "result": bad,
+        })
+        assert time.monotonic() - t0 < 1.0
+
+    nested_id = "22222222-0000-4000-8000-000000000088"
+    _hook(monkeypatch, capsys, cfg, {
+        **base,
+        "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "self", "Prompt": "deep"}},
+        "result": ("{" * 1500) + "\nCreated the following subagent:\n" + json.dumps({"conversationId": nested_id}),
+    })
+    assert any(e["agent_id"] == nested_id and e["event"] == "started" for e in _agent_events(router))
+
+    # 5. Two agents and one route token give no link on the route.
+    _hook(monkeypatch, capsys, cfg, {
+        **base,
+        "toolCall": {"name": "invoke_subagent", "args": {
+            "TypeName": "self", "Prompt": f"Two.\nagroute-route: {route['route_id']}",
+        }},
+        "result": (
+            "Created the following subagent:\n" + json.dumps({"conversationId": "22222222-0000-4000-8000-000000000071"})
+            + "\nCreated the following subagent:\n" + json.dumps({"conversationId": "22222222-0000-4000-8000-000000000072"})
+        ),
+    })
+    routes_now = [r for r in router.snapshot(all_repos=False)["routes"] if r.get("route_id") == route["route_id"]]
+    assert routes_now and routes_now[0].get("subagent_id") is None
+
+
+def test_agy_run_command_result_backfills_owner_session_and_invoke_subagent_attaches_tier(
+    owned_repo, monkeypatch, capsys
+):
+    """run_command `result` backfills owner_session, and invoke_subagent tier route gets subagent_id."""
+    from agroute import cli
+
+    repo, cfg, router, _ = owned_repo
+    monkeypatch.chdir(repo)
+    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID", raising=False)
+
+    # Plan a route for invoke_subagent (flash tier) without ANTIGRAVITY_CONVERSATION_ID.
+    sub_route = router.plan(
+        "agy",
+        {"decision_id": "a" * 64, "chosen": {"model": "agy/gemini-4-carbon-high", "effort": "high"}},
+        prompt="tier launch",
+    )
+    base = {
+        "hookEventName": "PostToolUse",
+        "conversationId": ROOT,
+        "workspacePaths": [str(repo)],
+        "cwd": str(repo),
+        "error": "",
+    }
+    # PostToolUse of run_command with the plan output in `result` backfills owner_session.
+    _hook(monkeypatch, capsys, cfg, {
+        **base,
+        "toolCall": {"name": "run_command", "args": {"CommandLine": "agr plan --task 'tier launch'"}},
+        "result": json.dumps({"route_id": sub_route["route_id"]}),
+    })
+    # PostToolUse of invoke_subagent attaches subagent_id to the planned tier route.
+    _hook(monkeypatch, capsys, cfg, {
+        **base,
+        "toolCall": {"name": "invoke_subagent", "args": {
+            "TypeName": "self", "Model": "flash", "Prompt": f"Do it.\nagroute-route: {sub_route['route_id']}",
+        }},
+        "result": "Created the following subagent:\n" + json.dumps({"conversationId": RUNNING}),
+    })
+    capsys.readouterr()
+    assert cli.main(["list", "--config", str(cfg), "--json"]) == 0
+    listed = json.loads(capsys.readouterr().out)
+    matched = [r for r in listed["routes"] if r.get("route_id") == sub_route["route_id"]]
+    assert matched
+    assert (matched[0].get("owner_session") or {}).get("session_id") == ROOT

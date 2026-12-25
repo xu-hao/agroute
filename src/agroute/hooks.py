@@ -883,7 +883,7 @@ def _tool_result(payload: dict) -> object:
     return raw
 
 
-def _tool_result_dicts(result: object) -> list[dict]:
+def _tool_result_dicts(result: object, *, marker: str | None = None) -> list[dict]:
     """Return top-level JSON objects from a parsed or plain-text tool result."""
     if isinstance(result, dict):
         return [result]
@@ -892,20 +892,37 @@ def _tool_result_dicts(result: object) -> list[dict]:
     if not isinstance(result, str) or "{" not in result:
         return []
     decoder = json.JSONDecoder()
-    dicts: list[dict] = []
-    idx = 0
-    while idx < len(result):
-        pos = result.find("{", idx)
-        if pos == -1:
-            break
+    if marker is None:
+        pos = result.find("{")
         try:
-            obj, end = decoder.raw_decode(result, pos)
-        except ValueError:
-            idx = pos + 1
+            obj, _ = decoder.raw_decode(result, pos)
+        except (ValueError, RecursionError):
+            return []
+        return [obj] if isinstance(obj, dict) else []
+
+    dicts: list[dict] = []
+    pos = 0
+    while True:
+        idx = result.find(marker, pos)
+        if idx == -1:
+            break
+        line_start = result.rfind("\n", 0, idx) + 1
+        line_end = result.find("\n", idx)
+        if line_end == -1:
+            break
+        if result[line_start:line_end] != marker:
+            pos = line_end + 1
             continue
+        start = line_end + 1
+        while start < len(result) and result[start].isspace():
+            start += 1
+        try:
+            obj, end = decoder.raw_decode(result, start)
+        except (ValueError, RecursionError):
+            break
         if isinstance(obj, dict):
             dicts.append(obj)
-        idx = end
+        pos = end
     return dicts
 
 
@@ -915,7 +932,7 @@ def _launched_subagent_ids(payload: dict, sid: str) -> list[str]:
 
     return list(dict.fromkeys(
         c
-        for d in _tool_result_dicts(_tool_result(payload))
+        for d in _tool_result_dicts(_tool_result(payload), marker="Created the following subagent:")
         for c in (d.get("conversationId") or d.get("conversation_id"),)
         if isinstance(c, str) and valid_conversation_id(c) and c != sid
     ))
@@ -1065,7 +1082,7 @@ def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[s
 
     if tool_name == "invoke_subagent":
         child_ids = _launched_subagent_ids(payload, sid)
-        if not child_ids:
+        if len(child_ids) != 1:
             return {}
         child_id = child_ids[0]
         link = link_native_launch(
@@ -1240,13 +1257,8 @@ def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[s
     # 1. Backfill `owner_session` strictly from route-creation outputs (`agr plan` / `--switched-to`),
     # never from read/inspection commands or input arguments.
     if _invokes_route_creation(command_str):
-        output_haystack = json.dumps(
-            {
-                "tool_response": payload.get("tool_response"),
-                "toolResult": payload.get("toolResult"),
-            },
-            default=str,
-        )
+        result_val = _tool_result(payload)
+        output_haystack = result_val if isinstance(result_val, str) else json.dumps(result_val, default=str)
         input_ids = set(_ROUTE_ID_RE.findall(command_str))
         created_ids = set(_ROUTE_ID_RE.findall(output_haystack)) - input_ids
         if created_ids:
