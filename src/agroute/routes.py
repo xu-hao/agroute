@@ -56,6 +56,7 @@ from .route_store import (
     read_event_summaries,
     read_events,
     read_index_rows,
+    read_state_facts,
     read_route_records,
     review_route_records,
     stored_decision_list_summaries,
@@ -2804,11 +2805,12 @@ class _Store:
         self.session_agents: dict[tuple[str, str], set[tuple[str, str]]] = {}
         self.sessions: set[tuple[str, str]] = set()
         self.attached: list[tuple[str, str]] = []
-        # What the state of a route that a list read does not load is derived from (`index_row`'s `fact`).
+        # What the state of a route that a list read does not load is derived from; `load_state_facts` fills it.
         self.facts: dict[str, dict] = {}
         self.agent_ends: dict[int, tuple] = {}
         self.hook_started: set[tuple[str, str]] = set()
         self.hook_ended: set[tuple[str, str]] = set()
+        self.untold: list[tuple] = []  # the index rows whose events `load_state_facts` has yet to read
         self.decisions: set[str] = set()
         self.summaries: dict[int, dict] = {}
         self.records: dict[int, dict] = {}
@@ -2835,13 +2837,11 @@ class _Store:
             if ev_top < self.top or self.count + after_count != ev_count:
                 self._reset()
             rows = read_index_rows(db, self.top)
-        for sequence, kind, route_id, at, decision_id, host, _target, _model, session, agent, extra, told in rows:
+        self.untold.extend(rows)
+        for sequence, kind, route_id, at, decision_id, host, _target, _model, session, agent, extra in rows:
             self.top = sequence
             self.count += 1
-            fact = json.loads(told) if told else {}
             if kind == "plan":
-                if "owner" in fact:
-                    self.facts.setdefault(route_id, {})["plan_owner"] = fact["owner"]
                 self.plans[sequence] = (route_id, at, decision_id)
                 self.plan_meta[sequence] = (host, _target or host, _model or "unknown", session)
                 self.plan_at.setdefault(route_id, []).append(sequence)
@@ -2859,10 +2859,6 @@ class _Store:
                     self.sessions.add((host, session))
                     self.session_agents.setdefault((host, session), set()).add(ag_key)
                 turn_txt, _, ev_name = (extra or "0:ended").partition(":")
-                if ev_name == "ended":
-                    self.agent_ends[sequence] = (at, fact.get("reason"), None)
-                if fact.get("hook") and route_id:
-                    (self.hook_ended if ev_name == "ended" else self.hook_started).add((route_id, at))
                 t_num = int(turn_txt) if turn_txt.isdigit() else 0
                 rank = (_event_time(at), ev_name == "ended")
                 bucket = self.agent_buckets.setdefault(ag_key, [0, None, None])
@@ -2886,31 +2882,56 @@ class _Store:
                     self.running_agents.discard(ag_key)
             elif kind != "other":
                 self.events.setdefault(route_id, []).append(sequence)
-                known = self.facts.setdefault(route_id, {})
                 if kind == "close":
                     self.closed[route_id] = extra
-                    known["status"], known["outcome"] = fact.get("status"), fact.get("outcome")
                 elif kind == "attach":
                     self.over["stale"].discard(route_id)
                     if extra == "process":
                         self.over["ended"].discard(route_id)
-                        known["ends"] = []
-                        known["worker"] = fact.get("worker")  # an owner-only attach ends the worker binding
-                    if "owner" in fact:
-                        known["attach_owner"] = fact["owner"]
-                    known["launch"] = known.get("launch") or fact.get("launch", False)
                     if session:
                         self.attached.append((route_id, session))
                 else:
                     self.over[kind].add(route_id)
-                    if kind == "ended":
-                        known["launch"] = True
-                        known.setdefault("ends", []).append(
-                            (fact.get("at"), fact.get("reason"), fact.get("exit_code"))
-                        )
         # Re-fetch current stamp in case `indexed_store` repaired/updated `route_index` on disk.
         self.stamp = db_change_stamp(self.state_root / DATABASE) or stamp
         self.dev_ino = self.stamp[0][:2] if isinstance(self.stamp[0], tuple) else dev_ino
+
+    def load_state_facts(self) -> None:
+        """Read what the events synced since the last call say about the state of a route. Only a list read
+        derives states from it, so a hook does not pay for it."""
+        if not self.untold:
+            return
+        with indexed_store(self.state_root) as db:
+            if db is None:
+                return
+            facts = read_state_facts(db, self.untold)
+        for sequence, kind, route_id, at, _decision, _host, _target, _model, _session, _agent, extra in self.untold:
+            fact = facts.get(sequence, {})
+            if kind == "plan":
+                if "owner" in fact:
+                    self.facts.setdefault(route_id, {})["plan_owner"] = fact["owner"]
+            elif kind == "agent":
+                ended = (extra or "0:ended").partition(":")[2] == "ended"
+                if ended:
+                    self.agent_ends[sequence] = (at, fact.get("reason"), None)
+                if fact.get("hook") and route_id:
+                    (self.hook_ended if ended else self.hook_started).add((route_id, at))
+            elif kind == "close":
+                known = self.facts.setdefault(route_id, {})
+                known["status"], known["outcome"] = fact.get("status"), fact.get("outcome")
+            elif kind == "attach":
+                known = self.facts.setdefault(route_id, {})
+                if extra == "process":
+                    known["ends"] = []
+                    known["worker"] = fact.get("worker")  # an owner-only attach ends the worker binding
+                if "owner" in fact:
+                    known["attach_owner"] = fact["owner"]
+                known["launch"] = known.get("launch") or fact.get("launch", False)
+            elif kind == "ended":
+                known = self.facts.setdefault(route_id, {})
+                known["launch"] = True
+                known.setdefault("ends", []).append((fact.get("at"), fact.get("reason"), fact.get("exit_code")))
+        self.untold = []
 
     def named_sessions(self) -> dict[str, list[dict]]:
         if self._named is None or self._named[0] != self.top:
@@ -2956,6 +2977,7 @@ class _Repository:
         self.cache_decisions = cache_decisions
         self.store = store = _STORES.setdefault(str(self.state_root), _Store(self.state_root))
         store.sync()
+        store.load_state_facts()  # at once: after this read writes to the store, an open verifies it again
         self.hh_root = _resolve_howhard_root(self.capture_root, self.state_root)
         self.journal = _observation_root(self.capture_root, self.hh_root)
         self.obs_by_decision: dict[str, dict] = {}

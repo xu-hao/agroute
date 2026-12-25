@@ -4,8 +4,10 @@ from __future__ import annotations
 
 import asyncio
 from collections import Counter
+from contextlib import closing
 import io
 import json
+import sqlite3
 import subprocess
 import sys
 
@@ -498,6 +500,21 @@ def test_every_planned_route_is_counted_exactly_once(world):
         assert total == len(CASES)
     rows = world.snapshot()["routes"]
     assert {r["route_id"]: r["state"] for r in rows if r["route_id"] in routes} == routes
+
+
+def test_the_route_index_keeps_the_released_format(world):
+    """A change of the index version or of its columns makes every released program and every hook rebuild it,
+    and on a large store a rebuild takes longer than a host lets a hook run (#353)."""
+    route_id = world.plan(session="s1")
+    world.event(route_id, "a1", "started")
+    world.close(route_id, "done")
+    world.snapshot(limit=0)
+    with closing(sqlite3.connect(world.root / "routes.sqlite3")) as db:
+        assert db.execute("SELECT version FROM route_index_meta").fetchone() == (2,)
+        assert [column[1] for column in db.execute("PRAGMA table_info(route_index)")] == [
+            "sequence", "kind", "route_id", "at", "decision_id", "host", "target_agent", "model", "session",
+            "agent", "extra",
+        ]
 
 
 def test_a_graded_agent_that_works_again_returns_to_its_grade(world):
