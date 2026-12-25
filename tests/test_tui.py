@@ -820,6 +820,52 @@ async def test_probe_single_flight_cooldown_and_manual_bypass():
         release.set()
 
 
+@pytest.mark.asyncio
+async def test_tui_automatic_probe_cooldown_counts_from_end(monkeypatch):
+    import threading
+    from types import SimpleNamespace
+    from agroute import tui as tui_mod
+
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(tui_mod, "time", SimpleNamespace(monotonic=lambda: clock["now"]))
+
+    entered = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def probe(manual):
+        calls.append(manual)
+        if len(calls) == 1:
+            entered.set()
+            release.wait(5)
+            clock["now"] += 75.0  # Probe takes longer than 60s.
+
+    app = build_app(lambda: deepcopy(_make_snapshot()), probe_factory=probe, refresh_interval=60)
+    try:
+        async with app.run_test(size=(100, 24)) as pilot:
+            assert await asyncio.to_thread(entered.wait, 5)
+            release.set()
+            await settle(app, pilot)
+            assert calls == [False]
+            # 59s after end of the 75s probe: no automatic probe starts.
+            clock["now"] += 59.0
+            app.action_refresh()
+            await settle(app, pilot)
+            assert calls == [False]
+            # 60s after end: automatic probe starts again.
+            clock["now"] += 1.0
+            app.action_refresh()
+            await settle(app, pilot)
+            assert calls == [False, False]
+            # Key P still starts one immediately inside the cooldown.
+            clock["now"] += 5.0
+            await pilot.press("P")
+            await settle(app, pilot)
+            assert calls == [False, False, True]
+    finally:
+        release.set()
+
+
 def test_cli_tui_wires_probe_factory(monkeypatch):
     from agroute import cli
 

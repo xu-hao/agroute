@@ -12,7 +12,7 @@ import time
 from typing import Any, Callable
 import unicodedata
 
-from . import frame
+from . import frame, usage_process
 from .adapters import get_adapter
 from .config import FREE_PLAN
 from .decision_trace import build_decision_trace, render_decision_inputs, render_decision_trace
@@ -22,7 +22,7 @@ from .routes import (
     format_close_command, load_route_detail, state_name,
 )
 from .trust import shell_quote, shown_path
-from .validation import AgRouteError, displayable, registered_agents
+from .validation import AgRouteError, displayable, parse_timestamp, registered_agents
 
 App = None
 Text = None  # type: ignore[assignment,misc]
@@ -928,6 +928,15 @@ def _roles_for_agent(agent: str, role_filter: str) -> tuple[str, ...]:
     if role_filter == "host":
         return ("host",)
     return ("host",) if agent == role_filter else ("target",)
+
+
+def _automatic_check_wait(agents_info: dict) -> str:
+    """The next automatic usage check that a failure makes wait, with the key that starts it now; "" when none waits."""
+    due = [(info["automatic_check_due"], name) for name, info in agents_info.items() if info.get("automatic_check_due")]
+    if not due:
+        return ""
+    when, name = min(due)
+    return f"next automatic check: {name} {parse_timestamp(when).strftime('%H:%M UTC')} (P: now)"
 
 
 def _agent_status_summary(agents_info: dict) -> str:
@@ -1895,6 +1904,7 @@ def build_app(
 
         def __init__(self) -> None:
             super().__init__()
+            self.usage_screen = usage_process.Screen()  # the checks of this screen end when it closes (#375)
             self.theme = "textual-light"
             self._snapshot_factory = snapshot_factory
             self._view: str = "routes"
@@ -2107,11 +2117,13 @@ def build_app(
 
             async def work() -> None:
                 try:
-                    await _off_loop(lambda: probe_factory(manual))
+                    with usage_process.terminate_guard():  # SIGTERM ends the check too (#375)
+                        await _off_loop(lambda: self.usage_screen.run(lambda: probe_factory(manual)))
                 except Exception:
                     # A provider failure must not terminate the interface.
                     pass
                 finally:
+                    self._last_probe = time.monotonic()
                     self._probing = False
                     if self.is_running:
                         if self._reading:
@@ -2424,6 +2436,10 @@ def build_app(
                 f"{left_out}{agent_summary} · showing {self._visible_route_count}/{self._total_route_count} routes · "
                 f"read {snapshot.get('captured_at', '—')}"
             )
+            # A screen without probes never checks, so it names no automatic check.
+            waiting = _automatic_check_wait(snapshot.get("agents") or {}) if probe_factory is not None else ""
+            if self._view == "quotas" and waiting:
+                self._message = f"{waiting} · {self._message}"
             status = self._main_widget("#route-status", Static)
             if status is not None:
                 status.update(self._message)
@@ -2825,7 +2841,7 @@ def run(
     if hasattr(sys.__stderr__, "reconfigure"):  # where Textual draws the screen
         codecs.register_error("agroute-plain-cells", _plain_cells)
         sys.__stderr__.reconfigure(errors="agroute-plain-cells")
-    build_app(
+    app = build_app(
         snapshot_factory,
         decision_loader=decision_loader,
         refresh_interval=refresh_interval,
@@ -2835,5 +2851,9 @@ def run(
         initial_agent_filter=initial_agent_filter,
         history_factory=history_factory,
         detail_loader=detail_loader,
-    ).run()
+    )
+    try:
+        app.run()
+    finally:
+        app.usage_screen.close()  # the checks of a closed screen end with their children (#375)
     return 0
