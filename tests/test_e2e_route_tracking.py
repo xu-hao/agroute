@@ -918,7 +918,7 @@ def test_real_bash_lc_plan_keeps_daemon_owner_and_codex_hook(world):
     daemon = world.root / "managed-daemon.py"
     daemon.write_text("import json, os, subprocess, sys\n"
         "p = subprocess.Popen(['/bin/bash', '-lc', os.environ['AGR_PLAN_CMD']], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)\n"
-        "print(json.dumps({'shell_pid': p.pid}), flush=True)\n"
+        "print(json.dumps({'pid': os.getpid(), 'shell_pid': p.pid}), flush=True)\n"
         "out, err = p.communicate(timeout=20)\n"
         "print(json.dumps({'code': p.returncode, 'out': out, 'err': err}), flush=True)\n"
         "sys.stdin.read()\n")
@@ -927,15 +927,19 @@ def test_real_bash_lc_plan_keeps_daemon_owner_and_codex_hook(world):
                f"--prompt work --session-id {ROOT} --now 2026-12-13T09:01:00Z --json --config {shlex.quote(str(world.cfg))} "
                "--no-user-config && true")
     env = {**os.environ, "AGR_PLAN_CMD": command}
-    proc = subprocess.Popen([sys.executable, str(daemon), "app-server", "--managed-daemon"],
-        cwd=world.repo, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, start_new_session=True)
+    # A supervisor-named parent of the daemon ends the owner search at the daemon, so no real agent
+    # above pytest (agy, claude or codex) is reached whatever started the suite (#366).
+    shim = "import subprocess, sys\nsys.exit(subprocess.call(sys.argv[1:]))\n"
+    proc = subprocess.Popen(["systemd", "-c", shim, sys.executable, str(daemon), "app-server", "--managed-daemon"],
+        executable=sys.executable, cwd=world.repo, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, start_new_session=True)
     world.procs.append(proc)
-    shell = json.loads(proc.stdout.readline())["shell_pid"]
+    started = json.loads(proc.stdout.readline())
+    shell = started["shell_pid"]
     result = json.loads(proc.stdout.readline())
     assert result["code"] == 0, result["err"]
     plan = json.loads(result["out"])
-    assert plan["owner_process"]["pid"] == proc.pid
+    assert plan["owner_process"]["pid"] == started["pid"]
     assert plan["owner_process"]["pid"] != shell
     assert world.row(plan["route_id"])["route_status"] == "routed"
     world.cli("hook", "post-tool", "--host", "codex", payload={

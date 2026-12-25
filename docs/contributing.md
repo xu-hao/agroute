@@ -21,7 +21,7 @@ and commit the new `uv.lock` in the same change; the gate refuses a lock that do
 
 Use the local AGCoord installation for checks and declare resources. Do not submit nested
 coordinator commands from admitted jobs. Tests use synthetic configs and state directories
-in their own temporary directories, exercise public behavior, and own all state they create.
+in their own temporary directories, exercise public behavior, and own all state they create. A test that walks the process tree starts from a supervisor-named parent of its own, so its result does not depend on whether pytest runs inside a coding agent.
 
 ## Design rules for reading and keeping data
 
