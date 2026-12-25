@@ -102,8 +102,8 @@ _REBUILT_TABLES = frozenset({
 # Antigravity never emits these sources, so the pair identifies those records exactly.
 _CLAUDE_SUBAGENT_HOOK_SOURCES = frozenset({"hook:SubagentStart", "hook:SubagentStop"})
 _OMITTED_PLAN_FIELDS = frozenset({"invocation", "fallback", "feedback", "task_text", "host_affinity_detail"})
-# `<store>` -> `(db_change_stamp, top_sequence)` once CRC-verified in this process.
-_VERIFIED_STORES: dict[str, tuple[tuple, int]] = {}
+# `<store>` -> `(db_change_stamp, top_sequence, event_count, checksum)` once CRC-verified in this process.
+_VERIFIED_STORES: dict[str, tuple[tuple, int, int, int]] = {}
 
 
 class RouteStoreError(AgRouteError):
@@ -207,6 +207,30 @@ def _roll_back_killed_write(root: Path, exc: sqlite3.OperationalError) -> bool:
     return True
 
 
+def _unchanged_locked(db_path: Path, stamp: tuple) -> bool:
+    """Check `db_path` against `stamp` using `lstat` only (never `open`/`close`, which drops SQLite's POSIX lock)."""
+    try:
+        st = os.lstat(db_path)
+        part = stamp[0]
+        if not isinstance(part, tuple) or (st.st_dev, st.st_ino, st.st_size, (st.st_mtime_ns, st.st_ctime_ns)) != part[:4]:
+            return False
+        return all(
+            expected is False and not db_path.with_name(db_path.name + suffix).exists()
+            for suffix, expected in zip(("-wal", "-journal", "-shm"), stamp[1:])
+        )
+    except OSError:
+        return False
+
+
+def _prepare_write(db: sqlite3.Connection, root: Path) -> None:
+    require_own_schema(db, root)
+    for statement in _FIXED_TABLES.values():
+        db.execute(statement)
+    if _table_columns(db, "decision_index") not in ((), _DECISION_INDEX_COL_TUPLE):
+        db.execute("DROP TABLE IF EXISTS decision_index")
+    db.execute(_DECISION_INDEX_TABLE)
+
+
 @contextmanager
 def _connect(root: Path, *, writable: bool, repair: bool = True, wait: float = 30):
     """A checked connection. `repair=False` is for a store that waits for approval: it is never opened
@@ -237,20 +261,6 @@ def _connect(root: Path, *, writable: bool, repair: bool = True, wait: float = 3
                     if not repair or not _roll_back_killed_write(root, exc):
                         raise
                     require_own_schema(connection, root)
-            else:
-                connection.execute("BEGIN IMMEDIATE")
-                try:
-                    require_own_schema(connection, root)
-                    for statement in _FIXED_TABLES.values():
-                        connection.execute(statement)
-                    if _table_columns(connection, "decision_index") not in ((), _DECISION_INDEX_COL_TUPLE):
-                        connection.execute("DROP TABLE IF EXISTS decision_index")
-                    connection.execute(_DECISION_INDEX_TABLE)
-                    _ensure_valid_main_index(connection)
-                    connection.commit()
-                except BaseException:
-                    connection.rollback()
-                    raise
         yield connection
     except sqlite3.Error as exc:
         raise RouteStoreError(root, exc) from exc
@@ -566,15 +576,19 @@ def indexed_store(root: Path, *, write: bool = True, wait: float = 30):
             if db is None:
                 yield None
                 return
-            state, top_seq, _, _ = _inspect_main_index(db, verify_crc=need_crc)
+            if not need_crc and verified is not None:
+                state, top_seq, count, crc = "valid", *verified[1:]
+            else:
+                state, top_seq, count, crc = _inspect_main_index(db, verify_crc=True)
             if state != "valid" and may_write and _opportunistically_writable(root):
                 try:
-                    rebuilt_top = top_seq
+                    rebuilt = (top_seq, count, crc)
                     with _connect(root, writable=True) as wdb:
                         if wdb is not None:
                             wdb.execute("BEGIN IMMEDIATE")
                             try:
-                                rebuilt_top, _, _ = _ensure_valid_main_index(wdb, verify_crc=True)
+                                _prepare_write(wdb, root)
+                                rebuilt = _ensure_valid_main_index(wdb, verify_crc=True)
                                 wdb.commit()
                             except BaseException:
                                 wdb.rollback()
@@ -584,10 +598,10 @@ def indexed_store(root: Path, *, write: bool = True, wait: float = 30):
                 else:
                     new_stamp = db_change_stamp(db_path)
                     if new_stamp is not None:
-                        _VERIFIED_STORES[store_key] = (new_stamp, rebuilt_top)
+                        _VERIFIED_STORES[store_key] = (new_stamp, *rebuilt)
                     continue
-            if state == "valid" and stamp is not None:
-                _VERIFIED_STORES[store_key] = (stamp, top_seq)
+            if state == "valid" and stamp is not None and need_crc:
+                _VERIFIED_STORES[store_key] = (stamp, top_seq, count, crc)
             db.execute("PRAGMA temp_store = MEMORY")
             db.execute(_INDEX_TABLE.format(name="temp.unstored_index"))
             db.execute(_SUMMARY_TABLE.format(name="temp.unstored_summaries"))
@@ -754,7 +768,18 @@ def append_route_records(
     with _connect(root, writable=True) as db:
         db.execute("BEGIN IMMEDIATE")
         try:
-            top_seq, count, crc = _ensure_valid_main_index(db)
+            _prepare_write(db, root)
+            verified = _VERIFIED_STORES.get(store_key)
+            if (
+                verified is not None
+                and _unchanged_locked(root / DATABASE, verified[0])
+                and db.execute(
+                    "SELECT version, top_sequence, event_count, checksum FROM route_index_meta WHERE singleton = 1"
+                ).fetchone() == (_INDEX_VERSION, *verified[1:])
+            ):
+                _, top_seq, count, crc = verified
+            else:
+                top_seq, count, crc = _ensure_valid_main_index(db)
             marks = ",".join("?" for _ in _INDEX_COL_TUPLE)
             for record in records:
                 payload = _json_text(record).encode("utf-8")
@@ -791,7 +816,7 @@ def append_route_records(
             raise
     new_stamp = db_change_stamp(root / DATABASE)
     if new_stamp is not None:
-        _VERIFIED_STORES[store_key] = (new_stamp, top_seq)
+        _VERIFIED_STORES[store_key] = (new_stamp, top_seq, count, crc)
 
 
 def _decompress_zstd(blob: bytes) -> bytes | None:
@@ -969,7 +994,63 @@ def stored_decision_summaries(root: Path, decision_ids) -> dict[str, dict]:
     return found
 
 
-def stored_decision_list_summaries(root: Path, decision_ids, *, cache: bool = True) -> dict[str, dict]:
+def payloads_change_stamp(hh_root: Path | None) -> tuple | bool | None:
+    """Stamp of `<hh_root>/payloads.sqlite3`; `False` when absent, `None` for symlinks/FIFOs/unreadable."""
+    if hh_root is None:
+        return False
+    path = hh_root / HOWHARD_PAYLOADS_DB
+    stamp = db_change_stamp(path)
+    if stamp is not None:
+        return stamp
+    try:
+        os.lstat(path)
+        return None
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+
+
+def _read_decision_rows(
+    db: sqlite3.Connection, wanted: list[str], *, check_ix: bool,
+) -> tuple[dict[str, tuple[dict, bool]], dict[str, dict], list[tuple[str, int, str]]]:
+    final: dict[str, tuple[dict, bool]] = {}
+    fallbacks: dict[str, dict] = {}
+    backfill: list[tuple[str, int, str]] = []
+    if not wanted or not _table_columns(db, "decision_summaries") or not db.execute("SELECT 1 FROM decision_summaries LIMIT 1").fetchone():
+        return final, fallbacks, backfill
+    has_ix = check_ix and _table_columns(db, "decision_index") == _DECISION_INDEX_COL_TUPLE
+    for start in range(0, len(wanted), 500):
+        batch = wanted[start : start + 500]
+        marks = ",".join("?" for _ in batch)
+        valid_ix: set[str] = set()
+        if has_ix:
+            try:
+                valid_ix = {d for (d,) in db.execute(f"SELECT decision_id FROM decision_index WHERE size>0 AND decision_id IN ({marks})", batch)}
+            except sqlite3.Error:
+                pass
+        for dec_id, size, raw in db.execute(
+            f"SELECT decision_id, size, summary FROM decision_summaries "
+            f"WHERE mtime_ns=-1 AND decision_id IN ({marks}) ORDER BY decision_id, size DESC",
+            batch,
+        ):
+            if dec_id in final:
+                continue
+            parsed = _decode(raw)
+            if parsed is None:
+                continue
+            if size > 0:
+                final[dec_id] = (parsed, True)
+                if check_ix and dec_id not in valid_ix:
+                    backfill.append((dec_id, int(size), _compact_json(list_summarize_decision(parsed))))
+            elif dec_id not in fallbacks:
+                fallbacks[dec_id] = parsed
+    return final, fallbacks, backfill
+
+
+def stored_decision_list_summaries(
+    root: Path, decision_ids, *, cache: bool = True, backfill_out: list | None = None,
+) -> dict[str, dict]:
     """Compact list summaries (without `forecasts` or `task_text`) for `decision_ids`."""
     wanted = sorted({dec_id for dec_id in decision_ids if dec_id})
     found: dict[str, dict] = {}
@@ -1015,22 +1096,11 @@ def stored_decision_list_summaries(root: Path, decision_ids, *, cache: bool = Tr
                             backfill.append((dec_id, int(size), _compact_json(compact)))
                 except sqlite3.Error:
                     break
-    if backfill and cache and _opportunistically_writable(root):
-        try:
-            with _connect(root, writable=True) as wdb:
-                if wdb is not None:
-                    wdb.execute("BEGIN IMMEDIATE")
-                    try:
-                        wdb.executemany(
-                            "INSERT OR REPLACE INTO decision_index(decision_id, size, summary) VALUES (?,?,?)",
-                            backfill,
-                        )
-                        wdb.commit()
-                    except BaseException:
-                        wdb.rollback()
-                        raise
-        except AgRouteError:
-            pass
+    if backfill:
+        if backfill_out is not None:
+            backfill_out.extend(backfill)
+        elif cache:
+            load_decision_summaries(root, (), None, None, cache=True, backfill=backfill)
     return found
 
 
@@ -1063,85 +1133,115 @@ def decision_summary(root: Path, decision_id: str, hh_root: Path | None, extract
     return decision_summary_ex(root, decision_id, hh_root, extract, cache=cache)[0]
 
 
-def decision_summary_ex(
-    root: Path, decision_id: str, hh_root: Path | None, extract, *, cache=True
-) -> tuple[dict | None, bool]:
-    """Return `(summary, is_final)` where `is_final` is `True` when derived from an inflated receipt."""
-    if not decision_id:
-        return None, False
-    writable = cache and _opportunistically_writable(root)
-    with _connect(root, writable=writable) as db:
-        if db is not None and writable:
-            db.execute("BEGIN IMMEDIATE")
+def load_decision_summaries(
+    root: Path, decision_ids, hh_root: Path | None, extract, *, cache: bool = True, backfill=(),
+) -> dict[str, tuple[dict, bool]]:
+    """Load `(summary, is_final)` for `decision_ids` with zero writes on misses and at most one write tx."""
+    wanted = sorted({dec_id for dec_id in decision_ids if dec_id})
+    results: dict[str, tuple[dict, bool]] = {}
+    fallbacks: dict[str, dict] = {}
+    backfill_rows = list(backfill)
+    db_path = root / DATABASE
+    if wanted and not db_path.is_symlink() and db_path.is_file():
+        with _connect(root, writable=False) as db:
+            if db is not None:
+                results, fallbacks, found_bf = _read_decision_rows(db, wanted, check_ix=cache and not backfill)
+                backfill_rows.extend(found_bf)
+    to_fetch = [dec_id for dec_id in wanted if dec_id not in results]
+    payload_rows: list[tuple] = []
+    hh_db = _connect_howhard_payloads_ro(hh_root) if to_fetch else None
+    if hh_db is not None:
         try:
-            cached = (
-                db.execute(
-                    "SELECT summary, size FROM decision_summaries WHERE decision_id=? AND mtime_ns=-1 ORDER BY size DESC LIMIT 1",
-                    (decision_id,),
-                ).fetchone()
-                if db is not None and _table_columns(db, "decision_summaries")
-                else None
-            )
-            if cached is not None and cached[1] > 0:
-                parsed = _decode(cached[0])
-                if parsed is not None:
-                    if db is not None and writable:
-                        db.execute(
-                            "INSERT OR REPLACE INTO decision_index(decision_id, size, summary) VALUES (?,?,?)",
-                            (decision_id, int(cached[1]), _compact_json(list_summarize_decision(parsed))),
-                        )
-                    return parsed, True
+            for start in range(0, len(to_fetch), 500):
+                batch = to_fetch[start : start + 500]
+                marks = ",".join("?" for _ in batch)
+                try:
+                    payload_rows.extend(hh_db.execute(
+                        "SELECT decision_id, payload, chosen, context_summary, task_type, risk_class, cap_met, needs_review "
+                        f"FROM decisions WHERE decision_id IN ({marks})",
+                        batch,
+                    ).fetchall())
+                except sqlite3.Error:
+                    break
+        finally:
+            hh_db.close()
 
-            hh_db = _connect_howhard_payloads_ro(hh_root)
-            if hh_db is None:
-                parsed = _decode(cached[0]) if cached is not None else None
-                return parsed, False
-            try:
-                row = hh_db.execute(
-                    "SELECT payload, chosen, context_summary, task_type, risk_class, cap_met, needs_review "
-                    "FROM decisions WHERE decision_id=?",
-                    (decision_id,),
-                ).fetchone()
-            except sqlite3.Error:
-                row = None
-            finally:
-                hh_db.close()
-
-            if row is None:
-                parsed = _decode(cached[0]) if cached is not None else None
-                return parsed, False
-
-            blob = bytes(row[0]) if isinstance(row[0], (bytes, bytearray, memoryview)) else b""
+    def _inflate(rows: list[tuple]) -> tuple[list[tuple], list[tuple]]:
+        final_out, fb_out = [], []
+        for dec_id, raw_blob, *cols in rows:
+            if dec_id in results:
+                continue
+            blob = bytes(raw_blob) if isinstance(raw_blob, (bytes, bytearray, memoryview)) else b""
             raw = _decompress_zstd(blob) if blob else None
             document = _decode(raw) if raw is not None else None
             if document is not None:
                 summary = extract(document)
                 del document, raw
                 size_marker = max(1, len(blob))
-                if db is not None and writable:
-                    db.execute("DELETE FROM decision_summaries WHERE decision_id=? AND mtime_ns=-1", (decision_id,))
-                    db.execute(
-                        "INSERT OR REPLACE INTO decision_summaries VALUES (?, -1, ?, ?)",
-                        (decision_id, size_marker, json.dumps(summary)),
-                    )
-                    db.execute(
-                        "INSERT OR REPLACE INTO decision_index(decision_id, size, summary) VALUES (?,?,?)",
-                        (decision_id, size_marker, _compact_json(list_summarize_decision(summary))),
-                    )
-                return summary, True
+                final_out.append((dec_id, size_marker, json.dumps(summary), _compact_json(list_summarize_decision(summary))))
+                results[dec_id] = (summary, True)
+            elif dec_id in fallbacks:
+                results[dec_id] = (fallbacks[dec_id], False)
+            else:
+                summary = _summary_from_howhard_columns(*cols)
+                fb_out.append((dec_id, json.dumps(summary)))
+                results[dec_id] = (summary, False)
+        return final_out, fb_out
 
-            if cached is not None:
-                parsed = _decode(cached[0])
-                if parsed is not None:
-                    return parsed, False
+    if (payload_rows or backfill_rows) and cache and _opportunistically_writable(root):
+        store_key = str(root)
+        verified, wrote = _VERIFIED_STORES.get(store_key), False
+        try:
+            with _connect(root, writable=True) as wdb:
+                if wdb is not None:
+                    wdb.execute("BEGIN IMMEDIATE")
+                    try:
+                        keep_verified = verified is not None and _unchanged_locked(db_path, verified[0])
+                        _prepare_write(wdb, root)
+                        if payload_rows:
+                            rechecked, rec_fb, _ = _read_decision_rows(wdb, [r[0] for r in payload_rows], check_ix=False)
+                            results.update(rechecked)
+                            for dec_id, fb in rec_fb.items():
+                                fallbacks.setdefault(dec_id, fb)
+                        final_rows, fallback_rows = _inflate(payload_rows)
+                        if backfill_rows:
+                            wdb.executemany("INSERT OR REPLACE INTO decision_index(decision_id, size, summary) VALUES (?,?,?)", backfill_rows)
+                        if final_rows:
+                            wdb.executemany("DELETE FROM decision_summaries WHERE decision_id=? AND mtime_ns=-1", [(d,) for d, _, _, _ in final_rows])
+                            wdb.executemany("INSERT OR REPLACE INTO decision_summaries VALUES (?, -1, ?, ?)", [(d, sz, txt) for d, sz, txt, _ in final_rows])
+                            wdb.executemany("INSERT OR REPLACE INTO decision_index(decision_id, size, summary) VALUES (?,?,?)", [(d, sz, ctxt) for d, sz, _, ctxt in final_rows])
+                        if fallback_rows:
+                            wdb.executemany(
+                                "INSERT INTO decision_summaries SELECT ?, -1, 0, ? "
+                                "WHERE NOT EXISTS (SELECT 1 FROM decision_summaries WHERE decision_id=? AND mtime_ns=-1)",
+                                [(d, txt, d) for d, txt in fallback_rows],
+                            )
+                        if backfill_rows or final_rows or fallback_rows:
+                            wdb.commit()
+                            wrote = keep_verified
+                        else:
+                            wdb.rollback()
+                    except BaseException:
+                        wdb.rollback()
+                        raise
+        except AgRouteError:
+            _inflate(payload_rows)
+        if wrote and verified is not None:
+            new_stamp = db_change_stamp(db_path)
+            if new_stamp is not None:
+                _VERIFIED_STORES[store_key] = (new_stamp, *verified[1:])
+    else:
+        _inflate(payload_rows)
+    for dec_id in to_fetch:
+        if dec_id not in results and dec_id in fallbacks:
+            results[dec_id] = (fallbacks[dec_id], False)
+    return results
 
-            summary = _summary_from_howhard_columns(*row[1:])
-            if db is not None and writable:
-                db.execute(
-                    "INSERT OR REPLACE INTO decision_summaries VALUES (?, -1, 0, ?)",
-                    (decision_id, json.dumps(summary)),
-                )
-            return summary, False
-        finally:
-            if db is not None and writable:
-                db.commit()
+
+def decision_summary_ex(
+    root: Path, decision_id: str, hh_root: Path | None, extract, *, cache=True
+) -> tuple[dict | None, bool]:
+    """Return `(summary, is_final)` where `is_final` is `True` when derived from an inflated receipt."""
+    if not decision_id:
+        return None, False
+    return load_decision_summaries(root, (decision_id,), hh_root, extract, cache=cache).get(decision_id, (None, False))
