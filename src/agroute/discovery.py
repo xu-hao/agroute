@@ -11,6 +11,7 @@ import shutil
 import subprocess
 import time
 
+from . import usage_process
 from .files import atomic_write, expand_path, resolve_path, spool_root
 
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\r")
@@ -19,6 +20,7 @@ _PAREN_EFFORT = re.compile(r"\(([A-Za-z0-9_-]+)\)\s*$")
 _EFFORT_SUFFIXES = ("low", "medium", "high", "xhigh", "max", "ultra", "standard")
 
 _AGY_CACHE_TTL_SECONDS = 3600.0
+AGY_MODELS_TIMEOUT_SECONDS = 15.0
 _MEM_CACHE: dict[str, tuple[float, list[dict]]] = {}
 
 
@@ -371,8 +373,9 @@ def _normalize_agy_cached_candidates(candidates: list[dict]) -> list[dict]:
     return normalized
 
 
-def discover_agy_cli_candidates(*, refresh: bool = False, timeout: float = 15.0) -> list[dict]:
+def discover_agy_cli_candidates(*, refresh: bool = False, timeout: float | None = None) -> list[dict]:
     """Discover available Antigravity CLI models via `agy models` with local caching."""
+    effective_timeout = AGY_MODELS_TIMEOUT_SECONDS if timeout is None else timeout
     now = time.time()
     cache_file = _agy_cache_file()
     mem_key = str(cache_file or "agy_cli")
@@ -401,12 +404,10 @@ def discover_agy_cli_candidates(*, refresh: bool = False, timeout: float = 15.0)
     if shutil.which("agy") is None:
         return []
     try:
-        proc = subprocess.run(
+        proc = usage_process.run(
             ["agy", "models"],
-            capture_output=True,
-            text=True, encoding="utf-8", errors="replace",
-            timeout=timeout,
-            check=False,
+            cwd=None,
+            timeout=effective_timeout,
         )
     except (OSError, subprocess.TimeoutExpired):
         return []
