@@ -1002,27 +1002,35 @@ def test_the_route_of_an_agent_seen_after_its_session_ended_is_read_at_every_lim
 
 
 def test_a_late_launch_answer_of_antigravity_does_not_start_a_new_run(world):
-    """The answer of invoke_subagent can come after its agent ended. swarm add can bring an agent back (#379)."""
+    """The answer of invoke_subagent or swarm add can come after its agent ended (#379, #399)."""
     dead, live = world.dead_process(), world.process()
-    cases = {  # settlement: (state, end not recorded, the starts after the recorded end as (second, tool, process))
-        "open": ("killed", False, [(3, "invoke_subagent", None)]),
-        "ended record": ("killed", False, [(3, "invoke_subagent", None)]),
-        "done": ("ungraded", False, [(3, "invoke_subagent", None)]),
-        "graded": ("clean", False, [(3, "invoke_subagent", None)]),
-        "graded, added again": ("clean", True, [(3, "swarm", dead)]),
-        "open, added again before the answer": ("working", False, [(2, "swarm", live), (3, "invoke_subagent", dead)]),
+    cases = {  # settlement: (state, end not recorded, the starts after the recorded end as (second, source, process))
+        "open": ("killed", False, [(3, "hook:PostToolUse:invoke_subagent", None)]),
+        "open, swarm": ("killed", False, [(3, "hook:PostToolUse:swarm", None)]),
+        "ended record": ("killed", False, [(3, "hook:PostToolUse:invoke_subagent", None)]),
+        "done": ("ungraded", False, [(3, "hook:PostToolUse:invoke_subagent", None)]),
+        "graded": ("clean", False, [(3, "hook:PostToolUse:invoke_subagent", None)]),
+        "graded, swarm": ("clean", False, [(3, "hook:PostToolUse:swarm", dead)]),
+        "graded, resumed": ("clean", True, [(3, "state:conversation_summaries", None)]),
+        "open, resumed before the answer": (
+            "working",
+            False,
+            [(2, "hook:SubagentStart", live), (3, "hook:PostToolUse:swarm", dead)],
+        ),
     }
     routes = {}
     for number, (settlement, (_, _, starts)) in enumerate(cases.items()):
-        route = routes[settlement] = world.plan(host="agy", session=f"s{number}")
+        route = routes[settlement] = world.plan(
+            host="agy", session=f"s{number}", pid=live["pid"] if "resumed" in settlement else None
+        )
         same = {"route_id": route, "agent": f"c{number}", "session": f"s{number}", "host": "agy"}
         world.record(world.event(
             **same, event="ended", reason="killed", at="2026-12-01T11:00:01Z",
             source="hook:PostToolUse:manage_subagents",
         ))
-        for second, tool, process in starts:
+        for second, source, process in starts:
             started = world.event(
-                **same, event="started", at=f"2026-12-01T11:00:0{second}Z", source=f"hook:PostToolUse:{tool}"
+                **same, event="started", at=f"2026-12-01T11:00:0{second}Z", source=source
             )
             world.record({**started, "owner_process": process} if process else started)
         if settlement == "ended record":

@@ -2,10 +2,20 @@
 
 ## Unreleased
 
-- **An agent linked only at launch counts on its route (#396).** When an agent started without a route on
-  its events, `agr` listed it as started outside agr while its route showed `unknown`. When only one
-  route links that launch, the route now follows `working`, `waiting` and the end of the agent, and the
-  agent no longer appears outside agr.
+- **An agent that only its launch links to a route counts on that route (#396).** `agr` listed such an agent
+  as started outside agr, while its route showed `unknown`. The route now shows whether the agent works,
+  waits or has ended, and the agent is counted once.
+- **`agr` no longer drops its own locks (#398).** When `agr tui` and other commands with several threads
+  checked whether a store had changed, they could lose the lock of a write in progress. A second program
+  could then write at the same time and damage the store. The check now leaves the lock in place.
+- **Antigravity agents keep their right state after an end or a kill (#399).** A finished agent could read
+  `working` again when the report of its start came late, a kill ended routes whose agent had never
+  started, and the route of a killed agent could stay open when it named no session. All three now
+  show what really happened.
+- **Fast lists of large route stores (#365).** With 3,000 routes the first `agr list --all` took about three
+  minutes and each later one about half a minute; both now take about three seconds, with the same output.
+  Several `agr list` and `agr tui` at once no longer stop each other with `database is locked`: reading writes
+  only when there is something new to store.
 - **Each Antigravity agent counts on the right route (#385).** An agent started without a route token was
   listed as started outside agr while its route stayed `planned`, and an agent could end up on a cancelled
   or graded route or on one of another session. A launch now belongs to one route or, when none fits, is
