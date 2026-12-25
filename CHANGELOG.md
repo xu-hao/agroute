@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Isolate lock-absence tests from host `/proc/locks` churn (#377).**
+  `nondumpable_proc` now serves its own steady multi-chunk lock listing when testing released locks
+  alongside a non-dumpable peer, and the Antigravity/E2E/shared-snapshot tracker tests scope
+  `proc_root` to the test process instead of scanning the whole host `/proc` and `/proc/locks`.
 - **Name a stale subscription refusal together with the failed refresh (#360).**
   When a stored subscription refusal becomes stale and the next refresh fails with a time-out or
   bad exit, `agr candidates`, `agr candidates --json`, `agr usage show`, `agr plan`, and `agr tui`

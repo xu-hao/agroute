@@ -2,6 +2,7 @@
 
 import json
 import os
+from pathlib import Path
 import shutil
 import tempfile
 import time
@@ -222,17 +223,52 @@ def write_howhard_payload_decision(
         )
 
 
+def _synthetic_proc_locks(monkeypatch, locks_path: Path, pid: int) -> None:
+    """Serve a steady multi-chunk procfs-like lock listing at `locks_path` without reading `/proc/locks`."""
+    locks_path.write_bytes(b"")
+    lines = [
+        f"{idx}: FLOCK  ADVISORY  WRITE {pid} fd:01:{9000000 + idx} 0 EOF\n".encode("ascii")
+        for idx in range(1, 161)
+    ]
+    mid = len(lines) // 2
+    chunks = (b"".join(lines[:mid]), b"".join(lines[mid:]))
+    original_open, original_read, original_close = os.open, os.read, os.close
+    streams: dict[int, object] = {}
+
+    def open_hook(path, flags, *args, **kwargs):
+        fd = original_open(path, flags, *args, **kwargs)
+        if not kwargs.get("dir_fd") and os.fspath(path) == str(locks_path):
+            streams[fd] = iter(chunks)
+        return fd
+
+    def read_hook(fd, size):
+        stream = streams.get(fd)
+        if stream is not None:
+            return next(stream, b"")
+        return original_read(fd, size)
+
+    def close_hook(fd):
+        streams.pop(fd, None)
+        return original_close(fd)
+
+    monkeypatch.setattr(os, "open", open_hook)
+    monkeypatch.setattr(os, "read", read_hook)
+    monkeypatch.setattr(os, "close", close_hook)
+
+
 @pytest.fixture
-def nondumpable_proc(tmp_path, request):
-    """Expose real kernel locks and a same-UID process with inaccessible descriptors."""
+def nondumpable_proc(tmp_path, monkeypatch, request):
+    """Expose a same-UID process with inaccessible descriptors and a steady or real lock table."""
     import subprocess
     import sys
-    from pathlib import Path
+    from agroute.proc_locks import read_proc_locks
 
     def start(targets=(), padding=()):
         proc = tmp_path / "nondumpable-proc"
         proc.mkdir()
-        (proc / "locks").symlink_to("/proc/locks")
+        use_real_locks = bool(targets or padding)
+        if use_real_locks:
+            (proc / "locks").symlink_to("/proc/locks")
         (proc / str(os.getpid())).symlink_to(f"/proc/{os.getpid()}")
         # Keep targets and subsequent padding on one CPU's lock list so removing
         # the padding mid-read skips targets in the kernel's seq_file iterator.
@@ -248,8 +284,6 @@ assert ctypes.CDLL(None).prctl(4, 0, 0, 0, 0) == 0
 print('ready', flush=True)
 sys.stdin.read()
 """
-        if not padding:
-            targets = [*targets, *(tmp_path / f"pad-{i}" for i in range(100))]
         child = subprocess.Popen(
             [sys.executable, "-c", script, " ".join(map(str, padding)), *targets],
             pass_fds=padding, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
@@ -270,7 +304,12 @@ sys.stdin.read()
             pass
         else:
             pytest.skip("privileged reader can inspect non-dumpable processes")
-        assert len((proc / "locks").read_bytes()) > 4096
+        if use_real_locks:
+            assert len((proc / "locks").read_bytes()) > 4096
+        else:
+            _synthetic_proc_locks(monkeypatch, proc / "locks", child.pid)
+            snap = read_proc_locks(proc)
+            assert snap is not None and not snap.single_atomic_read and snap.is_live_procfs
         return proc
 
     return start

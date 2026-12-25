@@ -89,11 +89,18 @@ class World:
         (proc / "locks").symlink_to("/proc/locks")
         (proc / "self").symlink_to("/proc/self", target_is_directory=True)
         (proc / str(os.getpid())).symlink_to(f"/proc/{os.getpid()}", target_is_directory=True)
+        from agroute.native_agy import AgyNativeTracker
+        from agroute.native_claude import ClaudeNativeTracker
         from agroute.native_codex import CodexNativeTracker
-        original = CodexNativeTracker.__init__
-        def scoped_init(tracker, state_dir=None, *, proc_root=None):
-            original(tracker, state_dir, proc_root=proc_root or proc)
-        monkeypatch.setattr(CodexNativeTracker, "__init__", scoped_init)
+        for cls in (CodexNativeTracker, AgyNativeTracker):
+            original = cls.__init__
+            def scoped_init(tracker, state_dir=None, *, proc_root=None, _orig=original):
+                _orig(tracker, state_dir, proc_root=proc_root or proc)
+            monkeypatch.setattr(cls, "__init__", scoped_init)
+        orig_claude = ClaudeNativeTracker.__init__
+        def scoped_claude(tracker, *, proc_root=None, **kwargs):
+            orig_claude(tracker, proc_root=proc_root or proc, **kwargs)
+        monkeypatch.setattr(ClaudeNativeTracker, "__init__", scoped_claude)
 
     def _codex_db(self):
         self.codex.mkdir()
