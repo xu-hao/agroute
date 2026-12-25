@@ -1292,12 +1292,9 @@ def test_first_message_retry_and_fold_behavior(
 
     snap = router.snapshot(all_repos=False)
     by_route = {r["route_id"]: r for r in snap["routes"]}
-    # A foreground completed hook also writes agroute-route-ended-v1 on the route, unlike a subagent meta file.
-    expected_state = (
-        "ended"
-        if (first_finished and second_finished) or (second_finished and mode == "second_hook")
-        else "running"
-    )
+    # A foreground completed hook also writes agroute-route-ended-v1 on the route. That ends its own agent
+    # only: the route runs while the other agent does (#353).
+    expected_state = "ended" if first_finished and second_finished else "running"
     assert by_route[r_retry]["run_state"] == expected_state
     assert by_route[r_later]["run_state"] == "planned"
     assert snap["unrouted_agents"] == []

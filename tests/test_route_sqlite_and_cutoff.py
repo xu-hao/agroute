@@ -275,7 +275,8 @@ async def test_tui_cutoff_preserves_old_active_rows_and_total_counts(limit, coun
             outcome=None if index < 2 else "clean",
         )
         snapshot["routes"].insert(0, row)
-    snapshot.update(routed_count=2, observed_count=5)
+    snapshot.update(routed_count=2, observed_count=5,
+                    state_counts={"states": {"planned": 2, "finished": 5}})
     app = build_app(lambda: snapshot, limit=limit, refresh_interval=60)
     async with app.run_test(size=(140, 28)) as pilot:
         await settle(app, pilot)
@@ -284,8 +285,8 @@ async def test_tui_cutoff_preserves_old_active_rows_and_total_counts(limit, coun
         assert table.get_row("route-0") and table.get_row("route-1")
         if limit == 2:
             assert table.get_row("route-6") and table.get_row("route-5")
-        assert "2 routed" in str(app.query_one("#route-subject", Static).render())
-        assert "5 observed" in str(app.query_one("#route-subject", Static).render())
+        # The header's numbers cover all history, whatever the row cutoff.
+        assert "0 working · 0 waiting · 5 finished · 0 exited" in str(app.query_one("#route-subject", Static).render())
         assert len(snapshot["routes"]) == 7
 
 

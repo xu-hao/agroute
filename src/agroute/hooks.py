@@ -13,21 +13,26 @@ import shlex
 
 from .adapters import get_adapter
 from .config import load_config
-from .liveness import discover_live_cli_worker_process
+from .liveness import discover_live_cli_worker_process, discover_owner_process, is_process_alive
 from .native_claude import agent_event as claude_agent_event, route_token as claude_route_token
 from .files import waiting_at_most
 from .route_store import RouteStoreError, append_route_records, indexed_store, read_events, writable_store
 from .route_token import route_tokens_in
 from .routes import (
+    AGENT_EVENT_FORMAT,
     ROUTE_ATTACH_FORMAT,
     ROUTE_ENDED_FORMAT,
     ROUTE_STALE_FORMAT,
+    SESSION_END_SOURCE,
     _observation_root,
     _resolve_howhard_root,
     launched_qualified_model,
     live_bound_worker_pids,
+    latest_session_process,
     load_hook_routes,
+    open_session_agents,
     registered_repositories,
+    scanned_launch_link,
 )
 from .state import claim
 from .usage import _now_utc, _usage_locked
@@ -363,6 +368,26 @@ def _repo_config_for(config, cr: Path, sr: Path):
     return repo_cfg
 
 
+def _with_host_process(state_root: Path, records: list[dict]) -> list[dict]:
+    """A start record names the process that hosts its session, unless the latest plan or attach of that
+    session names a live one, so that the record stops counting as work once that process ends (#353).
+    """
+    over = {r.get("agent_id") for r in records if r.get("event") == "ended" and not r.get("resumable")}
+    found: list[dict | None] = []
+    out = []
+    for record in records:
+        if record.get("format") == AGENT_EVENT_FORMAT and record.get("event") == "started" \
+                and record.get("agent_id") not in over:
+            known = latest_session_process(state_root, record["owner_session_id"])
+            if known is None or not is_process_alive(known):
+                if not found:
+                    found.append(discover_owner_process())
+                if found[0] is not None:
+                    record = {**record, "owner_process": found[0]}
+        out.append(record)
+    return out
+
+
 def _append_records_by_state_root(
     config,
     records_by_sr: dict[Path, tuple[Path, list[dict]]],
@@ -380,7 +405,25 @@ def _append_records_by_state_root(
                 records = filter_records(sr, records)
             if records:
                 claim(repo_cfg)
-                append_route_records(sr, records)
+                append_route_records(sr, _with_host_process(sr, records))
+
+
+def _record_agents_gone(config, payload: dict, session_id: str, now_iso: str) -> None:
+    """A session that ends takes its native agents with it: record their end too, for agents started outside
+    agr and on closed routes, which no stale record reaches (#353).
+    """
+    by_sr: dict[Path, tuple[Path, list[dict]]] = {}
+    for repo in _candidate_repositories(config, payload):
+        cr, sr = Path(repo["capture_root"]), Path(repo["state_root"])
+        events = [  # the plugin's hooks say "claude" for Codex sessions too: take each agent's own host
+            claude_agent_event(agent_id=agent["agent_id"], owner_session_id=session_id, event="ended",
+                               reason="owner_gone", source=SESSION_END_SOURCE, at=now_iso,
+                               route_id=agent["route_id"], host=agent["host"])
+            for agent in open_session_agents(sr, session_id)
+        ]
+        if events:
+            by_sr[sr] = (cr, events)
+    _append_records_by_state_root(config, by_sr)
 
 
 def _mark_routes_stale(
@@ -402,7 +445,11 @@ def _mark_routes_stale(
         repo_cfg = _repo_config_for(config, cr, sr)
         if repo_cfg is None:
             continue
-        records = [
+        links = [
+            scanned_launch_link(cr, sr, repo_cfg.project_identity or cr.name, r["route_id"], stale_iso, route=r)
+            for r in routes
+        ]
+        records = [link for link in links if link is not None] + [
             {
                 "format": ROUTE_STALE_FORMAT,
                 "route_id": r["route_id"],
@@ -1317,6 +1364,8 @@ def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[s
             for r in routes:
                 if r.get("execution_mode") != "cli" or not _is_unsettled_route(r):
                     continue
+                if r.get("worker_alive") is True:
+                    continue  # its worker runs, so this command neither is that worker nor ends it (#353)
                 if r.get("target_agent") != cli_agent:
                     continue
                 if cli_model is not None and r.get("model") != cli_model:
@@ -1328,7 +1377,6 @@ def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[s
         if all_candidates:
             all_candidates.sort(
                 key=lambda item: (
-                    item[2].get("worker_alive") is not True,
                     item[2].get("route_status") in ("routed", "review"),
                     item[2]["created_at"],
                 ),
@@ -1494,6 +1542,7 @@ def _handle_session_end(config, payload: dict, now_dt) -> dict:
     if open_items:
         reason = str(payload.get("reason") or "session_end")
         _mark_routes_stale(config, open_items, session_id=sid, reason=reason, now_dt=now_dt)
+    _record_agents_gone(config, payload, sid, format_timestamp(now_dt))
     return {}
 
 

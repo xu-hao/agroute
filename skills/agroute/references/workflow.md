@@ -242,7 +242,7 @@ agroute never truncates the inventory to satisfy it.
 
 ## 5. Close raw-feedback, switched, or abandoned routes
 
-`agr list` and `agr tui` show agroute's `ROUTE` separately from howhard's `OUTCOME`.
+`agr list` and `agr tui` show one state per route (`STATE`) separately from howhard's `OUTCOME`.
 Receipt observations match automatically by `decision_id`. Keep `EXECUTION_ID` readable;
 for raw native feedback after a fallback or host-affinity override, explicitly link it:
 
@@ -284,12 +284,13 @@ that matches its owner session, tool and model; an ambiguous launch is left unli
 `Stop` reminder lists it with the exact `howhard observe` / `agr close` commands. `PostToolUse` tracks `swarm` `kill`, `invoke_subagent` child IDs,
 `manage_subagents` `kill` / `kill_all`, synchronous Claude `Agent` completion, and Codex
 `close_agent`. `agr exec` records CLI worker attachment and exit; direct CLI calls retain
-hook fallback tracking. Finished workers leave `routed_count` immediately (`ROUTE=done`,
+hook fallback tracking. Finished workers leave `routed_count` immediately (`route_status=done`,
 `OUTCOME=—`) until scored. The bundled plugin `Stop` hook (`agr hook`) nudges once on normal
 completion with unsettled routes and changes no route; `SessionEnd` or the exit of the owning
-process marks a conversation's open routes `ROUTE=stale` without any wall-clock TTL. An Antigravity
+process marks a conversation's open routes `route_status=stale` (state `abandoned` or `expired`)
+without any wall-clock TTL. An Antigravity
 worker that finished its turn keeps its route open with `run_state = waiting` (`agr list --state
-waiting`) while its owning process lives: send it a message, or record its outcome. Unplanned `howhard` receipts render `ROUTE=—`.
+waiting`) while its owning process lives: send it a message, or record its outcome. Unplanned `howhard` receipts have no state (`—`).
 Use `agr attach ROUTE_ID --worker-pid PID` to bind a dedicated CLI worker while keeping the
 coordinator identity. Use `--owner-pid PID` to rebind the coordinator explicitly and
 `--session-id ID` to rebind the conversation.
@@ -313,6 +314,7 @@ the `--obs` one, and counts the execution once. The close credit fills a missing
 `howhard` credit. A positive `howhard` measurement wins. A separate `close:<route_id>`
 observation exists only for a route with neither a matching observation nor `--obs`.
 
-Completed review-flagged plans retain `done*`. Closed routes stop blocking calibration
+Completed review-flagged plans keep `*` on their state. Closed routes stop blocking calibration
 intervals; cancellation releases its credit reservation. The TUI's `h` hides terminal
-routes and observed raw rows; `s` filters lifecycle or outcome, and `?` explains both.
+routes and observed raw rows; `s` filters by state, `S` lists every state with its count, and
+`?` explains both.

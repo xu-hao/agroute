@@ -404,6 +404,8 @@ def external_observation_snapshot(hh_root: Path, obs: dict) -> dict:
         snap["task_text"] = task_val
     if "_label_obs" in obs:
         snap["_label_obs"] = obs["_label_obs"]
+    if "graded_at" in obs:
+        snap["graded_at"] = obs["graded_at"]
     if isinstance(obs.get("measurement_corrections"), dict):
         snap["measurement_corrections"] = {
             k: obs["measurement_corrections"][k]

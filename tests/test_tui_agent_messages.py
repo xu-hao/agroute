@@ -21,7 +21,8 @@ from tui_helpers import settle
 async def test_active_agent_picker_scope_and_bound_live_log():
     snapshot = _make_snapshot()
     running = snapshot["routes"][0]
-    running.update(run_state="running", run_evidence="deterministic", agent_id="worker-1", running_verified=True)
+    running.update(run_state="running", run_evidence="deterministic", agent_id="worker-1", running_verified=True,
+                   state="working")
     snapshot["routes"][1].update(run_state="planned")
     snapshot["unrouted_agents"] = [
         {"host": "agy", "agent_id": "child-1", "repository": "example-project",
@@ -44,18 +45,18 @@ async def test_active_agent_picker_scope_and_bound_live_log():
         await pilot.press("s")
         await pilot.pause()
         query = app.screen.query_one("#filter-query", Input)
-        query.value = "Active agents"
+        query.value = "Working"
         await pilot.pause()
         await pilot.press("enter")
         await pilot.pause()
         assert table.row_count == 3
-        assert "Active agents" in str(app.query_one("#route-subject", Static).render())
+        assert "· Working ·" in str(app.query_one("#route-subject", Static).render())
         assert "route-beta0000002" not in [str(r.key.value) for r in table.ordered_rows]
         await pilot.press("g")
         await settle(app, pilot)
         assert "ASSISTANT\nfirst" in str(app.screen.query_one("#show-body", Static).render())
         content["worker-1"] = "ASSISTANT\nsecond"
-        running.update(run_state="ended", running_verified=False)
+        running.update(run_state="ended", running_verified=False, state="finished")
         app.action_refresh()
         await settle(app, pilot)
         await pilot.press("r")
@@ -67,7 +68,7 @@ async def test_active_agent_picker_scope_and_bound_live_log():
         assert table.row_count == 2
         await pilot.press("s")
         await pilot.pause()
-        app.screen.query_one("#filter-query", Input).value = "Active agents"
+        app.screen.query_one("#filter-query", Input).value = "Working"
         await pilot.pause()
         assert app.screen.query_one("#filter-options", OptionList).option_count == 2
         await pilot.press("escape")

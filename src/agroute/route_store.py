@@ -729,6 +729,54 @@ def read_event_summaries(db: sqlite3.Connection, sequences) -> dict[int, dict]:
     return found
 
 
+def state_fact(record: dict) -> dict:
+    """What a list read derives the state of a route from without loading the route (#353), taken from the
+    summary of one event: a close status and the outcome of a linked run, the owning and worker processes, an
+    attached agent, a launch, how and when an agent or a launch ended, and what recorded an agent's start.
+    What is not set is left out; an exit code of 0 is set.
+    """
+    fmt = record.get("format")
+    if fmt == ROUTE_CLOSE_FORMAT:
+        ext = record.get("external_observation")
+        fact = {"status": record.get("close_status"),
+                "outcome": _text(ext.get("outcome")) if isinstance(ext, dict) else None}
+    elif fmt == ROUTE_ENDED_FORMAT:
+        code = record.get("exit_code")
+        fact = {"at": _text(record.get("ended_at")), "reason": _text(record.get("reason")),
+                "exit_code": code if type(code) is int else None}
+    elif fmt == AGENT_EVENT_FORMAT:
+        fact = {"reason": _text(record.get("reason")) if record.get("event") == "ended" else None,
+                "source": _text(record.get("source")) if record.get("event") == "started" else None,
+                "hook": record.get("source") == "hook:PostToolUse:Agent"}
+    else:  # a plan or an attach
+        owner, worker = record.get("owner_process"), record.get("worker_process")
+        fact = {"owner": owner if isinstance(owner, dict) else None,
+                "worker": worker if isinstance(worker, dict) else None,
+                "subagent": _text(record.get("subagent_id"))}
+        fact["launch"] = bool(
+            _text(record.get("subagent_id")) or _text(record.get("worker_name")) or fact["worker"]
+        )
+    return {key: value for key, value in fact.items() if value is not None and value is not False}
+
+
+def read_state_facts(db: sqlite3.Connection, rows: list[tuple]) -> dict[int, dict]:
+    """`{sequence: state_fact}` for those of the index `rows` whose event can bear on the state of a route.
+
+    They are read from the stored summaries, so the index stays the one that released versions read and write.
+    """
+    wanted = [
+        row[0] for row in rows
+        if row[1] in ("plan", "close", "attach", "ended")
+        # An Antigravity start can be a late launch answer, which only its source tells.
+        or (row[1] == "agent" and (row[2] or row[5] == "agy" or str(row[10]).endswith(":ended")))
+    ]
+    facts: dict[int, dict] = {}
+    for start in range(0, len(wanted), 2000):  # bounds how many decoded summaries exist at once
+        for sequence, record in read_event_summaries(db, wanted[start : start + 2000]).items():
+            facts[sequence] = state_fact(record)
+    return facts
+
+
 def read_events(db: sqlite3.Connection, sequences) -> dict[int, dict]:
     """`{sequence: full_record}` for the events at `sequences`; unusable events are omitted.
 

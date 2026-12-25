@@ -44,8 +44,10 @@ from .routes import (
     close_plan_route,
     format_close_command,
     load_repository_routes,
+    matches_state,
     mint_route_id,
     record_plan_route,
+    scanned_launch_link,
     register_repository,
     resolve_open_plan_route,
     show_route,
@@ -1697,6 +1699,12 @@ class Router:
             ))
         # Hook-enabled plans already own the admission lock. Every plan publishes under
         # it, including callers using a different configuration for the same state root.
+        replaced_link = None
+        if replaced_route_id is not None:  # before the close below: see `scanned_launch_link`
+            replaced_link = scanned_launch_link(
+                self.config.capture_root, self.config.state_root,
+                self.config.project_identity or self.config.capture_root.name, replaced_route_id, evaluated_iso,
+            )
         publication = pre_plan_locked(self.config) if pending_refresh is None else nullcontext()
         with publication, _usage_locked(self.config):
             if pending_refresh is not None:
@@ -1781,6 +1789,7 @@ class Router:
                 owner_session=owner_session,
                 switched_from=replaced_route_id,
                 close_record=close_record,
+                launch_link=replaced_link,
                 reservation_snapshot=reservation_snapshot,
             )
         return result
@@ -1885,12 +1894,9 @@ class Router:
             mod = text(model, "model").strip()
             routes = [r for r in routes if mod in (r["model"], r["qualified_model"])]
         if state is not None:
-            st = text(state, "state", label=True, max_length=32)
-            routes = [
-                r
-                for r in routes
-                if st in (r.get("status"), r.get("route_status"), r.get("outcome"), r.get("run_state"))
-            ]
+            word = state.replace(" ", "_") if isinstance(state, str) else state  # "called off"
+            st = text(word, "state", label=True, max_length=32)
+            routes = [r for r in routes if matches_state(r, st)]
         if limit is not None:
             routes = routes[:limit]
         return {

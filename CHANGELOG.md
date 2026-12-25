@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **One state for every agent, and a states screen (#353).** Every route that `agr` planned now has exactly
+  one of 19 states, such as `working`, `finished`, `clean`, `abandoned` or `expired`, and is counted once.
+  Records that contradict each other read `conflict` and are counted apart.
+  - The top line of `agr tui` shows `working · waiting · finished · exited`, then `failed`, `killed`,
+    `unknown` and `! check records` when there are any. `S` opens a screen with every state, its count and
+    its meaning. The reference has a diagram of all states ("Agent states").
+  - `agr list` and `agr tui` show a `STATE` column in place of `ROUTE`. Agents started outside agr are
+    listed while they work or wait. The **Working** filter replaces **Active agents**.
+  - `agr list --state` with the name of a state selects by that state, so a graded agent that works again is
+    listed under `working`. `running`, `ended`, `done` and `routed` still work, but can select other routes
+    than before. `agr list --json` adds `state`, `end_not_recorded`, `state_counts` and
+    `waiting_unrouted_agents`.
+  - An agent no longer counts as running when its session is gone or its end is recorded, and one that still
+    runs is no longer shown as ended because of a close, a grade, a second launch or another agent command.
+- **No state or outcome word is cut in 80 columns (#367).** `agr list` cut `cancelled` to `cancelle`
+  and `agr tui` cut `interrupted!` to `interru…`; both now show every word whole with its mark.
 - **Wait after a failed automatic usage check in `agr tui` (#362).**
   After an automatic check fails, `agr tui` waits 60 seconds, then twice as long for each further failure in a row,
   up to 30 minutes, instead of retrying every minute. A success or a change of login ends the wait, and `P`,

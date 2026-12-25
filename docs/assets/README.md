@@ -34,3 +34,16 @@ first-level branches and adding a three-way split only to the middle branch.
 
 [Issue #56](https://github.com/xu-hao/agroute/issues/56) tracks removing the dot
 midway up the central trunk while retaining the paths and endpoint dots.
+
+## Agent states diagram
+
+[agent-states.svg](agent-states.svg) shows the states of an agent and how it moves between them, next to
+their descriptions in [Routing and storage contracts](../reference.md). Claude drew it on 2026-12-25 for
+issue #353. Its colors are black (`#000000`), white (`#ffffff`), blue (`#0b2bc4`, the working state) and
+red (`#b00d0d`, ended without a grade). Each box carries its name, so the diagram reads the same in black
+and white. It has no gradients, embedded raster images or external dependencies.
+
+The SVG's SHA-256 checksum is
+`99243ecce8b8b8678a20fe09c455bd6636e1844e9cf4ef39cb8aa6320f31b2f7`.
+
+[Issue #353](https://github.com/xu-hao/agroute/issues/353) tracks the states and this diagram.

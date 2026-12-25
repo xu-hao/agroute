@@ -1906,21 +1906,23 @@ correlates these records with `.git/howhard/` (`payloads.sqlite3`, `decision-eve
 `outcomes.jsonl`, and `pending.jsonl`, including `amends` chains). Automatic receipt linking
 uses only `decision_id`; keep howhard's `--id` as a human-readable execution ID.
 
-The `ROUTE` column belongs to agroute: `routed` and `review` are open (see "Running state"
-below for which open routes are actually running); `stale` marks an
+`agr list` and `agr tui` show one state for each route in the `STATE` column ({ref}`agent-states`)
+and the howhard observation in the `OUTCOME` column. The route status (`route_status`, also in
+`agr show` and the detail view) belongs to agroute: `routed` and `review` are open (see "Running
+state" below for which open routes are actually running); `stale` marks an
 unobserved, unclosed route whose owning conversation (`owner_session`) ended or whose
 recorded owning OS process (`owner_process`) has exited without a verified live worker;
   `done`, `switched`, and `cancelled` are terminal (a route whose worker execution has
 finished via `swarm` `kill`, `manage_subagents` `kill` / `kill_all`,
 `close_agent`, `agr exec` CLI exit, or
 exited `worker_process` before `howhard observe` or `agr close`, without a verified running
-or waiting native agent, also displays `done` /
-`done*` with `OUTCOME = —`, removing finished workers from `routed_count` while keeping the
-route open for observation, closure, and credit calibration). Compact displays mark completed plans
-with `needs_review` or `cap_met == false` as `done*`, preserving the review warning after
-completion. Direct `howhard` decision receipts without an `agr plan` record (`hh-*`) and
-standalone raw observations (`obs-*`) have no active agroute route lifecycle (`—`) and do
-not count toward `routed_count` (`N routed`). The separate `OUTCOME` column belongs to
+or waiting native agent, also has the status `done` with `OUTCOME = —`, removing finished
+workers from `routed_count` while keeping the route open for observation, closure, and credit
+calibration). `STATE` marks a route with `needs_review` or `cap_met == false` with `*`, such
+as `finished*`, so that the review warning stays after the work ends. Direct `howhard`
+decision receipts without an `agr plan` record (`hh-*`) and standalone raw observations
+(`obs-*`) have no route status and no state (`—`) and do not count toward `routed_count`. The
+`OUTCOME` column belongs to
 howhard: `clean`, `loud`, `silent`, or `interrupted`; `—` means no observation. A route
 explicitly closed as `done` via `agr close` without an observation displays `unscored`, an agroute marker that does
 not create a howhard capability observation. JSON exposes `route_status`, `outcome`,
@@ -1930,7 +1932,7 @@ not create a howhard capability observation. JSON exposes `route_status`, `outco
 `cancelled` route also carries a `clean`, `loud`, or `silent` observation; `[]` otherwise,
 including `cancelled` with `interrupted`), without altering `route_status` or `outcome`.
 `agr list` and `agr tui` mark such an outcome with `?` (for example `clean?`, distinct from
-`!` on a mismatched receipt), `agr list` explains the mark (`outcome?:`) below the table, the
+`!` on a mismatched receipt), their `STATE` reads `conflict`, `agr list` explains the mark (`outcome?:`) below the table, the
 detail pane adds `[contradicts cancelled route]`, and `agr show` / the detail modal name
 `Contradictions:` and the complete shell-quoted `agr close` commands (including `--state-dir`
 and target directory) that correct it (`--status done` if the route actually ran, or
@@ -1942,12 +1944,10 @@ and target directory) that correct it (`--status done` if the route actually ran
   - **`ROUTES` view (default)**: full-height `#routes` `DataTable` of active and historical model
     routes with `#route-detail` summary pane, `Enter` route detail modal, `d` decision trace, and concise per-agent
     target status (`codex OK|BLOCKED|LOGIN|FREE|OFF · claude ... · agy ...`) in `#route-status`. `h` hides
-    non-active rows (`stale`, terminal `done`/`switched`/`cancelled`, unplanned `hh-*` receipts, and
-    standalone raw rows). Filter pickers select repository (`p`), target agent
-    (`a`), model (`m`), and route lifecycle, `waiting` or outcome (`s`); `?` explains keybindings, both
-    status columns and the run states. The `ROUTE` cell of a waiting route reads `waiting` instead
-    of `routed`, or `rev/wait` instead of `review`; its `route_status`, and the `routed` and
-    `review` filters, are unchanged. The `d` trace loads the full linked howhard receipt on demand and shows one
+    history (`stale`, terminal `done`/`switched`/`cancelled`, unplanned `hh-*` receipts, and
+    standalone raw rows), except rows that are working or waiting. Filter pickers select repository
+    (`p`), target agent (`a`), model (`m`), and state (`s`); a state filter shows its rows also when
+    history is hidden. `?` explains keybindings and states. The `d` trace loads the full linked howhard receipt on demand and shows one
     scrollable graph ordered weakest to strongest by capability. `#rank`, `P_clear` bars, the
     `[fit]` bracket and vertical `┃` marker show the fit band and its reach; a dashed `┊` on
     forecast rows marks the winner's sampled cost. A v7 capability receipt shows the filter's
@@ -1982,13 +1982,18 @@ and target directory) that correct it (`--status done` if the route actually ran
     text. Only a receipt from before 7.1.0, which records no description, shows the captured
     project text with its section dividers (six lines in the summary, all of it with `c`).
     There is no toggle for the raw snapshot.
-    The `s` picker also offers **Active agents**. It lists exactly what the `running` count in the
-    header includes: each route whose `running_verified` field is true, even when the route is
-    already `done`, `switched` or `cancelled`, and the running native workers without a route.
-    Hiding history does not change the list. Planned and ended workers are excluded. So are routes
-    whose running state is only model-reported (`running?`) and a finished route whose worker
-    process still lives, because the count leaves them out too. A route with several running
-    agents is one row.
+    The top line gives the main numbers, such as `19 working · 0 waiting · 8 finished · 9 exited`,
+    then `failed`, `killed` and `unknown` when they are not zero, then `! check records (S)` when
+    records contradict each other; the filters follow. `working` and `waiting` include the agents
+    started outside agr. `S` opens the states screen: every state with its count and meaning, zeros
+    too, then the graded routes whose end is not recorded, by grade, then each kind of
+    contradiction with its count, then the agents started outside agr. Every route that `agr`
+    planned is counted exactly once there. `Enter` on a line shows the agents that it counts.
+    The `s` filter offers the same names, `Cancelled and graded` and `Started outside agr`. A route
+    with several running agents is one row and counts once in its state. `running_verified_count`
+    counts agents, so it can differ from the `working` numbers, usually for such a route and for a
+    route whose records contradict each other, which is marked. The agents started outside agr are
+    listed while they work or wait, marked `outside agr` in the `OUTCOME` column.
     Repository, agent, and model filters apply to both kinds of row, including repositories and
     models represented only by unlinked workers. The same unlinked worker seen in multiple
     repository stores appears once and remains visible when either repository is selected.
@@ -2005,7 +2010,7 @@ and target directory) that correct it (`--status done` if the route actually ran
     rollouts by child thread `agent_id` under `$AGROUTE_CODEX_STATE_DIR` / `$CODEX_HOME` /
     `~/.codex`, and repository snapshots discover spawned Codex threads from open or closed
     routes as well as threads whose effective canonical `cwd` lies within the repository, so
-    both routed and unlinked live Codex workers appear in Active agents with bound message logs
+    both routed and unlinked live Codex workers appear as working rows with bound message logs
     even without an open plan.
   - **Reads shared by one refresh (#282).** A refresh over every registered repository reads each
     machine-wide source once, however many repositories there are: Codex's thread table and turn
@@ -2030,13 +2035,14 @@ and target directory) that correct it (`--status done` if the route actually ran
     times as long as the previous read took, at most five seconds (so a read that takes 0.4 s leaves the
     read thread idle four fifths of the time), and `r` reads at once.
   - **Bounded list reads and lazy route details (#285).** `agr list` and `agr tui` load only active
-    routes (`routed`, `review`, or any route with a verified running native or wrapped worker) plus
-    the newest finished routes they display (`50` for `agr list`, `200` for `agr tui`; `--all` loads
+    routes (`routed`, `review`, `working`, or any route with a verified running native or wrapped
+    worker) plus the newest finished routes they display (`50` for `agr list`, `200` for `agr tui`; `--all` loads
     all finished routes, and active repository, agent, model, or state filters search all history).
     Adding historical finished routes adds no extra route-event, receipt, observation-text, or
     dead-session reads. Top-level `agroute-snapshot-v1` payloads carry `route_count` alongside
-    `routed_count` and `observed_count` so header totals cover all history without loading every
-    record.
+    `routed_count`, `observed_count` and `state_counts` so totals cover all history without loading
+    every record. The state of a route that a read does not load comes from the indexes and a live
+    check of its owning process.
     - Each repository's `<state_root>/routes.sqlite3` keeps compact derived indexes beside the
       untouched `route_events` table (`route_index`, `route_summaries`, `route_index_meta`,
       `decision_index`, and `observation_files`/`observation_rows`). No separate machine-local
@@ -2093,15 +2099,94 @@ ends it at once. A successful check writes a record
   The display refreshes after a probe finishes. `--no-probe` disables these probes.
 - `agr list [--all] [--repo NAME] [--agent AGENT] [--model MODEL] [--state STATE] [--limit N] [--json]`:
   scriptable tabular or JSON view of the same route records (default `--limit 50`; `--all` removes
-  the row bound). `--state` accepts route lifecycle (`routed`, `review`, `stale`, `done`,
-  `switched`, `cancelled`), outcome values (including `unscored`), or running state (`running`,
-  `waiting`, `ended`, `planned`, `unknown`). `agr list --json` emits the `agroute-snapshot-v1` envelope
+  the row bound). `--state` accepts a state name (`called_off` or `called off`; see
+  {ref}`agent-states`), `cancelled_and_graded`, or a route status, outcome or run state
+  (`routed`, `review`, `stale`, `done`, `unscored`, `running`, `ended`). A state name selects by
+  `state`, so `switched` leaves out a route replaced before it started and `cancelled` one called
+  off after it started. A grade name also selects the graded howhard receipts that `agr` did not
+  plan. `agr list --json` emits the `agroute-snapshot-v1` envelope
   (including `route_count`) and omits per-route detail fields (`forecasts`, `invocation`, `note`,
   and `task_text`) from `routes` rows; use `agr show <id> --json` for those fields.
 - `agr show <id> [--json]`: full route record (including `forecasts`, `invocation`, `note`, and
   `task_text`), owner session and PID state, and decision metadata for a route ID, decision ID,
   execution ID, or unique prefix, resolved directly via the repository indexes without building a
   multi-repository snapshot or scanning unrelated sessions and threads.
+
+(agent-states)=
+### Agent states
+
+Every route that `agr` planned has exactly one state, derived from the stored records and a live
+check (`state` in `agr list --json`, the `STATE` column of `agr list` and `agr tui`, `State:` in
+`agr show`, and the `--state` and `s` filters). An agent started outside agr enters at `working`,
+can wait and continue, is marked as started outside agr, and leaves the list when it ends.
+
+![Agent states in agr: Planned leads to Working. Working can wait, be lost from sight (Unknown), or end as Finished, Exited, Failed or Killed. An ended agent is graded Clean, Loud, Silent or Interrupted, or closed as Ungraded, Switched, Abandoned or Called off. A planned agent that never starts is Cancelled, Replaced or Expired. More work returns an ended, graded or closed agent to Working. An agent started outside agr enters at Working.](assets/agent-states.svg)
+
+| State | Meaning |
+| --- | --- |
+| `planned` | a model was picked, no launch yet |
+| `working` | busy now |
+| `waiting` | stopped, continues when it gets a message |
+| `unknown` | launched, but agr cannot see it |
+| `finished` | the agent reported that it is done; no grade yet |
+| `exited` | its process ended without an error; no grade yet |
+| `failed` | its process ended with an error; no grade yet |
+| `killed` | someone stopped it; no grade yet |
+| `clean`, `loud`, `silent`, `interrupted` | graded, one state for each grade |
+| `ungraded` | closed on purpose without a grade |
+| `switched` | the model was changed during the work |
+| `abandoned` | it started, and the session that started it is gone without a grade |
+| `called_off` | cancelled after it started |
+| `cancelled` | cancelled before it started |
+| `replaced` | another plan took its place before it started |
+| `expired` | it never started, and the session that planned it is gone |
+
+The first rule that applies gives the state of a route:
+
+1. Records that contradict each other give no state. The route is counted apart, by the kind of
+   contradiction (`cancelled_and_graded`), and reads `conflict`.
+2. `working`: an agent of the route runs, or its wrapped worker process runs. Work wins over a
+   grade and over a close: a graded agent that gets more work is `working` until it stops, and
+   then returns to its grade. A running worker process also wins over a recorded end of the route.
+3. A howhard grade: `clean`, `loud`, `silent` or `interrupted`.
+4. A close without a grade: `done` gives `ungraded`; `switched` gives `switched`, or `replaced`
+   when no launch is on record; `cancelled` gives `called_off`, or `cancelled` when no launch is
+   on record.
+5. The session that planned the route is gone (its `SessionEnd` hook ran, or its owning process
+   exited): `abandoned`, or `expired` when no launch is on record.
+6. `waiting`: the runtime shows that the agent stopped and can continue.
+7. An end of the run: `finished` (the agent reported that it is done), `exited` (its process ended
+   without an error), `failed`, or `killed` (a `kill`, or a process that a signal stopped). When no
+   end says how the run ended, the state is `abandoned` if the runtime says that the agent's session
+   is gone, else `exited`. A recorded end comes first; without one, the runtime scan or the exited
+   worker process shows it.
+8. Otherwise `unknown` when a launch is on record, else `planned`.
+
+A launch is on record when the route has an attached subagent, worker name or worker process, an
+end record, or a recorded agent event; "never started" means that there is none. For a route that a
+close or the end of its session settled, only stored records count: `agr close`,
+`agr plan --replaces` and the `SessionEnd` hook store a link that only the runtime scan shows.
+Missing facts are not guessed. A recorded start counts as work only while the session that runs the
+agent can still be alive: while the process that hosts it, as the start or else the session's plans
+and attaches name it, runs, or while the runtime scan sees the agent run. A wrapped worker works
+while its own process runs, whatever was recorded, an end of its route included. A recorded end does
+stand against a worker record without a start token, which cannot tell its process apart. Once the
+session is gone or the route is graded, a recorded start alone does not show that the agent runs:
+only the runtime scan, or a start recorded after the grade, does; a correction of the grade
+(`observe --amends`, attached usage) does not grade the run again. A recorded end counts only for
+the run that it can end, not for a later start of the same agent. An end record of the route that its
+own launch hook wrote for one agent does not end the other agents of the route.
+A graded route whose end was never recorded keeps its grade, `agr show` and the detail view say
+`end not recorded`, and the states screen counts it apart. An agent's end counts for a route only
+when a stored record (an agent event or an attach) names the route and that agent; a link that only
+the runtime scan shows does not count. A howhard receipt or raw observation that `agr` did not plan
+has no state.
+
+`agr list --json` also gives `state_counts`, the numbers of the states screen: `states` (every state,
+zeros too), `end_not_recorded` (graded routes by grade), `contradictions` (by kind) and
+`outside_agr` (`working` and `waiting`). The first three add up to the number of routes that `agr`
+planned. Each entry of `unrouted_agents` and `waiting_unrouted_agents` has `state` `working` or
+`waiting`.
 
 ### Running state: verified and model-reported counts
 
@@ -2116,41 +2201,43 @@ running state, and snapshots (`agr list --json`, `agr tui`) count running agents
     which no runtime reports. Only an open route (`routed` or `review`) is `waiting`, and only when
     runtime state shows that its native worker finished its turn and can still be messaged. Today that
     is Antigravity ({ref}`antigravity-native-agent-tracking`).
-  - `ended`: cannot continue: killed, its owning process gone, or the route settled or stale. A Codex or
-    Claude Code worker that finished its turn is also `ended`, because their runtime state does not show
-    that it can be resumed ({ref}`why <codex-claude-not-waiting>`).
+  - `ended`: cannot continue: killed, its owning process gone, or the route settled or stale, and
+    in each case no wrapped worker of it still running. A Codex or Claude Code worker that finished
+    its turn is also `ended`, because their runtime state does not show that it can be resumed
+    ({ref}`why <codex-claude-not-waiting>`).
   - `planned`: no launch linked.
   - `unknown`.
 - `run_evidence`: `deterministic` when the state comes from process identity or runtime-emitted
   host instrumentation (`agroute-agent-event-v1` records linked by `route_id`, or adapter
   tracker scans of runtime state); `model` when it rests only on model-performed steps (no launch
   recorded, a recorded `subagent_id` or worker name, an `ended` marker, or `agr close`), and `null`
-  only when `run_state` is `unknown`. Linked agent events take precedence over `agr close`.
+  only when `run_state` is `unknown`. Linked agent events take precedence over `agr close`, and a
+  wrapped worker that still runs over `agr close` and over a recorded end of the route.
 - `run_source`: the source behind `run_state` (`process`, `hook:<event>[:<tool>]`,
   `state:<what was read>`, `agr close`, `agr attach`, or `hook`).
-- `running_verified_count`: live wrapped (`agr exec`) workers plus native agents whose latest
-  event (by `at`, `ended` winning a tie) is `started`, including agents that no route links. A
-  `started` later than an `ended` means the agent resumed and counts again.
+- `running_verified_count`: live wrapped (`agr exec`) workers, also those of a closed, graded or
+  stale route or of a route with a recorded end, plus native agents whose latest event (by `at`,
+  `ended` winning a tie) is `started`, including agents that no route links, while their session
+  can still be alive ({ref}`agent-states`). A `started` later than an `ended` means the agent
+  resumed and counts again. When a hook recorded the end of a route and no end of its agent, an agent
+  that started before that end does not count either.
 - `running_reported_count`: open routes whose running state is model-reported only.
 - `waiting_count`: routes whose `run_state` is `waiting`. A waiting worker is never in a running count,
-  and one that no route links is not listed.
+  and one that no route links is not in `waiting_count`.
 - `running_verified`: on every route row, `true` when `running_verified_count` rests on that route:
-  a live wrapped worker on a `routed` or `review` route, or a running native agent linked to it,
-  whatever the route's status. `agr tui` filters **Active agents** by this field.
-- `unrouted_agents`: the running native agents no route links (`host`, `agent_id`, `source`, `at`).
+  a live wrapped worker or a running native agent linked to it, whatever the route's status.
+- `unrouted_agents`: the running native agents no route links (`host`, `agent_id`, `source`, `at`,
+  `state`); `waiting_unrouted_agents` holds those that wait.
 
 An agent's state is its event with the latest `at`; on equal `at`, `ended` wins. A repeated or
 older record therefore never changes the state, and a `started` later than an `ended` means the
 agent resumed (for example a message waking an idle worker). An Antigravity scan that confirms
 a recorded kill without a runtime timestamp preserves the recorded kill time. Records without
 a usable `at` sort oldest. `agr list` shows model-reported activity as `running?` and verified
-activity as `running`. `agr tui` headlines `N routed · V running · M reported · W waiting · K need outcome`. An open route
-is running (verified or model-reported), waiting, or one that needs an outcome, and never two of
-these: `K` counts the open routes that are neither running nor waiting, such as a planned route
-or one whose worker was killed. A waiting route needs an outcome only if its work is finished, which
-the coordinator decides. The route detail prints `run_state · verified|model-reported · via
-<source>`. `agr list --state` also accepts `run_state` values, and `agr list` prints the running
-and waiting counts and each unrouted agent below the table.
+activity as `running`. The route detail prints `run_state · verified|model-reported · via
+<source>`. `agr list --state` also accepts `running` and `ended`, and `agr list` prints the running
+and waiting counts and each agent started outside agr below the table. The top line of `agr tui`
+counts states instead ({ref}`agent-states`): `working` also counts a graded agent that works again.
 
 (codex-claude-not-waiting)=
 **Why Codex and Claude Code workers are not shown as `waiting`.** Nothing `agroute` reads for these
@@ -2167,8 +2254,8 @@ description in Codex says that completed agents remain open until closed. The Cl
 documentation says that a finished subagent can be resumed with `SendMessage`, except that some built-in
 ones can finish without an ID to resume them with, and that one the user stopped refuses messages.
 
-Their open routes stay `routed` with `run_state = ended` and count under `need outcome`. A worker that
-is resumed anyway shows as `running` again.
+Their open routes stay `routed` with `run_state = ended` and read `finished` until they are graded.
+A worker that is resumed anyway shows as `running` again.
 
 ### Zero-TTL conversation & process liveness (`owner_session`, `agr hook`, `agr attach`, `agr plan --replaces`)
 
@@ -2206,7 +2293,9 @@ verified and model-reported counts:
     Discovery binds only a live worker (matching agent and model) that is a descendant of the
     route's live `owner_process`; a worker from another session is never bound. With no known
     owner, or no descendant, nothing is bound and the hook records the synchronous
-    `cli_exit` ended event as before.
+    `cli_exit` ended event as before. A route whose worker process runs is no candidate for a plain
+    `claude -p`, `codex exec` or `agy -p` command: the hook neither binds the command's process to it
+    nor ends it.
     On systems without `/proc`, start times stored by earlier versions have no time zone. A process with
     the same number that started within 14 hours of such a time counts as the recorded one, so its route
     can stay open; close it with `agr close`.
@@ -2231,7 +2320,10 @@ verified and model-reported counts:
     stop on purpose while a worker runs or waits. Its routes stay open and keep their reservations,
     which expire on their own (after five hours, or when a usage refresh replaces them).
   - `session-end` appends `agroute-route-stale-v1` events and releases unspent reservations
-    for any open routes of `session_id` when a session exits or clears.
+    for any open routes of `session_id` when a session exits or clears. It also records the end
+    (`owner_gone`) of the session's native agents that still work or wait, also of those started
+    outside agr. A hook names the process that hosts the session on a `started` record when the
+    latest plan or attach of the session names no live one.
 - **Automatic `owner_process` fallback**: `agr plan` also walks parent PIDs past transient
   shell/launcher wrappers (`sh -c`, `bash -c`, `uv`, etc.) to record `{pid, start_token,
   boot_id}` for hard OS crashes or reboots (`--pid <PID>` overrides). Combined command
@@ -2741,7 +2833,7 @@ of the rollout (before any assistant response, reasoning, or tool call), else `r
 the trailing `_<12 hex>` suffix on the leaf segment of `agent_path` (`threads.agent_path` or
 `source.subagent.thread_spawn.agent_path`, matching `CodexAdapter.tag_native_invocation` when Codex
 encrypts the `spawn_agent` message payload), else `null` (so unlinked live Codex workers appear in
-`running_verified_count`, `unrouted_agents`, and TUI `Active agents`).
+`running_verified_count`, `unrouted_agents`, and the TUI's working rows).
 
 **Launch calls, hook backstop, and closure.** For a supplied brief, pass the plan's
 `invocation.parameters` unchanged to `spawn_agent`. Without a brief, including a native
@@ -2835,7 +2927,9 @@ in memory without requiring a write.
 
 Beside `route_events` and `decision_summaries`, `<state_root>/routes.sqlite3` maintains small
 derived indexes for bounded list reads and direct single-route lookups: `route_index` and
-`route_summaries` (protected by `route_index_meta` sequence, row-count, and CRC-32 checks),
+`route_summaries` (protected by `route_index_meta` sequence, row-count, and CRC-32 checks;
+`route_index` also holds the facts from which the state of a route that a read does not load is
+derived),
 `decision_index` (list-only decision metadata without `forecasts` or `task_text`), and
 `observation_files` / `observation_rows` (compact observation metadata with `[file, offset,
 length]` pointers into `outcomes.jsonl` and `pending.jsonl` instead of copied `task_text` or
@@ -2844,12 +2938,12 @@ older releases read and append the store cleanly; missing, behind, or corrupted 
 rebuild automatically from the authoritative records (or in SQLite `TEMP` tables when the store
 is read-only).
 
-The TUI defaults to loading and displaying all active `routed` / `review` rows (plus any
-finished route with a verified running worker) and the newest 200 completed or closed rows.
+The TUI defaults to loading and displaying all active `routed` / `review` rows (plus any working
+route and the agents started outside agr) and the newest 200 completed or closed rows.
 `--limit N` changes the completed-history allowance (`0` loads and shows only active rows);
 `--all` removes the bound. Repository, agent, model, and state filters search all history
-before applying the display limit. Total `route_count`, `routed_count`, and `observed_count`
-and the displayed/total row count remain visible across all history, while storage retains
+before applying the display limit. The state numbers and the displayed/total row count cover all
+history, `agr list --json` also gives `route_count`, `routed_count`, and `observed_count`, and storage retains
 every route, observation, and calibration input. `agr list` retains its separate default
 limit of 50, and `agr show` searches all history directly through the indexes.
 
