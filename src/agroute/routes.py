@@ -663,6 +663,8 @@ def _fold_observations(entries: list[dict]) -> tuple[list[dict], dict[str, dict]
         if isinstance(amends, str) and amends in by_id:
             prior = by_id[amends]
             merged = dict(prior)
+            if prior.get("outcome") in OBSERVED_STATUSES:  # a correction does not grade the run again
+                merged["graded_at"] = prior.get("graded_at") or prior.get("observed_at")
             for field in ("outcome", "cause", "note", "observed_at"):
                 if field in item:
                     merged[field] = item[field]
@@ -1914,17 +1916,18 @@ def _session_processes(records) -> dict[tuple[str, str], list[dict]]:
     return found
 
 
-def planned_session_processes(state_root: Path, host: str, session_id: str) -> list[dict]:
-    """The processes that the plans and attaches of one session name in this store."""
+def latest_session_process(state_root: Path, session_id: str) -> dict | None:
+    """The owner process that the latest plan or attach of one session names, read as one row."""
     with indexed_store(state_root) as db:
         if db is None:
-            return []
-        seqs = [row[0] for row in db.execute(
-            "SELECT sequence FROM indexed WHERE kind IN ('plan', 'attach') AND route_id IN "
-            "(SELECT route_id FROM indexed WHERE kind IN ('plan', 'attach') AND session = ?)", (session_id,),
-        )]
-        found = read_event_summaries(db, seqs)
-    return _session_processes(_sort_route_records([found[seq] for seq in sorted(found)])).get((host, session_id), [])
+            return None
+        row = db.execute(
+            "SELECT sequence FROM indexed WHERE kind IN ('plan', 'attach') AND session = ? "
+            "ORDER BY sequence DESC LIMIT 1", (session_id,),
+        ).fetchone()
+        found = read_event_summaries(db, row) if row else {}
+    process = next(iter(found.values()), {}).get("owner_process")
+    return process if isinstance(process, dict) else None
 
 
 def open_session_agents(state_root: Path, host: str, session_id: str) -> list[tuple[str, str | None]]:
@@ -2350,7 +2353,7 @@ def _plan_routes(c: _Correlation, plans: list[dict]) -> list[dict]:
         gone = stale is not None or owner_alive is False
         over = [_event_time(stale.get("stale_at"))] if stale is not None else []
         if hh_outcome:
-            over.append(_event_time(obs.get("observed_at")))
+            over.append(_event_time(obs.get("graded_at") or obs.get("observed_at")))
         if over:
             # After the session ended, or the run was graded, an earlier start record says nothing about now:
             # only the runtime scan shows that such an agent still works (#353).

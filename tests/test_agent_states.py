@@ -122,13 +122,19 @@ class World:
     def ended(self, route_id, reason, **fields) -> None:
         self.record({"format": ROUTE_ENDED_FORMAT, "route_id": route_id, "ended_at": END_AT, "reason": reason, **fields})
 
-    def grade(self, route_id, outcome) -> None:
-        row = {
-            "id": f"obs-{route_id}", "decision_id": self.decisions[route_id], "model": "claude/claude-opus-5-5",
-            "effort": "high", "outcome": outcome, "observed_at": GRADE_AT,
-        }
+    def _observe(self, row: dict) -> None:
         with (self.repo / ".git" / "howhard" / "outcomes.jsonl").open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(row) + "\n")
+
+    def grade(self, route_id, outcome) -> None:
+        self._observe({
+            "id": f"obs-{route_id}", "decision_id": self.decisions[route_id], "model": "claude/claude-opus-5-5",
+            "effort": "high", "outcome": outcome, "observed_at": GRADE_AT,
+        })
+
+    def amend(self, route_id, at: str, **fields) -> None:
+        """A later howhard row that amends the grade, as `observe --amends` or attached usage writes it."""
+        self._observe({"id": f"amend-{route_id}", "amends": f"obs-{route_id}", "observed_at": at, **fields})
 
     def close(self, route_id, status) -> None:
         self.router.close_route(route_id, status=status, now=CLOSE_AT)
@@ -580,6 +586,23 @@ def test_a_graded_agent_that_works_again_returns_to_its_grade(world):
     assert row()["state"] == "working"
     world.record(world.event(route, "again-2", "ended", reason="completed", at="2026-12-01T14:00:00Z"))
     assert (row()["state"], row()["end_not_recorded"]) == ("loud", False)
+
+
+@pytest.mark.parametrize("amendment", [
+    {"outcome": "loud"},
+    {"outcome": "clean", "tokens": 100, "measurement_corrections": {"execution_usage": {"execution_id": "x"}}},
+], ids=["an amended grade", "attached usage"])
+def test_an_amended_grade_does_not_hide_an_agent_that_works_again(world, amendment):
+    route = world.plan()
+    _started_and_ended(world, route, "again-3")
+    world.grade(route, "clean")
+    world.close(route, "done")
+    world.record(world.event(route, "again-3", "started", at=AFTER_GRADE))
+    assert world.state_of(route) == "working"
+    world.amend(route, "2026-12-01T14:00:00+00:00", **amendment)
+    assert world.state_of(route) == "working"
+    world.record(world.event(route, "again-3", "ended", reason="completed", at="2026-12-01T15:00:00Z"))
+    assert world.state_of(route) == amendment["outcome"]
 
 
 def test_an_abandoned_agent_is_not_counted_as_running(world):

@@ -28,9 +28,9 @@ from .routes import (
     _resolve_howhard_root,
     launched_qualified_model,
     live_bound_worker_pids,
+    latest_session_process,
     load_hook_routes,
     open_session_agents,
-    planned_session_processes,
     registered_repositories,
 )
 from .state import claim
@@ -370,15 +370,17 @@ def _repo_config_for(config, cr: Path, sr: Path):
 
 
 def _with_host_process(state_root: Path, records: list[dict]) -> list[dict]:
-    """A start record names the process that hosts its session, unless a plan or an attach of that session
-    names a live one, so that the record stops counting as work once that process ends (#353).
+    """A start record names the process that hosts its session, unless the latest plan or attach of that
+    session names a live one, so that the record stops counting as work once that process ends (#353).
     """
+    over = {r.get("agent_id") for r in records if r.get("event") == "ended" and not r.get("resumable")}
     found: list[dict | None] = []
     out = []
     for record in records:
-        if record.get("format") == AGENT_EVENT_FORMAT and record.get("event") == "started":
-            known = planned_session_processes(state_root, record["host"], record["owner_session_id"])
-            if not any(is_process_alive(process) for process in known):
+        if record.get("format") == AGENT_EVENT_FORMAT and record.get("event") == "started" \
+                and record.get("agent_id") not in over:
+            known = latest_session_process(state_root, record["owner_session_id"])
+            if known is None or not is_process_alive(known):
                 if not found:
                     found.append(discover_owner_process())
                 if found[0] is not None:
