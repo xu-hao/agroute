@@ -1040,3 +1040,29 @@ def test_cli_hook_does_not_bind_unrelated_live_worker_outside_owner_tree(tmp_pat
     assert shown["worker_process"] is None
     assert shown["route_status"] == "done"
     assert router.snapshot(all_repos=False, now="2026-12-01T01:08:05Z")["routed_count"] == 0
+
+
+def test_a_plain_cli_command_does_not_end_the_route_of_a_running_worker(tmp_path, monkeypatch, capsys):
+    """The session of a wrapped worker runs a `claude -p` command of its own while that worker works (#353)."""
+    from agroute.route_store import read_route_records
+
+    repo, _, _ = _seed_repo(tmp_path)
+    monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(tmp_path / "spool"))
+    monkeypatch.chdir(repo)
+    flags = ["--config", str(repo / "agroute.toml"), "--no-user-config"]
+    router = Router(repo / "agroute.toml", project=repo, include_user_config=False)
+    _seed_usage(router)
+    rid = router.plan("agy", {
+        "decision_id": "7" * 64, "chosen": {"model": "claude/claude-opus-5-5", "effort": "high"},
+    }, prompt="worker task", now="2026-12-01T00:01:00Z")["route_id"]
+    with _sleeping_process(sys.executable, "-c", "import time; time.sleep(60)") as worker:
+        assert main(["attach", rid, "--worker-pid", str(worker.pid), *flags, "--json"]) == 0
+        capsys.readouterr()
+        recorded = read_route_records(router.config.state_root)
+        assert _run_hook(monkeypatch, capsys, ["post-tool", "--host", "claude", *flags], {
+            "session_id": "coordinator", "cwd": str(repo), "tool_name": "Bash",
+            "tool_input": {"command": "claude -p 'Summarize the log'"},
+        }) == (0, {})
+        assert read_route_records(router.config.state_root) == recorded
+        assert main(["list", *flags, "--json"]) == 0
+        assert json.loads(capsys.readouterr().out)["running_verified_count"] == 1
