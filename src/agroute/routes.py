@@ -1752,7 +1752,8 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
         winner = _combine_timed_and_scan(timed_winner, scan_winner)
         assert winner is not None
         route_id, route_source = next(
-            ((r, s) for r, s in bucket["routes"] if r not in bucket["refused"]), (None, None)
+            ((r, s) for r, s in bucket["routes"] if s != "agy" or r not in bucket["refused"]),
+            (None, None),
         )
         state_entry: dict = {
             "host": bucket["host"],

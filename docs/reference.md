@@ -2672,10 +2672,10 @@ conversations hold presence locks. The database alone cannot show that the owner
 in a live probe, a child row kept `not_fully_idle` set for about 100 s after its owning
 process exited. `route_id` comes from an `agroute-route: route-<12 hex>` token in the
 child's launch prompt, or from a route ID embedded in the swarm roster name; otherwise it is
-`null`. When resolving scan events, a route refused by the launch hook (`route_refused`) is never
-taken for that agent, and when no hook decided (no hook event, or a multi-child call) a scan link
-is rejected only when the route's owner session is known and differs from the agent's session
-(an unknown owner stays allowed).
+`null`. When resolving events for an agent, a refusal (`route_refused`) stops only scan links
+(`route_source = "agy"`), never a route link recorded by a hook; when no hook decided (no hook
+event, or a multi-child call), a scan link is rejected only when the route's owner session is
+known and differs from the agent's session (an unknown owner stays allowed).
 
 **Hook events.** `agr hook post-tool --host agy` appends the same records as they happen.
 The hook reads the documented `result` field, and `toolResult` or `tool_response` from older versions.
