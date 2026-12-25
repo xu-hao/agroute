@@ -706,6 +706,8 @@ When a budget is active, candidates without a rate card or `usd_per_mtok` are ex
 
 `agr usage show` and `agr models` expose agent-level `monthly_cost_usd` and
 `weekly_cost_usd`, plus per-model `cost_per_credit`, `credit_budget`, and `credit_calibration`.
+`agr usage show` also gives each enabled agent `automatic_check_due` (UTC time) while a failed automatic
+usage check makes the next one wait; `agr models` does not.
 `agr usage show` also exposes per-agent `quota_limits` (configured percentage cutoffs,
 `host_reserve_pct`, `min_remaining_credit_usd`, `host_reserve_credit_usd`, and
 `exclude_quota_groups`), `host_credit_calibration` (`is_host=True` pool summaries alongside
@@ -819,6 +821,18 @@ partial or failed report keeps existing valid tiers. `agr usage clear` (with `--
 or across all agents) also removes the cleared agent entries from the shared live usage cache
 (`$XDG_DATA_HOME/agroute/live_usage_cache.json`).
 
+Concurrent `agr` commands for the same agent, login, and project share one usage check using
+mode `0600` `flock` lock files next to `live_usage_cache.json`. Waiters poll without holding
+any lock and reuse fresh evidence or a final failure record as soon as a holder finishes, printing
+one short notice on stderr after waiting longer than two seconds (never on stdout, and not from
+hooks or `agr tui`). A failure caused by the settings of the other command is shared too. If the
+holder is killed, fails before finishing, or hangs past the wait limit (the sum of the needed
+agents' probe bounds plus 10 seconds), waiters make their own check. Without a shared cache or
+when a lock file cannot be opened for writing or is not a regular file, each command checks
+without locking. Explicit `agr usage probe` waits for any in-flight check and always runs a new
+one afterward, and separate projects do not wait for each other. The small lock files stay after
+commands finish.
+
 A refresh has at most two attempts, each bounded to 15 seconds for a custom `usage_probe_cmd`,
 Codex RPC, or Antigravity `/usage` probe; the built-in Claude `/usage` probe and the Claude
 one-turn quota probe described below are each bounded to 60 seconds. See
@@ -828,13 +842,15 @@ Claude `/usage` timeout falls back instead of retrying.
 A usage or `agy models` command runs in the process group and session of agr and keeps agr's stdin and terminal, so a signal that
 the terminal or a caller sends to the group reaches it as it reaches any other program agr starts.
 
-When a command runs past its time limit, fails, or agr is interrupted while it runs, agr ends the command and every
-process below it that it can find through `/proc`, at once and without a grace period. "Fails" means that agr gets
+When a command runs past its time limit, fails, or agr is interrupted while it runs, or `agr tui` closes, or agr gets
+SIGTERM or SIGHUP while it runs, agr ends the command and every process below it that it can find through `/proc`, at
+once and without a grace period. "Fails" means that agr gets
 an error while it reads the answer; a nonzero exit code does not end anything. Each process is stopped (all its
 threads, for up to half a second) before its children are read, so none can start a process that is not seen, and
 then all of them are killed. The command itself is killed in any case. A process that the command started in its
-own session or group is found as well, as long as its parent is alive. Output written before the end is kept; a
-pipe that a process outside that tree still holds is given up after half a second.
+own session or group is found as well, as long as its parent is alive. A process whose parent has already ended, such
+as one that double-forked and was left without a parent, is not found and is not ended; it keeps running. Output
+written before the end is kept; a pipe that a process outside that tree still holds is given up after half a second.
 
 A Ctrl-C that arrives while the end runs, or while a Codex or Antigravity answer is being stopped, is not lost: the
 end completes first, and then the interrupt takes effect, once. A Ctrl-C typed in the terminal reaches the command
@@ -843,6 +859,16 @@ before. If the calling program set its own SIGINT handler, agr calls that handle
 decides what the Ctrl-C does; if it returns without raising, the interrupted operation still stops with
 `KeyboardInterrupt`. An ignored SIGINT stays ignored, for agr and for the command it runs, and a handler that was
 not set from Python is left alone. Off the main thread agr does not change SIGINT.
+
+SIGTERM and SIGHUP end the commands the same way, and then agr takes the signal's default action, so its exit status is
+the same as before. The handler is installed from the main thread only, while a command runs, and only where the
+present handler is the default one. `agr tui` installs it there while its check runs in a thread of its own, so that
+check is ended too. In a program that uses agr as a library and runs a command only on other threads, no handler is
+installed: SIGTERM or SIGHUP takes the default action and that command keeps running. A SIGTERM, SIGHUP or Ctrl-C that
+arrives while a command is being started is passed on once the start has returned, so the command is ended: a SIGTERM
+or SIGHUP then ends agr by that signal, and a Ctrl-C raises `KeyboardInterrupt` once, as it does while the command runs.
+If the program cannot be started and a Ctrl-C came first, the Ctrl-C is raised instead of the start error. SIGKILL
+cannot be handled, so after SIGKILL to agr the command and its children keep running.
 
 When a Codex quota answer or an Antigravity plan answer has arrived, only the direct process of that command is
 stopped, as before, and anything it started keeps running. A command that ends within its limit is not touched, and
@@ -2057,8 +2083,19 @@ and target directory) that correct it (`--status done` if the route actually ran
     and resets, and eligible/total pool models), and pressing `Enter` opens the full `Agent Usage &
     Eligibility` per-model breakdown modal.
   Enabled providers with missing, stale, failed, or expired usage are probed off the UI loop
-  automatically, with a 60-second retry cooldown and one probe in flight. `P` probes all
-  enabled providers immediately outside that cooldown; `p` remains the repository filter.
+  automatically, with a 60-second cooldown counted from the end of the last check and one
+  probe in flight. After a failed automatic check, the next one waits 60 seconds, then twice as long for each
+  further failed check in a row, at most 30 minutes. The wait is kept in the usage check lock record of that
+  agent and login (`usage_probe_AGENT_LOGIN.lock`), not in `usage.json`. It is dated when the failed check ends, and it
+counts only while the store still shows that failure, so a later success (a check, `agr usage ingest` or `agr usage set`)
+ends it at once. A successful check writes a record
+  without a wait; a change of login (`CLAUDE_CONFIG_DIR`, `CODEX_HOME` or the home directory) uses another lock
+  and so starts at once; an auth failure never waits. Any other failed check (`agr usage probe`, `P`,
+  `agr candidates`, `agr plan`) counts as one failure, so the next automatic check waits 60 seconds. If no lock
+  file can be used, the automatic check runs once a minute as before. The quotas view (`u`) names the next
+  automatic check in `#route-status` while one waits, for example `next automatic check: claude 10:01 UTC (P: now)`.
+  `P` probes all enabled providers at once, also during a wait; `r` refreshes the screen and starts the automatic
+  check only when it is not waiting; `p` remains the repository filter.
   The display refreshes after a probe finishes. `--no-probe` disables these probes.
 - `agr list [--all] [--repo NAME] [--agent AGENT] [--model MODEL] [--state STATE] [--limit N] [--json]`:
   scriptable tabular or JSON view of the same route records (default `--limit 50`; `--all` removes

@@ -18,6 +18,27 @@
     runs is no longer shown as ended because of a close, a grade, a second launch or another agent command.
 - **No state or outcome word is cut in 80 columns (#367).** `agr list` cut `cancelled` to `cancelle`
   and `agr tui` cut `interrupted!` to `interru…`; both now show every word whole with its mark.
+- **Wait after a failed automatic usage check in `agr tui` (#362).**
+  After an automatic check fails, `agr tui` waits 60 seconds, then twice as long for each further failure in a row,
+  up to 30 minutes, instead of retrying every minute. A success or a change of login ends the wait, and `P`,
+  `agr candidates`, `agr plan` and `agr usage probe` check at once. The quotas view (`u`) shows when the next
+  automatic check is due. A login that has expired is still checked every minute.
+- **End a usage check when `agr tui` closes or agr is told to stop (#375).** Closing the screen (`q`,
+  Ctrl-Q or an error) ends the usage check that it started, with the programs of that check, and
+  stores no failure for it. SIGTERM and SIGHUP do the same for every `agr` command, and so does a
+  Ctrl-C while the check is just starting. Before, the check went on in the background until
+  its time limit. A program that has detached itself from the check keeps running, and nothing can be
+  ended after SIGKILL.
+- **Share one usage check across concurrent `agr` processes (#361).**
+  Concurrent `agr` commands for the same agent, login, and project now share one usage check and
+  reuse its final result or failure reason.
+  After waiting longer than two seconds, `agr` prints one short line on stderr (never on stdout,
+  and not from hooks or `agr tui`).
+  If the other command is killed, hangs past the wait limit, or no lock file can be used, the
+  waiter checks for itself, and explicit `agr usage probe` always runs a new check after any
+  in-flight one finishes.
+  `agr tui` now counts its 60-second automatic check interval from the end of the last check so
+  a slow check cannot starve waiting commands.
 - **Start a hanging or failing `agy models` once per command, not up to four times (#388).**
   `agr models --refresh` waited 60 seconds for a hanging `agy models`, and `agr candidates`,
   `agr plan` and `agr inventory` 30 seconds; now each waits 15 seconds at most. A failed answer is
