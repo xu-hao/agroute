@@ -3,11 +3,11 @@
 ## Unreleased
 
 - **Wait after a failed automatic usage check in `agr tui` (#362).**
-  An open `agr tui` no longer starts a failing usage check every minute. After an automatic check fails, the
-  next one waits 60 seconds, then twice as long for each further failure, up to 30 minutes. A success, a
-  change of login, an explicit `agr usage probe` and the `r` key start the check at once. Explicit commands
-  (`agr candidates`, `agr plan`, `agr usage probe`) are never held back. The quotas view (`u`) of `agr tui`
-  names the next automatic check while one waits.
+  After an automatic check fails, `agr tui` waits 60 seconds, then twice as long for each further failure in a row,
+  up to 30 minutes, instead of retrying every minute. A success, a change of login and `P` check at once;
+  `agr candidates`, `agr plan` and `agr usage probe` are never held back.
+  The quotas view (`u`) shows when the next automatic check is due.
+
 - **Share one usage check across concurrent `agr` processes (#361).**
   Concurrent `agr` commands for the same agent, login, and project now share one usage check and
   reuse its final result or failure reason.

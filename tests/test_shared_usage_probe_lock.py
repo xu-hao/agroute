@@ -797,10 +797,7 @@ def test_tui_probe_manual_false_shares_success_and_failure(tmp_path: Path, monke
     for should_fail in (False, True):
         calls = []
 
-        def fake_probe(
-            config, agent=None, *, now=None, pending_refresh=None, contained=False, host=None, _probe_locked=False,
-            automatic=False,
-        ):
+        def fake_probe(config, agent=None, *, now=None, pending_refresh=None, contained=False, host=None, _probe_locked=False):
             calls.append(agent)
             time.sleep(0.3)
             if should_fail:
