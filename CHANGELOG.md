@@ -2,34 +2,20 @@
 
 ## Unreleased
 
-- **One state for every agent, and a states screen (#353).** Every route that `agr` planned now has one
-  of 19 states, such as `working`, `finished`, `clean`, `abandoned` or `expired`, derived in one place
-  from the stored records and a live check; records that contradict each other read `conflict` and are
-  counted apart. `agr list`, `agr list --json` (`state`, `end_not_recorded`, `state_counts`,
-  `waiting_unrouted_agents`), `agr show`, `agr tui` and the state filters use it. The top line of
-  `agr tui` shows `working · waiting · finished · exited`, plus `failed`, `killed`, `unknown` and
-  `! check records` when needed, instead of `routed`, `reported`, `need outcome` and `observed`.
-  `S` opens a screen with every state and its count. The reference (`docs/reference.md`,
-  "Agent states") has the diagram of the states.
-  - The `STATE` column replaces `ROUTE` in `agr list` and `agr tui`, which shows `MODE` only in 88
-    columns or more. Agents started outside agr are listed while they work or wait, and the
-    **Working** filter replaces **Active agents**.
-  - `--state` with a state name now selects by the state: `switched`, `cancelled`, `planned`,
-    `waiting`, `unknown`, `clean`, `loud`, `silent` and `interrupted` mean the state of that name,
-    so a graded agent that works again is listed under `working`, not under its grade. `running`,
-    `ended`, `done` and `routed` keep their meaning, but can select other routes than before.
-  - An agent counts as working or waiting only while its session can still be alive, so some agents,
-    graded ones among them, no longer count as running. `SessionEnd` records the end of the
-    session's open agents, and a hook names the session's process on a `started` record.
-  - A finished second launch of a route no longer ends it while the first agent works.
-  - A wrapped worker that still runs now counts in `running_verified_count` when its route is
-    closed, graded or stale or has a recorded end, and a closed or ended route with such a worker
-    reads `run_state` `running`. The hook of a plain `claude -p` command, or of another agent
-    command, now leaves such a route alone: it neither records its end nor puts the command's process
-    in place of the running worker.
-  - Once a hook records the end of a route, an agent that started before it is no longer counted as
-    running, also when the hook names no agent, as Codex `close_agent` by path. An end that a hook
-    wrote for one agent ends only that one.
+- **One state for every agent, and a states screen (#353).** Every route that `agr` planned now has exactly
+  one of 19 states, such as `working`, `finished`, `clean`, `abandoned` or `expired`, and is counted once.
+  Records that contradict each other read `conflict` and are counted apart.
+  - The top line of `agr tui` shows `working · waiting · finished · exited`, then `failed`, `killed`,
+    `unknown` and `! check records` when there are any. `S` opens a screen with every state, its count and
+    its meaning. The reference has a diagram of all states ("Agent states").
+  - `agr list` and `agr tui` show a `STATE` column in place of `ROUTE`. Agents started outside agr are
+    listed while they work or wait. The **Working** filter replaces **Active agents**.
+  - `agr list --state` with the name of a state selects by that state, so a graded agent that works again is
+    listed under `working`. `running`, `ended`, `done` and `routed` still work, but can select other routes
+    than before. `agr list --json` adds `state`, `end_not_recorded`, `state_counts` and
+    `waiting_unrouted_agents`.
+  - An agent no longer counts as running when its session is gone or its end is recorded, and one that still
+    runs is no longer shown as ended because of a close, a grade, a second launch or another agent command.
 - **No state or outcome word is cut in 80 columns (#367).** `agr list` cut `cancelled` to `cancelle`
   and `agr tui` cut `interrupted!` to `interru…`; both now show every word whole with its mark.
 - **Start a hanging or failing `agy models` once per command, not up to four times (#388).**
