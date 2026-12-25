@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Name a stale subscription refusal together with the failed refresh (#360).**
+  When a stored subscription refusal becomes stale and the next refresh fails with a time-out or
+  bad exit, `agr candidates`, `agr candidates --json`, `agr usage show`, `agr plan`, and `agr tui`
+  now name the last known refusal with its age in plain words first, followed by the failed
+  refresh. Refusals cleared by a later successful check, a login change, or `agr usage clear`, as
+  well as past rate-limit resets, are not named.
 - **Link Claude subagents from the first transcript message when no hook record exists (#351).**
   `ClaudeNativeTracker` now reads the first `user` record of `agent-<id>.jsonl` (up to 1 MB, cached
   by file identity) and links the agent when it names one unquoted route token for a known route
