@@ -1,6 +1,7 @@
 """State directories after a killed command, with damaged or shipped parts, and with busy locks (#317)."""
 
 from contextlib import closing, contextmanager
+import errno
 import fcntl
 import importlib.util
 import json
@@ -12,6 +13,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -1106,6 +1108,122 @@ def test_a_fifo_stops_no_command_for_ever(tmp_path, name):
     if name.endswith("usage.json"):
         done = agr(repo, "usage", "show", timeout=20)
         assert done.returncode == 1 and b"not a regular file" in done.stderr
+
+
+@pytest.mark.parametrize("mode", ["read", "write", "review"])
+def test_a_journal_that_disappears_mid_check_is_not_refused(tmp_path, monkeypatch, mode):
+    repo = make_repo(tmp_path / "repo")
+    route = plan_route(repo)
+    store = repo / ".git" / "agroute"
+    journal = store / "routes.sqlite3-journal"
+    journal.write_bytes(b"")
+    real_stat = os.stat
+    removed = False
+
+    def stat_then_unlink(path, *args, **kwargs):
+        nonlocal removed
+        result = real_stat(path, *args, **kwargs)
+        if not removed and isinstance(path, (str, os.PathLike)) and Path(path) == journal:
+            removed = True
+            journal.unlink()
+        return result
+
+    monkeypatch.setattr(os, "stat", stat_then_unlink)
+    if mode == "read":
+        records = route_store.read_route_records(store)
+        assert removed and not journal.exists()
+        assert any(rec.get("route_id") == route for rec in records)
+    elif mode == "review":
+        route_store.review_route_records(store)
+        assert removed and not journal.exists()
+    else:
+        close_rec = {
+            "format": "agroute-route-close-v1",
+            "route_id": route,
+            "close_status": "done",
+            "closed_at": "2026-12-01T00:00:00Z",
+        }
+        append_route_records(store, [close_rec])
+        assert removed and not journal.exists()
+        assert any(
+            rec.get("format") == "agroute-route-close-v1" and rec.get("route_id") == route
+            for rec in route_store.read_route_records(store)
+        )
+
+
+@pytest.mark.parametrize("name", [
+    "routes.sqlite3", "routes.sqlite3-journal", "routes.sqlite3-wal", "routes.sqlite3-shm",
+])
+def test_a_fifo_in_place_of_any_sqlite_store_file_is_refused_at_once(tmp_path, name):
+    repo = make_repo(tmp_path / "repo")
+    plan_route(repo)
+    store = repo / ".git" / "agroute"
+    target = store / name
+    target.unlink(missing_ok=True)
+    os.mkfifo(target)
+    expected = f"{target} is not a regular file"
+    with time_limit(10):
+        with pytest.raises(route_store.RouteStoreError, match=expected):
+            with route_store.open_sqlite_readonly(store / "routes.sqlite3"):
+                pass
+        with pytest.raises(route_store.RouteStoreError, match=expected):
+            append_route_records(store, [{
+                "format": "agroute-route-close-v1",
+                "route_id": "route-x",
+                "close_status": "done",
+                "closed_at": "2026-12-01T00:00:00Z",
+            }])
+        if name != "routes.sqlite3":
+            with pytest.raises(route_store.RouteStoreError, match=expected):
+                route_store.read_route_records(store)
+
+
+def test_non_regular_journal_entries_refused_and_dangling_link_or_stat_error_preserved(tmp_path, monkeypatch):
+    repo = make_repo(tmp_path / "repo")
+    route = plan_route(repo)
+    store = repo / ".git" / "agroute"
+    journal = store / "routes.sqlite3-journal"
+    expected = f"{journal} is not a regular file"
+
+    journal.mkdir()
+    with pytest.raises(route_store.RouteStoreError, match=expected):
+        route_store.read_route_records(store)
+    journal.rmdir()
+
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    journal.symlink_to(fifo)
+    with time_limit(10):
+        with pytest.raises(route_store.RouteStoreError, match=expected):
+            route_store.read_route_records(store)
+    journal.unlink()
+
+    with tempfile.TemporaryDirectory(prefix="agr-sock-", dir="/tmp") as sock_dir:
+        sock_path = Path(sock_dir) / "s"
+        with closing(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)) as srv:
+            srv.bind(str(sock_path))
+            journal.symlink_to(sock_path)
+            with time_limit(10):
+                with pytest.raises(route_store.RouteStoreError, match=expected):
+                    with route_store.open_sqlite_readonly(store / "routes.sqlite3"):
+                        pass
+            journal.unlink()
+
+    journal.symlink_to(tmp_path / "does-not-exist")
+    records = route_store.read_route_records(store)
+    assert any(rec.get("route_id") == route for rec in records)
+    journal.unlink()
+
+    real_stat = os.stat
+
+    def deny_journal(path, *args, **kwargs):
+        if isinstance(path, (str, os.PathLike)) and Path(path) == journal:
+            raise PermissionError(errno.EACCES, "Permission denied", str(journal))
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", deny_journal)
+    with pytest.raises(PermissionError):
+        route_store.read_route_records(store)
 
 
 # Busy locks

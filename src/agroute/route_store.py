@@ -14,10 +14,12 @@ from __future__ import annotations
 
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
+import errno
 import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import zlib
 
 # Separate binding so tests monkeypatching route_store.read_regular(path) do not receive limit=.
@@ -180,12 +182,32 @@ def require_own_schema(db: sqlite3.Connection, root: Path) -> None:
         ))
 
 
+def _look(path: Path) -> os.stat_result | None:
+    """One look at `path` (following symbolic links), `None` when nothing is there.
+
+    `exists()` and then a second look can disagree: SQLite removes the journal at the end of a write.
+    """
+    try:
+        return os.stat(path)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP):
+            return None
+        raise
+    except ValueError:
+        return None
+
+
+def _is_non_regular_file(path: Path) -> bool:
+    info = _look(path)
+    return info is not None and not stat.S_ISREG(info.st_mode)
+
+
 @contextmanager
 def open_sqlite_readonly(path: Path, *, timeout: float = 30):
     """Open `path` read-only without creating files in WAL mode."""
     for suffix in ("", "-journal", "-wal", "-shm"):
         candidate = path if not suffix else path.with_name(path.name + suffix)
-        if candidate.exists() and not candidate.is_file():
+        if _is_non_regular_file(candidate):
             raise RouteStoreError(path.parent, f"{candidate} is not a regular file")
     wal, shm = path.with_name(path.name + "-wal"), path.with_name(path.name + "-shm")
     pre_stamp, uri = None, path.resolve().as_uri() + "?mode=ro"
@@ -233,7 +255,8 @@ def review_route_records(root: Path) -> tuple[list[dict], int]:
     path = root / DATABASE
     for suffix in ("-wal", "-journal"):
         sidecar = path.with_name(path.name + suffix)
-        if sidecar.exists() and sidecar.stat().st_size:
+        info = _look(sidecar)
+        if info is not None and info.st_size:
             raise AgRouteError(f"{sidecar} holds an unfinished change")
     if path.exists():
         # The bytes that name the write and read version: 2 means write-ahead logging.
@@ -290,8 +313,9 @@ def _connect(root: Path, *, writable: bool, repair: bool = True, wait: float = 3
         return
     for name in (DATABASE, *(f"{DATABASE}{suffix}" for suffix in ("-journal", "-wal", "-shm"))):
         # SQLite opens each of them, and a FIFO would make it wait for ever.
-        if (root / name).exists() and not (root / name).is_file():
-            raise RouteStoreError(root, f"{root / name} is not a regular file")
+        candidate = root / name
+        if _is_non_regular_file(candidate):
+            raise RouteStoreError(root, f"{candidate} is not a regular file")
     root.mkdir(parents=True, exist_ok=True)
     try:
         connection = sqlite3.connect(root / DATABASE, timeout=timeout, isolation_level=None)
