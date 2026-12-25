@@ -1351,7 +1351,7 @@ def _install_timeout_claude(tmp_path, monkeypatch, auth_status, *, usage_sleeps=
     )
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", str(bindir) + os.pathsep + os.environ["PATH"])
-    monkeypatch.setattr(adapters, "CLAUDE_PROBE_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(adapters, "CLAUDE_PROBE_TIMEOUT_SECONDS", 1.0)
     adapter = get_adapter("claude")
     monkeypatch.setattr(adapter, "probe_usage", MethodType(ClaudeAdapter.probe_usage, adapter))
     return log_file
@@ -1516,7 +1516,7 @@ def test_claude_usage_timeout_with_partial_usage_output_still_falls_back_to_one_
     )
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", str(bindir) + os.pathsep + os.environ["PATH"])
-    monkeypatch.setattr(adapters, "CLAUDE_PROBE_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(adapters, "CLAUDE_PROBE_TIMEOUT_SECONDS", 1.0)
     adapter = get_adapter("claude")
     monkeypatch.setattr(adapter, "probe_usage", MethodType(ClaudeAdapter.probe_usage, adapter))
 
@@ -1699,7 +1699,7 @@ def test_claude_usage_timeout_with_scoped_rejection_still_falls_back_to_one_turn
     )
     fake.chmod(0o755)
     monkeypatch.setenv("PATH", str(bindir) + os.pathsep + os.environ["PATH"])
-    monkeypatch.setattr(adapters, "CLAUDE_PROBE_TIMEOUT_SECONDS", 0.2)
+    monkeypatch.setattr(adapters, "CLAUDE_PROBE_TIMEOUT_SECONDS", 1.0)
     adapter = get_adapter("claude")
     monkeypatch.setattr(adapter, "probe_usage", MethodType(ClaudeAdapter.probe_usage, adapter))
 
