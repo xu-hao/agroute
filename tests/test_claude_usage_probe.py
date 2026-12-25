@@ -1627,3 +1627,85 @@ def test_claude_one_turn_timeout_uses_captured_output(tmp_path, monkeypatch):
     assert show["session_5h"]["used_pct"] == 12.0
     assert show["weekly_7d"]["used_pct"] == 18.0
 
+
+
+def test_probe_usage_partial_one_turn_omits_claude_from_probed(tmp_path, monkeypatch):
+    """When `/usage` times out and one-turn returns a partial report, Claude is omitted from `probed` (#349)."""
+    router = Router(project=tmp_path)
+    router.usage_ingest(
+        "claude",
+        json.dumps(usage([limit("session", 5), limit("weekly_all", 10)])),
+        now="2026-11-09T11:00:00Z",
+    )
+    five_hour_only = "\n".join([
+        json.dumps({"type": "system", "subtype": "init"}),
+        json.dumps({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "allowed",
+                "resetsAt": int(datetime.fromisoformat(RESET).timestamp()),
+                "rateLimitType": "five_hour",
+                "utilization": 0.12,
+            },
+        }),
+        json.dumps({"type": "result", "subtype": "success", "is_error": False}),
+    ]) + "\n"
+    _install_timeout_claude(
+        tmp_path,
+        monkeypatch,
+        {"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "max"},
+        one_turn_output=five_hour_only,
+    )
+    out = router.usage_probe(now=T0)
+    assert "claude" not in out["probed"]
+
+
+def test_claude_usage_timeout_with_scoped_rejection_still_falls_back_to_one_turn(tmp_path, monkeypatch):
+    """A rejected per-model window from a timed-out `/usage` still triggers the one-turn fallback (#349)."""
+    from types import MethodType
+
+    import agroute.adapters as adapters
+    from agroute.adapters import ClaudeAdapter, get_adapter
+
+    scoped_rejection = json.dumps({
+        "type": "rate_limit_event",
+        "rate_limit_info": {
+            "status": "rejected",
+            "resetsAt": int(datetime.fromisoformat(RESET).timestamp()),
+            "rateLimitType": "seven_day_opus",
+        },
+    }) + "\n"
+    bindir = tmp_path / "fake-bin"
+    bindir.mkdir(exist_ok=True)
+    log_file = tmp_path / "claude-calls.jsonl"
+    fake = bindir / "claude"
+    fake.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys, time\n"
+        "args = sys.argv[1:]\n"
+        f"with open({str(log_file)!r}, 'a') as f:\n"
+        "    f.write(json.dumps(args) + '\\n')\n"
+        "if args[:2] == ['auth', 'status']:\n"
+        "    sys.stdout.write(json.dumps({'loggedIn': True, 'authMethod': 'claude.ai', 'subscriptionType': 'max'}))\n"
+        "    sys.exit(0)\n"
+        "if '-p' in args and '/usage' in args:\n"
+        f"    sys.stdout.write({scoped_rejection!r})\n"
+        "    sys.stdout.flush()\n"
+        "    time.sleep(5)\n"
+        "if '-p' in args and '/usage' not in args:\n"
+        f"    sys.stdout.write({_one_turn_rate_limit_stream(five_hour=12, seven_day=18)!r})\n"
+        "    sys.exit(0)\n"
+        "sys.exit(2)\n"
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bindir) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setattr(adapters, "CLAUDE_PROBE_TIMEOUT_SECONDS", 0.2)
+    adapter = get_adapter("claude")
+    monkeypatch.setattr(adapter, "probe_usage", MethodType(ClaudeAdapter.probe_usage, adapter))
+
+    router = Router(project=tmp_path)
+    result = router.candidates("claude", include_agents=["claude"], now=T0)
+    calls = [json.loads(line) for line in log_file.read_text().splitlines()]
+    assert sum(1 for c in calls if "/usage" in c) == 1
+    assert sum(1 for c in calls if "-p" in c and "/usage" not in c) == 1
+    assert result["candidates"]

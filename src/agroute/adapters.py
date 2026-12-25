@@ -1275,7 +1275,10 @@ class ClaudeAdapter(AgentAdapter):
                     )
                     is_refusal = (
                         patch.get("rate_limited") is True
-                        or any(win.get("status") == "rejected" for _, win in _patch_windows(patch))
+                        or any(
+                            isinstance(patch.get(k), dict) and patch[k].get("status") == "rejected"
+                            for k in ("session_5h", "weekly_7d")
+                        )
                         or bool(patch.get("cooldown_until"))
                     )
                     is_usage = argv is CLAUDE_USAGE_ARGV or "/usage" in argv

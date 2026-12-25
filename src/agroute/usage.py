@@ -3983,6 +3983,7 @@ def probe_usage(config, agent=None, *, now=None, pending_refresh=None, contained
                     is_host=(name == effective_host),
                 )
                 if reason is not None:
+                    results.pop(name, None)
                     raise AgRouteProbeTimeoutError(f"{timeout_fallback}; {reason} after partial report")
         except (AgRouteError, OSError, subprocess.TimeoutExpired) as exc:
             if not isinstance(exc, AgRouteError):
