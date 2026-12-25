@@ -2471,7 +2471,7 @@ fails or is interrupted reports no model to it, so that route keeps `actual_mode
 is not compared.
 Codex and Antigravity routes are not compared and keep `actual_model = null`.
 
-`SubagentStop` and `TaskStop` carry no route token, so `ended` goes to each candidate repository whose store recorded `started` for that agent id (checked via `route_index` rather than reading all stored events). A `started` with no route token (for example `SubagentStart`) goes to the hook's configured repository and to the one resolved from `cwd` (without opening other registered repositories), which can be two stores when they differ. Hooks ignore `SubagentStop` and `TaskStop` for agent ids never seen launched in the store and
+`SubagentStop`, `TaskStop` and `SubagentStart` carry no route token, so their event goes to each candidate repository whose store recorded `started` for that agent id (checked via `route_index` rather than reading all stored events). Only when no store knows the agent does a `started` with no route token go to the hook's configured repository and to the one resolved from `cwd`, which can be two stores when they differ. Hooks ignore `SubagentStop` and `TaskStop` for agent ids never seen launched in the store and
 ignore `SubagentStop` with an empty `agent_type`. A Claude subagent seen by several of these
 signals counts once. Earlier releases stored `hook:SubagentStart` and `hook:SubagentStop` records
 with `host = "agy"`; reading the route store treats those as `host = "claude"`, so the Claude
