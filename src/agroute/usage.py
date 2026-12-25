@@ -1720,7 +1720,7 @@ def ensure_fresh_usage(config, targets, *, host=None, now=None, pending_refresh=
             contained = name in scoped_only and attempts[name] == 1
             probed = False
             try:
-                probe_usage(config, name, now=now, pending_refresh=pending_refresh, contained=contained)
+                probe_usage(config, name, now=now, pending_refresh=pending_refresh, contained=contained, host=host)
                 probed = True
                 store = current_store()
                 now_dt = _now_utc(now)
@@ -3921,7 +3921,7 @@ def _record_probe_failure(config, name, exc, now, *, pending_refresh=None, conta
             _write_shared_probe_cache(name, ag)
 
 
-def probe_usage(config, agent=None, *, now=None, pending_refresh=None, contained=False):
+def probe_usage(config, agent=None, *, now=None, pending_refresh=None, contained=False, host=None):
     targets = [agent_id(agent, "agent")] if agent is not None else [
         name for name in registered_agents() if config.agents[name]["enabled"]
     ]
@@ -3977,9 +3977,10 @@ def probe_usage(config, agent=None, *, now=None, pending_refresh=None, contained
             timeout_fallback = patch.pop("_usage_timeout_fallback", None) if isinstance(patch, dict) else None
             results[name] = apply_usage_patch(config, name, patch, source="probe", now=now, pending_refresh=pending_refresh)
             if timeout_fallback:
+                effective_host = host if host is not None else config.default_host
                 reason = routing_freshness_reason(
                     results[name], config.agents[name], _now_utc(now), agent_name=name,
-                    is_host=(name == config.default_host),
+                    is_host=(name == effective_host),
                 )
                 if reason is not None:
                     raise AgRouteProbeTimeoutError(f"{timeout_fallback}; {reason} after partial report")

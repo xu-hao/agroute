@@ -1015,7 +1015,9 @@ above to its stream. Other failures of `/usage` (such as a bad exit or a report 
 evidence) fail the probe directly without making the one-turn call. `unifiedWindows.five_hour` and
 `seven_day` supply `session_5h` and `weekly_7d`, a stopped or past-due subscription yields its
 billing refusal, and a call that answers without windows, exits unsuccessfully, or exceeds 60
-seconds fails the probe, naming both reasons. After a `/usage` timeout, the refresh stops after
+seconds without having printed usable output fails the probe, naming both reasons. Output already
+printed before a timeout is used (for `/usage`, only when it is a refusal or carries evidence for
+both shared windows; otherwise the one-turn call runs). After a `/usage` timeout, the refresh stops after
 that first pass (whether the one-turn call failed or was skipped for a non-`claude.ai` login);
 after a null report, the usual two-attempt budget and infrastructure incident apply. An API-key
 login, which would be billed for the call and has no subscription windows, and any other

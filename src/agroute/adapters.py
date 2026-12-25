@@ -1269,14 +1269,22 @@ class ClaudeAdapter(AgentAdapter):
                             auth_status=auth["status"],
                             auth_reason=auth["error"],
                         ) from exc
-                    if (
+                    has_shared = all(
+                        isinstance(patch.get(k), dict) and patch[k].get("status") != "invalid" and _window_has_evidence(patch[k])
+                        for k in ("session_5h", "weekly_7d")
+                    )
+                    is_refusal = (
                         patch.get("rate_limited") is True
                         or any(win.get("status") == "rejected" for _, win in _patch_windows(patch))
-                        or patch.get("cooldown_until")
-                        or any(win.get("status") != "invalid" and _window_has_evidence(win) for _, win in _patch_windows(patch))
-                    ):
+                        or bool(patch.get("cooldown_until"))
+                    )
+                    is_usage = argv is CLAUDE_USAGE_ARGV or "/usage" in argv
+                    if is_refusal or (has_shared if is_usage else any(
+                        win.get("status") != "invalid" and _window_has_evidence(win) for _, win in _patch_windows(patch)
+                    )):
                         return patch
-            raise AgRouteProbeTimeoutError(f"usage probe: Claude command failed: {exc}") from exc
+            label = "claude /usage" if (argv is CLAUDE_USAGE_ARGV or "/usage" in argv) else "one-turn call"
+            raise AgRouteProbeTimeoutError(f"usage probe: {label} timed out after {timeout:g} seconds") from exc
         except OSError as exc:
             raise AgRouteError(f"usage probe: Claude command failed: {exc}") from exc
         combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()

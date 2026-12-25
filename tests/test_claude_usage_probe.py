@@ -1450,8 +1450,6 @@ def test_claude_usage_timeout_and_one_turn_timeout_stops_after_one_pass(tmp_path
 
 def test_claude_usage_timeout_one_turn_keeps_shared_models_without_refreshing_scoped_window(tmp_path, monkeypatch):
     """When `/usage` times out and one-turn refreshes shared windows, stale Fable is excluded alone (#349)."""
-    from datetime import timedelta
-
     router = Router(project=tmp_path)
     t_old = "2026-11-09T11:30:00Z"
     router.usage_set("claude", tier="fable-weekly", tier_used_pct=40.0, tier_reset_at=RESET, now=t_old)
@@ -1466,17 +1464,71 @@ def test_claude_usage_timeout_one_turn_keeps_shared_models_without_refreshing_sc
         {"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "max"},
         one_turn_output=_one_turn_rate_limit_stream(five_hour=12, seven_day=18),
     )
+    from agroute.adapters import get_adapter
+    adapter = get_adapter("claude")
+    monkeypatch.setattr(adapter, "discover_candidates", lambda surface, refresh=False, **kw: [
+        {"agent": "claude", "surface": surface, "model": "claude-fable-5-2", "effort": "medium"},
+        {"agent": "claude", "surface": surface, "model": "claude-opus-5-5", "effort": "medium"},
+    ])
     later = "2026-11-09T12:45:00Z"
     result = router.candidates("claude", include_agents=["claude"], now=later)
     models = {c["model"] for c in result["candidates"]}
-    assert "claude/claude-opus-4-6" in models
-    assert "claude/claude-sonnet-4-6" in models
+    assert "claude/claude-opus-5-5" in models
     assert "claude/claude-fable-5-2" not in models
+    fable_reason = next(e["reason"] for e in result["excluded"] if e.get("model") == "claude-fable-5-2")
+    assert "tiers.fable-weekly evidence stale" in fable_reason
     show = router.usage_show("claude", now=later)["agents"]["claude"]
     assert show["session_5h"]["used_pct"] == 12.0
     assert show["weekly_7d"]["used_pct"] == 18.0
     assert show["weekly_7d"]["observed_at"] == later
     assert show["tiers"]["fable-weekly"]["observed_at"] == t_old
+
+
+def test_claude_usage_timeout_with_partial_usage_output_still_falls_back_to_one_turn(tmp_path, monkeypatch):
+    """A timed-out `/usage` that printed only one shared window must still run the one-turn fallback (#349)."""
+    from types import MethodType
+
+    import agroute.adapters as adapters
+    from agroute.adapters import ClaudeAdapter, get_adapter
+
+    partial_usage = json.dumps(usage([limit("session", 5)])) + "\n"
+    bindir = tmp_path / "fake-bin"
+    bindir.mkdir(exist_ok=True)
+    log_file = tmp_path / "claude-calls.jsonl"
+    fake = bindir / "claude"
+    fake.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys, time\n"
+        "args = sys.argv[1:]\n"
+        f"with open({str(log_file)!r}, 'a') as f:\n"
+        "    f.write(json.dumps(args) + '\\n')\n"
+        "if args[:2] == ['auth', 'status']:\n"
+        "    sys.stdout.write(json.dumps({'loggedIn': True, 'authMethod': 'claude.ai', 'subscriptionType': 'max'}))\n"
+        "    sys.exit(0)\n"
+        "if '-p' in args and '/usage' in args:\n"
+        f"    sys.stdout.write({partial_usage!r})\n"
+        "    sys.stdout.flush()\n"
+        "    time.sleep(5)\n"
+        "if '-p' in args and '/usage' not in args:\n"
+        f"    sys.stdout.write({_one_turn_rate_limit_stream(five_hour=12, seven_day=18)!r})\n"
+        "    sys.exit(0)\n"
+        "sys.exit(2)\n"
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bindir) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setattr(adapters, "CLAUDE_PROBE_TIMEOUT_SECONDS", 0.2)
+    adapter = get_adapter("claude")
+    monkeypatch.setattr(adapter, "probe_usage", MethodType(ClaudeAdapter.probe_usage, adapter))
+
+    router = Router(project=tmp_path)
+    result = router.candidates("claude", include_agents=["claude"], now=T0)
+    calls = [json.loads(line) for line in log_file.read_text().splitlines()]
+    assert sum(1 for c in calls if "/usage" in c) == 1
+    assert sum(1 for c in calls if "-p" in c and "/usage" not in c) == 1
+    assert result["candidates"]
+    show = router.usage_show("claude", now=T0)["agents"]["claude"]
+    assert show["session_5h"]["used_pct"] == 12.0
+    assert show["weekly_7d"]["used_pct"] == 18.0
 
 
 def test_claude_usage_timeout_contained_shared_goes_stale_stops_in_one_pass(tmp_path, monkeypatch):
