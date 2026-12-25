@@ -10,6 +10,7 @@ import json
 import sqlite3
 import subprocess
 import sys
+import time
 
 import pytest
 
@@ -67,6 +68,9 @@ class World:
         self.runtime: list[dict] = []
         self.processes: list[subprocess.Popen] = []
         self.planned = 0
+        # The process that a hook finds as its owner: never a real agent that runs these tests.
+        self.hook_process: dict | None = None
+        monkeypatch.setattr("agroute.hooks.discover_owner_process", lambda *a, **k: self.hook_process, raising=False)
         world = self
 
         class Tracker:
@@ -84,13 +88,13 @@ class World:
 
     # -- records ----------------------------------------------------------
 
-    def plan(self, *, session: str | None = None) -> str:
+    def plan(self, *, session: str | None = None, pid: int | None = None) -> str:
         self.planned += 1
         decision = f"{self.planned:064x}"
         route_id = self.router.plan(
             "claude",
             {"decision_id": decision, "chosen": {"model": "claude/claude-opus-5-5", "effort": "high"}},
-            prompt=f"task {self.planned}", session_id=session, now=PLAN_AT.format(self.planned),
+            prompt=f"task {self.planned}", session_id=session, pid=pid, now=PLAN_AT.format(self.planned),
         )["route_id"]
         self.decisions[route_id] = decision
         return route_id
@@ -136,6 +140,30 @@ class World:
 
     def session_end(self, session: str) -> None:
         self.hook("session-end", {"session_id": session, "reason": "exit"})
+
+    def launch(self, route_id, agent: str, session: str = "s1") -> None:
+        """A background launch by the Agent tool, whose stop hook never comes."""
+        self.hook("post-tool", {
+            "session_id": session, "tool_name": "Agent",
+            "tool_input": {"prompt": f"work\nagroute-route: {route_id}\n", "run_in_background": True},
+            "tool_response": {"status": "async_launched", "agentId": agent, "resolvedModel": "claude-opus-5-5"},
+        })
+
+    def start(self, agent: str, session: str = "s1") -> None:
+        self.hook("subagent-start", {"session_id": session, "agent_id": agent, "agent_type": "general-purpose"})
+
+    def kill(self, pid: int) -> None:
+        process = next(p for p in self.processes if p.pid == pid)
+        process.kill()
+        process.wait()
+
+    def state_of(self, route_id: str) -> str:
+        return next(row for row in self.snapshot()["routes"] if row["route_id"] == route_id)["state"]
+
+    def outside_agents(self) -> tuple[int, int]:
+        """`(working, waiting)` of the agents started outside agr, as the states count them."""
+        counts = self.snapshot(limit=0)["state_counts"]["outside_agr"]
+        return counts["working"], counts["waiting"]
 
     def process(self) -> dict:
         process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
@@ -589,6 +617,95 @@ def test_agents_started_outside_agr_are_counted_apart(world):
     assert "unrouted agent: claude outside-2 waiting (verified via state:conversation) · started outside agr" in text
     world.record(world.event(None, "outside-1", "ended"))
     assert world.snapshot()["state_counts"]["outside_agr"] == {"working": 0, "waiting": 1}
+
+
+# -- a start record counts only while its session can be alive -----------------
+
+ENDS = ("the session ends", "its process ends")
+
+
+def _end(world, end: str, pid: int) -> None:
+    if end == "the session ends":
+        world.session_end("s1")
+    else:
+        world.kill(pid)
+
+
+@pytest.mark.parametrize("end", ENDS)
+@pytest.mark.parametrize("closed, state", [(None, "abandoned"), ("done", "ungraded"), ("cancelled", "called_off")])
+def test_a_start_record_counts_only_while_its_session_can_be_alive(world, closed, state, end):
+    owner = world.process()["pid"]
+    route = world.plan(session="s1", pid=owner)
+    world.launch(route, "a1")
+    if closed:
+        world.close(route, closed)
+    assert world.state_of(route) == "working"
+    _end(world, end, owner)
+    for limit in (None, 0):
+        snap = world.snapshot(limit=limit)
+        counts = snap["state_counts"]["states"]
+        assert (counts["working"], counts[state], snap["running_verified_count"]) == (0, 1, 0)
+    assert world.state_of(route) == state
+
+
+@pytest.mark.parametrize("end", ENDS)
+@pytest.mark.parametrize("planned", [True, False], ids=["a session that planned", "a session that never planned"])
+def test_an_outside_agent_counts_only_while_its_session_can_be_alive(world, planned, end):
+    owner = world.process()
+    if planned:
+        world.plan(session="s1", pid=owner["pid"])
+    else:
+        world.plan(session="other")  # the repository has routes, this session never planned one
+        world.hook_process = owner
+    world.start("out-1")
+    assert world.outside_agents() == (1, 0)
+    _end(world, end, owner["pid"])
+    assert world.outside_agents() == (0, 0)
+    assert world.snapshot()["unrouted_agents"] == []
+
+
+@pytest.mark.parametrize("end", ENDS)
+def test_an_outside_agent_waits_only_while_its_session_can_be_alive(world, end):
+    owner = world.process()["pid"]
+    world.plan(session="s1", pid=owner)
+    world.record(world.event(None, "parked-1", "ended", reason="completed", resumable=True))
+    assert world.outside_agents() == (0, 1)
+    _end(world, end, owner)
+    assert world.outside_agents() == (0, 0)
+    assert world.snapshot()["waiting_unrouted_agents"] == []
+
+
+def test_an_agent_that_runs_after_its_session_ended_counts_again(world):
+    world.plan(session="s1")
+    world.start("out-1")
+    world.session_end("s1")
+    time.sleep(1.1)  # records keep whole seconds
+    world.start("out-1")  # the session was resumed
+    assert world.outside_agents() == (1, 0)
+    world.session_end("s1")
+    assert world.outside_agents() == (0, 0)
+    world.see(world.event(None, "out-1", "started", source="state:subagent-meta"))  # yet the runtime sees it run
+    assert world.outside_agents() == (1, 0)
+
+
+def test_a_resumed_session_counts_as_long_as_its_new_process_lives(world):
+    first = world.process()["pid"]
+    route = world.plan(session="s1", pid=first)
+    world.kill(first)
+    world.hook_process = world.process()  # the same session, resumed
+    world.launch(route, "a1")
+    assert world.state_of(route) == "working"
+    world.kill(world.hook_process["pid"])
+    assert world.state_of(route) == "abandoned"
+
+
+def test_a_wrapped_worker_goes_on_working_when_its_owner_ends(world):
+    owner = world.process()["pid"]
+    route = world.plan(session="s1", pid=owner)
+    world.attach(route, worker_process=world.process())
+    world.session_end("s1")
+    world.kill(owner)
+    assert world.state_of(route) == "working"
 
 
 # -- list, show and --state --------------------------------------------------
