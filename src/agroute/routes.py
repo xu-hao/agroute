@@ -72,6 +72,7 @@ from .validation import AgRouteError, effort_id, format_timestamp, number, regis
 SNAPSHOT_FORMAT = "agroute-snapshot-v1"
 REPOS_FORMAT = "agroute-repositories-v1"
 OBSERVED_STATUSES = frozenset({"clean", "loud", "silent", "interrupted"})
+GRADED_OBSERVATION_OUTCOMES = frozenset({"clean", "loud", "silent"})
 TERMINAL_ROUTE_STATUSES = frozenset(CLOSE_STATUSES)
 # Fields loaded only when one route is opened (`agr show`, the detail view of `agr tui`).
 DETAIL_FIELDS = ("invocation", "forecasts", "note", "task_text")
@@ -680,6 +681,102 @@ def _resolve_plan_route_events(
     return target_rec, close_rec, owner_proc, owner_sess, workers
 
 
+def _route_contradictions(route_status: str | None, outcome: str | None) -> list[str]:
+    """Contradiction kinds visible on a route row (`cancelled_and_graded` when cancelled yet graded)."""
+    if route_status == "cancelled" and outcome in GRADED_OBSERVATION_OUTCOMES:
+        return ["cancelled_and_graded"]
+    return []
+
+
+def _cancelled_route_in_store(state_root: Path, decision_id: str) -> str | None:
+    """Return a cancelled route ID for `decision_id` in `state_root`, or `None`."""
+    with indexed_store(state_root) as db:
+        if db is None:
+            return None
+        plan_rows = db.execute(
+            "SELECT DISTINCT route_id FROM indexed WHERE kind='plan' AND decision_id=?",
+            (decision_id,),
+        ).fetchall()
+        route_ids = [r[0] for r in plan_rows if isinstance(r[0], str) and r[0]]
+        if not route_ids:
+            return None
+        placeholders = ", ".join("?" for _ in route_ids)
+        seqs = [
+            row[0]
+            for row in db.execute(
+                f"SELECT sequence FROM indexed WHERE kind='close' AND route_id IN ({placeholders}) ORDER BY sequence",
+                tuple(route_ids),
+            ).fetchall()
+        ]
+        if not seqs:
+            return None
+        events = read_events(db, seqs)
+    close_by_id: dict[str, str] = {}
+    for seq in seqs:
+        rec = events.get(seq)
+        if rec is None:
+            continue
+        rid = rec.get("route_id")
+        c_status = rec.get("close_status")
+        if isinstance(rid, str) and rid and c_status in CLOSE_STATUSES:
+            close_by_id[rid] = str(c_status)
+    for rid in route_ids:
+        if close_by_id.get(rid) == "cancelled":
+            return rid
+    return None
+
+
+def cancelled_route_for_decision(config, decision_id: str) -> tuple[Path, str] | None:
+    """Return `(state_root, route_id)` if `decision_id` already belongs to a cancelled route."""
+    rid = _cancelled_route_in_store(config.state_root, decision_id)
+    if rid is not None:
+        return config.state_root, rid
+    if getattr(config, "explicit_state", False):
+        return None
+    for repo in registered_repositories(config):
+        sr = Path(repo["state_root"])
+        if sr == config.state_root:
+            continue
+        try:
+            rid = _cancelled_route_in_store(sr, decision_id)
+        except (RouteStoreError, ConfigApprovalError, OSError):
+            continue
+        if rid is not None:
+            return sr, rid
+    return None
+
+
+def _route_has_launch_evidence(state_root: Path, route_id: str) -> bool:
+    """Whether `route_id` has an attached worker, subagent, or native agent event in `state_root`."""
+    with indexed_store(state_root) as db:
+        if db is None:
+            return False
+        seqs = [
+            row[0]
+            for row in db.execute(
+                "SELECT sequence FROM indexed WHERE kind IN ('attach', 'agent') AND route_id=? ORDER BY sequence",
+                (route_id,),
+            ).fetchall()
+        ]
+        if not seqs:
+            return False
+        events = read_events(db, seqs)
+    for seq in seqs:
+        rec = events.get(seq)
+        if rec is None:
+            continue
+        fmt = rec.get("format")
+        if fmt == AGENT_EVENT_FORMAT:
+            return True
+        if fmt == ROUTE_ATTACH_FORMAT and (
+            isinstance(rec.get("worker_process"), dict)
+            or (isinstance(rec.get("subagent_id"), str) and rec["subagent_id"].strip())
+            or (isinstance(rec.get("worker_name"), str) and rec["worker_name"].strip())
+        ):
+            return True
+    return False
+
+
 def resolve_open_plan_route(state_root: Path, identifier: str, *, action: str) -> dict:
     """Resolve an unclosed planned route with its latest owner process by ID or unique prefix."""
     needle = text(identifier, "route_id", max_length=128).strip()
@@ -1244,6 +1341,33 @@ def close_plan_route(
     if note_txt is not None:
         close_record["note"] = note_txt
 
+    close_warnings: list[str] = []
+    if price_warning is not None:
+        close_warnings.append(f"close: {price_warning}")
+    if close_status == "cancelled":
+        dec_id = target_rec.get("decision_id")
+        existing_obs: dict | None = None
+        if isinstance(dec_id, str) and dec_id:
+            cancel_hh_root = _observation_root(
+                config.capture_root, _resolve_howhard_root(config.capture_root, config.state_root)
+            )
+            if cancel_hh_root is not None:
+                cancel_store_db = config.state_root / DATABASE if (config.state_root / DATABASE).is_file() else None
+                _, obs_by_dec, _, _ = _load_howhard_observations(cancel_hh_root, cancel_store_db)
+                existing_obs = obs_by_dec.get(dec_id)
+        if isinstance(existing_obs, dict) and existing_obs.get("outcome") in GRADED_OBSERVATION_OUTCOMES:
+            close_warnings.append(
+                f"close: route '{resolved_route_id}' decision already has a '{existing_obs['outcome']}' "
+                f"observation ({existing_obs.get('id') or 'receipt'}); cancelling creates a contradiction until "
+                f"corrected with 'agr close {resolved_route_id} --status done' or "
+                f"'--status switched --superseded-by <ROUTE_ID>'"
+            )
+        elif _route_has_launch_evidence(config.state_root, resolved_route_id):
+            close_warnings.append(
+                f"close: route '{resolved_route_id}' has a linked or running launch; cancel only if it produced "
+                f"no work (use 'agr plan --replaces {resolved_route_id}' to replace an unlaunched plan)"
+            )
+
     effective_res_credit = cred_val if cred_val is not None else linked_obs_credit
     with _usage_locked(config):
         claim(config)
@@ -1264,8 +1388,8 @@ def close_plan_route(
     if continuation_route_id is not None:
         result["continuation_route_id"] = continuation_route_id
         result["continuation_invocation"] = cont_invocation
-    if price_warning is not None:
-        result["warnings"] = [f"close: {price_warning}"]
+    if close_warnings:
+        result["warnings"] = close_warnings
     return result
 
 
@@ -2051,6 +2175,7 @@ def _plan_routes(c: _Correlation, plans: list[dict]) -> list[dict]:
             "observed_at": observed_at,
             "outcome": outcome,
             "outcome_source": outcome_source,
+            "contradictions": _route_contradictions(route_status, outcome),
             "cause": str(obs.get("cause")) if isinstance(obs, dict) and obs.get("cause") else None,
             "execution_id": str(obs.get("id")) if isinstance(obs, dict) and obs.get("id") else None,
             "switched_from": str(switched_from_val) if switched_from_val else None,
@@ -2174,6 +2299,7 @@ def _decision_routes(c: _Correlation, events: list[dict]) -> list[dict]:
             "observed_at": _normalize_iso_utc(obs.get("observed_at")) if isinstance(obs, dict) and obs.get("observed_at") else None,
             "outcome": outcome,
             "outcome_source": "matched_receipt" if outcome else None,
+            "contradictions": [],
             "cause": str(obs.get("cause")) if isinstance(obs, dict) and obs.get("cause") else None,
             "execution_id": str(obs.get("id")) if isinstance(obs, dict) and obs.get("id") else None,
             "switched_from": None,
@@ -2253,6 +2379,7 @@ def _observation_routes(c: _Correlation, observations_: list[dict]) -> list[dict
             "observed_at": _normalize_iso_utc(obs.get("observed_at")),
             "outcome": outcome if outcome in OBSERVED_STATUSES else None,
             "outcome_source": "standalone_raw",
+            "contradictions": [],
             "cause": str(obs.get("cause")) if obs.get("cause") else None,
             "execution_id": obs_id,
             "switched_from": None,

@@ -293,8 +293,11 @@ waiting`) while its owning process lives: send it a message, or record its outco
 Use `agr attach ROUTE_ID --worker-pid PID` to bind a dedicated CLI worker while keeping the
 coordinator identity. Use `--owner-pid PID` to rebind the coordinator explicitly and
 `--session-id ID` to rebind the conversation.
-`agr close ROUTE_ID --status cancelled --note "Declined after review"` abandons a plan.
-`--status` otherwise defaults to `done`, or `switched` with `--switched-to` /
+`agr close ROUTE_ID --status cancelled --note "Declined after review"` abandons an unlaunched
+plan whose `decision_id` will not be reused. Never cancel a running worker or cancel a route and
+re-plan with the same decision (`agr plan` refuses to reuse a cancelled route's decision; use
+`agr plan --replaces ROUTE_ID` while open, or create a fresh `howhard` decision in another
+repository). `--status` otherwise defaults to `done`, or `switched` with `--switched-to` /
 `--superseded-by`. Closure also accepts `--note`, `--tokens`, `--seconds`, and `--credit-usd`.
 
 On a `done` or `switched` route, pass measured quota credit with `--credit-usd` whenever

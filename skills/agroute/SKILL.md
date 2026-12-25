@@ -106,8 +106,10 @@ while `howhard` owns model/effort selection, execution accounting, and writable 
        [report the actual launch](references/workflow.md#4-execute-and-record-outcome-in-howhard)
        in the same state and verify the returned child. Never spawn again to fix a missing link.
      - Hooks cannot see most native agents finish, so you are the record of it. Every route
-       needs a `howhard observe` or `agr close` (use `--status cancelled` for one you never
-       launched or abandoned). The `Stop` hook lists your open routes, marks any with
+       needs a `howhard observe` or `agr close` (use `--status cancelled` only for a route that
+       never ran and whose decision will not be reused; never cancel a running worker or cancel
+       before re-planning with the same decision—use `agr plan --replaces ROUTE_ID` instead). The
+       `Stop` hook lists your open routes, marks any with
        `no linked launch`, and prints the exact commands; follow them for finished and abandoned
        work. It reminds once and never closes or marks a route, so you may end your turn while a
        worker still has work to do. `run_state = waiting` means the worker stopped but a message can
@@ -179,5 +181,6 @@ while `howhard` owns model/effort selection, execution accounting, and writable 
    returned `continuation_route_id`
    with measured `--tokens`, `--seconds`, and `--credit-usd` after completion. The continuation remains howhard-unscored
    (`OUTCOME=unscored` on `done`). Use `agr plan [--profile NAME] --replaces ROUTE_ID` (or `agr close` with
-   `--from` / `--superseded-by`) when superseding a route, or `--status cancelled` to abandon a
-   plan and release its reservation.
+   `--from` / `--superseded-by`) when superseding a route, or `--status cancelled` only to abandon a
+   plan that never ran and whose `decision_id` will not be reused (`agr plan` refuses to reuse a
+   cancelled route's decision; in another repository, create a fresh `howhard` decision instead).

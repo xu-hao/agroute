@@ -39,6 +39,7 @@ from .routes import (
     attach_plan_route,
     build_snapshot,
     build_worker_cli_invocation,
+    cancelled_route_for_decision,
     close_plan_route,
     load_repository_routes,
     mint_route_id,
@@ -1266,6 +1267,15 @@ class Router:
         owner_session = discover_owner_session(host, sid_txt)
         table(decision, "decision")
         decision_id = text(decision.get("decision_id"), "decision.decision_id", max_length=128)
+        if replaced_route_id is None:
+            conflict = cancelled_route_for_decision(self.config, decision_id)
+            if conflict is not None:
+                conflict_sr, conflict_rid = conflict
+                raise AgRouteError(
+                    f"plan: decision '{decision_id}' already belongs to cancelled route '{conflict_rid}' "
+                    f"in {conflict_sr}; create a new howhard decision instead of reusing a cancelled route's "
+                    f"decision (if '{conflict_rid}' actually ran, update it with 'agr close {conflict_rid} --status done')"
+                )
         chosen = table(decision.get("chosen"), "decision.chosen")
         chosen_raw_model = text(chosen.get("model"), "decision.chosen.model", max_length=256)
         chosen_effort = effort_id(chosen.get("effort"), "decision.chosen.effort")
@@ -1623,6 +1633,15 @@ class Router:
                     "close_status": "switched",
                     "superseded_by": planned_route_id,
                 }
+            else:
+                conflict = cancelled_route_for_decision(self.config, decision_id)
+                if conflict is not None:
+                    conflict_sr, conflict_rid = conflict
+                    raise AgRouteError(
+                        f"plan: decision '{decision_id}' already belongs to cancelled route '{conflict_rid}' "
+                        f"in {conflict_sr}; create a new howhard decision instead of reusing a cancelled route's "
+                        f"decision (if '{conflict_rid}' actually ran, update it with 'agr close {conflict_rid} --status done')"
+                    )
             if pending_refresh is not None:
                 pending_refresh.commit_locked(self.config, now_dt)
             live_mq = None
