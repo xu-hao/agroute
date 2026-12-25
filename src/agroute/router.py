@@ -55,6 +55,7 @@ from .routes import (
 )
 from .usage import (
     PendingUsageRefresh,
+    _agent_login_key,
     _now_utc,
     _read_store_locked,
     _usage_locked,
@@ -621,6 +622,9 @@ class Router:
                 "models": models_map,
             }
             agents_out[name] = state_for_output(agents_out[name])
+            login_key = _agent_login_key(name)
+            if login_key is not None:
+                agents_out[name]["login_key"] = login_key
             due, _ = automatic_wait(self.config, name, store["agents"][name], now_dt)
             if due is not None and cfg["enabled"]:
                 agents_out[name]["automatic_check_due"] = format_timestamp(due)

@@ -431,16 +431,20 @@ def test_the_size_limit_of_a_database_copy_is_part_of_what_a_kept_read_stands_fo
         state.close()
 
 
-def test_one_antigravity_pass_gives_each_repository_what_its_own_scan_gives(tmp_path, monkeypatch):
+def test_one_antigravity_pass_gives_each_repository_what_its_own_scan_gives(tmp_path, monkeypatch, scoped_self_proc):
     state = AgyState(Path(os.environ["AGROUTE_AGY_STATE_DIR"]))
     try:
         _seed(state)
         now = datetime(2026, 12, 13, 10, tzinfo=timezone.utc)
         requests = [([AGY_ROOT], tmp_path), ([DEAD_ROOT], None), ([AGY_ROOT, DEAD_ROOT], tmp_path), ([], None)]
 
-        grouped = AgyNativeTracker(state.root).scan_many(requests, now=now, reads=source_reads.SourceReads())
+        grouped = AgyNativeTracker(state.root, proc_root=scoped_self_proc).scan_many(
+            requests, now=now, reads=source_reads.SourceReads()
+        )
 
-        alone = [AgyNativeTracker(state.root).scan(owners, now=now) for owners, _ in requests]
+        alone = [
+            AgyNativeTracker(state.root, proc_root=scoped_self_proc).scan(owners, now=now) for owners, _ in requests
+        ]
         assert [_facts(events) for events in grouped] == [_facts(events) for events in alone]
         assert grouped[0] and grouped[2] and not grouped[3]
         assert not {id(e) for e in grouped[0]} & {id(e) for e in grouped[2]}
@@ -453,10 +457,12 @@ def test_one_antigravity_pass_gives_each_repository_what_its_own_scan_gives(tmp_
             return real(self, owner, *args, **kwargs)
 
         monkeypatch.setattr(AgyNativeTracker, "_owner_events", fails_for_one)
-        partial = AgyNativeTracker(state.root).scan_many(requests, now=now, reads=source_reads.SourceReads())
+        partial = AgyNativeTracker(state.root, proc_root=scoped_self_proc).scan_many(
+            requests, now=now, reads=source_reads.SourceReads()
+        )
         assert [_facts(events) for events in partial] == [_facts(alone[0]), [], [], []]
         with pytest.raises(OSError):
-            AgyNativeTracker(state.root).scan([DEAD_ROOT], now=now)
+            AgyNativeTracker(state.root, proc_root=scoped_self_proc).scan([DEAD_ROOT], now=now)
     finally:
         state.close()
 

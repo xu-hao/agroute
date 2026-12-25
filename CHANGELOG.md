@@ -2,9 +2,18 @@
 
 ## Unreleased
 
-- **Resumed Claude Code agents read `working` across repositories (#401).** An agent of Claude
-  Code that got more work while its session was in another repository read `finished`; its
-  route now reads `working`.
+- **An agent of Claude Code keeps its route when the session is elsewhere (#401).** An agent that had ended and
+  got more work while its session was in another repository still read `finished`. Its route now reads
+  `working`.
+- **Each login has its own usage limits (#378).** With two logins of one agent (another `CLAUDE_CONFIG_DIR` or
+  `CODEX_HOME`), `agr` mixed their limits, and the numbers of one login decided for the other. Each login now
+  keeps its own numbers, and `agr usage show` marks a login that is not the default one (`login_key`).
+- **An agent that only its launch links to a route counts on that route (#396).** `agr` listed such an agent
+  as started outside agr, while its route showed `unknown`. The route now shows whether the agent works,
+  waits or has ended, and the agent is counted once.
+- **`agr` no longer drops its own locks (#398).** When `agr tui` and other commands with several threads
+  checked whether a store had changed, they could lose the lock of a write in progress. A second program
+  could then write at the same time and damage the store. The check now leaves the lock in place.
 - **Antigravity agents keep their right state after an end or a kill (#399).** A finished agent could read
   `working` again when the report of its start came late, a kill ended routes whose agent had never
   started, and the route of a killed agent could stay open when it named no session. All three now

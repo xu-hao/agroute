@@ -163,8 +163,18 @@ def _seed(state: AgyState):
     state.conversation(ORPHAN, status=RUN, parent=DEAD_ROOT, not_fully_idle=True)
 
 
-def test_agy_tracker_classifies_children_from_runtime_state(agy_state):
+def test_agy_tracker_classifies_children_from_runtime_state(agy_state, scoped_self_proc, monkeypatch):
+    from agroute.native_agy import AgyNativeTracker
+
     _seed(agy_state)
+    original = AgyNativeTracker.__init__
+    monkeypatch.setattr(
+        AgyNativeTracker,
+        "__init__",
+        lambda self, state_dir=None, *, proc_root=None: original(
+            self, state_dir, proc_root=proc_root or scoped_self_proc
+        ),
+    )
     tracker = get_adapter("agy").native_agent_tracker()
     assert tracker is not None
 

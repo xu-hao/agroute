@@ -184,15 +184,19 @@ def _validate_auth(raw, where):
     return result
 
 
-def _validate_store_payload(payload):
+def _validate_store_payload(payload, *, agent: str | None = None):
     table(payload, "usage store")
     keys(payload, ["format", "agents"], where="usage store")
     if payload["format"] != USAGE_STORE_FORMAT:
         raise AgRouteError(f"usage store: unsupported format {payload['format']!r}")
     agents_obj = table(payload["agents"], "usage store.agents")
-    valid_agents = registered_agents()
-    extra_agents = tuple(name for name in valid_agents if name not in AGENTS)
-    keys(agents_obj, AGENTS, optional=extra_agents, where="usage store.agents")
+    if agent is None:
+        valid_agents = registered_agents()
+        extra_agents = tuple(name for name in valid_agents if name not in AGENTS)
+        keys(agents_obj, AGENTS, optional=extra_agents, where="usage store.agents")
+    else:
+        valid_agents = (agent,)
+        keys(agents_obj, [agent], where="usage store.agents")
     normalized = {"format": USAGE_STORE_FORMAT, "agents": {}}
     for name in valid_agents:
         where = f"usage store.agents.{name}"
@@ -640,17 +644,34 @@ PROBE_WAIT_NOTICE_SECONDS = 2.0
 PROBE_WAIT_BUFFER_SECONDS = 10.0
 
 
-def _agent_login_key(config, agent_name: str) -> str:
-    from .discovery import _codex_home
-
+def _agent_login_dir(agent_name: str) -> tuple[str | None, str]:
+    """Return `(env_value_or_None, default_dir)` for `agent_name`."""
     if agent_name == "claude":
-        login = os.environ.get("CLAUDE_CONFIG_DIR") or str(Path.home() / ".claude")
-    elif agent_name == "codex":
-        login = str(_codex_home())
-    else:
-        login = agent_name
-    raw = f"{login}\0{config.state_root.resolve()}"
-    return hashlib.sha256(os.fsencode(raw)).hexdigest()[:12]
+        return os.environ.get("CLAUDE_CONFIG_DIR") or None, "~/.claude"
+    if agent_name == "codex":
+        return os.environ.get("CODEX_HOME") or None, "~/.codex"
+    return None, agent_name
+
+
+def _agent_login_key(agent_name: str) -> str | None:
+    env_val, default_dir = _agent_login_dir(agent_name)
+    if not env_val:
+        return None
+    login = os.path.realpath(os.path.expanduser(env_val))
+    if login == os.path.realpath(os.path.expanduser(default_dir)):
+        return None
+    return hashlib.sha256(os.fsencode(login)).hexdigest()[:12]
+
+
+def _agent_usage_paths(config, agent_name: str) -> tuple[Path | None, Path | None]:
+    key = _agent_login_key(agent_name)
+    cache_path = _live_usage_cache_file()
+    if key is None:
+        return (config.state_root / "usage.json" if config is not None else None), cache_path
+    return (
+        (config.state_root / f"usage-{agent_name}-{key}.json" if config is not None else None),
+        (cache_path.parent / f"live_usage_cache-{agent_name}-{key}.json" if cache_path is not None else None),
+    )
 
 
 def _usage_probe_lock_path(config, agent_name: str) -> Path | None:
@@ -658,7 +679,15 @@ def _usage_probe_lock_path(config, agent_name: str) -> Path | None:
         cache_path = _live_usage_cache_file()
         if cache_path is None:
             return None
-        return cache_path.parent / f"usage_probe_{agent_name}_{_agent_login_key(config, agent_name)}.lock"
+        env_val, default_dir = _agent_login_dir(agent_name)
+        login = (
+            os.path.realpath(os.path.expanduser(env_val or default_dir))
+            if agent_name in ("claude", "codex")
+            else agent_name
+        )
+        raw = f"{login}\0{config.state_root.resolve()}"
+        key = hashlib.sha256(os.fsencode(raw)).hexdigest()[:12]
+        return cache_path.parent / f"usage_probe_{agent_name}_{key}.lock"
     except (OSError, RuntimeError, ValueError, AgRouteError):  # an unusable folder: check without the lock
         return None
 
@@ -919,7 +948,7 @@ def _acquire_usage_probe_locks(
 
 
 def _read_shared_probe_cache(agent_name: str) -> dict:
-    cache_path = _live_usage_cache_file()
+    _, cache_path = _agent_usage_paths(None, agent_name)
     if cache_path is None or not os.path.isfile(cache_path):
         return {}
     try:
@@ -950,7 +979,7 @@ def _read_shared_probe_cache(agent_name: str) -> dict:
 
 
 def _write_shared_probe_cache(agent_name: str, state: dict) -> None:
-    cache_path = _live_usage_cache_file()
+    _, cache_path = _agent_usage_paths(None, agent_name)
     if cache_path is None:
         return
     try:
@@ -977,19 +1006,22 @@ def _write_shared_probe_cache(agent_name: str, state: dict) -> None:
 
 
 def _clear_shared_probe_cache(agent_names) -> None:
-    cache_path = _live_usage_cache_file()
-    if cache_path is None or not cache_path.is_file():
-        return
-    try:
-        existing = json.loads(cache_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return
-    agents_map = existing.get("agents") if isinstance(existing, dict) else None
-    if not isinstance(agents_map, dict) or not any(name in agents_map for name in agent_names):
-        return
+    by_path: dict[Path, list[str]] = {}
     for name in agent_names:
-        agents_map.pop(name, None)
-    atomic_write(cache_path, json.dumps(existing, indent=2, sort_keys=True) + "\n")
+        _, cache_path = _agent_usage_paths(None, name)
+        if cache_path is not None and cache_path.is_file():
+            by_path.setdefault(cache_path, []).append(name)
+    for cache_path, names in by_path.items():
+        try:
+            existing = json.loads(cache_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        agents_map = existing.get("agents") if isinstance(existing, dict) else None
+        if not isinstance(agents_map, dict) or not any(name in agents_map for name in names):
+            continue
+        for name in names:
+            agents_map.pop(name, None)
+        atomic_write(cache_path, json.dumps(existing, indent=2, sort_keys=True) + "\n")
 
 
 def discover_live_usage_patch(agent_name: str, now_dt=None) -> dict:
@@ -1002,16 +1034,25 @@ def discover_live_usage_patch(agent_name: str, now_dt=None) -> dict:
         return _read_shared_probe_cache(agent_name)
 
 
-def _read_raw_store(config):
-    check(config)
-    path = config.state_root / "usage.json"
+def _read_usage_file(path: Path, *, agent: str | None = None) -> dict:
     if not path.exists():
-        return _empty_store()
+        return _empty_store() if agent is None else {"format": USAGE_STORE_FORMAT, "agents": {agent: _empty_agent_state()}}
     try:
         raw = parse_json(read_regular(path))
     except (OSError, ValueError) as exc:
         raise AgRouteError(f"usage store: invalid JSON at {path}: {exc}") from exc
-    return _validate_store_payload(raw)
+    return _validate_store_payload(raw, agent=agent)
+
+
+def _read_raw_store(config):
+    check(config)
+    common_path = config.state_root / "usage.json"
+    store = _read_usage_file(common_path)
+    for name in registered_agents():
+        login_path, _ = _agent_usage_paths(config, name)
+        if login_path is not None and login_path != common_path:
+            store["agents"][name] = _read_usage_file(login_path, agent=name)["agents"][name]
+    return store
 
 
 def read_store(config, now_dt=None):
@@ -1319,21 +1360,40 @@ def _read_reconciled_store(config, raw_store=None, *, now_dt=None):
     return store, recovered
 
 
+def _serialize_agent_state(state):
+    stored = deepcopy(state)
+    reported_at = stored.pop("plan_reported_at")
+    if reported_at is not None:
+        stored["scope_availability"][PLAN_REPORT] = {
+            **_empty_window(), "observed_at": reported_at, "event_id": stored["detected_plan"] or "none",
+        }
+    seen_until = stored.pop("seen_until")
+    if seen_until is not None:
+        stored["scope_availability"][SEEN_UNTIL] = {**_empty_window(), "event_id": seen_until}
+    return stored
+
+
 def write_store(config, store):
     validated = _validate_store_payload(store)
     claim(config)
-    path = config.state_root / "usage.json"
-    stored = deepcopy(validated)
-    for state in stored["agents"].values():
-        reported_at = state.pop("plan_reported_at")
-        if reported_at is not None:
-            state["scope_availability"][PLAN_REPORT] = {
-                **_empty_window(), "observed_at": reported_at, "event_id": state["detected_plan"] or "none",
-            }
-        seen_until = state.pop("seen_until")
-        if seen_until is not None:
-            state["scope_availability"][SEEN_UNTIL] = {**_empty_window(), "event_id": seen_until}
-    atomic_write(path, json.dumps(stored, indent=2, sort_keys=True) + "\n")
+    common_path = config.state_root / "usage.json"
+    default_names = []
+    for name, state in validated["agents"].items():
+        login_path, _ = _agent_usage_paths(config, name)
+        if login_path == common_path:
+            default_names.append(name)
+        else:
+            payload = {"format": USAGE_STORE_FORMAT, "agents": {name: _serialize_agent_state(state)}}
+            atomic_write(login_path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+    if default_names:
+        common_store = _read_usage_file(common_path) if len(default_names) < len(validated["agents"]) and common_path.exists() else _empty_store()
+        for name in default_names:
+            common_store["agents"][name] = validated["agents"][name]
+        stored = {
+            "format": USAGE_STORE_FORMAT,
+            "agents": {name: _serialize_agent_state(state) for name, state in common_store["agents"].items()},
+        }
+        atomic_write(common_path, json.dumps(stored, indent=2, sort_keys=True) + "\n")
     return validated
 
 

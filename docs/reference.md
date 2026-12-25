@@ -728,7 +728,16 @@ candidate cells with the fields supported by the current `howhard` candidate con
 (native-quota-tracking)=
 ## Native quota and rate-limit tracking
 
-`agroute` tracks pre-task subscription quota windows in `<state_root>/usage.json`:
+`agroute` tracks pre-task subscription quota windows in `<state_root>/usage.json` (and shares
+recent checks in `$XDG_DATA_HOME/agroute/live_usage_cache.json`). One login is an agent and
+its resolved configuration directory: `CLAUDE_CONFIG_DIR` or `~/.claude` for `claude`,
+`CODEX_HOME` or `~/.codex` for `codex`, and a single login for `agy`. The default login of
+an agent (variable unset, or resolving to `~/.claude` or `~/.codex`; always for `agy`) keeps
+`usage.json` and `live_usage_cache.json`; any other login keeps only that agent in
+`<state_root>/usage-<agent>-<key>.json` and `$XDG_DATA_HOME/agroute/live_usage_cache-<agent>-<key>.json`
+(where `<key>` is a 12-character SHA-256 hash of the resolved directory, shown as `login_key`
+in `agr usage show` only for non-default logins). Files that an older `agr` wrote belong to
+the default login and can hold the numbers of another login until the next check. Each agent's state records:
 
 - `session_5h`: 5-hour rolling session window (`used_pct` in `0.0..100.0`, `reset_at` ISO-8601 UTC).
 - `weekly_7d`: 7-day rolling weekly window (`used_pct` in `0.0..100.0`, `reset_at` ISO-8601 UTC).
@@ -818,8 +827,9 @@ reset is counted from the time of the ingest, or from `--now`.
 Individual malformed buckets or rows are isolated as `status = "invalid"` with `probe.warnings`
 while sibling buckets in the same report still apply. A
 partial or failed report keeps existing valid tiers. `agr usage clear` (with `--agent X`
-or across all agents) also removes the cleared agent entries from the shared live usage cache
-(`$XDG_DATA_HOME/agroute/live_usage_cache.json`).
+or across all agents) also removes the cleared entries from the current login's store and
+shared live usage cache (`$XDG_DATA_HOME/agroute/live_usage_cache.json` or
+`live_usage_cache-<agent>-<key>.json`).
 
 Concurrent `agr` commands for the same agent, login, and project share one usage check using
 mode `0600` `flock` lock files next to `live_usage_cache.json`. Waiters poll without holding
@@ -2193,10 +2203,14 @@ gives the grade, tokens, seconds and cost. A recorded end counts only for the ru
 for a later start of the same agent. An end record of the route that its own launch hook wrote for one
 agent does not end the other agents of the route.
 A graded route whose end was never recorded keeps its grade, `agr show` and the detail view say
-`end not recorded`, and the states screen counts it apart. An agent's end counts for a route only
-when a stored record (an agent event or an attach) names the route and that agent; a link that only
-the runtime scan shows does not count. A howhard receipt or raw observation that `agr` did not plan
-has no state.
+`end not recorded`, and the states screen counts it apart. When an agent's events name no route, it
+belongs to the route whose attach record names it (`subagent_id`), as long as only one route does:
+that route follows the agent's `working`, `waiting`, and ended state, and the agent is not listed
+outside agr. If two or more routes attach the same agent, neither takes its running or waiting state:
+the agent stays in `unrouted_agents` while it works or waits, and an open route without agent events
+keeps what its own records show. An agent's end counts for a route only when a stored record (an
+agent event or an attach) names the route and that agent; a link that only the runtime scan shows
+does not count. A howhard receipt or raw observation that `agr` did not plan has no state.
 
 `agr list --json` also gives `state_counts`, the numbers of the states screen: `states` (every state,
 zeros too), `end_not_recorded` (graded routes by grade), `contradictions` (by kind) and
@@ -2224,11 +2238,12 @@ running state, and snapshots (`agr list --json`, `agr tui`) count running agents
   - `planned`: no launch linked.
   - `unknown`.
 - `run_evidence`: `deterministic` when the state comes from process identity or runtime-emitted
-  host instrumentation (`agroute-agent-event-v1` records linked by `route_id`, or adapter
-  tracker scans of runtime state); `model` when it rests only on model-performed steps (no launch
-  recorded, a recorded `subagent_id` or worker name, an `ended` marker, or `agr close`), and `null`
-  only when `run_state` is `unknown`. Linked agent events take precedence over `agr close`, and a
-  wrapped worker that still runs over `agr close` and over a recorded end of the route.
+  host instrumentation (`agroute-agent-event-v1` records or adapter tracker scans of runtime state
+  linked by `route_id` or by a single route's `subagent_id` attach); `model` when it rests only on
+  model-performed steps (no launch recorded, a recorded `subagent_id` or worker name without agent
+  events, an `ended` marker, or `agr close`), and `null` only when `run_state` is `unknown`. Linked
+  agent events take precedence over `agr close`, and a wrapped worker that still runs over
+  `agr close` and over a recorded end of the route.
 - `run_source`: the source behind `run_state` (`process`, `hook:<event>[:<tool>]`,
   `state:<what was read>`, `agr close`, `agr attach`, or `hook`).
 - `running_verified_count`: live wrapped (`agr exec`) workers, also those of a closed, graded or
