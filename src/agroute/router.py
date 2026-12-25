@@ -65,6 +65,7 @@ from .usage import (
     evaluate_agent_quota,
     evaluate_candidate_tier,
     format_refresh_failure_reason,
+    format_stored_refusal_status_reason,
     parse_native_usage,
     probe_usage,
     read_store,
@@ -541,23 +542,10 @@ class Router:
             )
             monthly_cost = resolve_plan_monthly_cost(name, cfg, eff.get("detected_plan"))
             ok_target, reason_target = evaluate_agent_quota(name, cfg, eff, is_host=False)
-            if (
-                not ok_target
-                and eff.get("availability", {}).get("status") == "rejected"
-                and eff.get("availability", {}).get("error")
-            ):
-                probe = eff.get("probe", {})
-                failed_at, succeeded_at = probe.get("failed_at"), probe.get("succeeded_at")
-                if (
-                    failed_at
-                    and (not succeeded_at or parse_timestamp(failed_at) >= parse_timestamp(succeeded_at))
-                    and probe.get("error")
-                ):
-                    detail = (
-                        f"{name} quota refresh infrastructure incident: {probe['error']}; "
-                        f"retry with agr usage probe --agent {name}"
-                    )
-                    reason_target = format_refresh_failure_reason(name, eff, now_dt, detail)
+            if not ok_target and eff.get("availability", {}).get("status") == "rejected":
+                combined = format_stored_refusal_status_reason(name, eff, now_dt)
+                if combined is not None:
+                    reason_target = combined
             ok_host, reason_host = evaluate_agent_quota(name, cfg, eff, is_host=True)
             cal_target = build_agent_calibration_summary(
                 name,

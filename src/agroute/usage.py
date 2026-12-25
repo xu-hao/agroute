@@ -1238,11 +1238,24 @@ def _format_age_words(seconds: float) -> str:
 def format_refresh_failure_reason(agent: str, state: dict, now_dt: datetime, refresh_detail: str) -> str:
     """Prefix a failed refresh detail with any stored subscription refusal and its age in plain words."""
     avail = state.get("availability") if isinstance(state, dict) else None
-    if isinstance(avail, dict) and avail.get("status") == "rejected" and avail.get("error"):
+    if isinstance(avail, dict) and avail.get("status") == "rejected":
+        reset_at = avail.get("reset_at")
+        if reset_at and now_dt >= parse_timestamp(reset_at):
+            return refresh_detail
         observed = avail.get("observed_at") or state.get("updated_at")
         age = _format_age_words((now_dt - parse_timestamp(observed)).total_seconds()) if observed else "previously"
-        return f"{agent} subscription refused {age}: {avail['error']}; {refresh_detail}"
+        text = avail.get("error") or (f"{agent} access rejected until {reset_at}" if reset_at else f"{agent} access rejected")
+        return f"{agent} subscription refused {age}: {text}; {refresh_detail}"
     return refresh_detail
+
+
+def format_stored_refusal_status_reason(agent: str, state: dict, now_dt: datetime) -> str | None:
+    """Return the combined refusal and failed-refresh reason for usage_status when a probe failed."""
+    probe_reason = _probe_failure_reason(state)
+    if not probe_reason:
+        return None
+    detail = f"{agent} quota refresh infrastructure incident ({probe_reason}); retry with agr usage probe --agent {agent}"
+    return format_refresh_failure_reason(agent, state, now_dt, detail)
 
 
 def usage_warnings(agent, state, cfg, now_dt):

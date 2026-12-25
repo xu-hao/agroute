@@ -94,3 +94,61 @@ def test_stale_billing_refusal_with_failed_refresh_names_both_and_clears(isolate
     excl_limit = [e for e in exc_limit.value.details["excluded"] if e["agent"] == "claude"]
     assert excl_limit
     assert "subscription refused" not in excl_limit[0]["reason"]
+
+
+def test_refusal_without_message_and_fresh_refusal(isolated_env, monkeypatch):
+    from agroute.usage import _usage_locked, read_store, write_store
+
+    router = Router(project=isolated_env, include_user_config=False)
+    t_refusal = "2026-11-09T12:00:00Z"
+    t_fresh = "2026-11-09T12:05:00Z"
+    t_stale = "2026-11-09T13:00:00Z"
+
+    # Fresh refusal with no failed check keeps the original text.
+    refusal = {
+        "type": "result",
+        "is_error": True,
+        "result": "Claude Code cannot use your Claude subscription, usually because a payment is past due · Pay or renew at https://claude.ai/settings/billing",
+    }
+    router.usage_ingest("claude", json.dumps(refusal), now=t_refusal)
+    fresh_show = router.usage_show("claude", now=t_fresh)["agents"]["claude"]
+    assert not fresh_show["eligible_as_target"]
+    assert "subscription refused" not in fresh_show["target_exclusion_reason"]
+    assert "claude.ai/settings/billing" in fresh_show["target_exclusion_reason"]
+
+    def failing_probe(*args, **kwargs):
+        raise AgRouteError("usage probe exited with status 1")
+
+    monkeypatch.setattr(adapters.ClaudeAdapter, "probe_usage", failing_probe)
+
+    # Refusal without a message (status=rejected, no error, no reset_at) is named once stale.
+    with _usage_locked(router.config):
+        store = read_store(router.config)
+        store["agents"]["claude"]["availability"] = {
+            "used_pct": None,
+            "reset_at": None,
+            "status": "rejected",
+            "observed_at": t_refusal,
+        }
+        write_store(router.config, store)
+
+    with pytest.raises(AgRouteError) as exc_no_msg:
+        router.candidates("claude", include_agents=["claude"], now=t_stale)
+    excl_no_msg = [e for e in exc_no_msg.value.details["excluded"] if e["agent"] == "claude"]
+    assert excl_no_msg[0]["reason"].startswith("claude subscription refused 1 hour ago: claude access rejected;")
+
+    # Refusal without a message whose reset_at has passed is NOT named.
+    with _usage_locked(router.config):
+        store = read_store(router.config)
+        store["agents"]["claude"]["availability"] = {
+            "used_pct": None,
+            "reset_at": "2026-11-09T12:30:00Z",
+            "status": "rejected",
+            "observed_at": t_refusal,
+        }
+        write_store(router.config, store)
+
+    with pytest.raises(AgRouteError) as exc_expired:
+        router.candidates("claude", include_agents=["claude"], now=t_stale)
+    excl_expired = [e for e in exc_expired.value.details["excluded"] if e["agent"] == "claude"]
+    assert "subscription refused" not in excl_expired[0]["reason"]
