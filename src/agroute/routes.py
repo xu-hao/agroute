@@ -1647,6 +1647,12 @@ def _combine_timed_and_scan(timed_cand: dict | None, scan_cand: dict | None) -> 
     return timed_cand if t_key >= s_key else scan_cand
 
 
+def _is_agy_launch_hook_source(source: str) -> bool:
+    """Return True when source is an Antigravity PostToolUse invoke_subagent hook."""
+    # Every invoke_subagent creates a new conversation; swarm add can bring one back.
+    return source == "hook:PostToolUse:invoke_subagent"
+
+
 def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
     """Collapse agent events to one state per (host, agent_id)."""
     buckets: dict[tuple[str, str], dict] = {}
@@ -1697,8 +1703,9 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
             bucket["hook_start"] = (event_dt, rec.get("owner_process"))
         raw_turn = rec.get("turn_seq")
         rec_turn = raw_turn if type(raw_turn) is int and raw_turn > 0 else None
-        time_rank = (event_dt, is_ended)
-        cand_rank = (event_dt, is_ended, str(reason or ""), source)
+        rank_dt = datetime.min.replace(tzinfo=timezone.utc) if not is_ended and _is_agy_launch_hook_source(source) else event_dt
+        time_rank = (rank_dt, is_ended)
+        cand_rank = (rank_dt, is_ended, str(reason or ""), source)
 
         if rec_turn is not None:
             if rec_turn < bucket["max_turn"]:

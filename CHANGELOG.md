@@ -24,6 +24,11 @@
   - A finished second launch of a route no longer ends it while the first agent works.
 - **No state or outcome word is cut in 80 columns (#367).** `agr list` cut `cancelled` to `cancelle`
   and `agr tui` cut `interrupted!` to `interru…`; both now show every word whole with its mark.
+- **Read Antigravity `PostToolUse` tool output from `result` (#379).**
+  `agr hook post-tool` now reads the documented `result` field (as well as legacy `toolResult` and
+  `tool_response`) through one shared helper across `invoke_subagent` and `swarm`, extracting
+  launched conversation IDs only from structured JSON objects rather than arbitrary text.
+
 - **Keep `agr hook` within the 10-second host hook timeout (#356).**
   `agr hook` now loads configuration without importing the TUI or planning/routing modules, checks
   the repository registry before taking `repositories.lock`, opens only the hook's own repositories

@@ -2640,6 +2640,7 @@ child's launch prompt, or from a route ID embedded in the swarm roster name. Oth
 `null`.
 
 **Hook events.** `agr hook post-tool --host agy` appends the same records as they happen.
+The hook reads the documented `result` field, and `toolResult` or `tool_response` from older versions.
 The `source` is `hook:PostToolUse:<tool>` and `at` is the hook time:
 
 - `invoke_subagent` → `started` for each returned child `conversationId`. If the call

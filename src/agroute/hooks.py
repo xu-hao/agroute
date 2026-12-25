@@ -46,8 +46,6 @@ _AGR_PLAN_RE = re.compile(r"\bplan\b")
 _MODEL_FLAG_RE = re.compile(r"(?:--model(?:=|\s+)|-m\s+)['\"]?([A-Za-z0-9._:/-]+)['\"]?")
 _AGR_EXEC_RE = re.compile(r"(?:^|[\s/\"'])ag(?:r|route)\s+exec\b")
 _REMINDER_MAX_ROUTES = 8
-_CONVERSATION_ID_RE = re.compile(r'"conversationId"\s*:\s*"([^"\\]+)"')
-_CHILD_ID_RE = re.compile(r'"conversation_?[iI]d"\s*:\s*"([^"\\]+)"')
 
 
 def _infer_host(host: str | None, payload: dict) -> str:
@@ -919,15 +917,72 @@ def _handle_codex_close_agent(config, payload: dict, tool_args: dict, sid: str, 
 
 
 def _tool_result(payload: dict) -> object:
-    raw = payload.get("toolResult")
+    raw = payload.get("result")
+    if raw is None:
+        raw = payload.get("toolResult")
     if raw is None:
         raw = payload.get("tool_response")
     if isinstance(raw, str):
         try:
             return json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             return raw
     return raw
+
+
+def _tool_result_dicts(result: object, *, marker: str | None = None) -> list[dict]:
+    """Return top-level JSON objects from a parsed or plain-text tool result."""
+    if isinstance(result, dict):
+        return [result]
+    if isinstance(result, list):
+        return [item for item in result if isinstance(item, dict)]
+    if not isinstance(result, str) or "{" not in result:
+        return []
+    decoder = json.JSONDecoder()
+    if marker is None:
+        pos = result.find("{")
+        try:
+            obj, _ = decoder.raw_decode(result, pos)
+        except (ValueError, RecursionError):
+            return []
+        return [obj] if isinstance(obj, dict) else []
+
+    dicts: list[dict] = []
+    pos = 0
+    while True:
+        idx = result.find(marker, pos)
+        if idx == -1:
+            break
+        line_start = result.rfind("\n", 0, idx) + 1
+        line_end = result.find("\n", idx)
+        if line_end == -1:
+            break
+        if result[line_start:line_end] != marker:
+            pos = line_end + 1
+            continue
+        start = line_end + 1
+        while start < len(result) and result[start].isspace():
+            start += 1
+        try:
+            obj, end = decoder.raw_decode(result, start)
+        except (ValueError, RecursionError):
+            break
+        if isinstance(obj, dict):
+            dicts.append(obj)
+        pos = end
+    return dicts
+
+
+def _launched_subagent_ids(payload: dict, sid: str) -> list[str]:
+    """Return validated child conversation IDs from an invoke_subagent tool result."""
+    from .native_agy import valid_conversation_id
+
+    return list(dict.fromkeys(
+        c
+        for d in _tool_result_dicts(_tool_result(payload), marker="Created the following subagent:")
+        for c in (d.get("conversationId") or d.get("conversation_id"),)
+        if isinstance(c, str) and valid_conversation_id(c) and c != sid
+    ))
 
 
 def _append_agent_events(config, payload: dict, sid: str, events: list[dict], *, db_killed: set[str]) -> None:
@@ -981,31 +1036,25 @@ def _record_agy_post_tool_agent_events(
     result = _tool_result(payload)
     db_killed: set[str] = set()
     if tool_name == "invoke_subagent":
-        haystack = json.dumps(result) if isinstance(result, (dict, list)) else str(result or "")
-        child_ids = [c for c in dict.fromkeys(_CHILD_ID_RE.findall(haystack)) if valid_conversation_id(c)]
+        child_ids = _launched_subagent_ids(payload, sid)
         token = route_token(json.dumps(tool_args)) if len(child_ids) == 1 else None
         events = [
             agent_event(agent_id=c, owner_session_id=sid, event="started", source=source, at=now_iso,
                         route_id=token)
             for c in child_ids
-            if c != sid
         ]
     elif tool_name == "swarm":
         action = str(tool_args.get("action") or "").strip().lower()
         name = str(tool_args.get("name") or "").strip()
-        if isinstance(result, str) and "{" in result:
-            try:
-                result = json.loads(result[result.index("{"):])
-            except ValueError:
-                result = None
-        if action == "add" and isinstance(result, dict) and result.get("status") == "added":
-            cid = result.get("conversation_id")
-            model = result.get("model")
+        added = next((d for d in _tool_result_dicts(result) if d.get("status") == "added"), None)
+        if action == "add" and added is not None:
+            cid = added.get("conversation_id")
+            model = added.get("model")
             if not valid_conversation_id(cid) or cid == sid:
                 return
             events = [agent_event(
                 agent_id=cid, owner_session_id=sid, event="started", source=source, at=now_iso,
-                route_id=roster_route_id(result.get("name") or name),
+                route_id=roster_route_id(added.get("name") or name),
                 model=model if isinstance(model, str) and model else None,
             )]
         elif action == "kill" and name:
@@ -1079,15 +1128,10 @@ def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[s
         return {}
 
     if tool_name == "invoke_subagent":
-        raw_result = payload.get("toolResult") or payload.get("tool_response")
-        child_id = None
-        if isinstance(raw_result, dict):
-            child_id = raw_result.get("conversationId")
-        if not isinstance(child_id, str):
-            match = _CONVERSATION_ID_RE.search(json.dumps(raw_result) if isinstance(raw_result, dict) else str(raw_result))
-            child_id = match.group(1) if match else None
-        if not isinstance(child_id, str) or not child_id.strip():
+        child_ids = _launched_subagent_ids(payload, sid)
+        if len(child_ids) != 1:
             return {}
+        child_id = child_ids[0]
         link = link_native_launch(
             config,
             payload,
@@ -1260,13 +1304,8 @@ def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[s
     # 1. Backfill `owner_session` strictly from route-creation outputs (`agr plan` / `--switched-to`),
     # never from read/inspection commands or input arguments.
     if _invokes_route_creation(command_str):
-        output_haystack = json.dumps(
-            {
-                "tool_response": payload.get("tool_response"),
-                "toolResult": payload.get("toolResult"),
-            },
-            default=str,
-        )
+        result_val = _tool_result(payload)
+        output_haystack = result_val if isinstance(result_val, str) else json.dumps(result_val, default=str)
         input_ids = set(_ROUTE_ID_RE.findall(command_str))
         created_ids = set(_ROUTE_ID_RE.findall(output_haystack)) - input_ids
         if created_ids:
