@@ -1159,7 +1159,7 @@ def test_first_message_route_links_without_hook_and_enforces_strict_rules(
     _write_agent("ag_unknown", "do work\n\nagroute-route: route-000000000000")
     # 5. Wrong owner session -> does not link
     _write_agent("ag_wrong_sess", f"do work\n\nagroute-route: {r_other_sess}")
-    # 6. Two agents claiming the same route -> only one links, the other stays unrouted
+    # 6. Two agents claiming the same route -> both link, fold picks the running or latest
     _write_agent("ag_taken_1", f"do work\n\nagroute-route: {r_taken}")
     _write_agent("ag_taken_2", f"do work\n\nagroute-route: {r_taken}")
 
@@ -1197,7 +1197,7 @@ def test_first_message_route_links_without_hook_and_enforces_strict_rules(
     assert by_route_ended[r_ok]["run_state"] == "ended"
     assert by_route_ended[r_quoted]["run_state"] == "ended"
 
-    # Competing first-message agents: neither links
+    # Two agents claiming the same route -> both link
     from agroute.routes import load_repository_routes
     agents_detail: list[dict] = []
     load_repository_routes(root, router.config.state_root, "repo", agents_detail_out=agents_detail)
@@ -1211,7 +1211,7 @@ def test_first_message_route_links_without_hook_and_enforces_strict_rules(
     assert by_agent["ag_taken_2"]["route_id"] == r_taken
 
 
-def test_recorded_hook_and_other_host_links_preserved_without_owner_session(repo, monkeypatch, capsys):
+def test_recorded_hook_link_preserved_without_owner_session(repo, monkeypatch, capsys):
     from agroute.routes import load_repository_routes
     root, _, router, _ = repo
     dec = {"decision_id": "c" * 64, "chosen": {"model": "claude/claude-opus-5-5", "effort": "high"}}
@@ -1264,7 +1264,7 @@ def test_oversized_first_line_negative_answer_is_cached(runtime):
 
 @pytest.mark.parametrize("first_finished,second_finished", [(True, False), (True, True), (False, True)])
 @pytest.mark.parametrize("mode", ["both_first_msg", "both_first_msg_reversed", "first_hook", "second_hook"])
-def test_first_message_retry_and_fold_matches_hook_records(
+def test_first_message_retry_and_fold_behavior(
     runtime, repo, monkeypatch, capsys, mode, first_finished, second_finished
 ):
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(runtime.projects.parent))
@@ -1292,6 +1292,7 @@ def test_first_message_retry_and_fold_matches_hook_records(
 
     snap = router.snapshot(all_repos=False)
     by_route = {r["route_id"]: r for r in snap["routes"]}
+    # A foreground completed hook also writes agroute-route-ended-v1 on the route, unlike a subagent meta file.
     expected_state = (
         "ended"
         if (first_finished and second_finished) or (second_finished and mode == "second_hook")
@@ -1300,4 +1301,47 @@ def test_first_message_retry_and_fold_matches_hook_records(
     assert by_route[r_retry]["run_state"] == expected_state
     assert by_route[r_later]["run_state"] == "planned"
     assert snap["unrouted_agents"] == []
+
+
+def test_first_message_link_survives_attach_with_another_session(runtime, repo, monkeypatch):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(runtime.projects.parent))
+    monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(runtime.state))
+    monkeypatch.setattr("agroute.native_claude.ClaudeNativeTracker._live_sessions", lambda self: {SESSION: time.time() - 60})
+    _, _, router, _ = repo
+    dec = {"decision_id": "e" * 64, "chosen": {"model": "claude/claude-opus-5-5", "effort": "high"}}
+    r_id = router.plan("claude", dec, prompt="attach", session_id=SESSION)["route_id"]
+    meta_path = runtime.meta("ag_attach", session=SESSION)
+    transcript = meta_path.parent / "agent-ag_attach.jsonl"
+    transcript.write_text(
+        json.dumps({"type": "user", "message": {"role": "user", "content": f"work\n\nagroute-route: {r_id}"}}) + "\n",
+        encoding="utf-8",
+    )
+    from agroute.cli import main as cli_main
+    monkeypatch.chdir(repo[0])
+    assert cli_main(["attach", r_id, "--session-id", OTHER_SESSION]) == 0
+    snap = router.snapshot(all_repos=False)
+    by_route = {r["route_id"]: r for r in snap["routes"]}
+    assert by_route[r_id]["run_state"] == "running"
+    assert snap["unrouted_agents"] == []
+
+
+def test_hook_route_takes_precedence_over_first_message(runtime, repo, monkeypatch, capsys):
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(runtime.projects.parent))
+    monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(runtime.state))
+    monkeypatch.setattr("agroute.native_claude.ClaudeNativeTracker._live_sessions", lambda self: {SESSION: time.time() - 60})
+    _, _, router, _ = repo
+    dec = {"decision_id": "f" * 64, "chosen": {"model": "claude/claude-opus-5-5", "effort": "high"}}
+    r_hook = router.plan("claude", dec, prompt="hook", session_id=SESSION)["route_id"]
+    r_first = router.plan("claude", dec, prompt="first", session_id=SESSION)["route_id"]
+    meta_path = runtime.meta("ag_prec", session=SESSION)
+    transcript = meta_path.parent / "agent-ag_prec.jsonl"
+    transcript.write_text(
+        json.dumps({"type": "user", "message": {"role": "user", "content": f"work\n\nagroute-route: {r_first}"}}) + "\n",
+        encoding="utf-8",
+    )
+    _hook(monkeypatch, capsys, repo, "post-tool", _agent_post("async_launched", agent_id="ag_prec", token=r_hook))
+    snap = router.snapshot(all_repos=False)
+    by_route = {r["route_id"]: r for r in snap["routes"]}
+    assert by_route[r_hook]["run_state"] == "running"
+    assert by_route[r_first]["run_state"] == "planned"
 
