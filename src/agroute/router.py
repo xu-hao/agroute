@@ -620,7 +620,7 @@ class Router:
             }
             agents_out[name] = state_for_output(agents_out[name])
             due, _ = automatic_wait(self.config, name, store["agents"][name], now_dt)
-            if due is not None:
+            if due is not None and cfg["enabled"]:
                 agents_out[name]["automatic_check_due"] = format_timestamp(due)
         return {
             "format": "agroute-usage-snapshot-v1",

@@ -706,8 +706,8 @@ When a budget is active, candidates without a rate card or `usd_per_mtok` are ex
 
 `agr usage show` and `agr models` expose agent-level `monthly_cost_usd` and
 `weekly_cost_usd`, plus per-model `cost_per_credit`, `credit_budget`, and `credit_calibration`.
-While a failed automatic usage check makes the next one wait, the agent's entry also has
-`automatic_check_due` (UTC time).
+`agr usage show` also gives each enabled agent `automatic_check_due` (UTC time) while a failed automatic
+usage check makes the next one wait; `agr models` does not.
 `agr usage show` also exposes per-agent `quota_limits` (configured percentage cutoffs,
 `host_reserve_pct`, `min_remaining_credit_usd`, `host_reserve_credit_usd`, and
 `exclude_quota_groups`), `host_credit_calibration` (`is_host=True` pool summaries alongside

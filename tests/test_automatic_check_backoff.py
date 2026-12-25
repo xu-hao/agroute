@@ -55,6 +55,13 @@ def _project(tmp_path: Path, monkeypatch, *, output: str = "simulated usage fail
     return proj, count
 
 
+def _agr_env() -> dict:
+    """The environment of an agr subprocess, which runs the agroute source under test (not the venv's install)."""
+    import agroute
+
+    return {**os.environ, "PYTHONPATH": str(Path(agroute.__file__).resolve().parents[1])}
+
+
 def _starts(count: Path) -> int:
     return len(count.read_text().splitlines()) if count.exists() else 0
 
@@ -91,14 +98,14 @@ def _store_file(proj: Path) -> Path:
 def test_failed_automatic_checks_wait_longer_each_time_up_to_thirty_minutes(tmp_path, monkeypatch):
     proj, count = _project(tmp_path, monkeypatch)
     starts = []
-    for second in range(0, 3601, 60):
+    for second in range(0, 3781, 60):
         before = _starts(count)
         _tick(proj, second)
         _tick(proj, second)  # a second open screen at the same moment waits as well
         if _starts(count) > before:
             starts.append(second)
-    # Waits of 60, 120, 240, 480 and 960 seconds, then 1800 (the 30-minute limit).
-    assert starts == [0, 60, 180, 420, 900, 1860]
+    # Waits of 60, 120, 240, 480 and 960 seconds, then 1800 (the 30-minute limit, not 1920).
+    assert starts == [0, 60, 180, 420, 900, 1860, 3660]
 
 
 def test_a_changed_login_starts_the_automatic_check_at_once(tmp_path, monkeypatch):
@@ -169,6 +176,11 @@ def test_the_usage_store_keeps_only_probe_keys_that_v0_17_0_reads(tmp_path, monk
     '{"failed_at": "not a time", "failures": 1}',
     '{"failed_at": "2026-12-25T10:00:00", "failures": 1}',
     '{"failed_at": "2026-12-25T10:00:00Z", "failures": 0}',
+    '{"failed_at": "99999999999999999999", "failures": 1}',
+    '{"failed_at": "253402300800", "failures": 1}',
+    '{"failed_at": "9999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999999", "failures": 1}',
+    '{"failed_at": "9999-12-31T23:59:59-23:59", "failures": 1}',
+    '{"failed_at": "0001-01-01T00:00:00+23:59", "failures": 1}',
 ])
 def test_a_damaged_lock_record_means_no_wait(tmp_path, monkeypatch, content):
     proj, count = _project(tmp_path, monkeypatch)
@@ -204,7 +216,7 @@ def test_agr_candidates_runs_its_check_during_a_wait(tmp_path, monkeypatch):
     before = _starts(count)
     subprocess.run(
         [_agr_bin(), "candidates", "--host", "claude", "--json"],
-        cwd=proj, env=dict(os.environ), capture_output=True, text=True, timeout=120,
+        cwd=proj, env=_agr_env(), capture_output=True, text=True, timeout=120,
     )
     assert _starts(count) > before
 
@@ -219,14 +231,18 @@ async def test_quotas_view_names_the_next_automatic_check(tmp_path, monkeypatch)
     proj, _ = _project(tmp_path, monkeypatch)
     router = Router(project=proj)
     router.tui_probe(manual=False, now=_iso(0))
-    app = build_app(lambda: router.snapshot(all_repos=False, now=_iso(10)), refresh_interval=3600)
+    app = build_app(
+        lambda: router.snapshot(all_repos=False, now=_iso(10)),
+        probe_factory=lambda manual: router.tui_probe(manual, now=_iso(10)),
+        refresh_interval=3600,
+    )
     async with app.run_test(size=(80, 24)) as pilot:
         await settle(app, pilot)
         await pilot.press("u")
         await settle(app, pilot)
         text = str(app.query_one("#route-status", Static).render())
-        assert text == "next automatic check: claude 10:01 UTC (P: now)"
-        assert len(text) <= 80
+        assert text.startswith("next automatic check: claude 10:01 UTC (P: now) · ")  # the wait comes first
+        assert "showing" in text  # and the usual status line stays after it
 
 
 @pytest.mark.asyncio
@@ -279,17 +295,109 @@ def test_a_success_by_ingest_ends_the_wait_and_a_later_failure_waits_sixty_secon
     assert _starts(count) == 5
 
 
-def test_the_wait_starts_when_the_failed_check_ends(tmp_path, monkeypatch):
+def test_the_wait_is_dated_when_the_failed_check_ends(tmp_path, monkeypatch):
     import agroute.usage as usage
+    from agroute.router import Router
 
-    # A check that starts at 0 seconds and takes 61 seconds to fail.
-    monkeypatch.setattr(usage, "_check_ended_at", lambda now: usage._now_utc(now) + timedelta(seconds=61))
+    # The clock moves while the check runs: the check takes 61 seconds, and the screen reads the clock.
+    clock = {"now": T0}
+    real_now = usage._now_utc
+    monkeypatch.setattr(usage, "_now_utc", lambda now=None: clock["now"] if now is None else real_now(now))
+    real_probe = usage._probe_one_agent
+
+    def slow_probe(*args, **kwargs):
+        try:
+            return real_probe(*args, **kwargs)  # the fake check fails
+        finally:
+            clock["now"] += timedelta(seconds=61)
+
+    monkeypatch.setattr(usage, "_probe_one_agent", slow_probe)
+    proj, count = _project(tmp_path, monkeypatch)
+    Router(project=proj).tui_probe(manual=False)  # starts at 0 seconds, fails at 61
+    assert _starts(count) == 1
+    Router(project=proj).tui_probe(manual=False)  # at 61 seconds: a wait from the start would be over at 60
+    assert _starts(count) == 1
+    clock["now"] = T0 + timedelta(seconds=120)
+    Router(project=proj).tui_probe(manual=False)
+    assert _starts(count) == 1
+    clock["now"] = T0 + timedelta(seconds=121)  # 60 seconds after the end of the failed check
+    Router(project=proj).tui_probe(manual=False)
+    assert _starts(count) == 2
+
+
+def test_a_wait_that_passes_the_last_representable_time_does_not_raise(tmp_path, monkeypatch):
+    from agroute.router import Router
+
+    proj, count = _project(tmp_path, monkeypatch)
+    _tick(proj, 0)  # the store shows a failure
+    _lock_file(proj).write_text(json.dumps({"failed_at": "9999-12-31T23:59:40Z", "failures": 1}), encoding="utf-8")
+    end = "9999-12-31T23:59:50Z"
+    Router(project=proj).tui_probe(manual=False, now=end)  # must not raise
+    assert _starts(count) == 1  # the wait holds to the end of time
+    assert Router(project=proj).usage_show("claude", now=end)["agents"]["claude"]  # must not raise
+
+
+def test_a_failed_agr_candidates_check_waits_for_the_next_automatic_check(tmp_path, monkeypatch):
+    proj, count = _project(tmp_path, monkeypatch, candidates=True)
+    subprocess.run(
+        [_agr_bin(), "candidates", "--host", "claude", "--json"],
+        cwd=proj, env=_agr_env(), capture_output=True, text=True, timeout=120,
+    )
+    failed = _starts(count)
+    assert failed >= 1  # the check that agr candidates runs fails
+    _tick(proj)  # the real clock: the failure of agr candidates makes the screen wait
+    assert _starts(count) == failed
+
+
+def test_a_timed_out_automatic_check_waits_like_a_failed_one(tmp_path, monkeypatch):
+    import agroute.usage as usage
+    from agroute.validation import AgRouteError, AgRouteProbeTimeoutError
+
+    real_probe = usage._probe_one_agent
+
+    def timed_out(*args, **kwargs):
+        try:
+            real_probe(*args, **kwargs)  # the fake check fails, and the store shows it
+        except AgRouteError:
+            pass
+        raise AgRouteProbeTimeoutError("usage probe: claude timed out after 15 seconds")
+
+    monkeypatch.setattr(usage, "_probe_one_agent", timed_out)
     proj, count = _project(tmp_path, monkeypatch)
     _tick(proj, 0)
     assert _starts(count) == 1
-    _tick(proj, 61)  # the check has ended: a wait from its start would be over at 60 seconds
+    _tick(proj, 30)  # a timeout is a failure: the next automatic check waits 60 seconds
     assert _starts(count) == 1
-    _tick(proj, 120)
-    assert _starts(count) == 1
-    _tick(proj, 121)  # 60 seconds after the end of the failed check
+    _tick(proj, 60)
     assert _starts(count) == 2
+
+
+@pytest.mark.asyncio
+async def test_a_screen_without_probes_names_no_automatic_check(tmp_path, monkeypatch):
+    from textual.widgets import Static
+
+    from agroute.router import Router
+    from agroute.tui import build_app
+
+    proj, _ = _project(tmp_path, monkeypatch)
+    router = Router(project=proj)
+    router.tui_probe(manual=False, now=_iso(0))
+    assert router.usage_show("claude", now=_iso(10))["agents"]["claude"]["automatic_check_due"] == _iso(60)
+    app = build_app(lambda: router.snapshot(all_repos=False, now=_iso(10)), refresh_interval=3600)  # --no-probe
+    async with app.run_test(size=(80, 24)) as pilot:
+        await settle(app, pilot)
+        await pilot.press("u")
+        await settle(app, pilot)
+        assert "next automatic check" not in str(app.query_one("#route-status", Static).render())
+
+
+def test_a_disabled_agent_has_no_automatic_check_due(tmp_path, monkeypatch):
+    from agroute.router import Router
+
+    proj, _ = _project(tmp_path, monkeypatch)
+    _tick(proj, 0)
+    _tick(proj, 60)  # two failures: a wait is recorded
+    assert Router(project=proj).usage_show("claude", now=_iso(70))["agents"]["claude"]["automatic_check_due"] == _iso(180)
+    config = proj / "agroute.toml"
+    config.write_text(config.read_text(encoding="utf-8").replace("[agents.claude]\n", "[agents.claude]\nenabled = false\n", 1), encoding="utf-8")
+    assert "automatic_check_due" not in Router(project=proj).usage_show("claude", now=_iso(70))["agents"]["claude"]

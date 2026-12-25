@@ -734,13 +734,9 @@ def _emit_wait_notice(agent_name: str) -> None:
             sys.stderr.flush()
 
 
-def _check_ended_at(now):
-    return _now_utc(now)
-
-
 def failed_check_wait(now, count: int) -> dict:
     """The lock-record fields of a failed check, dated when the check ends (#362)."""
-    return {"failed_at": format_timestamp(_check_ended_at(now)), "failures": count}
+    return {"failed_at": format_timestamp(_now_utc(now)), "failures": count}
 
 
 def recorded_wait(record, now_dt):
@@ -753,12 +749,15 @@ def recorded_wait(record, now_dt):
         return None, 0
     try:
         failed_at = parse_timestamp(failed_at, "failed_at")
-    except AgRouteError:
+    except (AgRouteError, *INVALID_TIME_ERRORS):
         return None, 0
     if failed_at > now_dt:
         return None, 0
     wait = min(AUTOMATIC_CHECK_MAX_SECONDS, AUTOMATIC_CHECK_SECONDS * 2 ** min(failures - 1, 5))
-    due = failed_at + timedelta(seconds=wait)
+    try:
+        due = failed_at + timedelta(seconds=wait)
+    except OverflowError:  # past the last representable time: the wait holds to the end of time
+        due = datetime.max.replace(tzinfo=timezone.utc)
     return (due if due > now_dt else None), failures
 
 

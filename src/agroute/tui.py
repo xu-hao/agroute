@@ -2248,9 +2248,10 @@ def build_app(
                 f"{agent_summary} · showing {self._visible_route_count}/{self._total_route_count} routes · "
                 f"read {snapshot.get('captured_at', '—')}"
             )
-            waiting = _automatic_check_wait(snapshot.get("agents") or {})
+            # A screen without probes never checks, so it names no automatic check.
+            waiting = _automatic_check_wait(snapshot.get("agents") or {}) if probe_factory is not None else ""
             if self._view == "quotas" and waiting:
-                self._message = waiting
+                self._message = f"{waiting} · {self._message}"
             status = self._main_widget("#route-status", Static)
             if status is not None:
                 status.update(self._message)
