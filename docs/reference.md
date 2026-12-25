@@ -813,7 +813,11 @@ Individual malformed buckets or rows are isolated as `status = "invalid"` with `
 while sibling buckets in the same report still apply. A
 partial or failed report keeps existing valid tiers. `agr usage clear` (with `--agent X`
 or across all agents) also removes the cleared agent entries from the shared live usage cache
-(`$XDG_DATA_HOME/agroute/live_usage_cache.json`).
+(`$XDG_DATA_HOME/agroute/live_usage_cache.json`). Concurrent `agr` commands that need fresh
+usage for the same agent serialize on a per-agent `flock` lock alongside the shared live usage
+cache (or in `state_root` when the shared cache is disabled); waiting callers reuse the resulting
+fresh evidence or failure reason, while explicit `agr usage probe` always runs a new check after
+any in-flight probe finishes.
 
 A refresh has at most two attempts, each bounded to 15 seconds for a custom `usage_probe_cmd`,
 Codex RPC, or Antigravity `/usage` probe; the built-in Claude `/usage` probe and the Claude
