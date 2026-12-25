@@ -41,6 +41,7 @@ from .validation import AgRouteError, format_timestamp, registered_agents
 
 _SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,256}$")
 _ROUTE_ID_RE = re.compile(r"\broute-[0-9a-f]{12}\b")
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _AGR_BIN_RE = re.compile(r"(?:^|[\s/\"'])ag(?:r|route)\b")
 _AGR_PLAN_RE = re.compile(r"\bplan\b")
 _MODEL_FLAG_RE = re.compile(r"(?:--model(?:=|\s+)|-m\s+)['\"]?([A-Za-z0-9._:/-]+)['\"]?")
@@ -864,23 +865,43 @@ def _handle_codex_spawn_agent(config, payload: dict, tool_args: dict, sid: str, 
     }])})
 
 
-def _codex_routes_for_agent(state_roots, agent_id: str) -> dict[Path, set[str]]:
-    """For each state root, the Codex route IDs with a stored agent event for `agent_id`."""
+def _codex_routes_for_agent(routes_by_sr: dict[Path, set[str]], agent_id: str) -> dict[Path, set[str]]:
+    """For each state root, the Codex route IDs with any agent event or attach record naming `agent_id`."""
     found: dict[Path, set[str]] = {}
-    for sr in dict.fromkeys(state_roots):
+    for sr, rids in routes_by_sr.items():
+        if not rids:
+            continue
         try:
             with indexed_store(sr) as db:
-                if db is not None:
-                    rids = {
-                        rid
-                        for (rid,) in db.execute(
-                            "SELECT DISTINCT route_id FROM indexed "
-                            "WHERE kind='agent' AND host='codex' AND agent=? AND route_id IS NOT NULL",
-                            (agent_id,),
+                if db is None:
+                    continue
+                matched = {
+                    rid
+                    for (rid,) in db.execute(
+                        "SELECT DISTINCT route_id FROM indexed "
+                        "WHERE kind='agent' AND host='codex' AND agent=? AND route_id IS NOT NULL",
+                        (agent_id,),
+                    )
+                }
+                ordered = sorted(rids)
+                attach_seqs: list[int] = []
+                for start in range(0, len(ordered), 500):
+                    batch = ordered[start : start + 500]
+                    marks = ",".join("?" for _ in batch)
+                    attach_seqs.extend(
+                        seq
+                        for (seq,) in db.execute(
+                            f"SELECT sequence FROM indexed WHERE kind='attach' AND route_id IN ({marks})",
+                            batch,
                         )
-                    }
-                    if rids:
-                        found[sr] = rids
+                    )
+                if attach_seqs:
+                    for rec in read_events(db, attach_seqs).values():
+                        rid = rec.get("route_id")
+                        if isinstance(rid, str) and rec.get("subagent_id") == agent_id:
+                            matched.add(rid)
+                if matched:
+                    found[sr] = matched
         except RouteStoreError:
             continue
     return found
@@ -899,9 +920,10 @@ def _handle_codex_close_agent(config, payload: dict, tool_args: dict, sid: str, 
     closed_id = _first_nonempty_str(tool_args, ("id", "agent_id", "agentId", "target", "subagent_id"))
     if closed_id is None:
         closed_id = _first_nonempty_str(_codex_tool_response_dict(payload), ("agent_id", "agentId", "id", "target"))
-    agent_routes = (
-        _codex_routes_for_agent((item[1] for item in all_routes), closed_id) if closed_id is not None else {}
-    )
+    routes_by_sr: dict[Path, set[str]] = {}
+    for _, sr, route in all_routes:
+        routes_by_sr.setdefault(sr, set()).add(route["route_id"])
+    agent_routes = _codex_routes_for_agent(routes_by_sr, closed_id) if closed_id is not None else {}
     tokens = route_tokens_in(tool_args)
     if tokens:
         chosen = _codex_select_single_route(open_routes, sid=sid, tokens=tokens, require_owner=False, unlinked_only=False)
@@ -936,9 +958,7 @@ def _handle_codex_close_agent(config, payload: dict, tool_args: dict, sid: str, 
     by_sr: dict[Path, tuple[Path, list[dict]]] = {}
     for cr, sr, route in targets:
         recs = by_sr.setdefault(sr, (cr, []))[1]
-        if closed_id is not None and (
-            closed_id == route.get("agent_id") or route["route_id"] in agent_routes.get(sr, ())
-        ):
+        if closed_id is not None and _UUID_RE.fullmatch(closed_id):
             recs.append(codex_agent_event(
                 agent_id=closed_id,
                 owner_session_id=sid,

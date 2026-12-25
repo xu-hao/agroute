@@ -4,8 +4,9 @@
 
 - **Keep other Codex agents of a route working when `close_agent` closes one (#374).**
   Closing one Codex agent of a route stopped the other working agents on that route from counting
-  as working. When `close_agent` names a known agent ID, `agr` now records that agent's end so
-  sibling agents keep working until the last one ends.
+  as working, and closing an earlier linked agent could miss its route. When `close_agent` names a
+  Codex agent UUID, `agr` now matches every stored agent or launch link for that route and records
+  that agent's end so sibling agents keep working until the last one ends.
 
 - **One state for every agent, and a states screen (#353).** Every route that `agr` planned now has one
   of 19 states, such as `working`, `finished`, `clean`, `abandoned` or `expired`, derived in one place

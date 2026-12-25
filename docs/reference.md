@@ -2809,17 +2809,16 @@ piping or updated runtime hooks; `hooks/hooks.json` registers `Bash|Agent|spawn_
   `agroute-route-attach-v1` only when a single `agroute-route: route-<12 hex>` token in
   `tool_input` (`prompt` or `message`) or a unique unlinked open Codex route matches.
 - **`close_agent` (`agr hook post-tool`)**: matches `id` (`agent_id` / `target` / `subagent_id`)
-  against routes carrying a matching `subagent_id`, `agent_id`, stored Codex agent event, or
-  `agent_path` route suffix, and writes `agroute-route-ended-v1` (`reason = "agent_close"`) on the
-  matching open route. When the closed ID matches a known agent for that route (its linked
-  `agent_id` or a stored Codex agent event), the hook also records that agent's
-  `agroute-agent-event-v1` `ended` event so other working agents of the same route keep working.
-  When the closed ID is an agent path or task name that does not match a known agent ID, only the
-  route end is written; with two agents on the route, that ends the route as before. If the
-  closed ID already matches an ended or closed route, `close_agent` changes nothing. Only when no
-  route (open or ended) matches that ID does `close_agent` fall back to ending an unlinked open
-  Codex `spawn_agent` route, and only when **exactly one** candidate matches, never picking the
-  newest ambiguous route.
+  against routes carrying a matching `subagent_id`, `agent_id`, stored Codex agent event, stored
+  `spawn_agent` attach record, or `agent_path` route suffix, and writes `agroute-route-ended-v1`
+  (`reason = "agent_close"`) on the matching open route. When the closed ID is a UUID (a Codex
+  thread ID), the hook also records that agent's `agroute-agent-event-v1` `ended` event so other
+  working agents of the same route (whether stored, attach-only, or seen only by the runtime scan)
+  keep working. When the closed ID is an agent path or task name, only the route end is written;
+  with two agents on the route, that ends the route as before. If the closed ID already matches an
+  ended or closed route, `close_agent` changes nothing. Only when no route (open or ended) matches
+  that ID does `close_agent` fall back to ending an unlinked open Codex `spawn_agent` route, and
+  only when **exactly one** candidate matches, never picking the newest ambiguous route.
 - **Outcome recording:** coordinators still record the task outcome and measured usage via
   `howhard observe` or `agr close` (enforced once on `Stop` when `stop_hook_active` is false).
 

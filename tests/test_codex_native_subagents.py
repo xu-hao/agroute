@@ -613,8 +613,10 @@ def test_codex_close_one_agent_keeps_second_agent_working(tmp_path, monkeypatch,
         now="2026-12-01T00:01:00Z",
     )["route_id"]
 
+    u1 = "00000000-0000-4000-8000-000000000001"
+    u2 = "00000000-0000-4000-8000-000000000002"
     hook_args = ["post-tool", "--host", "codex", "--config", str(cfg), "--no-user-config"]
-    for aid in ("agent-two-1", "agent-two-2"):
+    for aid in (u1, u2):
         assert _run_hook(
             monkeypatch,
             capsys,
@@ -643,7 +645,7 @@ def test_codex_close_one_agent_keeps_second_agent_working(tmp_path, monkeypatch,
                 ),
                 **({"owner_process": owner_proc} if owner_proc else {}),
             }
-            for aid, at in (("agent-two-1", "2026-12-01T00:01:10Z"), ("agent-two-2", "2026-12-01T00:01:11Z"))
+            for aid, at in ((u1, "2026-12-01T00:01:10Z"), (u2, "2026-12-01T00:01:11Z"))
         ],
     )
 
@@ -667,9 +669,9 @@ def test_codex_close_one_agent_keeps_second_agent_working(tmp_path, monkeypatch,
             now=when,
         ) == {}
 
-    # Close the latest attached agent (agent-two-2); agent-two-1 must keep working.
-    close_at("agent-two-2", "2026-12-01T00:02:00Z")
-    for extra in ([], ["--all"]):
+    # Close the latest attached agent (u2); u1 must keep working.
+    close_at(u2, "2026-12-01T00:02:00Z")
+    for extra in ([], ["--all"], ["--limit", "1"]):
         snap, row = snapshot(extra)
         assert row["route_status"] == "routed"
         assert row["state"] == "working"
@@ -680,9 +682,9 @@ def test_codex_close_one_agent_keeps_second_agent_working(tmp_path, monkeypatch,
         assert snap["state_counts"]["states"]["working"] == 1
         assert snap["state_counts"]["states"]["exited"] == 0
 
-    # Close the remaining agent (agent-two-1); the route must now end.
-    close_at("agent-two-1", "2026-12-01T00:03:00Z")
-    for extra in ([], ["--all"]):
+    # Close the remaining agent (u1); the route must now end.
+    close_at(u1, "2026-12-01T00:03:00Z")
+    for extra in ([], ["--all"], ["--limit", "1"]):
         snap, row = snapshot(extra)
         assert row["route_status"] == "done"
         assert row["state"] == "exited"
@@ -693,13 +695,13 @@ def test_codex_close_one_agent_keeps_second_agent_working(tmp_path, monkeypatch,
         assert snap["state_counts"]["states"]["working"] == 0
         assert snap["state_counts"]["states"]["exited"] == 1
 
-    # Resuming agent-two-1 after close makes the route work again, and closing it ends it again.
+    # Resuming u1 after close makes the route work again, and closing it ends it again.
     append_route_records(
         router.config.state_root,
         [
             {
                 **agent_event(
-                    agent_id="agent-two-1",
+                    agent_id=u1,
                     owner_session_id="thread-two",
                     event="started",
                     source="hook:PostToolUse:send_input",
@@ -716,7 +718,7 @@ def test_codex_close_one_agent_keeps_second_agent_working(tmp_path, monkeypatch,
     assert row["run_state"] == "running"
     assert snap["running_verified_count"] == 1
 
-    close_at("agent-two-1", "2026-12-01T00:05:00Z")
+    close_at(u1, "2026-12-01T00:05:00Z")
     snap, row = snapshot()
     assert row["route_status"] == "done"
     assert row["state"] == "exited"
@@ -770,7 +772,7 @@ def test_codex_close_agent_by_path_or_task_name_ends_route_with_thread_id(
         [
             {
                 **agent_event(
-                    agent_id="thread-child-1",
+                    agent_id="00000000-0000-4000-8000-000000000010",
                     owner_session_id="thread-alias",
                     event="started",
                     source="hook:PostToolUse:spawn_agent",
@@ -795,13 +797,15 @@ def test_codex_close_agent_by_path_or_task_name_ends_route_with_thread_id(
         now="2026-12-01T00:02:00Z",
     ) == {}
 
-    for extra in ([], ["--all"]):
+    for extra in ([], ["--all"], ["--limit", "1"]):
         assert main(["list", "--json", *extra, "--config", str(cfg), "--no-user-config"]) == 0
         snap = json.loads(capsys.readouterr().out)
         row = next(r for r in snap["routes"] if r["route_id"] == r1)
         assert row["route_status"] == "done"
         assert row["state"] == "exited"
         assert row["run_state"] == "ended"
+        assert row["running_verified"] is False
+        assert snap["running_verified_count"] == 0
         assert snap["state_counts"]["states"]["working"] == 0
         assert snap["state_counts"]["states"]["exited"] == 1
 
@@ -816,6 +820,7 @@ def test_codex_close_agent_by_path_or_task_name_ends_route_with_thread_id(
 def test_codex_close_agent_queries_store_once_for_many_routes(tmp_path, monkeypatch):
     """Closing a Codex agent opens the route store a constant number of times even with 300 routes."""
     import agroute.hooks as hooks_mod
+    import agroute.route_store as route_store_mod
     from agroute.native_codex import agent_event
     from agroute.routes import ROUTE_CLOSE_FORMAT
 
@@ -826,7 +831,8 @@ def test_codex_close_agent_queries_store_once_for_many_routes(tmp_path, monkeypa
     router = Router(cfg, project=repo, include_user_config=False)
     _seed_usage(router)
 
-    # Seed 299 closed routes and 1 open route linked to agent-many-last.
+    target_uuid = "00000000-0000-4000-8000-000000000300"
+    # Seed 299 closed routes and 1 open route linked to target_uuid.
     bulk: list[dict] = []
     for idx in range(300):
         rid = f"route-{idx:012x}"
@@ -854,7 +860,7 @@ def test_codex_close_agent_queries_store_once_for_many_routes(tmp_path, monkeypa
             })
         else:
             bulk.append(agent_event(
-                agent_id="agent-many-last",
+                agent_id=target_uuid,
                 owner_session_id="thread-many",
                 event="started",
                 source="hook:PostToolUse:spawn_agent",
@@ -863,15 +869,15 @@ def test_codex_close_agent_queries_store_once_for_many_routes(tmp_path, monkeypa
             ))
     append_route_records(router.config.state_root, bulk)
 
-    real_indexed = hooks_mod.indexed_store
+    real_connect = route_store_mod._connect
     calls = 0
 
-    def counting_indexed(state_root):
+    def counting_connect(*args, **kwargs):
         nonlocal calls
         calls += 1
-        return real_indexed(state_root)
+        return real_connect(*args, **kwargs)
 
-    monkeypatch.setattr(hooks_mod, "indexed_store", counting_indexed)
+    monkeypatch.setattr(route_store_mod, "_connect", counting_connect)
     assert hooks_mod.run_hook(
         router.config,
         "post-tool",
@@ -879,13 +885,357 @@ def test_codex_close_agent_queries_store_once_for_many_routes(tmp_path, monkeypa
             "thread_id": "thread-many",
             "cwd": str(repo),
             "tool_name": "close_agent",
-            "tool_input": {"id": "agent-many-last"},
+            "tool_input": {"id": target_uuid},
         }),
         host="codex",
         now="2026-12-01T00:03:00Z",
     ) == {}
     assert calls < 10, f"expected constant store connections, got {calls} for 300 routes"
     assert router.show_route("route-00000000012b", all_repos=False)["route_status"] == "done"
+
+
+def test_codex_close_attach_only_agent_keeps_working_sibling_and_protects_other_route(
+    tmp_path, monkeypatch, capsys
+):
+    """Covers review cases 1.10a, 1.10d, and 1.11 with UUIDs."""
+    from agroute.hooks import run_hook
+    from agroute.liveness import discover_owner_process
+    from agroute.native_codex import agent_event
+
+    _isolate_homes(monkeypatch, tmp_path)
+    repo, _, _ = _seed_repo(tmp_path)
+    cfg = repo / "agroute.toml"
+    monkeypatch.chdir(repo)
+    router = Router(cfg, project=repo, include_user_config=False)
+    _seed_usage(router)
+
+    r1 = router.plan(
+        "codex",
+        {"decision_id": "1" * 64, "chosen": {"model": "codex/gpt-6.2-sol", "effort": "high"}},
+        prompt="primary route",
+        session_id="thread-attach",
+        now="2026-12-01T00:01:00Z",
+    )["route_id"]
+    r2 = router.plan(
+        "codex",
+        {"decision_id": "2" * 64, "chosen": {"model": "codex/gpt-6.2-sol", "effort": "high"}},
+        prompt="unrelated unlinked route",
+        session_id="thread-attach",
+        now="2026-12-01T00:01:05Z",
+    )["route_id"]
+
+    u_work = "00000000-0000-4000-8000-000000000101"
+    u_att1 = "00000000-0000-4000-8000-000000000102"
+    u_att2 = "00000000-0000-4000-8000-000000000103"
+    owner_proc = discover_owner_process()
+    append_route_records(
+        router.config.state_root,
+        [
+            {
+                **agent_event(
+                    agent_id=u_work,
+                    owner_session_id="thread-attach",
+                    event="started",
+                    source="hook:PostToolUse:spawn_agent",
+                    at="2026-12-01T00:01:10Z",
+                    route_id=r1,
+                ),
+                **({"owner_process": owner_proc} if owner_proc else {}),
+            }
+        ],
+    )
+    hook_args = ["post-tool", "--host", "codex", "--config", str(cfg), "--no-user-config"]
+    for aid in (u_att1, u_att2):
+        assert _run_hook(
+            monkeypatch,
+            capsys,
+            hook_args,
+            {
+                "thread_id": "thread-attach",
+                "cwd": str(repo),
+                "tool_name": "spawn_agent",
+                "tool_input": {"message": f"work\n\nagroute-route: {r1}"},
+                "tool_response": {"agent_id": aid},
+            },
+        ) == (0, {})
+
+    # 1.10d / 1.11: closing the FIRST attach link (u_att1, overwritten in subagent_by_route by u_att2)
+    # must match r1 (never r2) and keep u_work working (1.10a).
+    assert run_hook(
+        router.config,
+        "post-tool",
+        json.dumps({
+            "thread_id": "thread-attach",
+            "cwd": str(repo),
+            "tool_name": "close_agent",
+            "tool_input": {"id": u_att1},
+        }),
+        host="codex",
+        now="2026-12-01T00:02:00Z",
+    ) == {}
+    for extra in ([], ["--all"], ["--limit", "1"]):
+        assert main(["list", "--json", *extra, "--config", str(cfg), "--no-user-config"]) == 0
+        snap = json.loads(capsys.readouterr().out)
+        by_id = {r["route_id"]: r for r in snap["routes"]}
+        if r1 in by_id:
+            assert by_id[r1]["route_status"] == "routed"
+            assert by_id[r1]["state"] == "working"
+            assert by_id[r1]["run_state"] == "running"
+        if r2 in by_id:
+            assert by_id[r2]["route_status"] == "routed"
+            assert by_id[r2]["state"] == "planned"
+        assert snap["state_counts"]["states"]["working"] == 1
+        assert snap["state_counts"]["states"]["planned"] == 1
+        assert snap["running_verified_count"] == 1
+
+
+def test_codex_close_agent_by_agent_event_without_attach(tmp_path, monkeypatch, capsys):
+    """Closing a UUID known only from a stored agent event matches its route and leaves unrelated routes open."""
+    from agroute.hooks import run_hook
+    from agroute.liveness import discover_owner_process
+    from agroute.native_codex import agent_event
+
+    _isolate_homes(monkeypatch, tmp_path)
+    repo, _, _ = _seed_repo(tmp_path)
+    cfg = repo / "agroute.toml"
+    monkeypatch.chdir(repo)
+    router = Router(cfg, project=repo, include_user_config=False)
+    _seed_usage(router)
+
+    r1 = router.plan(
+        "codex",
+        {"decision_id": "3" * 64, "chosen": {"model": "codex/gpt-6.2-sol", "effort": "high"}},
+        prompt="event only route",
+        session_id="thread-ev",
+        now="2026-12-01T00:01:00Z",
+    )["route_id"]
+    r2 = router.plan(
+        "codex",
+        {"decision_id": "4" * 64, "chosen": {"model": "codex/gpt-6.2-sol", "effort": "high"}},
+        prompt="unrelated unlinked route",
+        session_id="thread-ev",
+        now="2026-12-01T00:01:05Z",
+    )["route_id"]
+    u1 = "00000000-0000-4000-8000-000000000201"
+    owner_proc = discover_owner_process()
+    append_route_records(
+        router.config.state_root,
+        [
+            {
+                **agent_event(
+                    agent_id=u1,
+                    owner_session_id="thread-ev",
+                    event="started",
+                    source="hook:PostToolUse:spawn_agent",
+                    at="2026-12-01T00:01:10Z",
+                    route_id=r1,
+                ),
+                **({"owner_process": owner_proc} if owner_proc else {}),
+            }
+        ],
+    )
+    assert run_hook(
+        router.config,
+        "post-tool",
+        json.dumps({
+            "thread_id": "thread-ev",
+            "cwd": str(repo),
+            "tool_name": "close_agent",
+            "tool_input": {"id": u1},
+        }),
+        host="codex",
+        now="2026-12-01T00:02:00Z",
+    ) == {}
+    assert router.show_route(r1, all_repos=False)["route_status"] == "done"
+    assert router.show_route(r2, all_repos=False)["route_status"] == "routed"
+
+
+def test_codex_close_task_name_launch_by_uuid_ends_single_agent_route(tmp_path, monkeypatch, capsys):
+    """A single-agent task_name launch with no stored started event ends cleanly when closed by UUID."""
+    from agroute.hooks import run_hook
+
+    _isolate_homes(monkeypatch, tmp_path)
+    repo, _, _ = _seed_repo(tmp_path)
+    cfg = repo / "agroute.toml"
+    monkeypatch.chdir(repo)
+    router = Router(cfg, project=repo, include_user_config=False)
+    _seed_usage(router)
+
+    r1 = router.plan(
+        "codex",
+        {"decision_id": "5" * 64, "chosen": {"model": "codex/gpt-6.2-sol", "effort": "high"}},
+        prompt="task_name route",
+        session_id="thread-tn",
+        now="2026-12-01T00:01:00Z",
+    )["route_id"]
+    assert _run_hook(
+        monkeypatch,
+        capsys,
+        ["post-tool", "--host", "codex", "--config", str(cfg), "--no-user-config"],
+        {
+            "thread_id": "thread-tn",
+            "cwd": str(repo),
+            "tool_name": "spawn_agent",
+            "tool_input": {"message": f"run\n\nagroute-route: {r1}", "task_name": "runner"},
+            "tool_response": {"task_name": "/root/runner"},
+        },
+    ) == (0, {})
+    assert run_hook(
+        router.config,
+        "post-tool",
+        json.dumps({
+            "thread_id": "thread-tn",
+            "cwd": str(repo),
+            "tool_name": "close_agent",
+            "tool_input": {
+                "id": "00000000-0000-4000-8000-000000000301",
+                "message": f"agroute-route: {r1}",
+            },
+        }),
+        host="codex",
+        now="2026-12-01T00:02:00Z",
+    ) == {}
+    for extra in ([], ["--all"], ["--limit", "1"]):
+        assert main(["list", "--json", *extra, "--config", str(cfg), "--no-user-config"]) == 0
+        snap = json.loads(capsys.readouterr().out)
+        row = next(r for r in snap["routes"] if r["route_id"] == r1)
+        assert (row["route_status"], row["state"], row["run_state"], row["running_verified"]) == (
+            "done", "exited", "ended", False,
+        )
+        assert snap["running_verified_count"] == 0
+
+
+@pytest.mark.parametrize("case", ["1.9_two_runtime_only", "1.10c_attach_with_runtime"])
+def test_codex_close_runtime_only_siblings_and_attach_with_runtime_sibling(
+    tmp_path, monkeypatch, capsys, case
+):
+    """Closing one Codex UUID keeps a live runtime-scanned sibling working (review cases 1.9 and 1.10c)."""
+    import fcntl
+    from agroute.hooks import run_hook
+
+    codex_home = _isolate_homes(monkeypatch, tmp_path)
+    repo, _, _ = _seed_repo(tmp_path)
+    cfg = repo / "agroute.toml"
+    monkeypatch.chdir(repo)
+    router = Router(cfg, project=repo, include_user_config=False)
+    _seed_usage(router)
+
+    parent_id = "00000000-0000-4000-8000-000000000900"
+    u1 = "00000000-0000-4000-8000-000000000901"
+    u2 = "00000000-0000-4000-8000-000000000902"
+    r1 = router.plan(
+        "codex",
+        {"decision_id": ("6" if case.startswith("1.9") else "7") * 64, "chosen": {"model": "codex/gpt-6.2-sol", "effort": "high"}},
+        prompt="runtime siblings",
+        session_id=parent_id,
+        now="2026-12-01T00:01:00Z",
+    )["route_id"]
+
+    rollouts = codex_home / "sessions" / "2026" / "12" / "01"
+    rollouts.mkdir(parents=True)
+    locks = codex_home / "thread-writer-locks"
+    locks.mkdir(parents=True)
+
+    def write_rollout(tid: str, *, route_token: str | None = None) -> Path:
+        rp = rollouts / f"rollout-{tid}.jsonl"
+        lines = [
+            json.dumps({"type": "session_meta", "payload": {"id": tid}}),
+            json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1", "timestamp": "2026-12-01T00:01:10Z"}}),
+        ]
+        if route_token:
+            lines.append(
+                json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user", "content": f"agroute-route: {route_token}"}})
+            )
+        rp.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        return rp
+
+    parent_rp = write_rollout(parent_id)
+    u1_rp = write_rollout(u1, route_token=r1)
+    u2_rp = write_rollout(u2, route_token=r1)
+
+    con = sqlite3.connect(codex_home / "state_5.sqlite")
+    con.executescript(
+        """
+        CREATE TABLE threads (
+            id TEXT PRIMARY KEY,
+            rollout_path TEXT NOT NULL,
+            created_at INTEGER NOT NULL,
+            updated_at INTEGER NOT NULL,
+            source TEXT NOT NULL,
+            model TEXT,
+            reasoning_effort TEXT,
+            archived INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE thread_spawn_edges (
+            parent_thread_id TEXT NOT NULL,
+            child_thread_id TEXT NOT NULL,
+            status TEXT NOT NULL,
+            PRIMARY KEY (parent_thread_id, child_thread_id)
+        );
+        """
+    )
+    src = json.dumps({"subagent": {"thread_spawn": {"parent_thread_id": parent_id, "depth": 1}}})
+    con.executemany(
+        "INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+        [
+            (parent_id, str(parent_rp), 1796083270, 1796083270, "cli", "gpt-6.2-sol", "high", 0),
+            (u1, str(u1_rp), 1796083271, 1796083271, src, "gpt-6.2-sol", "high", 0),
+            (u2, str(u2_rp), 1796083272, 1796083272, src, "gpt-6.2-sol", "high", 0),
+        ],
+    )
+    con.executemany(
+        "INSERT INTO thread_spawn_edges VALUES (?, ?, ?)",
+        [(parent_id, u1, "open"), (parent_id, u2, "open")],
+    )
+    con.commit()
+    con.close()
+
+    held_locks = []
+    try:
+        for tid in (parent_id, u1, u2):
+            fh = open(locks / f"{tid}.lock", "w", encoding="utf-8")
+            fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+            held_locks.append(fh)
+
+        if case == "1.10c_attach_with_runtime":
+            assert _run_hook(
+                monkeypatch,
+                capsys,
+                ["post-tool", "--host", "codex", "--config", str(cfg), "--no-user-config"],
+                {
+                    "thread_id": parent_id,
+                    "cwd": str(repo),
+                    "tool_name": "spawn_agent",
+                    "tool_input": {"message": f"work\n\nagroute-route: {r1}"},
+                    "tool_response": {"agent_id": u1},
+                },
+            ) == (0, {})
+
+        assert run_hook(
+            router.config,
+            "post-tool",
+            json.dumps({
+                "thread_id": parent_id,
+                "cwd": str(repo),
+                "tool_name": "close_agent",
+                "tool_input": {"id": u1},
+            }),
+            host="codex",
+            now="2026-12-01T00:05:00Z",
+        ) == {}
+
+        for extra in ([], ["--all"], ["--limit", "1"]):
+            assert main(["list", "--json", *extra, "--config", str(cfg), "--no-user-config"]) == 0
+            snap = json.loads(capsys.readouterr().out)
+            row = next(r for r in snap["routes"] if r["route_id"] == r1)
+            assert row["route_status"] == "routed"
+            assert row["state"] == "working"
+            assert row["run_state"] == "running"
+            assert row["running_verified"] is True
+            assert snap["state_counts"]["states"]["working"] == 1
+    finally:
+        for fh in held_locks:
+            fh.close()
 
 
 def test_codex_hooks_manifest_covers_spawn_and_close_agent():
