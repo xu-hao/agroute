@@ -672,6 +672,19 @@ def test_the_state_counts_do_not_depend_on_the_limit(world):
         assert states[routes["scan", settlement]] == state, settlement
 
 
+@pytest.mark.parametrize("first", ["completed", "killed"])
+def test_an_agent_that_starts_again_and_is_lost_keeps_no_end_of_its_first_run(world, first):
+    route = world.plan()
+    world.record(world.event(route, "again-4", "started"), world.event(route, "again-4", "ended", reason=first))
+    world.ended(route, "completed" if first == "completed" else "subagent_kill")
+    world.record(
+        world.event(route, "again-4", "started", at="2026-12-01T11:10:00Z"),
+        world.event(route, "again-4", "ended", reason="owner_gone", at="2026-12-01T11:15:00Z", source="state:process"),
+    )
+    for limit in (None, 0):
+        assert world.snapshot(limit=limit)["state_counts"]["states"]["abandoned"] == 1, limit
+
+
 def test_an_abandoned_agent_is_not_counted_as_running(world):
     route = abandoned_after_session_end(world)
     snap = world.snapshot()

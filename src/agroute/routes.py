@@ -1601,6 +1601,9 @@ def close_plan_route(
     return result
 
 
+_NO_TIME = datetime.min.replace(tzinfo=timezone.utc)  # the time of a record without one
+
+
 def _event_time(raw) -> datetime:
     if isinstance(raw, str):
         try:
@@ -1608,7 +1611,7 @@ def _event_time(raw) -> datetime:
             return parsed if parsed.tzinfo else parsed.replace(tzinfo=timezone.utc)
         except ValueError:
             pass
-    return datetime.min.replace(tzinfo=timezone.utc)
+    return _NO_TIME
 
 
 class ScanTime(str):
@@ -2003,15 +2006,29 @@ def _settle_agents(states: dict, events: list[dict], processes: dict, alive) -> 
     return settled
 
 
-def _agent_ends(records) -> dict[tuple[str, str], list[tuple]]:
-    """`{(host, agent id): [(time, reason, None)]}` of the recorded agent ends."""
+def _agent_ends(records) -> tuple[dict[tuple[str, str], list[tuple]], dict[tuple[str, str], datetime]]:
+    """`({(host, agent id): [(time, reason, None)]}, {(host, agent id): time})`: the recorded ends of each
+    agent's latest run, and when that run started.
+    """
     ends: dict[tuple[str, str], list[tuple]] = {}
+    starts: dict[tuple[str, str], datetime] = {}
     for item in records:
-        if item.get("format") == AGENT_EVENT_FORMAT and item.get("event") == "ended":
-            host, agent_id = item.get("host"), item.get("agent_id")
-            if isinstance(host, str) and isinstance(agent_id, str):
-                ends.setdefault((host, agent_id), []).append((item.get("at"), item.get("reason"), None))
-    return ends
+        if item.get("format") == AGENT_EVENT_FORMAT:
+            key = (item.get("host"), item.get("agent_id"))
+            if not (isinstance(key[0], str) and isinstance(key[1], str)):
+                continue
+            if item.get("event") == "ended":
+                ends.setdefault(key, []).append((item.get("at"), item.get("reason"), None))
+            elif item.get("event") == "started":
+                starts[key] = max(starts.get(key, _NO_TIME), _event_time(item.get("at")))
+    return {
+        key: [end for end in found if _event_time(end[0]) >= starts.get(key, _NO_TIME)] for key, found in ends.items()
+    }, starts
+
+
+def _of_latest_run(at, agents, starts: dict) -> bool:
+    """Whether an end at `at` can be of the latest run of one of `agents`: not all of them started again since."""
+    return not agents or any(_event_time(at) >= starts.get(agent, _NO_TIME) for agent in agents)
 
 
 def _ends_one_agent(ended_record: dict, agents: list[dict], agent_ends: dict) -> bool:
@@ -2306,7 +2323,7 @@ class _Correlation:
         self.summaries, self.detail = summaries, detail
         self.alive = is_process_alive if alive is None else alive
         self.seen = seen  # agents the runtime scan reports as running
-        self.agent_ends = agent_ends or {}  # recorded ends, see `_agent_ends`
+        self.agent_ends, self.agent_starts = agent_ends or ({}, {})  # recorded, see `_agent_ends`
         self.stopped: set[tuple[str, str]] = set()  # agents a start record alone no longer shows as running
         self.obs_by_decision = obs_by_decision
         self.observations_by_id = observations_by_id
@@ -2520,7 +2537,9 @@ def _plan_routes(c: _Correlation, plans: list[dict]) -> list[dict]:
             end for a in linked_agents for end in c.agent_ends.get((a["host"], a["agent_id"]), ())
             if end[1] != "owner_gone"
         ]
-        if ended_record is not None:
+        if ended_record is not None and _of_latest_run(
+            ended_record.get("ended_at"), [(a["host"], a["agent_id"]) for a in linked_agents], c.agent_starts
+        ):
             recorded.append((ended_record.get("ended_at"), ended_record.get("reason"), ended_record.get("exit_code")))
         # Recorded ends come first; without one, what the runtime scan or the worker process shows.
         ends = recorded or [(a.get("at"), a.get("reason"), None) for a in route_agents if a["state"] == "ended"]
@@ -2928,6 +2947,7 @@ class _Store:
         # What the state of a route that a list read does not load is derived from; `load_state_facts` fills it.
         self.facts: dict[str, dict] = {}
         self.agent_ends: dict[int, tuple] = {}
+        self.agent_starts: dict[tuple[str, str], datetime] = {}  # the latest recorded start of each agent
         self.hook_started: set[tuple[str, str]] = set()
         self.hook_ended: set[tuple[str, str]] = set()
         self.session_processes: dict[tuple[str, str], list[dict]] = {}  # as `_session_processes` of all records
@@ -2982,6 +3002,8 @@ class _Store:
                 turn_txt, _, ev_name = (extra or "0:ended").partition(":")
                 t_num = int(turn_txt) if turn_txt.isdigit() else 0
                 rank = (_event_time(at), ev_name == "ended")
+                if ev_name == "started":
+                    self.agent_starts[ag_key] = max(self.agent_starts.get(ag_key, _NO_TIME), rank[0])
                 bucket = self.agent_buckets.setdefault(ag_key, [0, None, None])
                 if t_num > 0:
                     if t_num > bucket[0]:
@@ -3355,23 +3377,25 @@ class _Repository:
                     obs = self.observations_by_id.get(link, obs)
             grade = obs.get("outcome") if obs and obs.get("outcome") in OBSERVED_STATUSES else None
             close_status = facts.get("status") if route_id in store.closed else None
-            recorded = [
-                store.agent_ends[sequence]
-                for agent in store.route_agents.get(route_id, ())
-                for sequence in store.agents.get(agent, ())
-                if sequence in store.agent_ends and store.agent_ends[sequence][1] != "owner_gone"
+            agents = store.route_agents.get(route_id, ())
+            agent_ends = [
+                end for agent in agents for sequence in store.agents.get(agent, ())
+                if (end := store.agent_ends.get(sequence))
+                and _event_time(end[0]) >= store.agent_starts.get(agent, _NO_TIME)
             ]
+            recorded = [end for end in agent_ends if end[1] != "owner_gone"]
             recorded += [
-                (at, reason, code) for at, reason, code in facts.get("ends", ())
-                if not (reason == "completed" and (route_id, at) in wrong)
-            ][-1:]
+                (at, reason, code) for at, reason, code in [
+                    end for end in facts.get("ends", ()) if not (end[1] == "completed" and (route_id, end[0]) in wrong)
+                ][-1:] if _of_latest_run(at, agents, store.agent_starts)
+            ]
             owner = facts.get("attach_owner") or facts.get("plan_owner")
             contradictions = _route_contradictions(close_status, grade)
             state = derive_state(
                 contradictions=contradictions, busy=False, grade=grade, close_status=close_status,
                 launched=bool(facts.get("launch")) or route_id in store.route_agents,
                 gone=route_id in store.over["stale"] or (owner is not None and not alive(owner)),
-                waiting=False, ends=recorded,
+                waiting=False, ends=recorded or agent_ends,  # as the fallback to the agent states of a loaded route
             )
             yield route_id, state, state in GRADES and not recorded, contradictions
 
