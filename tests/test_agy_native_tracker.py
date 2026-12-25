@@ -1575,7 +1575,7 @@ def test_agy_post_tool_and_tracker_user_visible_state(owned_repo, agy_state, mon
     """agr list --json and running_verified_count deduplicate PostToolUse and tracker state."""
     from agroute import cli
 
-    repo, cfg, router, route = owned_repo
+    repo, cfg, router, _ = owned_repo
     monkeypatch.chdir(repo)
     base = {
         "hookEventName": "PostToolUse",
@@ -1584,11 +1584,13 @@ def test_agy_post_tool_and_tracker_user_visible_state(owned_repo, agy_state, mon
         "cwd": str(repo),
         "error": "",
     }
-    # 1. Tracker sees RUNNING as running, and PostToolUse also reports RUNNING -> appears once.
+    hook_only = "22222222-0000-4000-8000-000000000091"
+
+    # 1. Tracker sees RUNNING as working, and PostToolUse also reports RUNNING -> appears once.
     agy_state.hold(ROOT)
     agy_state.conversation(ROOT, status=IDLE, not_fully_idle=True)
     agy_state.conversation(RUNNING, status=IDLE, not_fully_idle=True, parent=ROOT)
-    agy_state.subagent(ROOT, RUNNING, state="SUBAGENT_STATE_RUNNING")
+    agy_state.subagent(ROOT, RUNNING, state="SUBAGENT_STATE_ALIVE")
     _hook(monkeypatch, capsys, cfg, {
         **base,
         "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "self", "Prompt": "Work."}},
@@ -1597,33 +1599,53 @@ def test_agy_post_tool_and_tracker_user_visible_state(owned_repo, agy_state, mon
 
     # 2. Unrouted agent PARKED started via PostToolUse and also seen by tracker -> counted once.
     agy_state.conversation(PARKED, status=IDLE, not_fully_idle=True, parent=ROOT)
-    agy_state.subagent(ROOT, PARKED, state="SUBAGENT_STATE_RUNNING")
+    agy_state.subagent(ROOT, PARKED, state="SUBAGENT_STATE_ALIVE")
     _hook(monkeypatch, capsys, cfg, {
         **base,
         "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "self", "Prompt": "Outside agr"}},
         "result": "Created the following subagent:\n" + json.dumps({"conversationId": PARKED}),
     })
 
-    # 3. Tracker has already seen FINISHED ended; late PostToolUse must not make it run again.
+    # 3. Agent reported only by PostToolUse -> shown as working.
+    _hook(monkeypatch, capsys, cfg, {
+        **base,
+        "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "self", "Prompt": "Hook only"}},
+        "result": "Created the following subagent:\n" + json.dumps({"conversationId": hook_only}),
+    })
+
+    # 4. Tracker has already seen FINISHED ended (18:00:01); late PostToolUse (18:00:03) stays ended.
     agy_state.conversation(FINISHED, status=IDLE, parent=ROOT)
-    agy_state.subagent(ROOT, FINISHED, state="SUBAGENT_STATE_COMPLETED")
+    agy_state.subagent(ROOT, FINISHED, state="SUBAGENT_STATE_KILLED")
     _hook(monkeypatch, capsys, cfg, {
         **base,
         "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "self", "Prompt": "Late answer"}},
         "result": "Created the following subagent:\n" + json.dumps({"conversationId": FINISHED}),
-    })
+    }, now="2026-12-09T18:00:03Z")
+
+    # 5. Killed agent: kill recorded by hook at 18:00:01, late launch answer at 18:00:03 -> stays ended.
+    _hook(monkeypatch, capsys, cfg, {
+        **base,
+        "toolCall": {"name": "manage_subagents", "args": {"Action": "kill", "ConversationIds": [KILLED]}},
+    }, now="2026-12-09T18:00:01Z")
+    _hook(monkeypatch, capsys, cfg, {
+        **base,
+        "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "self", "Prompt": "Late killed"}},
+        "result": "Created the following subagent:\n" + json.dumps({"conversationId": KILLED}),
+    }, now="2026-12-09T18:00:03Z")
 
     capsys.readouterr()
     assert cli.main(["list", "--config", str(cfg), "--json", "--now", "2026-12-09T18:00:05Z"]) == 0
     listed = json.loads(capsys.readouterr().out)
-    # RUNNING + PARKED = 2; FINISHED stays ended.
-    assert listed["running_verified_count"] == 2
+    # RUNNING + PARKED + hook_only = 3; FINISHED and KILLED stay ended.
+    assert listed["running_verified_count"] == 3
     seen_ids = [r.get("subagent_id") for r in listed.get("routes", []) if r.get("subagent_id")] + [
         a.get("agent_id") for a in listed.get("unrouted_agents", [])
     ]
     assert seen_ids.count(RUNNING) == 1
     assert seen_ids.count(PARKED) == 1
+    assert seen_ids.count(hook_only) == 1
     assert seen_ids.count(FINISHED) == 0
+    assert seen_ids.count(KILLED) == 0
 
 
 def test_agy_post_tool_large_and_nested_results(owned_repo, monkeypatch, capsys):
@@ -1657,27 +1679,42 @@ def test_agy_post_tool_large_and_nested_results(owned_repo, monkeypatch, capsys)
         assert any(e["agent_id"] == nested_id and e["event"] == "started" for e in _agent_events(router))
 
 
-def test_agy_post_tool_two_agents_do_not_link_route(owned_repo, monkeypatch, capsys):
+def test_agy_post_tool_two_agents_do_not_link_route(tmp_path, monkeypatch, capsys):
     """Two agents in one invoke_subagent result with one route token give no link on the route."""
-    repo, cfg, router, route = owned_repo
-    base = {
+    import subprocess
+    from agroute.router import Router
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    cfg = repo / "agroute.toml"
+    cfg.write_text('[[agents.agy.native_candidates]]\nmodel = "flash"\neffort = "standard"\n', encoding="utf-8")
+    monkeypatch.chdir(repo)
+
+    router = Router(cfg)
+    sub_route = router.plan(
+        "agy",
+        {"decision_id": "c" * 64, "chosen": {"model": "agy/flash", "effort": "standard"}},
+        prompt="two agents",
+        session_id=ROOT,
+    )
+    assert sub_route["invocation"]["tool_name"] == "invoke_subagent"
+
+    _hook(monkeypatch, capsys, cfg, {
         "hookEventName": "PostToolUse",
         "conversationId": ROOT,
         "workspacePaths": [str(repo)],
         "cwd": str(repo),
         "error": "",
-    }
-    _hook(monkeypatch, capsys, cfg, {
-        **base,
         "toolCall": {"name": "invoke_subagent", "args": {
-            "TypeName": "self", "Prompt": f"Two.\nagroute-route: {route['route_id']}",
+            "TypeName": "self", "Model": "flash", "Prompt": f"Two.\nagroute-route: {sub_route['route_id']}",
         }},
         "result": (
             "Created the following subagent:\n" + json.dumps({"conversationId": "22222222-0000-4000-8000-000000000071"})
             + "\nCreated the following subagent:\n" + json.dumps({"conversationId": "22222222-0000-4000-8000-000000000072"})
         ),
     })
-    routes_now = [r for r in router.snapshot(all_repos=False)["routes"] if r.get("route_id") == route["route_id"]]
+    routes_now = [r for r in router.snapshot(all_repos=False)["routes"] if r.get("route_id") == sub_route["route_id"]]
     assert routes_now and routes_now[0].get("subagent_id") is None
 
 
