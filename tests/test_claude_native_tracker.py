@@ -1281,3 +1281,148 @@ def test_build_snapshot_limit_keeps_wrong_async_ended_route_open(repo):
     assert [s["routed_count"] for _, s in snaps] == [snaps[0][1]["routed_count"]] * 3
 
 
+def test_reopened_route_with_wrong_completed_stays_open_across_limits(repo):
+    from agroute.route_store import ROUTE_ATTACH_FORMAT, ROUTE_ENDED_FORMAT, append_route_records
+    from agroute.routes import build_snapshot, show_route
+
+    router = repo[2]
+    state_root = router.config.state_root
+    rid = "route-0000000000cc"
+    t0, t1, t2 = "2026-12-24T10:00:00Z", "2026-12-24T10:01:00Z", "2026-12-24T10:02:00Z"
+    records = [
+        {
+            "format": "agroute-route-plan-v1",
+            "route_id": rid,
+            "created_at": t0,
+            "host_agent": "claude",
+            "target_agent": "claude",
+            "execution_mode": "native",
+            "invocation": {"kind": "native_tool", "tool_name": "Agent"},
+            "resolved_target": {"agent": "claude", "model": "claude-opus-5-5"},
+            "owner_session": {"host": "claude", "session_id": SESSION},
+        },
+        {"format": ROUTE_ENDED_FORMAT, "route_id": rid, "ended_at": t0, "reason": "cli_exit"},
+        {"format": ROUTE_ATTACH_FORMAT, "route_id": rid, "owner_process": {"pid": 999999}, "attached_at": t1},
+        {
+            "format": "agroute-agent-event-v1",
+            "host": "claude",
+            "agent_id": "a-reopen",
+            "owner_session_id": SESSION,
+            "event": "started",
+            "reason": None,
+            "source": "hook:PostToolUse:Agent",
+            "at": t2,
+            "route_id": rid,
+        },
+        {"format": ROUTE_ENDED_FORMAT, "route_id": rid, "ended_at": t2, "reason": "completed"},
+    ]
+    append_route_records(state_root, records)
+
+    shown = show_route(router, rid)
+    assert shown["route_status"] == "routed"
+    for lim in (0, 1, None):
+        snap = build_snapshot(router, limit=lim)
+        open_ids = {r["route_id"] for r in snap["routes"] if r.get("route_status") == "routed"}
+        assert rid in open_ids, f"missing for limit={lim}"
+
+
+@pytest.mark.parametrize(
+    ("resp", "run_in_background", "expect_ended"),
+    [
+        ({"status": "completed", "agentId": "a1", "resolvedModel": "claude-opus-5-5"}, False, True),
+        ({"status": "completed", "agentId": "a1", "resolvedModel": "claude-opus-5-5"}, True, True),
+        ({"status": "async_launched", "agentId": "a1", "resolvedModel": "claude-opus-5-5"}, False, False),
+        ({"status": "failed", "agentId": "a1"}, False, False),
+        ({"status": "error", "agentId": "a1"}, False, False),
+        ({"status": "completed", "is_error": True, "agentId": "a1"}, False, False),
+        ({"status": "completed", "isError": True, "agentId": "a1"}, False, False),
+        ('{"status": "completed", "is_error": true, "agentId": "a1"}', False, False),
+        ('{"status": "completed", "agentId": "a1"', False, False),
+        ("", False, False),
+        (["completed"], False, False),
+        (123, False, False),
+        (None, "false", True),
+        (None, True, False),
+    ],
+)
+def test_agent_post_tool_response_decides_ended_record(repo, monkeypatch, capsys, resp, run_in_background, expect_ended):
+    from agroute.route_store import ROUTE_ENDED_FORMAT, append_route_records
+
+    state_root = repo[2].config.state_root
+    append_route_records(
+        state_root,
+        [
+            {
+                "format": "agroute-route-plan-v1",
+                "route_id": TOKEN,
+                "created_at": "2026-12-24T10:00:00Z",
+                "host_agent": "claude",
+                "target_agent": "claude",
+                "execution_mode": "native",
+                "invocation": {"kind": "native_tool", "tool_name": "Agent"},
+                "resolved_target": {"agent": "claude", "model": "claude-opus-5-5"},
+                "owner_session": {"host": "claude", "session_id": SESSION},
+            }
+        ],
+    )
+    payload = {
+        "tool_name": "Agent",
+        "tool_input": {
+            "model": "opus",
+            "prompt": f"work\nagroute-route: {TOKEN}\n",
+            "run_in_background": run_in_background,
+        },
+        "tool_response": resp,
+    }
+    _hook(monkeypatch, capsys, repo, "post-tool", payload)
+    ended = [
+        r for r in read_route_records(state_root)
+        if r.get("format") == ROUTE_ENDED_FORMAT and r.get("route_id") == TOKEN
+    ]
+    assert bool(ended) is expect_ended
+
+
+def test_wrong_ended_followed_by_real_end_is_ended_and_needs_outcome(repo):
+    from agroute.hooks import _is_unsettled_route
+    from agroute.route_store import ROUTE_ENDED_FORMAT, append_route_records
+    from agroute.routes import show_route
+
+    router = repo[2]
+    rid = "route-0000000000dd"
+    t0, t1 = "2026-12-24T10:00:00Z", "2026-12-24T10:10:00Z"
+    append_route_records(
+        router.config.state_root,
+        [
+            {
+                "format": "agroute-route-plan-v1",
+                "route_id": rid,
+                "created_at": t0,
+                "host_agent": "claude",
+                "target_agent": "claude",
+                "execution_mode": "native",
+                "invocation": {"kind": "native_tool", "tool_name": "Agent"},
+                "resolved_target": {"agent": "claude", "model": "claude-opus-5-5"},
+                "owner_session": {"host": "claude", "session_id": SESSION},
+            },
+            {
+                "format": "agroute-agent-event-v1",
+                "host": "claude",
+                "agent_id": "a-then-real",
+                "owner_session_id": SESSION,
+                "event": "started",
+                "reason": None,
+                "source": "hook:PostToolUse:Agent",
+                "at": t0,
+                "route_id": rid,
+            },
+            {"format": ROUTE_ENDED_FORMAT, "route_id": rid, "ended_at": t0, "reason": "completed"},
+            {"format": ROUTE_ENDED_FORMAT, "route_id": rid, "ended_at": t1, "reason": "cli_exit"},
+        ],
+    )
+    shown = show_route(router, rid)
+    assert shown["run_state"] == "ended"
+    assert shown["route_status"] == "done"
+    assert shown["outcome"] is None
+    assert _is_unsettled_route(shown) is True
+
+

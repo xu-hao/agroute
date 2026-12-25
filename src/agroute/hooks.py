@@ -387,6 +387,11 @@ def _extract_tool_context(payload: dict) -> tuple[str, dict, bool]:
 
     has_error = bool(payload.get("error")) or bool(payload.get("isError")) or bool(payload.get("toolResultIsError"))
     resp = payload.get("tool_response")
+    if isinstance(resp, str):
+        try:
+            resp = json.loads(resp)
+        except ValueError:
+            resp = None
     if isinstance(resp, dict) and (bool(resp.get("is_error")) or bool(resp.get("isError"))):
         has_error = True
     return tool_name, tool_args, has_error
@@ -910,15 +915,25 @@ def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[s
     if tool_name in completion_tools:
         expected_host, expected_tool, ended_reason = completion_tools[tool_name]
         if tool_name == "Agent":
-            resp = payload.get("tool_response")
-            if isinstance(resp, str):
-                try:
-                    resp = json.loads(resp)
-                except ValueError:
-                    resp = None
-            status = resp.get("status") if isinstance(resp, dict) else None
-            if status == "async_launched" or bool(tool_args.get("run_in_background")):
-                return {}
+            raw_resp = payload.get("tool_response")
+            if raw_resp is not None:
+                resp = raw_resp
+                if isinstance(resp, str):
+                    try:
+                        resp = json.loads(resp)
+                    except ValueError:
+                        return {}
+                if not isinstance(resp, dict):
+                    return {}
+                if bool(resp.get("is_error")) or bool(resp.get("isError")):
+                    return {}
+                if resp.get("status") != "completed":
+                    return {}
+            else:
+                rib = tool_args.get("run_in_background")
+                is_bg = rib.strip().lower() not in ("", "false", "0", "no") if isinstance(rib, str) else bool(rib)
+                if is_bg:
+                    return {}
         requested_model = str(tool_args.get("model") or "").strip() if tool_name == "Agent" else ""
         if tool_name == "Agent" and not requested_model and not route_tokens_in(tool_args):
             # A synchronous `Agent` call is its own launch and completion, so no earlier

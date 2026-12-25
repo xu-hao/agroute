@@ -2547,6 +2547,7 @@ class _Repository:
             if route_id in ended
             and route_id not in store.closed
             and route_id not in stale
+            and any(host == "claude" for host, _ in store.route_agents.get(route_id, ()))
             and not (
                 decision_id
                 and (obs := self.obs_by_decision.get(decision_id)) is not None
@@ -2560,11 +2561,12 @@ class _Repository:
                 check_seqs.extend(store.events.get(route_id, ()))
                 for ag_key in store.route_agents.get(route_id, ()):
                     check_seqs.extend(store.agents.get(ag_key, ()))
-            summaries = store.load_summaries(check_seqs)
-            wrong_ended = _wrong_async_ended_keys(summaries)
-            for item in summaries:
-                if item.get("format") == ROUTE_ENDED_FORMAT and not _is_wrong_async_ended(item, wrong_ended):
-                    real_ended.add(item["route_id"])
+            real_ended = set(_sort_route_records(store.load_summaries(check_seqs)).ended_by_route)
+        non_claude_ended = {
+            route_id for route_id in ended
+            if not any(host == "claude" for host, _ in store.route_agents.get(route_id, ()))
+        }
+        real_ended.update(non_claude_ended)
         for sequence, (route_id, _, decision_id) in store.plans.items():
             obs = self.obs_by_decision.get(decision_id) if decision_id else None
             if route_id in store.closed:
