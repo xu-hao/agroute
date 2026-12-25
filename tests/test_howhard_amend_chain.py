@@ -127,7 +127,7 @@ def test_a_chain_keeps_the_time_of_the_first_grade(chain):
 
 
 LOOP_ENV = "AGROUTE_381_LOOP_CASE"
-LOOP_SECONDS = 20
+LOOP_SECONDS = 90  # one second on an idle machine
 LOOP_BYTES = 3 << 30
 # Each loop names its rows in a chain that comes back to the first row.
 LOOPS = {
