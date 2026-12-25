@@ -2,15 +2,11 @@
 
 ## Unreleased
 
-- **Keep usage limits, shared caches, and probe locks per login (#378).**
-  The default login of each agent (`CLAUDE_CONFIG_DIR` or `CODEX_HOME` unset or resolving to
-  `~/.claude` or `~/.codex`, and always for `agy`) keeps `usage.json` and
-  `live_usage_cache.json`; any other login writes only that agent to `usage-<agent>-<key>.json`
-  and `live_usage_cache-<agent>-<key>.json` using a 12-character SHA-256 hash of its resolved
-  directory (reported as `login_key` by `agr usage show` only for non-default logins), and
-  deletes other login files untouched for 30 days on write.
-  Probe locks and failure sharing now belong to the login rather than the project, and all
-  agents (including Claude) take newer numbers of the same login from the shared cache.
+- **Each login has its own usage limits (#378).** With two logins of one agent (another `CLAUDE_CONFIG_DIR`
+  or `CODEX_HOME`), `agr` mixed their limits: the numbers of one login decided for the other. Now each
+  login keeps its own numbers, and `agr usage show` names a login that is not the default one
+  (`login_key`). Several projects of one login share a check, its result and its failure. The default
+  login keeps its files; files of a login that was not used for 30 days are deleted.
 - **Share one usage check across concurrent `agr` processes (#361).**
   Concurrent `agr` commands for the same agent, login, and project now share one usage check and
   reuse its final result or failure reason.
