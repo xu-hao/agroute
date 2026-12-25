@@ -1040,15 +1040,17 @@ def _launch_route(
 def _record_agy_launch(
     config, payload: dict, *, host: str, tool: str, sid: str, now_iso: str,
     link: LaunchLink, agent_ids: list[str], model: str | None, attach_key: str, attach_val: str,
+    launch_input: object = None,
 ) -> None:
     """Append the `started` event and route attach link using one shared launch decision."""
     started = []
     if host == "agy" and agent_ids:
         from .native_agy import agent_event
 
+        refused = sorted(route_tokens_in(launch_input)) if link.route_id is None and launch_input is not None else []
         started = [
             agent_event(agent_id=cid, owner_session_id=sid, event="started",
-                        source=f"hook:PostToolUse:{tool}", at=now_iso, route_id=link.route_id, model=model)
+                        source=f"hook:PostToolUse:{tool}", at=now_iso, route_id=link.route_id, route_refused=refused or None, model=model)
             for cid in agent_ids
         ]
     attach = (
@@ -1076,22 +1078,24 @@ def _handle_agy_swarm_add(
     )
     if not worker_name and added is None:
         return
-    launch_input = tool_args if name or not worker_name else {**tool_args, "name": worker_name}
-    link = _launch_route(
-        config, payload, host=host, tool="swarm", tool_args=tool_args, sid=sid, launch_input=launch_input
-    )
     agent_ids: list[str] = []
     model: str | None = None
     if host == "agy" and added is not None:
         from .native_agy import valid_conversation_id
 
         cid, raw_model = added.get("conversation_id"), added.get("model")
-        if valid_conversation_id(cid) and cid != sid:
-            agent_ids = [cid]
-            model = raw_model if isinstance(raw_model, str) and raw_model else None
+        if not valid_conversation_id(cid) or cid == sid:
+            return
+        agent_ids = [cid]
+        model = raw_model if isinstance(raw_model, str) and raw_model else None
+    launch_input = tool_args if name or not worker_name else {**tool_args, "name": worker_name}
+    link = _launch_route(
+        config, payload, host=host, tool="swarm", tool_args=tool_args, sid=sid, launch_input=launch_input
+    )
     _record_agy_launch(
         config, payload, host=host, tool="swarm", sid=sid, now_iso=now_iso,
         link=link, agent_ids=agent_ids, model=model, attach_key="worker_name", attach_val=worker_name,
+        launch_input=launch_input,
     )
 
 
@@ -1099,7 +1103,7 @@ def _record_agy_post_tool_agent_events(
     config, tool_name: str, tool_args: dict, payload: dict, sid: str, now_iso: str
 ) -> None:
     """Record Antigravity native kills seen by PostToolUse."""
-    from .native_agy import AgyNativeTracker, agent_event, roster_route_id, valid_conversation_id
+    from .native_agy import AgyNativeTracker, agent_event, valid_conversation_id
 
     source = f"hook:PostToolUse:{tool_name}"
     db_killed: set[str] = set()
@@ -1110,7 +1114,7 @@ def _record_agy_post_tool_agent_events(
             members = AgyNativeTracker().swarm_members(sid)
             events = [
                 agent_event(agent_id=cid, owner_session_id=sid, event="ended", reason="killed", source=source,
-                            at=now_iso, route_id=roster_route_id(m["name"]), model=m["model"])
+                            at=now_iso, route_id=None, model=m["model"])
                 for cid, m in members.items()
                 if m["name"] == name
             ]
@@ -1188,6 +1192,7 @@ def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[s
             config, payload, host=host, tool="invoke_subagent", sid=sid, now_iso=now_iso, link=link,
             agent_ids=child_ids, model=None,
             attach_key="subagent_id", attach_val=child_ids[0].strip() if len(child_ids) == 1 else "",
+            launch_input=tool_args if len(child_ids) == 1 else None,
         )
         return {}
 

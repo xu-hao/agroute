@@ -2,12 +2,11 @@
 
 ## Unreleased
 
-- **Use one launch decision for Antigravity `PostToolUse` agent events and route links (#385).**
-  `agr hook post-tool --host agy` now decides at most one open route per `invoke_subagent` or
-  `swarm` `action = "add"` launch via `link_native_launch` and writes that route on both the
-  `started` agent event and the route link (`subagent_id` or `worker_name`), counting untokenized
-  unique matches once, keeping disallowed tokens outside `agr`, and ignoring `swarm` `add`
-  links when a present result does not report `status = "added"`.
+- **Match each Antigravity worker to at most one right route in `agr list` and `agr tui` (#385).**
+  Workers started without a token when one route fit appeared outside `agr` while the route stayed
+  `planned`, and workers on another session's, cancelled, graded, or wrong-tool route or failed
+  adds could still link to that route or mark it `killed`. Each launch now picks one route up front,
+  drops failed adds, and keeps refused launches outside `agr` across live checks and rescans.
 - **One state for every agent, and a states screen (#353).** Every route that `agr` planned now has one
   of 19 states, such as `working`, `finished`, `clean`, `abandoned` or `expired`, derived in one place
   from the stored records and a live check; records that contradict each other read `conflict` and are

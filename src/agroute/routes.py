@@ -1671,8 +1671,8 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
             bucket = {
                 "host": host,
                 "agent_id": agent_id,
-                "route_id": route_id,
-                "route_from_first_message": route_id is not None and rec.get("route_source") == "first_message",
+                "routes": [],
+                "refused": set(),
                 "owner_session_id": None,
                 "model": None,
                 "max_turn": 0,
@@ -1683,9 +1683,10 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
                 "hook_start": None,  # (time, host process) of the latest start a hook recorded
             }
             buckets[key] = bucket
-        if bucket["route_id"] is None and route_id is not None:
-            bucket["route_id"] = route_id
-            bucket["route_from_first_message"] = rec.get("route_source") == "first_message"
+        if route_id is not None:
+            bucket["routes"].append((route_id, rec.get("route_source")))
+        if isinstance(rec.get("route_refused"), list):
+            bucket["refused"].update(r for r in rec["route_refused"] if isinstance(r, str) and r)
         for field in ("owner_session_id", "model"):
             if bucket[field] is None and isinstance(rec.get(field), str):
                 bucket[field] = rec[field]
@@ -1750,10 +1751,13 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
         scan_winner = _pick_timed_vs_unseq(bucket["seq_scan"], bucket["unseq_scan"])
         winner = _combine_timed_and_scan(timed_winner, scan_winner)
         assert winner is not None
+        route_id, route_source = next(
+            ((r, s) for r, s in bucket["routes"] if r not in bucket["refused"]), (None, None)
+        )
         state_entry: dict = {
             "host": bucket["host"],
             "agent_id": bucket["agent_id"],
-            "route_id": bucket["route_id"],
+            "route_id": route_id,
             "state": winner["state"],
             "source": winner["source"],
             "at": winner["at"],
@@ -1761,8 +1765,8 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
         }
         if winner["resumable"]:
             state_entry["resumable"] = True
-        if bucket["route_from_first_message"]:
-            state_entry["route_from_first_message"] = True
+        if route_source:
+            state_entry["route_source"] = route_source
         if bucket["hook_start"] and isinstance(bucket["hook_start"][1], dict):
             state_entry["owner_process"] = bucket["hook_start"][1]
         for field in ("owner_session_id", "model"):
@@ -2953,20 +2957,24 @@ def load_repository_routes(
 
 
 def _validate_agent_routes(agent_states: dict[tuple[str, str], dict], records: _Records) -> None:
-    """Apply strict linking rules only to first-message-only links; recorded links stay as-is."""
+    """Apply strict linking rules only to scan-derived links (`first_message`, `agy`); recorded links stay as-is."""
     plan_by_route = {
         rec["route_id"]: rec for rec in records.plans if isinstance(rec.get("route_id"), str)
     }
     for state in agent_states.values():
-        route_id = state.get("route_id")
-        if not route_id or not state.get("route_from_first_message"):
+        route_id, route_source = state.get("route_id"), state.get("route_source")
+        if not route_id or route_source not in ("first_message", "agy"):
             continue
         plan_rec = plan_by_route.get(route_id)
         if plan_rec is None:
             state["route_id"] = None
             continue
-        sessions = (plan_rec.get("owner_session"), records.session_by_route.get(route_id))
-        if not any(
+        if route_source == "agy":
+            owner = records.session_by_route.get(route_id, plan_rec.get("owner_session"))
+            sessions = (owner,) if isinstance(owner, dict) and owner.get("session_id") else ()
+        else:
+            sessions = (plan_rec.get("owner_session"), records.session_by_route.get(route_id))
+        if sessions and not any(
             isinstance(s, dict)
             and s.get("session_id") == state.get("owner_session_id")
             and (s.get("host") is None or s.get("host") == state.get("host"))
@@ -4292,6 +4300,13 @@ def load_hook_routes(
                 extra_seqs -= wanted_seqs
                 if extra_seqs:
                     agent_records.extend(store.load_summaries(extra_seqs))
+            else:
+                with indexed_store(state_root) as db:
+                    if db is not None:
+                        extra = {s for h, sl in tracked.items() for se in sl for (s,) in db.execute(
+                            "SELECT sequence FROM indexed WHERE kind='agent' AND host=? AND session=?", (h, se["session_id"])
+                        )} - wanted_seqs
+                        agent_records.extend(read_event_summaries(db, sorted(extra)).values())
             has_codex = "codex" in tracked
             scanned, _, _ = _bounded_tracker_events(
                 [(tracked, {}, capture_root if has_codex else None, has_codex)],
