@@ -110,15 +110,16 @@ def hold_db(path: Path):
     """Hold `path` so direct opens of it or its `-shm` are not closed while a SQLite connection is open."""
     key = _db_key(path)
     with _DB_LOCK:
-        _HELD_DBS.setdefault(key, [0, {}, []])[0] += 1
+        entry = _HELD_DBS.setdefault(key, [0, {}, []])
+        entry[0] += 1
     try:
-        yield
+        yield entry
     finally:
         with _DB_LOCK:
-            entry = _HELD_DBS[key]
             entry[0] -= 1
             if entry[0] == 0:
                 _HELD_DBS.pop(key)
+                # Close under _DB_LOCK so every fd closes before any new connection can take a lock.
                 for fd in (*entry[1].values(), *entry[2]):
                     try:
                         os.close(fd)
@@ -137,55 +138,51 @@ def connect_db(path: Path, database: str | Path | None = None, **kwargs):
             con.close()
 
 
-def read_db_file(
-    path: Path, *, head: int = 0, tail: int = 0, follow_symlinks: bool = False,
-) -> tuple[os.stat_result, bytes, bytes]:
-    """Read `(fstat, head_bytes, tail_bytes)` of a regular DB/sidecar file without closing it while held."""
+@contextmanager
+def _db_fd(path: Path, *, follow_symlinks: bool = False):
     st = os.stat(path) if follow_symlinks else os.lstat(path)
     if not follow_symlinks and stat.S_ISLNK(st.st_mode):
         raise OSError(errno.ELOOP, "symbolic link", str(path))
     if not stat.S_ISREG(st.st_mode):
         raise OSError(errno.EINVAL, "not a regular file", str(path))
-    key, ino_key = _db_key(path), (st.st_dev, st.st_ino)
-    with _DB_LOCK:
-        entry = _HELD_DBS.get(key)
-        fd = entry[1].get(ino_key) if entry is not None else None
-        if fd is not None:
-            return _pread(fd, head, tail)
-    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | (0 if follow_symlinks else getattr(os, "O_NOFOLLOW", 0))
-    fd = os.open(path, flags)
-    actual_key: tuple[int, int] | None = None
-    try:
-        fst = os.fstat(fd)
-        if not stat.S_ISREG(fst.st_mode):
-            os.close(fd)
-            fd = -1
-            raise OSError(errno.EINVAL, "not a regular file", str(path))
-        actual_key = (fst.st_dev, fst.st_ino)
-        return _pread(fd, head, tail)
-    finally:
-        if fd >= 0:
+    ino_key = (st.st_dev, st.st_ino)
+    with hold_db(path) as entry:
+        with _DB_LOCK:
+            fd = entry[1].get(ino_key)
+        if fd is None:
+            flags = os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | (0 if follow_symlinks else getattr(os, "O_NOFOLLOW", 0))
+            fd = os.open(path, flags)
+            try:
+                fst = os.fstat(fd)
+                if not stat.S_ISREG(fst.st_mode):
+                    raise OSError(errno.EINVAL, "not a regular file", str(path))
+            except BaseException:
+                os.close(fd)
+                raise
+            actual_key = (fst.st_dev, fst.st_ino)
             with _DB_LOCK:
-                entry = _HELD_DBS.get(key)
-                if entry is None:
-                    os.close(fd)
-                elif actual_key is not None and actual_key not in entry[1]:
+                if actual_key not in entry[1]:
                     entry[1][actual_key] = fd
                 else:
                     entry[2].append(fd)
+        yield fd
+
+
+def read_db_file(
+    path: Path, *, head: int = 0, tail: int = 0, follow_symlinks: bool = False,
+) -> tuple[os.stat_result, bytes, bytes]:
+    """Read `(fstat, head_bytes, tail_bytes)` of a regular DB/sidecar file without closing it while held."""
+    with _db_fd(path, follow_symlinks=follow_symlinks) as fd:
+        return _pread(fd, head, tail)
 
 
 def copy_db_file(src: Path, dst: Path) -> None:
     """Copy a regular DB/sidecar file via `pread` without closing `src` while a connection is open."""
-    with hold_db(src):
-        st, _, _ = read_db_file(src, follow_symlinks=False)
-        with _DB_LOCK:
-            fd = _HELD_DBS[_db_key(src)][1][(st.st_dev, st.st_ino)]
-        with open(dst, "wb") as out:
-            offset = 0
-            while chunk := os.pread(fd, 65536, offset):
-                out.write(chunk)
-                offset += len(chunk)
+    with _db_fd(src, follow_symlinks=False) as fd, open(dst, "wb") as out:
+        offset = 0
+        while chunk := os.pread(fd, 65536, offset):
+            out.write(chunk)
+            offset += len(chunk)
 
 
 def _file_stamp(path: Path, head: int, tail: int, with_mtime: bool) -> tuple | None | bool:

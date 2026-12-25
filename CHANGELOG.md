@@ -2,11 +2,10 @@
 
 ## Unreleased
 
-- **Keep route-store locks intact while `agr` checks for changes (#398).** In multi-threaded
-  commands such as `agr tui`, checking whether a route store or `howhard` database changed could
-  drop another thread's SQLite lock and let a second process write at the same time, risking
-  `disk I/O error`, torn reads, or a damaged store. `agr` now keeps its own file checks from
-  releasing locks while a connection is open on the same database.
+- **Keep route-store locks intact while `agr` checks for changes (#398).** Checking whether a
+  route store or `howhard` database changed could drop another thread's SQLite lock and let a
+  second process write at the same time, risking `disk I/O error`, torn reads, or a damaged store.
+  `agr` no longer drops its own locks when it checks whether a store changed.
 - **Fast lists of large route stores (#365).** With 3,000 routes the first `agr list --all` took about three
   minutes and each later one about half a minute; both now take about three seconds, with the same output.
   Several `agr list` and `agr tui` at once no longer stop each other with `database is locked`: reading writes

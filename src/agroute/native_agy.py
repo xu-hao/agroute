@@ -216,30 +216,24 @@ class AgyNativeTracker:
 
     def _summaries(self) -> dict[str, dict] | None:
         db_path = self.state_dir / "conversation_summaries.db"
-        cm = None
         try:
             if db_path.is_symlink() or not db_path.is_file():
                 return None
-            opened = connect_db(db_path, f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
-            db = opened.__enter__()
-            cm = opened
-            columns = {row[1] for row in db.execute("PRAGMA table_info(conversation_summaries)")}
-            if not _REQUIRED_COLUMNS <= columns:
-                return None
-            # Decode TEXT after fetching each row so one invalid UTF-8 value cannot discard
-            # otherwise healthy conversation rows. SQLite returns both TEXT and BLOB as bytes
-            # with this factory, so also fetch the storage class of each text field.
-            db.text_factory = bytes
-            rows = db.execute(
-                "SELECT typeof(conversation_id), conversation_id, typeof(status), status, "
-                "typeof(parent_conversation_id), parent_conversation_id, killed, not_fully_idle, "
-                "typeof(last_modified_time), last_modified_time FROM conversation_summaries"
-            ).fetchall()
+            with connect_db(db_path, f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0) as db:
+                columns = {row[1] for row in db.execute("PRAGMA table_info(conversation_summaries)")}
+                if not _REQUIRED_COLUMNS <= columns:
+                    return None
+                # Decode TEXT after fetching each row so one invalid UTF-8 value cannot discard
+                # otherwise healthy conversation rows. SQLite returns both TEXT and BLOB as bytes
+                # with this factory, so also fetch the storage class of each text field.
+                db.text_factory = bytes
+                rows = db.execute(
+                    "SELECT typeof(conversation_id), conversation_id, typeof(status), status, "
+                    "typeof(parent_conversation_id), parent_conversation_id, killed, not_fully_idle, "
+                    "typeof(last_modified_time), last_modified_time FROM conversation_summaries"
+                ).fetchall()
         except (sqlite3.Error, OSError):
             return None
-        finally:
-            if cm is not None:
-                cm.__exit__(None, None, None)
 
         summaries: dict[str, dict] = {}
         for cid_type, cid, status_type, status, parent_type, parent, killed, nfi, modified_type, modified in rows:

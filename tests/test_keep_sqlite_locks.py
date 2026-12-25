@@ -431,6 +431,129 @@ def test_concurrent_open_close_and_header_reads_never_close_while_connection_ope
     assert getattr(source_reads, "_HELD_DBS", {}) == {}
 
 
+def test_slow_read_on_store_a_does_not_block_store_b_or_drop_locks(tmp_path, monkeypatch):
+    """A delayed pread on store A must not block store B, and concurrent connections on A keep fd and lock intact."""
+    repo_a, _, router_a, db_a = _make_route_repo(tmp_path, "slow-a")
+    _, _, _, db_b = _make_route_repo(tmp_path, "fast-b")
+    state_a = router_a.config.state_root
+    ino_a = (db_a.stat().st_dev, db_a.stat().st_ino)
+
+    entered_pread = threading.Event()
+    release_pread = threading.Event()
+    delay_next = {"armed": False}
+    real_pread = os.pread
+
+    def slow_pread(fd: int, n: int, offset: int) -> bytes:
+        try:
+            st = os.fstat(fd)
+            is_a = (st.st_dev, st.st_ino) == ino_a
+        except OSError:
+            is_a = False
+        if is_a and delay_next["armed"]:
+            delay_next["armed"] = False
+            entered_pread.set()
+            assert release_pread.wait(timeout=10), "timed out waiting to release delayed pread"
+        return real_pread(fd, n, offset)
+
+    monkeypatch.setattr(source_reads.os, "pread", slow_pread)
+
+    # Part 1: cached descriptor on store A is delayed in pread -> store B must not wait on _DB_LOCK.
+    with route_store._connect(state_a, writable=True) as lock_holder:
+        lock_holder.execute("BEGIN IMMEDIATE")
+        try:
+            assert not _second_process_can_lock(db_a, repo_a)
+            assert source_reads.db_change_stamp(db_a) is not None  # caches fd in _HELD_DBS
+
+            reader_res: list[object] = []
+            reader_err: list[BaseException] = []
+
+            def slow_reader() -> None:
+                try:
+                    reader_res.append(source_reads.db_change_stamp(db_a))
+                except BaseException as exc:
+                    reader_err.append(exc)
+
+            delay_next["armed"] = True
+            t_read = threading.Thread(target=slow_reader)
+            t_read.start()
+            assert entered_pread.wait(timeout=5), "slow reader never entered pread"
+
+            b_done = threading.Event()
+            b_err: list[BaseException] = []
+
+            def store_b_ops() -> None:
+                try:
+                    with source_reads.connect_db(db_b, isolation_level=None) as con_b:
+                        assert con_b.execute("SELECT 1").fetchone() == (1,)
+                    assert source_reads.db_change_stamp(db_b) is not None
+                    b_done.set()
+                except BaseException as exc:
+                    b_err.append(exc)
+
+            t_b = threading.Thread(target=store_b_ops)
+            t_b.start()
+            t_b.join(timeout=1.0)
+            if not b_done.is_set():
+                release_pread.set()
+                t_read.join(timeout=5)
+                t_b.join(timeout=5)
+                pytest.fail("store B connect_db / db_change_stamp blocked while store A was in pread")
+            assert not b_err, f"store B failed: {b_err!r}"
+
+            # Open and close another connection on A while reader is still in pread.
+            with route_store._connect(state_a, writable=False) as ro_a:
+                assert ro_a is not None
+                assert ro_a.execute("SELECT 1").fetchone() == (1,)
+
+            release_pread.set()
+            t_read.join(timeout=5)
+            assert not reader_err, f"slow reader failed: {reader_err!r}"
+            assert reader_res and reader_res[0] is not None
+            assert not _second_process_can_lock(db_a, repo_a), "write lock on store A was dropped"
+        finally:
+            release_pread.set()
+            if lock_holder.in_transaction:
+                lock_holder.rollback()
+
+    # Part 2: reader starts with no connection open on A; a connection opens and closes while pread runs,
+    # then a write connection takes a lock on A before pread finishes -> fd stays valid and lock stays intact.
+    entered_pread.clear()
+    release_pread.clear()
+    reader2_res: list[object] = []
+    reader2_err: list[BaseException] = []
+
+    def slow_reader2() -> None:
+        try:
+            reader2_res.append(source_reads.db_change_stamp(db_a))
+        except BaseException as exc:
+            reader2_err.append(exc)
+
+    delay_next["armed"] = True
+    t_read2 = threading.Thread(target=slow_reader2)
+    t_read2.start()
+    assert entered_pread.wait(timeout=5)
+    try:
+        with route_store._connect(state_a, writable=False) as ro_a:
+            assert ro_a is not None
+            assert ro_a.execute("SELECT 1").fetchone() == (1,)
+        with route_store._connect(state_a, writable=True) as lock_holder2:
+            lock_holder2.execute("BEGIN IMMEDIATE")
+            try:
+                assert not _second_process_can_lock(db_a, repo_a)
+                release_pread.set()
+                t_read2.join(timeout=5)
+                assert not reader2_err, f"reader2 failed after connection closed mid-pread: {reader2_err!r}"
+                assert reader2_res and reader2_res[0] is not None
+                assert not _second_process_can_lock(db_a, repo_a), "finishing reader2 dropped lock_holder2's write lock"
+            finally:
+                if lock_holder2.in_transaction:
+                    lock_holder2.rollback()
+    finally:
+        release_pread.set()
+        t_read2.join(timeout=5)
+    assert getattr(source_reads, "_HELD_DBS", {}) == {}
+
+
 def test_200_stores_keep_open_fds_bounded_and_release_deleted_stores(tmp_path):
     repo = tmp_path / "fd-bound-repo"
     repo.mkdir()

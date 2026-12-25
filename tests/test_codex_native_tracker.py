@@ -1521,6 +1521,7 @@ def test_wal_mode_clean_and_live_uncheckpointed_databases_preserve_zero_write_co
             return real_copyfile(src, dst, *args, **kwargs)
 
         monkeypatch.setattr(native_codex, "copy_db_file", spy_copyfile)
+        monkeypatch.setattr(shutil, "copyfile", spy_copyfile)
 
         # 1. Cleanly closed WAL-mode databases have no -wal/-shm sidecars; scanning must NOT create them
         # in either a writable or a 0o555 read-only directory.
@@ -2655,6 +2656,7 @@ def test_oversized_db_and_unrecovered_wal_or_rollback_journal_never_copy_to_tmp(
             return real_copyfile(src, dst, *args, **kwargs)
 
         monkeypatch.setattr(native_codex, "copy_db_file", spy_copyfile)
+        monkeypatch.setattr(shutil, "copyfile", spy_copyfile)
         tracker = get_adapter("codex").native_agent_tracker(state_dir=wal_dir)
 
         # 1a. Live WAL with existing -shm still works even when main DB is sparse-extended > 16 MiB,
@@ -2723,6 +2725,11 @@ def test_oversized_db_and_unrecovered_wal_or_rollback_journal_never_copy_to_tmp(
         monkeypatch.setattr(
             native_codex,
             "copy_db_file",
+            lambda src, dst, *a, **kw: copy_calls_j.append((str(src), str(dst))),
+        )
+        monkeypatch.setattr(
+            shutil,
+            "copyfile",
             lambda src, dst, *a, **kw: copy_calls_j.append((str(src), str(dst))),
         )
         monkeypatch.setattr(native_codex, "_MAX_SQLITE_SNAPSHOT_COPY_BYTES", 128, raising=False)
@@ -2904,6 +2911,12 @@ class _SqliteIoSpy:
                 self.copy_calls.append((str(src), str(dst)))
             return real_copy_db(src, dst, *args, **kwargs)
 
+        def fail_direct_copyfile(src, dst, *args, **kwargs):
+            if self.active:
+                self.copy_calls.append((str(src), str(dst)))
+                raise AssertionError(f"unexpected direct shutil.copyfile({src}, {dst})")
+            return self.real_copyfile(src, dst, *args, **kwargs)
+
         def spy_tempdir(*args, **kwargs):
             if self.active:
                 prefix = str(kwargs.get("prefix", "")) or (str(args[0]) if args else "")
@@ -2918,6 +2931,7 @@ class _SqliteIoSpy:
             return con
 
         monkeypatch.setattr(native_codex, "copy_db_file", spy_copyfile)
+        monkeypatch.setattr(shutil, "copyfile", fail_direct_copyfile)
         monkeypatch.setattr(tempfile, "TemporaryDirectory", spy_tempdir)
         monkeypatch.setattr(sqlite3, "connect", spy_connect)
 

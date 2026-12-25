@@ -12,7 +12,7 @@ rebuilt from `route_events` (persisted when writable, or in memory when read-onl
 
 from __future__ import annotations
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
 import errno
 import json
@@ -210,41 +210,39 @@ def open_sqlite_readonly(path: Path, *, timeout: float = 30):
             raise RouteStoreError(path.parent, f"{candidate} is not a regular file")
     wal, shm = path.with_name(path.name + "-wal"), path.with_name(path.name + "-shm")
     pre_stamp, uri = None, path.resolve().as_uri() + "?mode=ro"
-    try:
-        if uses_wal(path):
-            has_wal, has_shm = wal.is_symlink() or wal.exists(), shm.is_symlink() or shm.exists()
-            if has_wal != has_shm:
-                raise RouteStoreError(path.parent, f"{path} has only one write-ahead sidecar and cannot be read without writing")
-            if not has_wal:
-                pre_stamp = db_change_stamp(path)
-                if pre_stamp is None:
-                    raise RouteStoreError(path.parent, f"{path} uses write-ahead logging and cannot be read without writing")
-                uri += "&immutable=1"
-        cm = connect_db(path, uri, uri=True, timeout=timeout, isolation_level=None)
-        connection = cm.__enter__()
-    except (sqlite3.Error, OSError) as exc:
-        raise RouteStoreError(path.parent, exc) from exc
     completed = False
-    try:
-        connection.execute(f"PRAGMA busy_timeout = {round(timeout * 1000)}")
-        yield connection
-        completed = True
-    except sqlite3.Error as exc:
-        raise RouteStoreError(path.parent, exc) from exc
-    finally:
-        cm.__exit__(None, None, None)
-        if (
-            completed
-            and pre_stamp is not None
-            and (
-                db_change_stamp(path) != pre_stamp
-                or wal.is_symlink()
-                or wal.exists()
-                or shm.is_symlink()
-                or shm.exists()
-            )
-        ):
-            raise RouteStoreError(path.parent, f"{path} changed while reading in write-ahead logging mode")
+    with ExitStack() as stack:
+        try:
+            if uses_wal(path):
+                has_wal, has_shm = wal.is_symlink() or wal.exists(), shm.is_symlink() or shm.exists()
+                if has_wal != has_shm:
+                    raise RouteStoreError(path.parent, f"{path} has only one write-ahead sidecar and cannot be read without writing")
+                if not has_wal:
+                    pre_stamp = db_change_stamp(path)
+                    if pre_stamp is None:
+                        raise RouteStoreError(path.parent, f"{path} uses write-ahead logging and cannot be read without writing")
+                    uri += "&immutable=1"
+            connection = stack.enter_context(connect_db(path, uri, uri=True, timeout=timeout, isolation_level=None))
+        except (sqlite3.Error, OSError) as exc:
+            raise RouteStoreError(path.parent, exc) from exc
+        try:
+            connection.execute(f"PRAGMA busy_timeout = {round(timeout * 1000)}")
+            yield connection
+            completed = True
+        except sqlite3.Error as exc:
+            raise RouteStoreError(path.parent, exc) from exc
+    if (
+        completed
+        and pre_stamp is not None
+        and (
+            db_change_stamp(path) != pre_stamp
+            or wal.is_symlink()
+            or wal.exists()
+            or shm.is_symlink()
+            or shm.exists()
+        )
+    ):
+        raise RouteStoreError(path.parent, f"{path} changed while reading in write-ahead logging mode")
 
 
 def review_route_records(root: Path) -> tuple[list[dict], int]:
@@ -353,17 +351,11 @@ def _connect(root: Path, *, writable: bool, repair: bool = True, wait: float = 3
             raise RouteStoreError(root, f"{candidate} is not a regular file")
     root.mkdir(parents=True, exist_ok=True)
     try:
-        cm = connect_db(root / DATABASE, timeout=timeout, isolation_level=None)
-        connection = cm.__enter__()
+        with connect_db(root / DATABASE, timeout=timeout, isolation_level=None) as connection:
+            connection.execute(f"PRAGMA busy_timeout = {round(timeout * 1000)}")
+            yield connection
     except sqlite3.Error as exc:
         raise RouteStoreError(root, exc) from exc
-    try:
-        connection.execute(f"PRAGMA busy_timeout = {round(timeout * 1000)}")
-        yield connection
-    except sqlite3.Error as exc:
-        raise RouteStoreError(root, exc) from exc
-    finally:
-        cm.__exit__(None, None, None)
 
 
 def _decode(payload):

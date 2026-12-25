@@ -237,46 +237,35 @@ def _store(
             return
     except OSError:
         return
-    cm = None
-    db = None
     try:
-        opened = connect_db(store_db, timeout=30, isolation_level=None)
-        db = opened.__enter__()
-        cm = opened
-        db.execute("PRAGMA busy_timeout = 30000")
-        db.execute("BEGIN IMMEDIATE")
-        schema_ok = _valid_schema(db)
-        if not schema_ok:
-            if _table_columns(db, "observation_files") or _table_columns(db, "observation_rows"):
-                db.execute("DROP TABLE IF EXISTS observation_files")
-                db.execute("DROP TABLE IF EXISTS observation_rows")
-            for statement in _SCHEMA:
-                db.execute(statement)
-            to_insert = all_serialized if all_serialized is not None else added
-        else:
-            if restart:
-                db.execute("DELETE FROM observation_rows WHERE file=?", (path,))
-            to_insert = all_serialized if (restart and all_serialized is not None) else added
-        if to_insert:
-            db.executemany(
-                "INSERT OR REPLACE INTO observation_rows(file, offset, row) VALUES (?,?,?)",
-                [(path, offset, text) for offset, text in to_insert],
+        with connect_db(store_db, timeout=30, isolation_level=None) as db:
+            db.execute("PRAGMA busy_timeout = 30000")
+            db.execute("BEGIN IMMEDIATE")
+            schema_ok = _valid_schema(db)
+            if not schema_ok:
+                if _table_columns(db, "observation_files") or _table_columns(db, "observation_rows"):
+                    db.execute("DROP TABLE IF EXISTS observation_files")
+                    db.execute("DROP TABLE IF EXISTS observation_rows")
+                for statement in _SCHEMA:
+                    db.execute(statement)
+                to_insert = all_serialized if all_serialized is not None else added
+            else:
+                if restart:
+                    db.execute("DELETE FROM observation_rows WHERE file=?", (path,))
+                to_insert = all_serialized if (restart and all_serialized is not None) else added
+            if to_insert:
+                db.executemany(
+                    "INSERT OR REPLACE INTO observation_rows(file, offset, row) VALUES (?,?,?)",
+                    [(path, offset, text) for offset, text in to_insert],
+                )
+            db.execute(
+                "INSERT OR REPLACE INTO observation_files(file, dev, ino, consumed, fingerprint, row_count, checksum) "
+                "VALUES (?,?,?,?,?,?,?)",
+                (path, dev, ino, consumed, fingerprint, row_count, checksum & 0xFFFFFFFF),
             )
-        db.execute(
-            "INSERT OR REPLACE INTO observation_files(file, dev, ino, consumed, fingerprint, row_count, checksum) "
-            "VALUES (?,?,?,?,?,?,?)",
-            (path, dev, ino, consumed, fingerprint, row_count, checksum & 0xFFFFFFFF),
-        )
-        db.execute("COMMIT")
+            db.execute("COMMIT")
     except sqlite3.Error:
-        if db is not None and db.in_transaction:
-            try:
-                db.rollback()
-            except sqlite3.Error:
-                pass
-    finally:
-        if cm is not None:
-            cm.__exit__(None, None, None)
+        pass
 
 
 def _serialize_pairs(pairs: list[tuple[int, dict]]) -> list[tuple[int, str]]:

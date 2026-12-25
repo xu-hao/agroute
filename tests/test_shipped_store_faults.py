@@ -100,14 +100,14 @@ def test_a_list_and_a_hook_elsewhere_also_undo_it(tmp_path, place):
 
 def test_a_journal_that_arrives_during_a_review_is_left_alone(tmp_path, monkeypatch):
     _, store, _ = shipped(tmp_path, "plain")
-    real = route_store.uses_wal
+    real = route_store.read_db_file
 
-    def check_and_receive(path):  # the review has already looked for a journal
-        is_wal = real(path)
+    def read_and_receive(path, **kwargs):  # the review has already looked for a journal
+        result = real(path, **kwargs)
         kill_a_write(store)
-        return is_wal
+        return result
 
-    monkeypatch.setattr(route_store, "uses_wal", check_and_receive)
+    monkeypatch.setattr(route_store, "read_db_file", read_and_receive)
     with pytest.raises(AgRouteError):
         route_store.review_route_records(store)
     assert (store / "routes.sqlite3-journal").stat().st_size
