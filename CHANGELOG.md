@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **End the programs that a timed-out `agy models` command started (#376).**
+  When `agy models` runs past its 15 seconds or agr is interrupted, agr ends it together with every
+  program that it started, as it does for usage checks.
 - **End the programs that a timed-out usage check started (#359).** A usage command (the built-in
   codex, Antigravity and Claude probes, the Claude login checks, and a custom `usage_probe_cmd`) runs in
   agr's own process group and session with agr's stdin and terminal, as before. When it runs past its time

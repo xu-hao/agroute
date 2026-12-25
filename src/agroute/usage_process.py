@@ -1,4 +1,4 @@
-"""Usage commands, and the end of what they started (#359).
+"""Usage and model-list commands, and the end of what they started (#359, #376).
 
 A usage command runs in the process group and session of agr and inherits its stdin and terminal,
 as it did before, so every signal that a terminal or a caller sends to the group reaches it.
