@@ -107,10 +107,6 @@ def locked(handle, path, seconds=None):
 from .validation import AgRouteError
 
 
-class LockTimeoutError(AgRouteError):
-    """Raised when waiting for an exclusive file lock exceeds its time limit."""
-
-
 def expand_path(path, setting: str, *, base=None) -> Path:
     """The value of a path setting, with a leading `~` or `~user` expanded.
 
