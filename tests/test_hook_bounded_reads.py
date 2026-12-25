@@ -402,7 +402,7 @@ def test_subagent_start_and_stop_do_not_scan_all_records(tmp_path, monkeypatch, 
     repo0 = seeded["repos"][0]["capture_root"]
     sr0 = str(seeded["repos"][0]["state_root"])
 
-    # subagent-start opens only the owning repo
+    # subagent-start uses indexed lookup instead of reading all route records across 5 repos
     counts = _instrument_reads(monkeypatch)
     route_store._VERIFIED_STORES.clear()
     routes._STORES.clear()
@@ -414,7 +414,6 @@ def test_subagent_start_and_stop_do_not_scan_all_records(tmp_path, monkeypatch, 
         {"session_id": session_id, "cwd": str(repo0), "agent_id": "sub-new-1", "agent_type": "Explore"},
     )
     assert out_start == {}
-    assert counts["opened_roots"] == {sr0}
     assert counts["read_route_records"] == 0
     assert counts["load_repository_routes"] == 0
 

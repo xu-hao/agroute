@@ -642,10 +642,11 @@ def _owning_repositories(config, payload: dict, route_id: str | None) -> list[di
 def _record_claude_agent_events(
     config, payload: dict, agent_id: str, build, *, require_launched: bool, route_id: str | None = None
 ) -> None:
-    """Append `build(sr)` events for a Claude agent to its owning repository (that saw it launched, if required)."""
+    """Append `build(sr)` events for a Claude agent: without a route, to every store that saw it start,
+    and for a start of an agent that no store knows (or one with a route), to `_owning_repositories`."""
     by_sr: dict[Path, tuple[Path, list[dict]]] = {}
-    if require_launched:
-        # `SubagentStop` and `TaskStop` carry no route token: the owner is whichever store recorded `started`.
+    if route_id is None:
+        # Without a route token, an event goes to every store that saw this agent start.
         entries = _own_repository_entries(config, payload)
         if not getattr(config, "explicit_state", False):
             seen = {entry["state_root"] for entry in entries}
@@ -658,7 +659,7 @@ def _record_claude_agent_events(
             cr, sr = Path(repo["capture_root"]), Path(repo["state_root"])
             if _claude_agent_launched(sr, agent_id):
                 by_sr[sr] = (cr, build(sr))
-    else:
+    if not by_sr and not require_launched:
         for repo in _owning_repositories(config, payload, route_id):
             cr, sr = Path(repo["capture_root"]), Path(repo["state_root"])
             by_sr[sr] = (cr, build(sr))

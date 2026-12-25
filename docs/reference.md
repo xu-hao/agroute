@@ -2414,11 +2414,13 @@ session state. The only model-written text they read is the route line in the fi
 subagent (see the table below). Every signal becomes an `agroute-agent-event-v1` record
 (`host = "claude"`, `agent_id`, `owner_session_id`, `event` = `started` or `ended`, `reason`
 = `completed`, `killed`, `failed` or `owner_gone`, `source`, `at`, `route_id`, `model`) in
-the owning repository's `<state_root>/routes.sqlite3` (the repository holding the `route_id`
-route, else the hook's configured or `cwd` repository; never other registered repositories).
-The hook checks the configured and `cwd` repositories first, opening other registered
-repositories only when `route_id` is absent there, and finds the repository holding a `route_id`
-from stored plan records only (continuations included); it and the launch-model warning check run
+the owning repository's `<state_root>/routes.sqlite3`. An event with `route_id` goes to the
+repository holding that route (checking the configured and `cwd` repositories first and opening
+other registered repositories only when `route_id` is absent there); an event without
+`route_id` goes to every registered store that already recorded `started` for `agent_id`, and a
+`started` event for an agent that no store knows goes to the hook's configured or `cwd`
+repository. Both lookups use `route_index` only (stored plan records, continuations included,
+and indexed agent starts); they and the launch-model warning check run
 no tracker scan, transcript read or howhard join, so the lookup fits within the hook timeout.
 Events are idempotent and carry the time the host state changed in `at`. Agent event records
 are never loaded as planned routes. The `Agent` hook no longer ends the newest
@@ -2484,7 +2486,7 @@ fails or is interrupted reports no model to it, so that route keeps `actual_mode
 is not compared.
 Codex and Antigravity routes are not compared and keep `actual_model = null`.
 
-`SubagentStop` and `TaskStop` carry no route token, so `ended` goes to each candidate repository whose store recorded `started` for that agent id (checked via `route_index` rather than reading all stored events). A `started` with no route token (for example `SubagentStart`) goes to the hook's configured repository and to the one resolved from `cwd` (without opening other registered repositories), which can be two stores when they differ. Hooks ignore `SubagentStop` and `TaskStop` for agent ids never seen launched in the store and
+`SubagentStop`, `TaskStop` and `SubagentStart` carry no route token, so their event goes to each candidate repository whose store recorded `started` for that agent id (checked via `route_index` rather than reading all stored events). Only when no store knows the agent does a `started` with no route token go to the hook's configured repository and to the one resolved from `cwd`, which can be two stores when they differ. Hooks ignore `SubagentStop` and `TaskStop` for agent ids never seen launched in the store and
 ignore `SubagentStop` with an empty `agent_type`. A Claude subagent seen by several of these
 signals counts once. Earlier releases stored `hook:SubagentStart` and `hook:SubagentStop` records
 with `host = "agy"`; reading the route store treats those as `host = "claude"`, so the Claude

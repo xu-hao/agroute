@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **An agent of Claude Code keeps its route when the session is elsewhere (#401).** An agent that had ended and
+  got more work while its session was in another repository still read `finished`. Its route now reads
+  `working`.
 - **Each login has its own usage limits (#378).** With two logins of one agent (another `CLAUDE_CONFIG_DIR` or
   `CODEX_HOME`), `agr` mixed their limits, and the numbers of one login decided for the other. Each login now
   keeps its own numbers, and `agr usage show` marks a login that is not the default one (`login_key`).
