@@ -967,6 +967,92 @@ def test_state_filter_offers_the_names_of_the_states_screen(world):
     _drive(app, (110, 40), body)
 
 
+def _finish(world, count: int) -> None:
+    for _ in range(count):
+        route = world.plan()
+        _started_and_ended(world, route, f"done-{world.planned}")
+
+
+def test_the_states_screen_follows_the_data_and_keeps_the_marked_state(world):
+    _finish(world, 1)
+    app = _app(world)
+
+    async def body(pilot):
+        await pilot.press("S")
+        await settle(app, pilot)
+        options = app.screen.query_one(OptionList)
+        options.highlighted = options.get_option_index("planned:finished")
+        _finish(world, 2)
+        world.plan()
+        app.action_refresh()
+        await settle(app, pilot)
+        lines = [" ".join(line.split()) for line in drawn(options).splitlines()]
+        assert any(line.startswith("Finished 3 ") for line in lines), lines
+        assert any(line.startswith("Planned 1 ") for line in lines), lines
+        assert "4 routes planned by agr" in words(app.screen.query_one("#states-title"))
+        assert options.get_option_at_index(options.highlighted).id == "planned:finished"
+
+    _drive(app, (110, 60), body)
+
+
+def test_the_filter_picker_names_each_state_once_after_the_states_screen(world):
+    finished(world)
+    app = _app(world)
+
+    async def body(pilot):
+        await pilot.press("S")
+        await settle(app, pilot)
+        states = app.screen.query_one(OptionList)
+        states.highlighted = states.get_option_index("planned:clean")
+        await pilot.press("enter")
+        await settle(app, pilot)
+        await pilot.press("s")
+        await settle(app, pilot)
+        options = app.screen.query_one("#filter-options", OptionList)
+        offered = [str(options.get_option_at_index(i).prompt) for i in range(options.option_count)]
+        assert len(offered) == len(set(offered)), offered
+        assert str(options.get_option_at_index(options.highlighted).prompt) == "Clean"
+
+    _drive(app, (110, 40), body)
+
+
+def test_a_state_list_says_how_many_of_its_agents_are_not_shown(world):
+    for number in range(5):  # settled routes, which the list bounds, unlike open ones
+        route = world.plan()
+        _started_and_ended(world, route, f"done-{number}")
+        world.ended(route, "completed")
+    app = _app(world, limit=2)
+
+    async def body(pilot):
+        await pilot.press("S")
+        await settle(app, pilot)
+        options = app.screen.query_one(OptionList)
+        options.highlighted = options.get_option_index("planned:finished")
+        await pilot.press("enter")
+        await settle(app, pilot)
+        assert app.query_one("#routes", DataTable).row_count == 2
+        assert words(app.query_one("#route-status", Static)).startswith("3 older routes not shown · ")
+
+    _drive(app, (80, 30), body)
+
+
+def test_the_states_list_is_drawn_on_plain_white(world):
+    finished(world)
+    app = _app(world)
+
+    async def body(pilot):
+        await pilot.press("S")
+        await settle(app, pilot)
+        region = app.screen.query_one(OptionList).region
+        backgrounds = {
+            app.screen.get_style_at(x, y).bgcolor.triplet.hex
+            for x in range(region.x, region.right) for y in range(region.y, region.bottom)
+        }
+        assert backgrounds <= {"#ffffff", "#111111"}, backgrounds  # the marked row is black
+
+    _drive(app, (110, 40), body)
+
+
 def every_state_and_marked_outcome(world) -> list[dict]:
     """Synthetic rows with every state and every outcome with every mark."""
     planned(world)

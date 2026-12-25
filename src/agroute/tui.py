@@ -1737,6 +1737,8 @@ def build_app(
 
         CSS = """
         #states-list { height: 1fr; border: none; padding: 0 1; background: #ffffff; color: #111111; }
+        #states-list:focus { background-tint: transparent; }  /* plain white, no focus tint */
+        #states-list > .option-list--option-hover { background: #ffffff; }
         #states-list > .option-list--option-highlighted { background: #111111; color: #ffffff; }
         #states-list > .option-list--option-disabled { color: #111111; text-style: bold; }
         """
@@ -1746,12 +1748,26 @@ def build_app(
             super().__init__()
             self.counts = counts
 
-        def compose(self) -> ComposeResult:
+        def _title(self) -> str:
             planned = sum(
                 sum(self.counts.get(part, {}).values()) for part in ("states", "end_not_recorded", "contradictions")
             )
+            return f"Agent states · {planned} routes planned by agr"
+
+        def show_counts(self, counts: dict) -> None:
+            """Follow a newer read; the lines keep their order, so the marked state stays marked."""
+            if counts == self.counts:
+                return
+            self.counts = counts
+            self.query_one("#states-title", Label).update(self._title())
+            options = self.query_one("#states-list", OptionList)
+            for option in _state_options(counts):
+                if option.id is not None:
+                    options.replace_option_prompt(option.id, option.prompt)
+
+        def compose(self) -> ComposeResult:
             with Vertical(id="show", classes="wide"):
-                yield Label(f"Agent states · {planned} routes planned by agr", markup=False, id="states-title")
+                yield Label(self._title(), markup=False, id="states-title")
                 yield OptionList(id="states-list")
                 yield Static("Enter show these agents · Esc close", markup=False, id="show-keys", classes="status")
 
@@ -1832,6 +1848,7 @@ def build_app(
             self._quota_rows: dict[str, dict] = {}
             self._visible_route_count = 0
             self._total_route_count = 0
+            self._left_out = 0  # matching routes of the state filter that the history limit leaves out
             self._reading = False
             self._probing = False
             self._refresh_pending = False
@@ -2095,6 +2112,9 @@ def build_app(
             self._read_error = None
             self._snapshot = snapshot
             self._render_snapshot(snapshot)
+            for screen in self.screen_stack:
+                if isinstance(screen, States) and screen.is_mounted:
+                    screen.show_counts(snapshot.get("state_counts") or {})
             if self._refresh_pending:
                 self._refresh_pending = False
                 self.action_refresh()
@@ -2128,6 +2148,7 @@ def build_app(
             if self._state_filter is not None:
                 ordered = [row for row in ordered if _row_matches_state(row, self._state_filter)]
 
+            matching = len(ordered)
             if limit is not None:
                 completed = 0
                 visible = []
@@ -2138,6 +2159,8 @@ def build_app(
                         visible.append(row)
                         completed += 1
                 ordered = visible
+            # A state list must add up to the number on the states screen, or say what it leaves out.
+            self._left_out = matching - len(ordered) if self._state_filter is not None else 0
 
             self._visible_route_count = len(ordered)
             self._total_route_count = snapshot.get("route_count", len(all_rows)) + len(outside)
@@ -2344,8 +2367,9 @@ def build_app(
                         f"{shown_path(repository)} · {agent} · {model} · {state} · history {history}"
                     )
             agent_summary = _agent_status_summary(snapshot.get("agents") or {})
+            left_out = f"{self._left_out} older routes not shown · " if self._left_out else ""
             self._message = (
-                f"{agent_summary} · showing {self._visible_route_count}/{self._total_route_count} routes · "
+                f"{left_out}{agent_summary} · showing {self._visible_route_count}/{self._total_route_count} routes · "
                 f"read {snapshot.get('captured_at', '—')}"
             )
             status = self._main_widget("#route-status", Static)
@@ -2647,8 +2671,13 @@ def build_app(
                 return
             choices = [(name, _state_filter_label(name)) for name in (*STATES, *CONTRADICTION_MEANINGS, "outside")]
             current = self._state_filter
-            if current is not None and current not in dict(choices):
-                choices.append((current, _state_filter_label(current)))
+            if current is not None and current not in dict(choices):  # such as a state of the states screen
+                label = _state_filter_label(current)
+                same = next((i for i, (_, name) in enumerate(choices) if name == label), None)
+                if same is None:
+                    choices.append((current, label))
+                else:
+                    choices[same] = (current, label)  # one entry for each name, here the current filter
             self.push_screen(
                 FilterPicker(
                     "State filter",
