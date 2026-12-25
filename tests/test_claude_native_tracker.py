@@ -1123,3 +1123,100 @@ def test_stale_temporary_files_are_removed_and_fresh_ones_kept(runtime):
     assert not stale.exists()
     assert fresh.exists()
     assert len(list(state_dir.glob("*.json"))) == 2
+
+
+def test_async_launched_without_run_in_background_writes_no_ended_record(repo, monkeypatch, capsys):
+    from agroute.route_store import ROUTE_ENDED_FORMAT, append_route_records
+
+    state_root = repo[2].config.state_root
+    append_route_records(
+        state_root,
+        [
+            {
+                "format": "agroute-route-plan-v1",
+                "route_id": TOKEN,
+                "created_at": "2026-12-24T10:00:00Z",
+                "host_agent": "claude",
+                "target_agent": "claude",
+                "execution_mode": "native",
+                "invocation": {"kind": "native_tool", "tool_name": "Agent"},
+                "resolved_target": {"agent": "claude", "model": "claude-opus-5-5"},
+                "owner_session": {"host": "claude", "session_id": SESSION},
+            }
+        ],
+    )
+    payload = _agent_post("async_launched", agent_id="bg-no-flag", model="opus", token=TOKEN)
+    payload["tool_input"].pop("run_in_background", None)
+    _hook(monkeypatch, capsys, repo, "post-tool", payload)
+
+    records = read_route_records(state_root)
+    assert [r for r in records if r.get("format") == ROUTE_ENDED_FORMAT and r.get("route_id") == TOKEN] == []
+    assert [(e["event"], e["agent_id"]) for e in _events(repo)] == [("started", "bg-no-flag")]
+
+
+def test_completed_agent_launch_still_writes_ended_record(repo, monkeypatch, capsys):
+    from agroute.route_store import ROUTE_ENDED_FORMAT, append_route_records
+
+    state_root = repo[2].config.state_root
+    append_route_records(
+        state_root,
+        [
+            {
+                "format": "agroute-route-plan-v1",
+                "route_id": TOKEN,
+                "created_at": "2026-12-24T10:00:00Z",
+                "host_agent": "claude",
+                "target_agent": "claude",
+                "execution_mode": "native",
+                "invocation": {"kind": "native_tool", "tool_name": "Agent"},
+                "resolved_target": {"agent": "claude", "model": "claude-opus-5-5"},
+                "owner_session": {"host": "claude", "session_id": SESSION},
+            }
+        ],
+    )
+    payload = _agent_post("completed", agent_id="sync-1", model="opus", token=TOKEN)
+    _hook(monkeypatch, capsys, repo, "post-tool", payload)
+
+    ended = [
+        r for r in read_route_records(state_root)
+        if r.get("format") == ROUTE_ENDED_FORMAT and r.get("route_id") == TOKEN
+    ]
+    assert len(ended) == 1
+    assert ended[0]["reason"] == "completed"
+
+
+def test_reader_ignores_wrong_async_launch_ended_record_and_keeps_valid_ones(repo):
+    from agroute.route_store import ROUTE_ENDED_FORMAT, append_route_records
+    from agroute.routes import _sort_route_records
+
+    state_root = repo[2].config.state_root
+    t0 = "2026-12-24T10:00:00Z"
+
+    # 1. Wrong ended record: same hook call wrote only `started` at t0.
+    bad_rid = "route-000000000001"
+    # 2. Valid synchronous Agent ended record: `started` and `ended` at t0.
+    sync_rid = "route-000000000002"
+    # 3. Valid shell worker exit (`cli_exit`).
+    cli_rid = "route-000000000003"
+    # 4. Valid kill (`killed`).
+    kill_rid = "route-000000000004"
+
+    raw = [
+        {"format": "agroute-agent-event-v1", "host": "claude", "agent_id": "a-bad", "owner_session_id": SESSION,
+         "event": "started", "reason": None, "source": "hook:PostToolUse:Agent", "at": t0, "route_id": bad_rid},
+        {"format": ROUTE_ENDED_FORMAT, "route_id": bad_rid, "ended_at": t0, "reason": "completed"},
+        {"format": "agroute-agent-event-v1", "host": "claude", "agent_id": "a-sync", "owner_session_id": SESSION,
+         "event": "started", "reason": None, "source": "hook:PostToolUse:Agent", "at": t0, "route_id": sync_rid},
+        {"format": "agroute-agent-event-v1", "host": "claude", "agent_id": "a-sync", "owner_session_id": SESSION,
+         "event": "ended", "reason": "completed", "source": "hook:PostToolUse:Agent", "at": t0, "route_id": sync_rid},
+        {"format": ROUTE_ENDED_FORMAT, "route_id": sync_rid, "ended_at": t0, "reason": "completed"},
+        {"format": ROUTE_ENDED_FORMAT, "route_id": cli_rid, "ended_at": t0, "reason": "cli_exit"},
+        {"format": ROUTE_ENDED_FORMAT, "route_id": kill_rid, "ended_at": t0, "reason": "killed"},
+    ]
+    append_route_records(state_root, raw)
+    records = _sort_route_records(raw)
+    assert bad_rid not in records.ended_by_route
+    assert sync_rid in records.ended_by_route
+    assert cli_rid in records.ended_by_route
+    assert kill_rid in records.ended_by_route
+

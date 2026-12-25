@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Do not record a background Claude `Agent` launch as completed at start (#350).**
+  The `PostToolUse` `Agent` hook now checks `tool_response.status` in addition to
+  `tool_input.run_in_background`, so an `async_launched` response never writes an
+  `agroute-route-ended-v1` record. Route readers also ignore previously stored
+  `completed` ended records whose matching `hook:PostToolUse:Agent` agent event at the
+  same timestamp has only `started`, leaving valid synchronous, `cli_exit`, and kill
+  ended records intact without rewriting stored history.
+
 ## 0.17.0 — 2026-12-25
 
 - **Keep the last known limit after a clock change until a probe has run (#345).**

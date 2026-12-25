@@ -2374,10 +2374,9 @@ A synchronous `Agent` call is its own launch and completion, so the hook cannot 
 earlier linked launch. Without a token it ends a route only when the call reports a model and
 exactly one open route in the session has that model and launch tool; a call that reports no
 model leaves every route open. Even then an unrelated synchronous `Agent` of the same model
-ends a planned route that was never launched, so such an end is model-reported. A background
-`Agent` launch (`run_in_background`) is never linked or ended by the hook: it returns before
-the agent runs, and tracking it needs the Claude Code tracker (#197). Its route shows `no
-linked launch` until then.
+ends a planned route that was never launched, so such an end is model-reported. A background `Agent` launch (`run_in_background` or `tool_response.status == "async_launched"`)
+is never ended by the hook: it returns before the agent runs, and tracking it uses the Claude Code
+tracker. Its route stays open until the agent finishes and an outcome is recorded.
 
 **Stop reconciliation.** `agr hook stop` (a `block` on Claude Code and Codex when
 `stop_hook_active` is false, a `continue` on Antigravity when idle) lists the coordinator's open

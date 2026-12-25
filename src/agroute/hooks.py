@@ -909,8 +909,16 @@ def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[s
 
     if tool_name in completion_tools:
         expected_host, expected_tool, ended_reason = completion_tools[tool_name]
-        if tool_name == "Agent" and bool(tool_args.get("run_in_background")):
-            return {}
+        if tool_name == "Agent":
+            resp = payload.get("tool_response")
+            if isinstance(resp, str):
+                try:
+                    resp = json.loads(resp)
+                except ValueError:
+                    resp = None
+            status = resp.get("status") if isinstance(resp, dict) else None
+            if status == "async_launched" or bool(tool_args.get("run_in_background")):
+                return {}
         requested_model = str(tool_args.get("model") or "").strip() if tool_name == "Agent" else ""
         if tool_name == "Agent" and not requested_model and not route_tokens_in(tool_args):
             # A synchronous `Agent` call is its own launch and completion, so no earlier

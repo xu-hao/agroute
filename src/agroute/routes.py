@@ -1614,6 +1614,17 @@ def _sort_route_records(raw_route_records: list[dict]) -> _Records:
     ended_by_route: dict[str, dict] = {}
     session_by_route: dict[str, dict] = {}
     stale_by_route: dict[str, dict] = {}
+    hook_started: set[tuple[str, str]] = set()
+    hook_ended: set[tuple[str, str]] = set()
+    for item in raw_route_records:
+        if item.get("format") == AGENT_EVENT_FORMAT and item.get("source") == "hook:PostToolUse:Agent":
+            rid, at = item.get("route_id"), item.get("at")
+            if isinstance(rid, str) and rid and isinstance(at, str) and at:
+                if item.get("event") == "started":
+                    hook_started.add((rid, at))
+                elif item.get("event") == "ended":
+                    hook_ended.add((rid, at))
+    wrong_ended = hook_started - hook_ended
     for item in raw_route_records:
         fmt = item.get("format")
         if fmt == ROUTE_CLOSE_FORMAT:
@@ -1646,6 +1657,8 @@ def _sort_route_records(raw_route_records: list[dict]) -> _Records:
         elif fmt == ROUTE_ENDED_FORMAT:
             rid = item.get("route_id")
             if isinstance(rid, str) and rid:
+                if item.get("reason") == "completed" and (rid, item.get("ended_at")) in wrong_ended:
+                    continue
                 ended_by_route[rid] = item
         elif fmt == ROUTE_STALE_FORMAT:
             rid = item.get("route_id")
