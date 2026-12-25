@@ -175,44 +175,44 @@ def _stored(store_db: Path, path: str, dev: int, ino: int) -> tuple[int, str, in
     """What the store keeps of `path` (matching `(dev, ino)`): `(consumed, fingerprint, count, crc, rows)`, or `None`."""
     if store_db.is_symlink() or not store_db.is_file():
         return None
-    db = None
+    from .route_store import RouteStoreError, open_sqlite_readonly
+
     try:
-        db = sqlite3.connect(store_db.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
-        db.execute("PRAGMA busy_timeout = 30000")
-        if not _valid_schema(db):
-            return None
-        state = db.execute(
-            "SELECT dev, ino, consumed, fingerprint, row_count, checksum FROM observation_files WHERE file=?",
-            (path,),
-        ).fetchone()
-        if state is None:
-            return None
-        stored_dev, stored_ino, consumed, fingerprint, row_count, checksum = state
-        if (
-            stored_dev != dev or stored_ino != ino
-            or type(consumed) is not int or consumed < 0
-            or not isinstance(fingerprint, str)
-            or type(row_count) is not int or row_count < 0
-            or type(checksum) is not int
-        ):
-            return None
-        pairs = db.execute(
-            "SELECT offset, row FROM observation_rows WHERE file=? ORDER BY offset",
-            (path,),
-        ).fetchall()
-        if len(pairs) != row_count or any(type(off) is not int or not isinstance(txt, str) for off, txt in pairs):
-            return None
-        if _advance_crc(0, pairs) != (checksum & 0xFFFFFFFF):
-            return None
-        parsed = json.loads("[" + ",".join(txt for _, txt in pairs) + "]")
-        if not isinstance(parsed, list) or not all(isinstance(r, dict) for r in parsed):
-            return None
-        return consumed, fingerprint, row_count, checksum & 0xFFFFFFFF, parsed
-    except (sqlite3.Error, ValueError, TypeError):
+        with open_sqlite_readonly(store_db, timeout=30) as db:
+            if not _valid_schema(db):
+                return None
+            state = db.execute(
+                "SELECT dev, ino, consumed, fingerprint, row_count, checksum FROM observation_files WHERE file=?",
+                (path,),
+            ).fetchone()
+            if state is None:
+                return None
+            stored_dev, stored_ino, consumed, fingerprint, row_count, checksum = state
+            if (
+                stored_dev != dev or stored_ino != ino
+                or type(consumed) is not int or consumed < 0
+                or not isinstance(fingerprint, str)
+                or type(row_count) is not int or row_count < 0
+                or type(checksum) is not int
+            ):
+                return None
+            pairs = db.execute(
+                "SELECT offset, row FROM observation_rows WHERE file=? ORDER BY offset",
+                (path,),
+            ).fetchall()
+    except (RouteStoreError, sqlite3.Error):
         return None
-    finally:
-        if db is not None:
-            db.close()
+    if len(pairs) != row_count or any(type(off) is not int or not isinstance(txt, str) for off, txt in pairs):
+        return None
+    if _advance_crc(0, pairs) != (checksum & 0xFFFFFFFF):
+        return None
+    try:
+        parsed = json.loads("[" + ",".join(txt for _, txt in pairs) + "]")
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(parsed, list) or not all(isinstance(r, dict) for r in parsed):
+        return None
+    return consumed, fingerprint, row_count, checksum & 0xFFFFFFFF, parsed
 
 
 def _store(
@@ -229,7 +229,12 @@ def _store(
     restart: bool,
 ) -> None:
     """Persist `added` and the new read position in one transaction; read-only stores are left alone."""
-    if store_db.is_symlink() or not store_db.is_file() or not os.access(store_db, os.W_OK):
+    from .route_store import uses_wal
+
+    try:
+        if store_db.is_symlink() or not store_db.is_file() or not os.access(store_db, os.W_OK) or uses_wal(store_db):
+            return
+    except OSError:
         return
     db = None
     try:

@@ -19,7 +19,7 @@ import pytest
 
 from conftest import trusted_router
 
-from agroute import AgRouteError, Router
+from agroute import AgRouteError, Router, usage_process
 from agroute.adapters import ClaudeAdapter, get_adapter
 from agroute.cli import main as cli_main
 
@@ -299,7 +299,7 @@ def test_only_a_confirmed_subscription_login_spends_a_one_turn_probe(tmp_path, m
 
 def test_one_turn_probe_is_bounded_to_sixty_seconds(tmp_path, monkeypatch):
     FakeClaude(tmp_path, monkeypatch)
-    real_run, bounds = subprocess.run, []
+    real_run, bounds = usage_process.run, []
 
     def recording_run(argv, *args, **kwargs):
         if argv[0] == "claude" and "-p" in argv:
@@ -308,7 +308,7 @@ def test_one_turn_probe_is_bounded_to_sixty_seconds(tmp_path, monkeypatch):
                 raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
         return real_run(argv, *args, **kwargs)
 
-    monkeypatch.setattr(subprocess, "run", recording_run)
+    monkeypatch.setattr(usage_process, "run", recording_run)
     router = Router(config(tmp_path), project=tmp_path)
     with pytest.raises(AgRouteError, match="one-turn quota probe failed.*timed out after 60 seconds"):
         router.usage_probe("claude", now=T0)
@@ -317,7 +317,7 @@ def test_one_turn_probe_is_bounded_to_sixty_seconds(tmp_path, monkeypatch):
 
 def test_builtin_usage_probe_is_bounded_to_sixty_seconds_and_recovers(tmp_path, monkeypatch):
     fake = FakeClaude(tmp_path, monkeypatch, usage=live_usage_stream())
-    real_run, bounds, should_timeout = subprocess.run, [], [True]
+    real_run, bounds, should_timeout = usage_process.run, [], [True]
 
     def recording_run(argv, *args, **kwargs):
         if argv[0] == "claude" and "-p" in argv:
@@ -326,7 +326,7 @@ def test_builtin_usage_probe_is_bounded_to_sixty_seconds_and_recovers(tmp_path, 
                 raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
         return real_run(argv, *args, **kwargs)
 
-    monkeypatch.setattr(subprocess, "run", recording_run)
+    monkeypatch.setattr(usage_process, "run", recording_run)
     router = Router(config(tmp_path), project=tmp_path)
 
     with pytest.raises(AgRouteError) as exc_info:
@@ -355,7 +355,7 @@ def test_builtin_usage_probe_is_bounded_to_sixty_seconds_and_recovers(tmp_path, 
 def test_cli_builtin_usage_probe_timeout_and_recovery(tmp_path, monkeypatch, capsys):
     fake = FakeClaude(tmp_path, monkeypatch, usage=live_usage_stream())
     cfg = config(tmp_path)
-    real_run, bounds, should_timeout = subprocess.run, [], [True]
+    real_run, bounds, should_timeout = usage_process.run, [], [True]
 
     def recording_run(argv, *args, **kwargs):
         if argv[0] == "claude" and "-p" in argv:
@@ -364,7 +364,7 @@ def test_cli_builtin_usage_probe_timeout_and_recovery(tmp_path, monkeypatch, cap
                 raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
         return real_run(argv, *args, **kwargs)
 
-    monkeypatch.setattr(subprocess, "run", recording_run)
+    monkeypatch.setattr(usage_process, "run", recording_run)
     rc = cli_main(["usage", "probe", "--agent", "claude", "--config", str(cfg), "--now", T0, "--json"])
     assert rc == 1
     captured = capsys.readouterr()
@@ -393,7 +393,7 @@ def test_custom_claude_usage_probe_cmd_keeps_fifteen_second_bound(tmp_path, monk
         encoding="utf-8",
     )
     router = trusted_router(cfg, project=tmp_path)
-    real_run, calls = subprocess.run, []
+    real_run, calls = usage_process.run, []
 
     def recording_run(argv, *args, **kwargs):
         if argv == ["fixture-claude-probe"]:
@@ -401,7 +401,7 @@ def test_custom_claude_usage_probe_cmd_keeps_fifteen_second_bound(tmp_path, monk
             raise subprocess.TimeoutExpired(argv, kwargs.get("timeout"))
         return real_run(argv, *args, **kwargs)
 
-    monkeypatch.setattr(subprocess, "run", recording_run)
+    monkeypatch.setattr(usage_process, "run", recording_run)
     with pytest.raises(AgRouteError) as exc_info:
         router.candidates("claude", include_agents=["claude"], now=T0)
     assert calls == [15, 15]
