@@ -36,7 +36,7 @@ from typing import Iterable
 from .files import expand_path
 from .proc_locks import ProcLocksSnapshot, lock_held, read_proc_locks
 from .routes import AGENT_EVENT_FORMAT, ScanTime
-from .source_reads import SourceReads, db_change_stamp, file_stamp, kept
+from .source_reads import SourceReads, connect_db, db_change_stamp, file_stamp, kept
 
 STATE_DIR_ENV = "AGROUTE_AGY_STATE_DIR"
 
@@ -216,11 +216,13 @@ class AgyNativeTracker:
 
     def _summaries(self) -> dict[str, dict] | None:
         db_path = self.state_dir / "conversation_summaries.db"
-        db = None
+        cm = None
         try:
             if db_path.is_symlink() or not db_path.is_file():
                 return None
-            db = sqlite3.connect(f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
+            opened = connect_db(db_path, f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
+            db = opened.__enter__()
+            cm = opened
             columns = {row[1] for row in db.execute("PRAGMA table_info(conversation_summaries)")}
             if not _REQUIRED_COLUMNS <= columns:
                 return None
@@ -236,8 +238,8 @@ class AgyNativeTracker:
         except (sqlite3.Error, OSError):
             return None
         finally:
-            if db is not None:
-                db.close()
+            if cm is not None:
+                cm.__exit__(None, None, None)
 
         summaries: dict[str, dict] = {}
         for cid_type, cid, status_type, status, parent_type, parent, killed, nfi, modified_type, modified in rows:

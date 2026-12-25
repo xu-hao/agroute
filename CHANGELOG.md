@@ -2,12 +2,11 @@
 
 ## Unreleased
 
-- **Keep SQLite locks intact when reading database headers and change stamps (#398).** Checking a
-  route store, `payloads.sqlite3`, or a Codex SQLite database for WAL mode or changes no longer
-  opens and closes the file directly, which on Linux dropped SQLite's POSIX locks held by other
-  threads in the same process. Header and stamp reads now reuse a bounded pool of kept read-only
-  descriptors that are never closed while this process holds a connection or POSIX lock on the
-  file, while releasing deleted or replaced stores.
+- **Keep route-store locks intact while `agr` checks for changes (#398).** In multi-threaded
+  commands such as `agr tui`, checking whether a route store or `howhard` database changed could
+  drop another thread's SQLite lock and let a second process write at the same time, risking
+  `disk I/O error`, torn reads, or a damaged store. `agr` now keeps its own file checks from
+  releasing locks while a connection is open on the same database.
 - **Fast lists of large route stores (#365).** With 3,000 routes the first `agr list --all` took about three
   minutes and each later one about half a minute; both now take about three seconds, with the same output.
   Several `agr list` and `agr tui` at once no longer stop each other with `database is locked`: reading writes

@@ -18,7 +18,7 @@ import tempfile
 
 import pytest
 
-from agroute import Router, get_adapter
+from agroute import Router, get_adapter, native_codex
 from agroute.message_log import MISSING, read_agent_messages
 from agroute.route_store import append_route_records
 from tui_helpers import settle
@@ -1514,13 +1514,13 @@ def test_wal_mode_clean_and_live_uncheckpointed_databases_preserve_zero_write_co
         wal_state.hold_lock(LIVE)
 
         copy_calls: list[tuple[str, str]] = []
-        real_copyfile = shutil.copyfile
+        real_copyfile = native_codex.copy_db_file
 
         def spy_copyfile(src, dst, *args, **kwargs):
             copy_calls.append((str(src), str(dst)))
             return real_copyfile(src, dst, *args, **kwargs)
 
-        monkeypatch.setattr(shutil, "copyfile", spy_copyfile)
+        monkeypatch.setattr(native_codex, "copy_db_file", spy_copyfile)
 
         # 1. Cleanly closed WAL-mode databases have no -wal/-shm sidecars; scanning must NOT create them
         # in either a writable or a 0o555 read-only directory.
@@ -1967,7 +1967,7 @@ def test_wal_snapshot_detects_concurrent_checkpoint_between_db_and_wal_copy(tmp_
         writer.commit()
         (wal_dir / "state_5.sqlite-shm").unlink(missing_ok=True)
 
-        real_copyfile = shutil.copyfile
+        real_copyfile = native_codex.copy_db_file
         inject_count = {"n": 0, "limit": 1, "db_copies": 0}
 
         def racing_copyfile(src, dst, *args, **kwargs):
@@ -1991,7 +1991,7 @@ def test_wal_snapshot_detects_concurrent_checkpoint_between_db_and_wal_copy(tmp_
                     (wal_dir / "state_5.sqlite-shm").unlink(missing_ok=True)
             return res
 
-        monkeypatch.setattr(shutil, "copyfile", racing_copyfile)
+        monkeypatch.setattr(native_codex, "copy_db_file", racing_copyfile)
         tracker = get_adapter("codex").native_agent_tracker(state_dir=wal_dir)
 
         # 1. Transient checkpoint on attempt 1: retry executes (>= 2 DB copies) and observes BOTH A and B.
@@ -2648,13 +2648,13 @@ def test_oversized_db_and_unrecovered_wal_or_rollback_journal_never_copy_to_tmp(
         writer.commit()
 
         copy_calls: list[tuple[str, str]] = []
-        real_copyfile = shutil.copyfile
+        real_copyfile = native_codex.copy_db_file
 
         def spy_copyfile(src, dst, *args, **kwargs):
             copy_calls.append((str(src), str(dst)))
             return real_copyfile(src, dst, *args, **kwargs)
 
-        monkeypatch.setattr(shutil, "copyfile", spy_copyfile)
+        monkeypatch.setattr(native_codex, "copy_db_file", spy_copyfile)
         tracker = get_adapter("codex").native_agent_tracker(state_dir=wal_dir)
 
         # 1a. Live WAL with existing -shm still works even when main DB is sparse-extended > 16 MiB,
@@ -2721,8 +2721,8 @@ def test_oversized_db_and_unrecovered_wal_or_rollback_journal_never_copy_to_tmp(
         journal_sidecar.write_bytes(b"\x00" * 512)
         copy_calls_j: list[tuple[str, str]] = []
         monkeypatch.setattr(
-            shutil,
-            "copyfile",
+            native_codex,
+            "copy_db_file",
             lambda src, dst, *a, **kw: copy_calls_j.append((str(src), str(dst))),
         )
         monkeypatch.setattr(native_codex, "_MAX_SQLITE_SNAPSHOT_COPY_BYTES", 128, raising=False)
@@ -2895,13 +2895,14 @@ class _SqliteIoSpy:
         self.executed_sql: list[str] = []
         self.opened_paths: list[Path] = []
         self.real_copyfile = shutil.copyfile
+        real_copy_db = native_codex.copy_db_file
         self.real_connect = sqlite3.connect
         real_tempdir = tempfile.TemporaryDirectory
 
         def spy_copyfile(src, dst, *args, **kwargs):
             if self.active:
                 self.copy_calls.append((str(src), str(dst)))
-            return self.real_copyfile(src, dst, *args, **kwargs)
+            return real_copy_db(src, dst, *args, **kwargs)
 
         def spy_tempdir(*args, **kwargs):
             if self.active:
@@ -2916,7 +2917,7 @@ class _SqliteIoSpy:
                 con.set_trace_callback(self.executed_sql.append)
             return con
 
-        monkeypatch.setattr(shutil, "copyfile", spy_copyfile)
+        monkeypatch.setattr(native_codex, "copy_db_file", spy_copyfile)
         monkeypatch.setattr(tempfile, "TemporaryDirectory", spy_tempdir)
         monkeypatch.setattr(sqlite3, "connect", spy_connect)
 

@@ -9,7 +9,6 @@ stamp is the one the result was read under, so a changed source is read again.
 
 from __future__ import annotations
 
-from collections import Counter, OrderedDict
 from collections.abc import Callable, Hashable
 from contextlib import contextmanager
 import errno
@@ -17,6 +16,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import sqlite3
 import stat
 import threading
 import time
@@ -87,199 +87,111 @@ class SourceReads:
         return self.once(("fresh", key), lambda: kept(key, stamp, load))
 
 
-# Bounded pool of kept read-only descriptors for SQLite files and their sidecars.
-# On Linux/POSIX, closing any descriptor of an inode drops all POSIX byte-range locks held by the
-# process on that inode (including locks of SQLite connections in other threads). Reading headers and
-# stamps through kept descriptors avoids closing while any connection in this process may hold a lock.
-_MAX_KEPT_FDS = 64
-_TARGET_KEPT_FDS = 48
-_FD_LOCK = threading.Lock()
-_KEPT_FDS: OrderedDict[tuple[int, int], int] = OrderedDict()
-_PATH_TO_KEY: dict[str, tuple[int, int]] = {}
-_DEFERRED_CLOSES: list[tuple[tuple[int, int], int]] = []
-_ACTIVE_DB_INODES: Counter[tuple[int, int]] = Counter()
+_DB_LOCK = threading.Lock()
+_HELD_DBS: dict[str, list[Any]] = {}  # resolved db path -> [open_connections, {(dev, ino): fd}, [extra_fds]]
 
 
-def _own_posix_locked_inodes() -> set[int] | None:
-    """Inodes on which this process holds or awaits a POSIX lock, or `None` if `/proc/locks` is unreadable."""
-    pid = str(os.getpid())
+def _db_key(path: Path) -> str:
+    resolved = os.path.realpath(path)
+    return resolved[:-4] if resolved.endswith("-shm") else resolved
+
+
+def _pread(fd: int, head: int, tail: int) -> tuple[os.stat_result, bytes, bytes]:
+    st = os.fstat(fd)
+    return (
+        st,
+        os.pread(fd, head, 0) if head else b"",
+        os.pread(fd, tail, max(0, st.st_size - tail)) if tail and st.st_size else b"",
+    )
+
+
+@contextmanager
+def hold_db(path: Path):
+    """Hold `path` so direct opens of it or its `-shm` are not closed while a SQLite connection is open."""
+    key = _db_key(path)
+    with _DB_LOCK:
+        _HELD_DBS.setdefault(key, [0, {}, []])[0] += 1
     try:
-        text = Path("/proc/locks").read_text(encoding="ascii", errors="replace")
-    except OSError:
-        return None
-    inodes: set[int] = set()
-    for line in text.splitlines():
-        fields = line.split()
-        if len(fields) >= 6 and "POSIX" in fields[1:3] and pid in fields[4:6]:
-            for field in fields[5:7]:
-                parts = field.split(":")
-                if len(parts) == 3:
+        yield
+    finally:
+        with _DB_LOCK:
+            entry = _HELD_DBS[key]
+            entry[0] -= 1
+            if entry[0] == 0:
+                _HELD_DBS.pop(key)
+                for fd in (*entry[1].values(), *entry[2]):
                     try:
-                        inodes.add(int(parts[2]))
-                    except ValueError:
+                        os.close(fd)
+                    except OSError:
                         pass
-                    break
-    return inodes
 
 
-def _can_close_locked(key: tuple[int, int], locked_inodes: set[int] | None) -> bool:
-    return locked_inodes is not None and _ACTIVE_DB_INODES.get(key, 0) == 0 and key[1] not in locked_inodes
-
-
-def _close_fd_quietly(fd: int) -> None:
-    try:
-        os.close(fd)
-    except OSError:
-        pass
-
-
-def _retire_key_if_unreferenced_locked(key: tuple[int, int]) -> None:
-    if key in _KEPT_FDS and key not in _PATH_TO_KEY.values():
-        fd = _KEPT_FDS.pop(key)
-        _DEFERRED_CLOSES.append((key, fd))
-
-
-def _prune_kept_fds_locked(*, keep_key: tuple[int, int] | None = None) -> None:
-    if not _DEFERRED_CLOSES and len(_KEPT_FDS) <= _MAX_KEPT_FDS:
-        return
-    locked_inodes = _own_posix_locked_inodes()
-    if locked_inodes is None:
-        return
-    if _DEFERRED_CLOSES:
-        still_deferred: list[tuple[tuple[int, int], int]] = []
-        for key, fd in _DEFERRED_CLOSES:
-            if _can_close_locked(key, locked_inodes):
-                _close_fd_quietly(fd)
-            else:
-                still_deferred.append((key, fd))
-        _DEFERRED_CLOSES[:] = still_deferred
-    if len(_KEPT_FDS) <= _MAX_KEPT_FDS:
-        return
-    evicted: set[tuple[int, int]] = set()
-    # Reclaim unlinked inodes first.
-    for key, fd in list(_KEPT_FDS.items()):
-        if key == keep_key or not _can_close_locked(key, locked_inodes):
-            continue
+@contextmanager
+def connect_db(path: Path, database: str | Path | None = None, **kwargs):
+    """Open a SQLite connection on `path` while holding its registry count."""
+    with hold_db(path):
+        con = sqlite3.connect(path if database is None else database, **kwargs)
         try:
-            nlink = os.fstat(fd).st_nlink
-        except OSError:
-            nlink = 0
-        if nlink == 0:
-            _KEPT_FDS.pop(key, None)
-            _close_fd_quietly(fd)
-            evicted.add(key)
-    # Then evict oldest LRU entries down to the target bound.
-    if len(_KEPT_FDS) > _TARGET_KEPT_FDS:
-        for key, fd in list(_KEPT_FDS.items()):
-            if len(_KEPT_FDS) <= _TARGET_KEPT_FDS:
-                break
-            if key == keep_key or not _can_close_locked(key, locked_inodes):
-                continue
-            _KEPT_FDS.pop(key, None)
-            _close_fd_quietly(fd)
-            evicted.add(key)
-    if evicted:
-        for p, k in [item for item in _PATH_TO_KEY.items() if item[1] in evicted]:
-            _PATH_TO_KEY.pop(p, None)
+            yield con
+        finally:
+            con.close()
 
 
-def _acquire_kept_fd_locked(path: Path, *, follow_symlinks: bool) -> tuple[tuple[int, int], int]:
-    try:
-        st = os.stat(path) if follow_symlinks else os.lstat(path)
-    except FileNotFoundError:
-        old_key = _PATH_TO_KEY.pop(str(path), None)
-        if old_key is not None:
-            _retire_key_if_unreferenced_locked(old_key)
-            _prune_kept_fds_locked()
-        raise
+def read_db_file(
+    path: Path, *, head: int = 0, tail: int = 0, follow_symlinks: bool = False,
+) -> tuple[os.stat_result, bytes, bytes]:
+    """Read `(fstat, head_bytes, tail_bytes)` of a regular DB/sidecar file without closing it while held."""
+    st = os.stat(path) if follow_symlinks else os.lstat(path)
     if not follow_symlinks and stat.S_ISLNK(st.st_mode):
         raise OSError(errno.ELOOP, "symbolic link", str(path))
     if not stat.S_ISREG(st.st_mode):
         raise OSError(errno.EINVAL, "not a regular file", str(path))
-
-    path_key = str(path)
-    key = (st.st_dev, st.st_ino)
-    old_key = _PATH_TO_KEY.get(path_key)
-    if old_key is not None and old_key != key:
-        _PATH_TO_KEY[path_key] = key
-        _retire_key_if_unreferenced_locked(old_key)
-
-    fd = _KEPT_FDS.get(key)
-    if fd is not None:
-        _KEPT_FDS.move_to_end(key)
-        _PATH_TO_KEY[path_key] = key
-        return key, fd
-
-    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC
-    if not follow_symlinks:
-        flags |= getattr(os, "O_NOFOLLOW", 0)
-    new_fd = os.open(path, flags)
+    key, ino_key = _db_key(path), (st.st_dev, st.st_ino)
+    with _DB_LOCK:
+        entry = _HELD_DBS.get(key)
+        fd = entry[1].get(ino_key) if entry is not None else None
+        if fd is not None:
+            return _pread(fd, head, tail)
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | (0 if follow_symlinks else getattr(os, "O_NOFOLLOW", 0))
+    fd = os.open(path, flags)
+    actual_key: tuple[int, int] | None = None
     try:
-        fst = os.fstat(new_fd)
-    except BaseException:
-        _close_fd_quietly(new_fd)
-        raise
-    if not stat.S_ISREG(fst.st_mode):
-        _close_fd_quietly(new_fd)
-        raise OSError(errno.EINVAL, "not a regular file", str(path))
-
-    actual_key = (fst.st_dev, fst.st_ino)
-    existing = _KEPT_FDS.get(actual_key)
-    if existing is not None:
-        _DEFERRED_CLOSES.append((actual_key, new_fd))
-        _KEPT_FDS.move_to_end(actual_key)
-        fd = existing
-    else:
-        _KEPT_FDS[actual_key] = new_fd
-        fd = new_fd
-    _PATH_TO_KEY[path_key] = actual_key
-    return actual_key, fd
-
-
-def read_kept_file(
-    path: Path, *, head: int = 0, tail: int = 0, follow_symlinks: bool = False,
-) -> tuple[os.stat_result, bytes, bytes]:
-    """Read `(fstat, head_bytes, tail_bytes)` of a regular file via a kept descriptor without closing it."""
-    with _FD_LOCK:
-        key, fd = _acquire_kept_fd_locked(path, follow_symlinks=follow_symlinks)
-        st = os.fstat(fd)
-        first = os.pread(fd, head, 0) if head else b""
-        last = os.pread(fd, tail, max(0, st.st_size - tail)) if tail and st.st_size else b""
-        _prune_kept_fds_locked(keep_key=key)
-        return st, first, last
-
-
-@contextmanager
-def hold_db_inodes(db_path: Path):
-    """Pin `db_path` and its `-shm` inode against kept-descriptor eviction while a SQLite connection is open."""
-    pinned: list[tuple[int, int]] = []
-    for candidate in (db_path, db_path.with_name(db_path.name + "-shm")):
-        try:
-            st = os.stat(candidate)
-        except OSError:
-            continue
-        if stat.S_ISREG(st.st_mode):
-            pinned.append((st.st_dev, st.st_ino))
-    if pinned:
-        with _FD_LOCK:
-            for key in pinned:
-                _ACTIVE_DB_INODES[key] += 1
-    try:
-        yield
+        fst = os.fstat(fd)
+        if not stat.S_ISREG(fst.st_mode):
+            os.close(fd)
+            fd = -1
+            raise OSError(errno.EINVAL, "not a regular file", str(path))
+        actual_key = (fst.st_dev, fst.st_ino)
+        return _pread(fd, head, tail)
     finally:
-        if pinned:
-            with _FD_LOCK:
-                for key in pinned:
-                    _ACTIVE_DB_INODES[key] -= 1
-                    if _ACTIVE_DB_INODES[key] <= 0:
-                        _ACTIVE_DB_INODES.pop(key, None)
-                _prune_kept_fds_locked()
+        if fd >= 0:
+            with _DB_LOCK:
+                entry = _HELD_DBS.get(key)
+                if entry is None:
+                    os.close(fd)
+                elif actual_key is not None and actual_key not in entry[1]:
+                    entry[1][actual_key] = fd
+                else:
+                    entry[2].append(fd)
+
+
+def copy_db_file(src: Path, dst: Path) -> None:
+    """Copy a regular DB/sidecar file via `pread` without closing `src` while a connection is open."""
+    with hold_db(src):
+        st, _, _ = read_db_file(src, follow_symlinks=False)
+        with _DB_LOCK:
+            fd = _HELD_DBS[_db_key(src)][1][(st.st_dev, st.st_ino)]
+        with open(dst, "wb") as out:
+            offset = 0
+            while chunk := os.pread(fd, 65536, offset):
+                out.write(chunk)
+                offset += len(chunk)
 
 
 def _file_stamp(path: Path, head: int, tail: int, with_mtime: bool) -> tuple | None | bool:
     """`(dev, ino, size, mtime, head, tail)` of one file; `False` when absent, `None` when unreadable."""
     try:
-        st, first, last = read_kept_file(path, head=head, tail=tail, follow_symlinks=False)
+        st, first, last = read_db_file(path, head=head, tail=tail, follow_symlinks=False)
         return (st.st_dev, st.st_ino, st.st_size, (st.st_mtime_ns, st.st_ctime_ns) if with_mtime else None, first, last)
     except FileNotFoundError:
         return False
