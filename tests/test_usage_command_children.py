@@ -338,6 +338,8 @@ class _Terminal:
         pid, fd = pty.fork()
         if pid == 0:
             try:
+                for sig in (signal.SIGHUP, signal.SIGINT):  # a caller such as nohup can hand them down ignored
+                    signal.signal(sig, signal.SIG_DFL)
                 os.chdir(cwd)
                 os.execve(argv[0], argv, env)
             finally:
@@ -779,7 +781,7 @@ def test_refused_pidfd_still_ends_the_command_and_its_children(request, tmp_path
     def refuse(pid, flags=0):
         raise OSError(code, os.strerror(code))
 
-    monkeypatch.setattr(os, "pidfd_open", refuse)
+    monkeypatch.setattr(os, "pidfd_open", refuse, raising=False)
     script = f'echo $$ > {listed}; sleep 300 & echo $! >> {listed}; wait'
     with pytest.raises(subprocess.TimeoutExpired):
         usage_process.run(["sh", "-c", script], cwd=tmp_path, timeout=LIMIT, stdin=subprocess.DEVNULL)
