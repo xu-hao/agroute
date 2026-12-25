@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Keep `agr hook` within the 10-second host hook timeout (#356).**
+  `agr hook` now loads configuration without importing the TUI or planning/routing modules, checks
+  the repository registry before taking `repositories.lock`, opens only the hook's own repositories
+  when a Claude `Agent` token matches locally or on `SubagentStart`, checks `SubagentStop`/
+  `TaskStop` launch state and Stop-reminder link status via `route_index` instead of reading all
+  stored events, reads only matching open or token-named routes without decision-summary writes in
+  `link_native_launch`, `_launch_model_warning`, and `stop`, and returns early on `stop_hook_active`.
 - **Name a stale subscription refusal together with the failed refresh (#360).**
   When a stored subscription refusal becomes stale and the next refresh fails with a time-out or
   bad exit, `agr candidates`, `agr candidates --json`, `agr usage show`, `agr plan`, and `agr tui`
