@@ -10,6 +10,8 @@
   If the other command is killed, hangs past the wait limit, or no lock file can be used, the
   waiter checks for itself, and explicit `agr usage probe` always runs a new check after any
   in-flight one finishes.
+  `agr tui` now counts its 60-second automatic check interval from the end of the last check so
+  a slow check cannot starve waiting commands.
 - **Name a stale subscription refusal together with the failed refresh (#360).**
   When a stored subscription refusal becomes stale and the next refresh fails with a time-out or
   bad exit, `agr candidates`, `agr candidates --json`, `agr usage show`, `agr plan`, and `agr tui`

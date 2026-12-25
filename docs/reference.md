@@ -2033,7 +2033,8 @@ and target directory) that correct it (`--status done` if the route actually ran
     and resets, and eligible/total pool models), and pressing `Enter` opens the full `Agent Usage &
     Eligibility` per-model breakdown modal.
   Enabled providers with missing, stale, failed, or expired usage are probed off the UI loop
-  automatically, with a 60-second retry cooldown and one probe in flight. `P` probes all
+  automatically, with a 60-second retry cooldown counted from the end of the last check and one
+  probe in flight. `P` probes all
   enabled providers immediately outside that cooldown; `p` remains the repository filter.
   The display refreshes after a probe finishes. `--no-probe` disables these probes.
 - `agr list [--all] [--repo NAME] [--agent AGENT] [--model MODEL] [--state STATE] [--limit N] [--json]`:

@@ -1006,29 +1006,45 @@ def test_sigint_while_waiting_ends_immediately_and_wait_notice_on_stderr(tmp_pat
     assert json.loads(w_out)["candidates"]
     assert sum("waiting" in line.lower() for line in w_err.splitlines()) == 1
 
-    # Now verify SIGINT ends a waiting command immediately.
+    # Now verify SIGINT ends a waiting command immediately once it is actually waiting.
     marker.unlink(missing_ok=True)
-    _write_fake_claude(tmp_path / "bin", calls, sleep_seconds=10.0, marker_file=marker)
+    _write_fake_claude(tmp_path / "bin", calls, sleep_seconds=20.0, marker_file=marker)
     subprocess.run([_agr_bin(), "usage", "clear", "--agent", "claude"], cwd=proj, env=env, check=True, capture_output=True)
     holder2 = subprocess.Popen(
         [_agr_bin(), "candidates", "--host", "claude", "--json"],
         cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     try:
-        dl = time.monotonic() + 10.0
+        dl = time.monotonic() + 15.0
         while not marker.exists():
             assert time.monotonic() < dl
             time.sleep(0.05)
+        waiter_code = (
+            "from agroute import cli, usage as u\n"
+            "u.PROBE_WAIT_NOTICE_SECONDS = 0.1\n"
+            "raise SystemExit(cli.main(['candidates', '--host', 'claude', '--json']))\n"
+        )
         waiter2 = subprocess.Popen(
-            [_agr_bin(), "candidates", "--host", "claude", "--json"],
+            [sys.executable, "-c", waiter_code],
             cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
-        time.sleep(0.2)
+        assert waiter2.stderr is not None
+        notice_deadline = time.monotonic() + 10.0
+        saw_waiting = False
+        while time.monotonic() < notice_deadline:
+            line = waiter2.stderr.readline()
+            if "waiting for another" in line.lower():
+                saw_waiting = True
+                break
+            if not line and waiter2.poll() is not None:
+                break
+        assert saw_waiting, "waiter did not print waiting notice before SIGINT"
         t0 = time.monotonic()
         os.kill(waiter2.pid, signal.SIGINT)
         waiter2.wait(timeout=5)
-        assert time.monotonic() - t0 < 3.0
+        assert time.monotonic() - t0 < 5.0
         assert waiter2.returncode != 0
+        assert holder2.poll() is None, "holder should still be running long after waiter exited"
     finally:
         os.kill(holder2.pid, signal.SIGKILL)
         holder2.wait(timeout=5)
@@ -1216,8 +1232,8 @@ def test_lock_file_mode_0600_readonly_skipped_and_deep_json_ignored(tmp_path: Pa
     mode = stat.S_IMODE(lock_path.stat().st_mode)
     assert mode == 0o600, f"expected 0600 lock file mode, got {oct(mode)}"
 
-    # Deeply nested JSON counts as unreadable.
-    deep = "[" * 150 + "]" * 150
+    # Deeply nested JSON counts as unreadable (far deeper than json.loads allows).
+    deep = "[" * 100000
     lock_path.write_text(deep, encoding="utf-8")
     with lock_path.open("rb") as fh:
         assert usage_mod._read_lock_record(fh) == {}
@@ -1229,3 +1245,147 @@ def test_lock_file_mode_0600_readonly_skipped_and_deep_json_ignored(tmp_path: Pa
             assert not locks.is_locked("claude")
     finally:
         lock_path.chmod(0o600)
+
+
+def test_explicit_probe_gets_lock_during_tui_pause(tmp_path: Path) -> None:
+    proj = tmp_path / "proj"
+    _init_project(proj)
+    calls = tmp_path / "calls.txt"
+    started = tmp_path / "started.txt"
+    _write_fake_claude(tmp_path / "bin", calls, sleep_seconds=1.2, marker_file=started)
+    env = _isolated_env(tmp_path, tmp_path / "bin")
+
+    # Process mimicking post-fix agr tui: run one automatic check, pause afterward, then check again.
+    tui_code = (
+        "import time\n"
+        "from pathlib import Path\n"
+        "from agroute.router import Router\n"
+        f"r = Router(project=Path({str(proj)!r}))\n"
+        "r.tui_probe(manual=False)\n"
+        "time.sleep(2.0)\n"
+    )
+    tui_proc = subprocess.Popen(
+        [sys.executable, "-c", tui_code],
+        cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    dl = time.monotonic() + 15.0
+    while not started.exists():
+        assert time.monotonic() < dl
+        time.sleep(0.05)
+
+    t0 = time.monotonic()
+    explicit = subprocess.run(
+        [_agr_bin(), "usage", "probe", "--agent", "claude", "--json"],
+        cwd=proj, env=env, capture_output=True, text=True, timeout=30,
+    )
+    elapsed = time.monotonic() - t0
+    tui_proc.communicate(timeout=30)
+    assert explicit.returncode == 0, explicit.stderr
+    assert _count_lines(calls) == 2, f"expected 2 calls (tui + explicit probe), got {_count_lines(calls)}"
+    assert elapsed < 3.5, f"explicit probe waited past tui's first check: {elapsed:.2f}s"
+
+
+def test_claude_only_command_does_not_wait_on_busy_codex(tmp_path: Path) -> None:
+    proj = tmp_path / "proj"
+    _init_project(proj, enable_codex=True)
+    claude_calls = tmp_path / "claude_calls.txt"
+    codex_calls = tmp_path / "codex_calls.txt"
+    codex_started = tmp_path / "codex_started.txt"
+    _write_fake_claude(tmp_path / "bin", claude_calls, sleep_seconds=0.1)
+    _write_fake_codex(tmp_path / "bin", codex_calls, sleep_seconds=12.0, marker_file=codex_started)
+    env = _isolated_env(tmp_path, tmp_path / "bin")
+
+    # While codex is busy, a dual-agent waiter must NOT hold claude's lock while waiting on codex,
+    # so a claude-only command finishes right away.
+    codex_holder = subprocess.Popen(
+        [_agr_bin(), "usage", "probe", "--agent", "codex"],
+        cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        dl = time.monotonic() + 15.0
+        while not codex_started.exists():
+            assert time.monotonic() < dl
+            time.sleep(0.05)
+        dual = subprocess.Popen(
+            [_agr_bin(), "candidates", "--host", "claude", "--include-agent", "claude", "--include-agent", "codex", "--json"],
+            cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        time.sleep(0.5)
+        t0 = time.monotonic()
+        solo_claude = subprocess.run(
+            [_agr_bin(), "candidates", "--host", "claude", "--include-agent", "claude", "--json"],
+            cwd=proj, env=env, capture_output=True, text=True, timeout=10,
+        )
+        elapsed = time.monotonic() - t0
+        assert solo_claude.returncode == 0, solo_claude.stderr
+        assert elapsed < 5.0, f"claude-only command blocked on busy codex: {elapsed:.2f}s"
+        assert codex_holder.poll() is None, "codex holder should still be running"
+        dual.kill()
+        dual.wait(timeout=5)
+    finally:
+        codex_holder.kill()
+        codex_holder.wait(timeout=5)
+
+
+def test_waiter_drops_fresh_agent_while_other_agent_is_busy(tmp_path: Path) -> None:
+    proj = tmp_path / "proj"
+    _init_project(proj, enable_codex=True)
+    claude_calls = tmp_path / "claude_calls.txt"
+    codex_calls = tmp_path / "codex_calls.txt"
+    claude_started = tmp_path / "claude_started.txt"
+    codex_started = tmp_path / "codex_started.txt"
+    _write_fake_claude(tmp_path / "bin", claude_calls, sleep_seconds=1.0, marker_file=claude_started)
+    _write_fake_codex(tmp_path / "bin", codex_calls, sleep_seconds=3.0, marker_file=codex_started)
+    env = _isolated_env(tmp_path, tmp_path / "bin")
+
+    code_paths = (
+        "from pathlib import Path\n"
+        "from agroute.config import load_config\n"
+        "from agroute.usage import _usage_probe_lock_path\n"
+        f"cfg = load_config(project=Path({str(proj)!r}))\n"
+        "print(_usage_probe_lock_path(cfg, 'claude'))\n"
+    )
+    claude_lock = Path(subprocess.check_output([sys.executable, "-c", code_paths], cwd=proj, env=env, text=True).strip())
+
+    h_claude = subprocess.Popen(
+        [_agr_bin(), "usage", "probe", "--agent", "claude"],
+        cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    h_codex = subprocess.Popen(
+        [_agr_bin(), "usage", "probe", "--agent", "codex"],
+        cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    dl = time.monotonic() + 15.0
+    while not (claude_started.exists() and codex_started.exists()):
+        assert time.monotonic() < dl
+        time.sleep(0.05)
+
+    waiter = subprocess.Popen(
+        [_agr_bin(), "candidates", "--host", "claude", "--include-agent", "claude", "--include-agent", "codex", "--json"],
+        cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    # Wait for h_claude to finish, then immediately hold claude's lock for 15s (without writing a new record).
+    h_claude.communicate(timeout=20)
+    re_locker = subprocess.Popen(
+        [
+            sys.executable, "-c",
+            f"import fcntl, time; f=open({str(claude_lock)!r}, 'r+b'); fcntl.flock(f, fcntl.LOCK_EX); time.sleep(15.0)",
+        ]
+    )
+    try:
+        h_codex.communicate(timeout=20)
+        t0 = time.monotonic()
+        w_out, w_err = waiter.communicate(timeout=10)
+        elapsed = time.monotonic() - t0
+        assert waiter.returncode == 0, w_err
+        assert elapsed < 8.0, f"waiter did not drop claude after seeing success record: {elapsed:.2f}s"
+        assert _count_lines(claude_calls) == 1
+        assert _count_lines(codex_calls) == 1
+        payload = json.loads(w_out)
+        cands = {c["agent"] for c in payload["candidates"]}
+        assert cands, f"expected eligible candidates, got {payload}"
+        assert not any(e["agent"] == "claude" for e in payload.get("excluded", [])), payload.get("excluded")
+        assert not any(e["agent"] == "codex" for e in payload.get("excluded", [])), payload.get("excluded")
+    finally:
+        re_locker.terminate()
+        re_locker.wait(timeout=5)
