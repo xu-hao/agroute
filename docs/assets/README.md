@@ -44,6 +44,6 @@ red (`#b00d0d`, ended without a grade). Each box carries its name, so the diagra
 and white. It has no gradients, embedded raster images or external dependencies.
 
 The SVG's SHA-256 checksum is
-`6ec95a8781d68a0356d6e6004c28f26f17f499f62e10a7f31c3f516039c6caa1`.
+`77e62059f42f08fc986dec360f9c22dd97e03554c286486b62ca12fc1a359106`.
 
 [Issue #353](https://github.com/xu-hao/agroute/issues/353) tracks the states and this diagram.

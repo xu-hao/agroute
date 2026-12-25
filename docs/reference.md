@@ -2051,7 +2051,7 @@ check (`state` in `agr list --json`, the `STATE` column of `agr list` and `agr t
 `agr show`, and the `--state` and `s` filters). An agent started outside agr enters at `working`,
 can wait and continue, is marked as started outside agr, and leaves the list when it ends.
 
-![Agent states in agr: Planned leads to Working. Working can wait, be lost from sight (Unknown), or end as Finished, Exited, Failed or Killed. An ended agent is graded Clean, Loud, Silent or Interrupted, or closed as Ungraded, Switched, Abandoned or Called off. A planned agent that never starts is Cancelled, Replaced or Expired. More work returns an ended or graded agent to Working. An agent started outside agr enters at Working.](assets/agent-states.svg)
+![Agent states in agr: Planned leads to Working. Working can wait, be lost from sight (Unknown), or end as Finished, Exited, Failed or Killed. An ended agent is graded Clean, Loud, Silent or Interrupted, or closed as Ungraded, Switched, Abandoned or Called off. A planned agent that never starts is Cancelled, Replaced or Expired. More work returns an ended, graded or closed agent to Working. An agent started outside agr enters at Working.](assets/agent-states.svg)
 
 | State | Meaning |
 | --- | --- |
