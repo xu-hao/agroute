@@ -25,7 +25,8 @@
   - A wrapped worker that still runs now counts in `running_verified_count` when its route is
     closed, graded or stale or has a recorded end, and a closed or ended route with such a worker
     reads `run_state` `running`. The hook of a plain `claude -p` command, or of another agent
-    command, no longer records the end of a route whose wrapped worker still runs.
+    command, now leaves such a route alone: it neither records its end nor puts the command's process
+    in place of the running worker.
   - Once a hook records the end of a route, an agent that started before it is no longer counted as
     running, also when the hook names no agent, as Codex `close_agent` by path. An end that a hook
     wrote for one agent ends only that one.

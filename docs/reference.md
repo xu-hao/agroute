@@ -2132,9 +2132,10 @@ close or the end of its session settled, only stored records count: `agr close`,
 Missing facts are not guessed. A recorded start counts as work only while the session that runs the
 agent can still be alive: while the process that hosts it, as the start or else the session's plans
 and attaches name it, runs, or while the runtime scan sees the agent run. A wrapped worker works
-while its own process runs, whatever was recorded, an end of its route included. Once the session is
-gone or the route is graded, a recorded start alone does not show that the agent runs: only the
-runtime scan, or a start recorded after the grade, does; a correction of the grade
+while its own process runs, whatever was recorded, an end of its route included. A recorded end does
+stand against a worker record without a start token, which cannot tell its process apart. Once the
+session is gone or the route is graded, a recorded start alone does not show that the agent runs:
+only the runtime scan, or a start recorded after the grade, does; a correction of the grade
 (`observe --amends`, attached usage) does not grade the run again. A recorded end counts only for
 the run that it can end, not for a later start of the same agent. An end record of the route that its
 own launch hook wrote for one agent does not end the other agents of the route.
@@ -2255,7 +2256,9 @@ verified and model-reported counts:
     Discovery binds only a live worker (matching agent and model) that is a descendant of the
     route's live `owner_process`; a worker from another session is never bound. With no known
     owner, or no descendant, nothing is bound and the hook records the synchronous
-    `cli_exit` ended event as before, but never for a route whose worker process still runs.
+    `cli_exit` ended event as before. A route whose worker process runs is no candidate for a plain
+    `claude -p`, `codex exec` or `agy -p` command: the hook neither binds the command's process to it
+    nor ends it.
     On systems without `/proc`, start times stored by earlier versions have no time zone. A process with
     the same number that started within 14 hours of such a time counts as the recorded one, so its route
     can stay open; close it with `agr close`.
