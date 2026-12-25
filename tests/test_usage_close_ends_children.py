@@ -390,17 +390,22 @@ def test_a_second_screen_in_the_same_process_checks_normally(request, tmp_path, 
 
 
 # The signal inside the start of a command (#375 review): the handler runs in a child interpreter, because a
-# signal that exits by SIGTERM would end the test process itself. The check is started with a signal that arrives
-# inside Popen (before the program is spawned) or right after it (once the program has its child).
+# signal that exits by SIGTERM or SIGINT would end the test process itself. The signals arrive inside Popen (before
+# the program is spawned) or right after it (once the program has its child). A Ctrl-C is raised as
+# KeyboardInterrupt after the start, and a command that is missing raises the same Ctrl-C instead of OSError.
 START_WINDOW = r"""
 import os, signal, subprocess, sys, time
 from agroute import usage_process
-mode, pidfile = sys.argv[1], sys.argv[2]
+mode, pidfile, names = sys.argv[1], sys.argv[2], sys.argv[3].split(",")
+signums = [getattr(signal, name) for name in names if name]
 real = subprocess.Popen
+program = "sleep 31337 & echo $! > " + pidfile + ".tmp; mv " + pidfile + ".tmp " + pidfile + ".child; wait"
+argv = ["/nonexistent/agroute-program"] if mode == "missing" else ["sh", "-c", program]
 class Patched(real):
     def __init__(self, *args, **kwargs):
-        if mode == "inside":
-            os.kill(os.getpid(), signal.SIGTERM)
+        if mode in ("inside", "missing"):
+            for signum in signums:
+                os.kill(os.getpid(), signum)
         super().__init__(*args, **kwargs)
         with open(pidfile, "w") as fh:
             fh.write(str(self.pid))
@@ -408,22 +413,33 @@ class Patched(real):
             deadline = time.monotonic() + 20
             while not os.path.exists(pidfile + ".child") and time.monotonic() < deadline:
                 time.sleep(0.01)
-            os.kill(os.getpid(), signal.SIGTERM)
+            for signum in signums:
+                os.kill(os.getpid(), signum)
 subprocess.Popen = Patched
-program = "sleep 31337 & echo $! > " + pidfile + ".tmp; mv " + pidfile + ".tmp " + pidfile + ".child; wait"
-with usage_process.Command(["sh", "-c", program], stdin=subprocess.DEVNULL,
-                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL):
-    time.sleep(30)
-    print("the command was not ended", flush=True)
+try:
+    with usage_process.Command(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL):
+        time.sleep(30)
+        print("the command was not ended", flush=True)
+except KeyboardInterrupt:
+    print("keyboard interrupt raised", flush=True)
+    sys.exit(3)
 """
 
 
 @pytest.mark.parametrize("mode", ["inside", "after"], ids=["inside-popen", "right-after-popen"])
-def test_signal_during_the_start_ends_the_command_and_its_child_and_exits_by_it(request, tmp_path, mode):
+@pytest.mark.parametrize("signals, expected", [
+    (["SIGTERM"], -signal.SIGTERM),
+    (["SIGHUP"], -signal.SIGHUP),
+    (["SIGINT"], 3),
+    (["SIGINT", "SIGTERM"], -signal.SIGTERM),
+    (["SIGTERM", "SIGINT"], -signal.SIGTERM),
+], ids=["sigterm", "sighup", "sigint", "sigint-then-sigterm", "sigterm-then-sigint"])
+def test_signal_during_the_start_ends_the_command_and_its_child(request, tmp_path, mode, signals, expected):
     pidfile = tmp_path / "program.pid"
-    result = subprocess.run([sys.executable, "-c", START_WINDOW, mode, str(pidfile)], env=_isolated_env(tmp_path),
-                            cwd=tmp_path, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
-    assert result.returncode == -signal.SIGTERM, (result.returncode, result.stdout, result.stderr)
+    result = subprocess.run([sys.executable, "-c", START_WINDOW, mode, str(pidfile), ",".join(signals)],
+                            env=_isolated_env(tmp_path), cwd=tmp_path, stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, timeout=120)
+    assert result.returncode == expected, (result.returncode, result.stdout, result.stderr)
     assert "not ended" not in result.stdout
     assert pidfile.exists(), "the program was not started"
     program = int(pidfile.read_text())
@@ -434,3 +450,12 @@ def test_signal_during_the_start_ends_the_command_and_its_child_and_exits_by_it(
         request.addfinalizer(lambda: _kill_quietly(pids[-1]))
     request.addfinalizer(lambda: _kill_quietly(program))
     assert _wait_dead(pids), f"left running: {[pid for pid in pids if _alive(pid)]}"
+
+
+def test_ctrl_c_during_a_failed_start_is_raised_as_keyboard_interrupt(tmp_path):
+    """The program is missing and a Ctrl-C came first: the Ctrl-C is raised, not the OSError of the start."""
+    result = subprocess.run([sys.executable, "-c", START_WINDOW, "missing", str(tmp_path / "program.pid"), "SIGINT"],
+                            env=_isolated_env(tmp_path), cwd=tmp_path, stdin=subprocess.DEVNULL,
+                            capture_output=True, text=True, timeout=120)
+    assert result.returncode == 3, (result.returncode, result.stdout, result.stderr)
+    assert "keyboard interrupt raised" in result.stdout

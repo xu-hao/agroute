@@ -96,6 +96,7 @@ class _Guard:
 
     def __init__(self) -> None:
         self.ending = False
+        self.starting = False  # the start is under way: a Ctrl-C is remembered, and takes effect when it has returned
         self.interrupt = None  # (signum, frame) of the Ctrl-C to pass on
 
 
@@ -111,6 +112,8 @@ def _interrupt_guard():
         if guard.interrupt is not None:
             return
         guard.interrupt = (signum, frame)
+        if guard.starting:  # during the start: __enter__ raises it once Popen has returned, or passes it on
+            return
         if not guard.ending:  # a Ctrl-C while the command runs: unwind to its end, which runs next
             guard.ending = True
             raise KeyboardInterrupt
@@ -164,6 +167,7 @@ class Command:
                 if self._screen is not None and self._screen.closed:
                     raise AgRouteError("usage probe: agr tui was closed, so the check does not start")
                 _STARTING += 1
+                self._guard.starting = True
                 _LIVE.add(self)  # before the start: a signal during it finds the command
                 try:
                     self.proc = subprocess.Popen(self.argv, **self.popen_kwargs)
@@ -171,11 +175,18 @@ class Command:
                     _LIVE.discard(self)
                     raise
                 finally:
+                    self._guard.starting = False
                     _STARTING -= 1
                     if _PENDING and not _STARTING:  # a signal came during the start: it ends this command too
                         os.kill(os.getpid(), _PENDING.pop(0))
+            if self._guard.interrupt is not None:  # a Ctrl-C came during the start: it takes effect now, once
+                raise KeyboardInterrupt
         except BaseException:
-            self._stack.close()
+            if self.proc is not None:  # __exit__ does not run when __enter__ raises: the tree is ended here
+                with _LOCK:
+                    _LIVE.discard(self)
+                self.end()
+            self._stack.close()  # passes on a remembered Ctrl-C to the caller's handler, which raises it
             raise
         return self
 
