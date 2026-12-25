@@ -517,7 +517,7 @@ def test_two_routes_linking_same_agent_do_not_move_agent(tmp_path, monkeypatch, 
     r2 = _plan(router, "codex", 2)
     agent_id = "dup-agent"
 
-    # Both working and ended cases must leave the agent unmoved.
+    # While working, two attaches do not move the agent onto either route.
     append_route_records(sr, [
         _attach(r1, agent_id),
         _attach(r2, agent_id),
@@ -537,17 +537,25 @@ def test_two_routes_linking_same_agent_do_not_move_agent(tmp_path, monkeypatch, 
     assert _run_cli_json(monkeypatch, capsys, repo, cfg, "show", r1, "--current-repo")["state"] == "unknown"
     assert sorted(r["state"] for r in load_hook_routes(repo, sr, router.config.project_identity, open_only=False)) == ["unknown", "unknown"]
 
-    # If the agent ends (killed) while linked by two routes, neither route becomes killed.
+    # An end stays linked for every route that names the agent, just as before.
     append_route_records(sr, [_agent_ev("codex", agent_id, "ended", at=T_END, reason="killed", route_id=None)])
     router.close_route(r1, status="done", now="2026-12-01T10:06:00Z")
-    # Grade r1 clean: end_not_recorded must be True because two routes linked it.
     (repo / ".git" / "howhard" / "outcomes.jsonl").write_text(
         json.dumps({"id": "obs-1", "decision_id": f"{1:064x}", "outcome": "clean", "observed_at": "2026-12-01T10:06:00Z"}) + "\n",
         encoding="utf-8",
     )
     for label, doc in _check_all_limits(monkeypatch, capsys, repo, cfg, router):
-        assert doc["state_counts"]["end_not_recorded"]["clean"] == 1, label
-        assert doc["state_counts"]["states"]["killed"] == 0, label
+        if label not in ("--limit 1", "snapshot limit=0"):
+            r1_row = _route_row(doc, r1)
+            assert (r1_row["state"], r1_row["end_not_recorded"]) == ("clean", False), label
+        r2_row = _route_row(doc, r2)
+        assert r2_row["state"] == "killed", label
+        assert doc["state_counts"]["end_not_recorded"]["clean"] == 0, label
+        assert doc["state_counts"]["states"]["clean"] == 1, label
+        assert doc["state_counts"]["states"]["killed"] == 1, label
+        assert doc["unrouted_agents"] == [], label
+    assert _run_cli_json(monkeypatch, capsys, repo, cfg, "show", r1, "--current-repo")["end_not_recorded"] is False
+    assert _run_cli_json(monkeypatch, capsys, repo, cfg, "show", r2, "--current-repo")["state"] == "killed"
 
 
 def test_duplicate_attach_on_same_route_still_counts_as_one_route(tmp_path, monkeypatch, capsys):

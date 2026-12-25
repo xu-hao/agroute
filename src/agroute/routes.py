@@ -2055,10 +2055,10 @@ def _settle_agents(states: dict, events: list[dict], processes: dict, alive, *, 
     return settled
 
 
-def _agent_ends(records, *, attached_routes: dict[str, set[str]] | None = None) -> tuple[dict, dict, dict]:
+def _agent_ends(records) -> tuple[dict, dict, dict]:
     """`({agent: [(time, reason, None)]}, {agent: time}, {route id: agents})` of the stored `records`: the ends of
     each `(host, agent id)`, when its latest run started, and the agents that a record links to each route, by an
-    event that names the route or by an attach that names only that route (#396).
+    event that names the route or by an attach that names the agent.
     """
     ends: dict[tuple[str, str], list[tuple]] = {}
     starts: dict[tuple[str, str], datetime] = {}
@@ -2076,10 +2076,8 @@ def _agent_ends(records, *, attached_routes: dict[str, set[str]] | None = None) 
                 ends.setdefault(key, []).append((item.get("at"), item.get("reason"), None))
             elif item.get("event") == "started" and not _is_agy_launch_hook_source(item.get("source")):
                 starts[key] = max(starts.get(key, _NO_TIME), _event_time(item.get("at")))
-    attached_to = _attached_routes(records, attached_routes)
-    for agent_id, agents in by_id.items():
-        if (route_id := _attached_route(agent_id, attached_to)) is not None:
-            linked.setdefault(route_id, set()).update(agents)
+    for route_id, agent_id in _attached_agents(records):
+        linked.setdefault(route_id, set()).update(by_id.get(agent_id, ()))
     return ends, starts, linked
 
 
@@ -3211,8 +3209,7 @@ class _Store:
         """The agents that a record links to the route, as `_agent_ends` finds them in all records."""
         found = set(self.route_agents.get(route_id, ()))
         for agent_id in self.facts.get(route_id, {}).get("subagents", ()):
-            if _attached_route(agent_id, self.attached_routes) == route_id:
-                found.update(self.agents_by_id.get(agent_id, ()))
+            found.update(self.agents_by_id.get(agent_id, ()))
         return found
 
     def named_sessions(self) -> dict[str, list[dict]]:
@@ -3289,7 +3286,7 @@ class _Repository:
             if route_id in ended
             and route_id not in store.closed
             and route_id not in stale
-            and any(host == "claude" for host, _ in store.linked_agents(route_id))
+            and any(host == "claude" for host, _ in store.route_agents.get(route_id, ()))
             and not (
                 decision_id
                 and (obs := self.obs_by_decision.get(decision_id)) is not None
@@ -3301,12 +3298,12 @@ class _Repository:
             check_seqs: list[int] = []
             for route_id in ended_candidates:
                 check_seqs.extend(store.events.get(route_id, ()))
-                for ag_key in store.linked_agents(route_id):
+                for ag_key in store.route_agents.get(route_id, ()):
                     check_seqs.extend(store.agents.get(ag_key, ()))
             real_ended = set(_sort_route_records(store.load_summaries(check_seqs)).ended_by_route)
         non_claude_ended = {
             route_id for route_id in ended
-            if not any(host == "claude" for host, _ in store.linked_agents(route_id))
+            if not any(host == "claude" for host, _ in store.route_agents.get(route_id, ()))
         }
         real_ended.update(non_claude_ended)
         for sequence, (route_id, _, decision_id) in store.plans.items():
@@ -3477,7 +3474,7 @@ class _Repository:
             self.hh_root, self.journal, self.obs_by_decision, self.observations_by_id,
             _Summaries(self.state_root, self.hh_root, self.cache_decisions, decision_ids, detail=detail),
             alive=alive, detail=detail, seen=self.seen,
-            agent_ends=_agent_ends(records.raw + self.stored_agent_records, attached_routes=self.store.attached_routes),
+            agent_ends=_agent_ends(records.raw + self.stored_agent_records),
         )
         routes = (
             _plan_routes(c, records.plans)

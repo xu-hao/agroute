@@ -2195,13 +2195,12 @@ agent does not end the other agents of the route.
 A graded route whose end was never recorded keeps its grade, `agr show` and the detail view say
 `end not recorded`, and the states screen counts it apart. When an agent's events name no route, it
 belongs to the route whose attach record names it (`subagent_id`), as long as only one route does:
-that route follows `working`, `waiting`, and the end of the agent, and the agent does not appear
-as started outside agr. If two or more routes attach the same agent, neither counts the agent or its
-end; the agent stays outside agr (`unrouted_agents` while running or waiting), and an open route
-with no agent events keeps what its own attach shows (`unknown`, model-reported `running?`). An
-agent's end counts for a route only when a stored record (an agent event, or an attach naming only
-that route) links the route and that agent; a link that only the runtime scan shows does not count.
-A howhard receipt or raw observation that `agr` did not plan has no state.
+that route follows the agent's `working`, `waiting`, and ended state, and the agent is not listed
+outside agr. If two or more routes attach the same agent, neither takes its running or waiting state:
+the agent stays in `unrouted_agents` while it works or waits, and an open route without agent events
+keeps what its own records show. An agent's end counts for a route only when a stored record (an
+agent event or an attach) names the route and that agent; a link that only the runtime scan shows
+does not count. A howhard receipt or raw observation that `agr` did not plan has no state.
 
 `agr list --json` also gives `state_counts`, the numbers of the states screen: `states` (every state,
 zeros too), `end_not_recorded` (graded routes by grade), `contradictions` (by kind) and
