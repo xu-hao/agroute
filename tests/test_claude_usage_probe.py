@@ -1317,46 +1317,156 @@ def test_cleared_rejection_keeps_older_probe_time_and_passive_data_never_clears(
         router.candidates("claude", include_agents=["claude"], now=t_late)
 
 
-def test_claude_probe_timeout_does_not_retry_twice(tmp_path, monkeypatch):
-    """A timed-out Claude usage probe fails after one attempt instead of waiting for two timeouts (#349)."""
-    import subprocess
+def _install_timeout_claude(tmp_path, monkeypatch, auth_status, *, usage_sleeps=True, one_turn_output="", one_turn_sleeps=False):
+    """Install a fake `claude` CLI on PATH whose `/usage` sleeps past a short patched timeout."""
     from types import MethodType
 
     import agroute.adapters as adapters
     from agroute.adapters import ClaudeAdapter, get_adapter
 
+    bindir = tmp_path / "fake-bin"
+    bindir.mkdir(exist_ok=True)
+    log_file = tmp_path / "claude-calls.jsonl"
+    fake = bindir / "claude"
+    fake.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys, time\n"
+        "args = sys.argv[1:]\n"
+        f"with open({str(log_file)!r}, 'a') as f:\n"
+        "    f.write(json.dumps(args) + '\\n')\n"
+        "if args[:2] == ['auth', 'status']:\n"
+        f"    sys.stdout.write({json.dumps(auth_status)!r})\n"
+        "    sys.exit(0)\n"
+        "if '-p' in args and '/usage' in args:\n"
+        f"    if {usage_sleeps!r}:\n"
+        "        time.sleep(5)\n"
+        "    sys.exit(0)\n"
+        "if '-p' in args and '/usage' not in args:\n"
+        f"    if {one_turn_sleeps!r}:\n"
+        "        time.sleep(5)\n"
+        f"    sys.stdout.write({one_turn_output!r})\n"
+        "    sys.exit(0)\n"
+        "sys.exit(2)\n"
+    )
+    fake.chmod(0o755)
+    monkeypatch.setenv("PATH", str(bindir) + os.pathsep + os.environ["PATH"])
+    monkeypatch.setattr(adapters, "CLAUDE_PROBE_TIMEOUT_SECONDS", 0.2)
     adapter = get_adapter("claude")
     monkeypatch.setattr(adapter, "probe_usage", MethodType(ClaudeAdapter.probe_usage, adapter))
-    real_which = adapters.shutil.which
-    real_run = subprocess.run
-    monkeypatch.setattr(
-        adapters.shutil,
-        "which",
-        lambda executable: "/fixture/claude" if executable == "claude" else real_which(executable),
+    return log_file
+
+
+def _one_turn_rate_limit_stream(five_hour=12, seven_day=18):
+    return "\n".join([
+        json.dumps({"type": "system", "subtype": "init"}),
+        json.dumps({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "allowed",
+                "resetsAt": int(datetime.fromisoformat(RESET).timestamp()),
+                "rateLimitType": "five_hour",
+                "utilization": five_hour / 100.0,
+            },
+        }),
+        json.dumps({
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "allowed",
+                "resetsAt": int(datetime.fromisoformat(RESET).timestamp()),
+                "rateLimitType": "seven_day",
+                "utilization": seven_day / 100.0,
+            },
+        }),
+        json.dumps({"type": "result", "subtype": "success", "is_error": False}),
+    ]) + "\n"
+
+
+def test_claude_usage_timeout_falls_back_to_one_turn_for_subscription(tmp_path, monkeypatch):
+    """When `/usage` times out for a `claude.ai` login, the one-turn probe supplies shared windows (#349)."""
+    log_file = _install_timeout_claude(
+        tmp_path,
+        monkeypatch,
+        {"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "max"},
+        one_turn_output=_one_turn_rate_limit_stream(five_hour=12, seven_day=18),
     )
-    usage_calls = []
+    router = Router(project=tmp_path)
+    result = router.candidates("claude", include_agents=["claude"], now=T0)
+    calls = [json.loads(line) for line in log_file.read_text().splitlines()]
+    assert sum(1 for c in calls if "/usage" in c) == 1
+    assert sum(1 for c in calls if "-p" in c and "/usage" not in c) == 1
+    assert result["candidates"]
+    show = router.usage_show("claude", now=T0)["agents"]["claude"]
+    assert show["session_5h"]["used_pct"] == 12.0
+    assert show["weekly_7d"]["used_pct"] == 18.0
+    assert show["eligible_as_target"]
 
-    def run(cmd, **kwargs):
-        if cmd[0] != "claude":
-            return real_run(cmd, **kwargs)
-        if cmd[:2] == ["claude", "auth"]:
-            return subprocess.CompletedProcess(
-                cmd,
-                0,
-                stdout=json.dumps({"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "max"}),
-                stderr="",
-            )
-        if "-p" in cmd and "/usage" in cmd:
-            usage_calls.append(cmd)
-            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
-        raise AssertionError(f"unexpected claude invocation: {cmd}")
 
-    monkeypatch.setattr(adapters.subprocess, "run", run)
+@pytest.mark.parametrize(
+    "auth_status",
+    [
+        {"loggedIn": True, "authMethod": "api_key"},
+        {"loggedIn": True, "authMethod": "other"},
+    ],
+)
+def test_claude_usage_timeout_does_not_call_one_turn_for_non_subscription(tmp_path, monkeypatch, auth_status):
+    """API-key and other non-`claude.ai` logins fail after one timeout without calling one-turn (#349)."""
+    log_file = _install_timeout_claude(
+        tmp_path,
+        monkeypatch,
+        auth_status,
+        one_turn_output=_one_turn_rate_limit_stream(),
+    )
     router = Router(project=tmp_path)
     with pytest.raises(AgRouteError) as exc_info:
         router.candidates("claude", include_agents=["claude"], now=T0)
-    assert len(usage_calls) == 1
+    calls = [json.loads(line) for line in log_file.read_text().splitlines()]
+    assert sum(1 for c in calls if "/usage" in c) == 1
+    assert not any("-p" in c and "/usage" not in c for c in calls)
     reason = next(e["reason"] for e in exc_info.value.details["excluded"] if e["agent"] == "claude")
     assert "after 1 attempt" in reason
     assert "timed out" in reason
+
+
+def test_claude_usage_timeout_and_one_turn_timeout_stops_after_one_pass(tmp_path, monkeypatch):
+    """If both `/usage` and the one-turn fallback time out, refresh stops and names both reasons (#349)."""
+    log_file = _install_timeout_claude(
+        tmp_path,
+        monkeypatch,
+        {"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "max"},
+        one_turn_sleeps=True,
+    )
+    router = Router(project=tmp_path)
+    with pytest.raises(AgRouteError) as exc_info:
+        router.candidates("claude", include_agents=["claude"], now=T0)
+    calls = [json.loads(line) for line in log_file.read_text().splitlines()]
+    assert sum(1 for c in calls if "/usage" in c) == 1
+    assert sum(1 for c in calls if "-p" in c and "/usage" not in c) == 1
+    reason = next(e["reason"] for e in exc_info.value.details["excluded"] if e["agent"] == "claude")
+    assert "after 1 attempt" in reason
+    assert "timed out" in reason
+    assert "one-turn quota probe failed" in reason
+
+
+def test_claude_usage_timeout_one_turn_keeps_shared_models_without_refreshing_scoped_window(tmp_path, monkeypatch):
+    """When `/usage` times out and one-turn refreshes shared windows, old per-model evidence keeps its old time (#349)."""
+    router = Router(project=tmp_path)
+    router.usage_ingest(
+        "claude",
+        json.dumps(usage([limit("session", 5), limit("weekly_all", 10), limit("weekly_scoped", 22)])),
+        now=T0,
+    )
+    _install_timeout_claude(
+        tmp_path,
+        monkeypatch,
+        {"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "max"},
+        one_turn_output=_one_turn_rate_limit_stream(five_hour=12, seven_day=18),
+    )
+    later = "2026-11-09T14:00:00Z"
+    result = router.candidates("claude", include_agents=["claude"], now=later)
+    assert result["candidates"]
+    show = router.usage_show("claude", now=later)["agents"]["claude"]
+    assert show["session_5h"]["used_pct"] == 12.0
+    assert show["weekly_7d"]["used_pct"] == 18.0
+    assert show["weekly_7d"]["observed_at"] == later
+    assert all(tier["observed_at"] == T0 for tier in show["tiers"].values())
 

@@ -2,9 +2,11 @@
 
 ## Unreleased
 
-- **Stop retrying a timed-out Claude usage probe (#349).**
-  When `claude -p /usage` times out after 60 seconds, automatic quota refresh now stops after the
-  first attempt instead of retrying and waiting two minutes before excluding Claude.
+- **Fall back to the one-turn quota probe when Claude `/usage` times out (#349).**
+  Claude Code reads the whole local session history for `/usage`, so it can pass its 60-second limit
+  when the machine is busy. For a `claude.ai` login, `agr` now runs the one-turn quota probe once
+  after a `/usage` timeout to supply the shared windows; if that call fails too, the refresh stops
+  after one pass and names both reasons. API-key and other logins still fail without the call.
 
 ## 0.17.0 — 2026-12-25
 

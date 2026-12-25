@@ -1214,11 +1214,11 @@ class ClaudeAdapter(AgentAdapter):
             patch = self._run_quota_command(
                 CLAUDE_USAGE_ARGV, cwd, CLAUDE_PROBE_TIMEOUT_SECONDS, now, auth_info
             )
-        except AgRouteNoQuotaWindowsError as no_windows:
-            # A zero-turn headless /usage reports null windows for every account, so null cannot tell an
-            # active subscription from a stopped one. Only a real response can: it carries the live windows
-            # or the billing refusal. A key-billed account has no subscription windows and must never be
-            # charged for the call.
+        except (AgRouteNoQuotaWindowsError, AgRouteProbeTimeoutError) as fallback:
+            # A zero-turn headless /usage reports null windows for every account, and on large session
+            # histories it can also time out scanning transcripts. For a claude.ai subscription login,
+            # one minimal exchange returns live rate_limit_event windows (or the billing refusal).
+            # A key-billed account has no subscription windows and must never be charged for the call.
             if auth_info is None or auth_info.get("auth_method") != "claude.ai":
                 raise
             try:
@@ -1228,7 +1228,11 @@ class ClaudeAdapter(AgentAdapter):
             except AgRouteAuthError:
                 raise
             except AgRouteError as one_turn:
-                raise AgRouteError(f"usage probe: {_CLAUDE_NO_RATE_LIMITS}; one-turn quota probe failed: {one_turn}") from no_windows
+                if isinstance(fallback, AgRouteProbeTimeoutError):
+                    raise AgRouteProbeTimeoutError(
+                        f"{fallback}; one-turn quota probe failed: {one_turn}"
+                    ) from fallback
+                raise AgRouteError(f"usage probe: {_CLAUDE_NO_RATE_LIMITS}; one-turn quota probe failed: {one_turn}") from fallback
         if patch.get("detected_plan") is None:
             detected = self.probe_plan_tier(cwd)
             if detected is None and auth_info is not None:
