@@ -15,9 +15,13 @@
     columns or more. Agents started outside agr are listed while they work or wait, and the
     **Working** filter replaces **Active agents**.
   - `--state` with a state name now selects by the state: `switched`, `cancelled`, `planned`,
-    `waiting` and `unknown` mean the state of that name.
-  - A stale session's Claude agent with only a recorded start is `abandoned`, no longer counted as
-    running, and a finished second launch of a route no longer ends it while the first agent works.
+    `waiting`, `unknown`, `clean`, `loud`, `silent` and `interrupted` mean the state of that name,
+    so a graded agent that works again is listed under `working`, not under its grade. `running`,
+    `ended`, `done` and `routed` keep their meaning, but can select other routes than before.
+  - An agent counts as working or waiting only while its session can still be alive, so some agents,
+    graded ones among them, no longer count as running. `SessionEnd` records the end of the
+    session's open agents, and a hook names the session's process on a `started` record.
+  - A finished second launch of a route no longer ends it while the first agent works.
 - **No state or outcome word is cut in 80 columns (#367).** `agr list` cut `cancelled` to `cancelle`
   and `agr tui` cut `interrupted!` to `interru…`; both now show every word whole with its mark.
 - **Keep `agr hook` within the 10-second host hook timeout (#356).**

@@ -2094,10 +2094,18 @@ The first rule that applies gives the state of a route:
 8. Otherwise `unknown` when a launch is on record, else `planned`.
 
 A launch is on record when the route has an attached subagent, worker name or worker process, an
-end record, or a recorded agent event; "never started" means that there is none. Missing facts are
-not guessed. Once the session is gone or the route is graded, a recorded start alone does not show
-that the agent runs: only the runtime scan, or a start recorded after the grade, does. An end record
-of the route that its own launch hook wrote for one agent does not end the other agents of the route.
+end record, or a recorded agent event; "never started" means that there is none. For a route that a
+close or the end of its session settled, only stored records count: `agr close`,
+`agr plan --replaces` and the `SessionEnd` hook store a link that only the runtime scan shows.
+Missing facts are not guessed. A recorded start counts as work only while the session that runs the
+agent can still be alive: while the process that hosts it, as the start or else the session's plans
+and attaches name it, runs, or while the runtime scan sees the agent run. A wrapped worker works
+while its own process runs. Once the session is gone or the route is graded, a recorded start alone
+does not show that the agent runs: only the runtime scan, or a start recorded after the grade, does;
+a correction of the grade (`observe --amends`, attached usage) does not grade the run again. A
+recorded end counts only for the run that it can end, not for a later start of the same agent. An
+end record of the route that its own launch hook wrote for one agent does not end the other agents
+of the route.
 A graded route whose end was never recorded keeps its grade, `agr show` and the detail view say
 `end not recorded`, and the states screen counts it apart. A howhard receipt or raw observation that
 `agr` did not plan has no state.
@@ -2134,8 +2142,9 @@ running state, and snapshots (`agr list --json`, `agr tui`) count running agents
 - `run_source`: the source behind `run_state` (`process`, `hook:<event>[:<tool>]`,
   `state:<what was read>`, `agr close`, `agr attach`, or `hook`).
 - `running_verified_count`: live wrapped (`agr exec`) workers plus native agents whose latest
-  event (by `at`, `ended` winning a tie) is `started`, including agents that no route links. A
-  `started` later than an `ended` means the agent resumed and counts again.
+  event (by `at`, `ended` winning a tie) is `started`, including agents that no route links, while
+  their session can still be alive ({ref}`agent-states`). A `started` later than an `ended` means
+  the agent resumed and counts again.
 - `running_reported_count`: open routes whose running state is model-reported only.
 - `waiting_count`: routes whose `run_state` is `waiting`. A waiting worker is never in a running count,
   and one that no route links is not in `waiting_count`.
@@ -2234,7 +2243,10 @@ verified and model-reported counts:
     stop on purpose while a worker runs or waits. Its routes stay open and keep their reservations,
     which expire on their own (after five hours, or when a usage refresh replaces them).
   - `session-end` appends `agroute-route-stale-v1` events and releases unspent reservations
-    for any open routes of `session_id` when a session exits or clears.
+    for any open routes of `session_id` when a session exits or clears. It also records the end
+    (`owner_gone`) of the session's native agents that still work or wait, also of those started
+    outside agr. A hook names the process that hosts the session on a `started` record when the
+    latest plan or attach of the session names no live one.
 - **Automatic `owner_process` fallback**: `agr plan` also walks parent PIDs past transient
   shell/launcher wrappers (`sh -c`, `bash -c`, `uv`, etc.) to record `{pid, start_token,
   boot_id}` for hard OS crashes or reboots (`--pid <PID>` overrides). Combined command
