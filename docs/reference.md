@@ -847,12 +847,12 @@ decides what the Ctrl-C does; if it returns without raising, the interrupted ope
 not set from Python is left alone. Off the main thread agr does not change SIGINT.
 
 SIGTERM and SIGHUP end the commands the same way, and then agr takes the signal's default action, so its exit status is
-the same as before. The SIGTERM and SIGHUP guard needs a command on the main thread of the program: it is installed
-there only, while the command runs, and only where the present handler is the default one. In `agr tui` the check
-runs on the main thread, so the guard covers it. A command that starts only on other threads gets no guard, so a
-SIGTERM or SIGHUP to agr takes the default action and that command keeps running. A signal that arrives while a command
-is being started is passed on once the start has returned, so the command is ended and agr then exits by the signal.
-SIGKILL cannot be handled, so after SIGKILL to agr the command and its children keep running.
+the same as before. The handler is installed from the main thread only, while a command runs, and only where the
+present handler is the default one. `agr tui` installs it there while its check runs in a thread of its own, so that
+check is ended too. In a program that uses agr as a library and runs a command only on other threads, no handler is
+installed: SIGTERM or SIGHUP takes the default action and that command keeps running. A signal that arrives while a
+command is being started is passed on once the start has returned, so the command is ended and agr then exits by the
+signal. SIGKILL cannot be handled, so after SIGKILL to agr the command and its children keep running.
 
 When a Codex quota answer or an Antigravity plan answer has arrived, only the direct process of that command is
 stopped, as before, and anything it started keeps running. A command that ends within its limit is not touched, and
