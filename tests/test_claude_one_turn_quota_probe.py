@@ -331,18 +331,18 @@ def test_builtin_usage_probe_is_bounded_to_sixty_seconds_and_recovers(tmp_path, 
 
     with pytest.raises(AgRouteError) as exc_info:
         router.candidates("claude", include_agents=["claude"], now=T0)
-    assert bounds == [(True, 60), (True, 60)]
-    assert not fake.one_turn_calls()
+    assert bounds == [(True, 60), (False, 60)]
     assert exc_info.value.details["candidates"] == []
     reason = next(e["reason"] for e in exc_info.value.details["excluded"] if e["agent"] == "claude")
     assert "incident" in reason and "retry" in reason and "timed out after 60 seconds" in reason
+    assert "one-turn quota probe failed" in reason
     failed = router.usage_show("claude", now=T0)["agents"]["claude"]
     assert failed["probe"]["failed_at"] == T0 and "timed out after 60 seconds" in failed["probe"]["error"]
     assert failed["updated_at"] is None and not failed["eligible_as_target"]
 
     should_timeout[0] = False
     result = router.candidates("claude", include_agents=["claude"], now=T1)
-    assert bounds == [(True, 60), (True, 60), (True, 60)]
+    assert bounds == [(True, 60), (False, 60), (True, 60)]
     assert not fake.one_turn_calls()
     assert candidate_models(result) == set(MODELS)
     recovered = router.usage_show("claude", now=T1)["agents"]["claude"]
@@ -369,7 +369,8 @@ def test_cli_builtin_usage_probe_timeout_and_recovery(tmp_path, monkeypatch, cap
     assert rc == 1
     captured = capsys.readouterr()
     assert "timed out after 60 seconds" in captured.err
-    assert bounds == [(True, 60)] and not fake.one_turn_calls()
+    assert "one-turn quota probe failed" in captured.err
+    assert bounds == [(True, 60), (False, 60)]
     failed = Router(cfg, project=tmp_path).usage_show("claude", now=T0)["agents"]["claude"]
     assert failed["probe"]["failed_at"] == T0 and not failed["eligible_as_target"]
 
@@ -380,7 +381,7 @@ def test_cli_builtin_usage_probe_timeout_and_recovery(tmp_path, monkeypatch, cap
     assert out["probed"]["claude"]["weekly_7d"]["used_pct"] == 14.0
     assert out["probed"]["claude"]["tiers"]["fable-weekly"]["used_pct"] == 22.0
     assert "failed_at" not in out["probed"]["claude"]["probe"]
-    assert bounds == [(True, 60), (True, 60)] and not fake.one_turn_calls()
+    assert bounds == [(True, 60), (False, 60), (True, 60)]
 
 
 def test_custom_claude_usage_probe_cmd_keeps_fifteen_second_bound(tmp_path, monkeypatch):
