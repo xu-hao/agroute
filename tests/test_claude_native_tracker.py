@@ -1220,3 +1220,64 @@ def test_reader_ignores_wrong_async_launch_ended_record_and_keeps_valid_ones(rep
     assert cli_rid in records.ended_by_route
     assert kill_rid in records.ended_by_route
 
+
+def test_build_snapshot_limit_keeps_wrong_async_ended_route_open(repo):
+    from agroute.route_store import ROUTE_ENDED_FORMAT, append_route_records
+    from agroute.routes import build_snapshot
+
+    router = repo[2]
+    state_root = router.config.state_root
+    bad_rid = "route-0000000000aa"
+    t0 = "2026-12-24T10:00:00Z"
+
+    records = [
+        {
+            "format": "agroute-route-plan-v1",
+            "route_id": bad_rid,
+            "created_at": t0,
+            "host_agent": "claude",
+            "target_agent": "claude",
+            "execution_mode": "native",
+            "invocation": {"kind": "native_tool", "tool_name": "Agent"},
+            "resolved_target": {"agent": "claude", "model": "claude-opus-5-5"},
+            "owner_session": {"host": "claude", "session_id": SESSION},
+        },
+        {
+            "format": "agroute-agent-event-v1",
+            "host": "claude",
+            "agent_id": "a-bad-snap",
+            "owner_session_id": SESSION,
+            "event": "started",
+            "reason": None,
+            "source": "hook:PostToolUse:Agent",
+            "at": t0,
+            "route_id": bad_rid,
+        },
+        {"format": ROUTE_ENDED_FORMAT, "route_id": bad_rid, "ended_at": t0, "reason": "completed"},
+    ]
+    for i in range(1, 4):
+        rid = f"route-0000000000b{i}"
+        ti = f"2026-12-24T10:0{i}:00Z"
+        records.extend([
+            {
+                "format": "agroute-route-plan-v1",
+                "route_id": rid,
+                "created_at": ti,
+                "host_agent": "claude",
+                "target_agent": "claude",
+                "execution_mode": "native",
+                "invocation": {"kind": "native_tool", "tool_name": "Agent"},
+                "resolved_target": {"agent": "claude", "model": "claude-opus-5-5"},
+                "owner_session": {"host": "claude", "session_id": SESSION},
+            },
+            {"format": ROUTE_ENDED_FORMAT, "route_id": rid, "ended_at": ti, "reason": "cli_exit"},
+        ])
+    append_route_records(state_root, records)
+
+    snaps = [(lim, build_snapshot(router, limit=lim)) for lim in (1, 0, None)]
+    for lim, snap in snaps:
+        open_ids = {r["route_id"] for r in snap["routes"] if r.get("route_status") == "routed"}
+        assert bad_rid in open_ids, (lim, [(r["route_id"], r.get("route_status"), r.get("run_state")) for r in snap["routes"]])
+    assert [s["routed_count"] for _, s in snaps] == [snaps[0][1]["routed_count"]] * 3
+
+
