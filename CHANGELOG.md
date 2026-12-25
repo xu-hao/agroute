@@ -30,8 +30,13 @@
     graded ones among them, no longer count as running. `SessionEnd` records the end of the
     session's open agents, and a hook names the session's process on a `started` record.
   - A finished second launch of a route no longer ends it while the first agent works.
+  - A wrapped worker that still runs now counts in `running_verified_count` when its route is
+    closed, graded or stale or has a recorded end, and a closed or ended route with such a worker
+    reads `run_state` `running`. The hook of a plain `claude -p` command, or of another agent
+    command, no longer records the end of a route whose wrapped worker still runs.
   - Once a hook records the end of a route, an agent that started before it is no longer counted as
-    running, also when the hook names no agent, as Codex `close_agent` by path.
+    running, also when the hook names no agent, as Codex `close_agent` by path. An end that a hook
+    wrote for one agent ends only that one.
 - **No state or outcome word is cut in 80 columns (#367).** `agr list` cut `cancelled` to `cancelle`
   and `agr tui` cut `interrupted!` to `interru…`; both now show every word whole with its mark.
 - **Start a hanging or failing `agy models` once per command, not up to four times (#388).**

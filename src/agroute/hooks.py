@@ -1400,7 +1400,8 @@ def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[s
                 if target_route.get("owner_session") is None:
                     attach_rec["owner_session"] = {"host": host, "session_id": sid}
                 by_sr[sr] = (cr, [attach_rec])
-            elif not bool(tool_args.get("IsDaemon")) and target_route.get("route_status") in ("routed", "review"):
+            elif (not bool(tool_args.get("IsDaemon")) and target_route.get("route_status") in ("routed", "review")
+                  and target_route.get("worker_alive") is not True):  # a worker that runs has not exited
                 by_sr[sr] = (
                     cr,
                     [

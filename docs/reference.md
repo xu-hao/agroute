@@ -1964,8 +1964,10 @@ and target directory) that correct it (`--status done` if the route actually ran
     contradiction with its count, then the agents started outside agr. Every route that `agr`
     planned is counted exactly once there. `Enter` on a line shows the agents that it counts.
     The `s` filter offers the same names, `Cancelled and graded` and `Started outside agr`. A route
-    with several running agents is one row. The agents started outside agr are listed while they
-    work or wait, marked `outside agr` in the `OUTCOME` column.
+    with several running agents is one row and counts once in its state. `running_verified_count`
+    counts agents, so it can differ from the `working` numbers, usually for such a route and for a
+    route whose records contradict each other, which is marked. The agents started outside agr are
+    listed while they work or wait, marked `outside agr` in the `OUTCOME` column.
     Repository, agent, and model filters apply to both kinds of row, including repositories and
     models represented only by unlinked workers. The same unlinked worker seen in multiple
     repository stores appears once and remains visible when either repository is selected.
@@ -2108,7 +2110,7 @@ The first rule that applies gives the state of a route:
    contradiction (`cancelled_and_graded`), and reads `conflict`.
 2. `working`: an agent of the route runs, or its wrapped worker process runs. Work wins over a
    grade and over a close: a graded agent that gets more work is `working` until it stops, and
-   then returns to its grade.
+   then returns to its grade. A running worker process also wins over a recorded end of the route.
 3. A howhard grade: `clean`, `loud`, `silent` or `interrupted`.
 4. A close without a grade: `done` gives `ungraded`; `switched` gives `switched`, or `replaced`
    when no launch is on record; `cancelled` gives `called_off`, or `cancelled` when no launch is
@@ -2130,12 +2132,12 @@ close or the end of its session settled, only stored records count: `agr close`,
 Missing facts are not guessed. A recorded start counts as work only while the session that runs the
 agent can still be alive: while the process that hosts it, as the start or else the session's plans
 and attaches name it, runs, or while the runtime scan sees the agent run. A wrapped worker works
-while its own process runs. Once the session is gone or the route is graded, a recorded start alone
-does not show that the agent runs: only the runtime scan, or a start recorded after the grade, does;
-a correction of the grade (`observe --amends`, attached usage) does not grade the run again. A
-recorded end counts only for the run that it can end, not for a later start of the same agent. An
-end record of the route that its own launch hook wrote for one agent does not end the other agents
-of the route.
+while its own process runs, whatever was recorded, an end of its route included. Once the session is
+gone or the route is graded, a recorded start alone does not show that the agent runs: only the
+runtime scan, or a start recorded after the grade, does; a correction of the grade
+(`observe --amends`, attached usage) does not grade the run again. A recorded end counts only for
+the run that it can end, not for a later start of the same agent. An end record of the route that its
+own launch hook wrote for one agent does not end the other agents of the route.
 A graded route whose end was never recorded keeps its grade, `agr show` and the detail view say
 `end not recorded`, and the states screen counts it apart. An agent's end counts for a route only
 when a stored record (an agent event or an attach) names the route and that agent; a link that only
@@ -2161,29 +2163,31 @@ running state, and snapshots (`agr list --json`, `agr tui`) count running agents
     which no runtime reports. Only an open route (`routed` or `review`) is `waiting`, and only when
     runtime state shows that its native worker finished its turn and can still be messaged. Today that
     is Antigravity ({ref}`antigravity-native-agent-tracking`).
-  - `ended`: cannot continue: killed, its owning process gone, or the route settled or stale. A Codex or
-    Claude Code worker that finished its turn is also `ended`, because their runtime state does not show
-    that it can be resumed ({ref}`why <codex-claude-not-waiting>`).
+  - `ended`: cannot continue: killed, its owning process gone, or the route settled or stale, and
+    in each case no wrapped worker of it still running. A Codex or Claude Code worker that finished
+    its turn is also `ended`, because their runtime state does not show that it can be resumed
+    ({ref}`why <codex-claude-not-waiting>`).
   - `planned`: no launch linked.
   - `unknown`.
 - `run_evidence`: `deterministic` when the state comes from process identity or runtime-emitted
   host instrumentation (`agroute-agent-event-v1` records linked by `route_id`, or adapter
   tracker scans of runtime state); `model` when it rests only on model-performed steps (no launch
   recorded, a recorded `subagent_id` or worker name, an `ended` marker, or `agr close`), and `null`
-  only when `run_state` is `unknown`. Linked agent events take precedence over `agr close`.
+  only when `run_state` is `unknown`. Linked agent events take precedence over `agr close`, and a
+  wrapped worker that still runs over `agr close` and over a recorded end of the route.
 - `run_source`: the source behind `run_state` (`process`, `hook:<event>[:<tool>]`,
   `state:<what was read>`, `agr close`, `agr attach`, or `hook`).
-- `running_verified_count`: live wrapped (`agr exec`) workers plus native agents whose latest
-  event (by `at`, `ended` winning a tie) is `started`, including agents that no route links, while
-  their session can still be alive ({ref}`agent-states`). A `started` later than an `ended` means
-  the agent resumed and counts again. When a hook recorded the end of a route and no end of its
-  agent, an agent that started before that end does not count either.
+- `running_verified_count`: live wrapped (`agr exec`) workers, also those of a closed, graded or
+  stale route or of a route with a recorded end, plus native agents whose latest event (by `at`,
+  `ended` winning a tie) is `started`, including agents that no route links, while their session
+  can still be alive ({ref}`agent-states`). A `started` later than an `ended` means the agent
+  resumed and counts again. When a hook recorded the end of a route and no end of its agent, an agent
+  that started before that end does not count either.
 - `running_reported_count`: open routes whose running state is model-reported only.
 - `waiting_count`: routes whose `run_state` is `waiting`. A waiting worker is never in a running count,
   and one that no route links is not in `waiting_count`.
 - `running_verified`: on every route row, `true` when `running_verified_count` rests on that route:
-  a live wrapped worker on a `routed` or `review` route, or a running native agent linked to it,
-  whatever the route's status.
+  a live wrapped worker or a running native agent linked to it, whatever the route's status.
 - `unrouted_agents`: the running native agents no route links (`host`, `agent_id`, `source`, `at`,
   `state`); `waiting_unrouted_agents` holds those that wait.
 
@@ -2251,7 +2255,7 @@ verified and model-reported counts:
     Discovery binds only a live worker (matching agent and model) that is a descendant of the
     route's live `owner_process`; a worker from another session is never bound. With no known
     owner, or no descendant, nothing is bound and the hook records the synchronous
-    `cli_exit` ended event as before.
+    `cli_exit` ended event as before, but never for a route whose worker process still runs.
     On systems without `/proc`, start times stored by earlier versions have no time zone. A process with
     the same number that started within 14 hours of such a time counts as the recorded one, so its route
     can stay open; close it with `agr close`.

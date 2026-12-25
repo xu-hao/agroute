@@ -1850,7 +1850,7 @@ def _route_run_fields(
     waiting = waiting_agent if route_status in ("routed", "review") else None
     if worker_proc is not None and worker_alive is not None and (worker_alive or not (running or waiting)):
         return {
-            "run_state": "running" if worker_alive and not closed and not ended else "ended",
+            "run_state": "running" if worker_alive else "ended",  # whatever was recorded, an end included
             "run_evidence": "deterministic",
             "run_source": "process",
         }
@@ -2503,6 +2503,8 @@ def _plan_routes(c: _Correlation, plans: list[dict]) -> list[dict]:
         worker_proc = worker_by_route.get(route_id)
         worker_proc = deepcopy(worker_proc) if isinstance(worker_proc, dict) else None
         worker_alive = alive(worker_proc) if worker_proc is not None else None
+        if worker_alive and route_id in ended_by_route and not worker_proc.get("start_token"):
+            worker_alive = False  # the end stands: without a start token, another process may have the pid now
         worker_name = worker_name_by_route.get(route_id) or rec.get("_inv_worker_name")
         if not worker_name and isinstance(rec.get("invocation"), dict):
             inv_p = rec["invocation"].get("parameters") or {}
@@ -2669,7 +2671,7 @@ def _plan_routes(c: _Correlation, plans: list[dict]) -> list[dict]:
         state = derive_state(
             contradictions=contradictions,
             busy=any(a["state"] == "running" for a in route_agents)
-            or (worker_alive is True and not ended),  # work wins over a close
+            or worker_alive is True,  # work wins over a close and over a recorded end
             grade=hh_outcome,
             close_status=str(close_rec["close_status"]) if close_rec is not None else None,
             launched=_launched(
@@ -3489,7 +3491,7 @@ class _Repository:
         store = self.store
         for route_id, facts in store.facts.items():
             worker = facts.get("worker")
-            if worker and not facts.get("ends") and alive(worker):
+            if worker and alive(worker):
                 self.selected.update(store.plan_at.get(route_id, ()))
 
     def unloaded_states(self, alive):
@@ -3720,11 +3722,11 @@ def _selected_routes(
 
 
 def _wrapped_live(routes: list[dict]) -> set[str]:
+    # A worker that still runs counts, whatever was written about its route: closed, graded or stale (#353).
     return {
         r["route_id"]
         for r in routes
-        if r.get("route_status") in ("routed", "review")
-        and r.get("worker_process") is not None
+        if r.get("worker_process") is not None
         and r.get("worker_alive") is True
         and r.get("run_state") == "running"
         and r.get("run_evidence") == "deterministic"
