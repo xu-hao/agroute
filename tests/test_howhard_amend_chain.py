@@ -3,6 +3,10 @@
 from __future__ import annotations
 
 import json
+import os
+import resource
+import subprocess
+import sys
 
 import pytest
 
@@ -122,13 +126,44 @@ def test_a_chain_keeps_the_time_of_the_first_grade(chain):
     assert state(chain, route) == "silent"
 
 
-def test_a_loop_of_amendments_is_still_read(chain):
+LOOP_ENV = "AGROUTE_381_LOOP_CASE"
+LOOP_SECONDS = 20
+LOOP_BYTES = 3 << 30
+# Each loop names its rows in a chain that comes back to the first row.
+LOOPS = {
+    "itself": [("loop-a", "loop-a")],
+    "two": [("loop-a", "loop-b"), ("loop-b", "loop-a")],
+    "three": [("loop-a", "loop-b"), ("loop-b", "loop-c"), ("loop-c", "loop-a")],
+}
+
+
+def _limit_memory():
+    resource.setrlimit(resource.RLIMIT_AS, (LOOP_BYTES, LOOP_BYTES))
+
+
+@pytest.mark.parametrize("loop", list(LOOPS.values()), ids=list(LOOPS))
+def test_a_loop_of_amendments_is_still_read(request, chain, loop):
+    if os.environ.get(LOOP_ENV) != request.node.callspec.id:
+        # A loop that is never cut would fill the memory: the case runs in a child that stops in seconds.
+        try:
+            done = subprocess.run(
+                [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "no:warnings",
+                 "-c", str(request.config.inipath), "--rootdir", str(request.config.rootpath),
+                 f"{request.node.path}::{request.node.name}"],
+                env={**os.environ, LOOP_ENV: request.node.callspec.id},
+                cwd=str(request.config.invocation_params.dir),
+                capture_output=True, text=True, timeout=LOOP_SECONDS, preexec_fn=_limit_memory,
+            )
+        except subprocess.TimeoutExpired:
+            pytest.fail(f"the loop case did not finish in {LOOP_SECONDS} seconds")
+        assert done.returncode == 0, (done.stdout + done.stderr)[-4000:]
+        return
     route = chain.plan()
-    loop = [
-        amend("loop-a", "loop-b", "loud", "2026-12-01T13:01:00+00:00"),
-        amend("loop-b", "loop-a", "silent", "2026-12-01T13:02:00+00:00"),
+    rows = [
+        amend(rid, parent, "loud" if number % 2 else "silent", f"2026-12-01T13:{number:02d}:00+00:00")
+        for number, (rid, parent) in enumerate(loop, 1)
     ]
-    write(chain, "outcomes.jsonl", grade(chain, route), *loop)
+    write(chain, "outcomes.jsonl", grade(chain, route), *rows)
     assert shown(chain, route)["outcome"] == "clean"
     assert state(chain, route) == "clean"
 
