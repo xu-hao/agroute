@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Closing one Codex agent ends only that agent (#374).** When Codex closed one of several agents of a
+  route, `agr` could stop counting the others as working, or end a different route. Now the route
+  stays open while another of its agents works, and an agent of another session is left alone.
 - **The last correction of a grade counts (#381).** When a grade was corrected twice, `agr` showed the
   first correction. Now the last one counts for the grade, tokens, seconds and cost in `agr list`,
   `agr show`, `agr tui` and the calibration.
