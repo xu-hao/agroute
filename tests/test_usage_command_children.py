@@ -6,6 +6,7 @@ after it has ended, and a command that answered or ended in time is checked for 
 """
 
 from contextlib import contextmanager
+import errno
 import json
 import os
 import pty
@@ -107,6 +108,8 @@ def rate_events():
 
 
 def main():
+    with open(os.path.join(WORK, "pids"), "a") as handle:  # the fake itself, which a finalizer can reach even as a zombie
+        handle.write("%d\\n" % os.getpid())
     if ARGS[:1] == ["--child"]:
         return child_main(ARGS[1], ARGS[2])
     if ARGS[:1] == ["--bystander"]:
@@ -199,7 +202,7 @@ def _alive(pid):
             state = stat.read().rsplit(")", 1)[1].split()[0]
     except OSError:
         return False
-    return state != "Z"
+    return state not in ("Z", "X", "x")
 
 
 def _leftovers(work):
@@ -226,13 +229,27 @@ def _assert_no_leftovers(work):
     assert _leftovers(work) == []
 
 
+def _recorded_pids(work):
+    path = work / "pids"
+    return [int(text) for text in path.read_text().split()] if path.exists() else []
+
+
 def _reap(work):
-    for pid in _children(work) + _leftovers(work):
-        if _alive(pid):
-            try:
-                os.kill(pid, signal.SIGKILL)
-            except OSError:
-                pass
+    """Finalizer: end the fakes, which are recorded even when their main thread has ended, and their children,
+    until a scan finds none alive, so that children forked while it runs are caught too."""
+    quiet = 0
+    for _ in range(400):
+        found = [pid for pid in set(_children(work) + _recorded_pids(work) + _leftovers(work)) if _alive(pid)]
+        if found:
+            quiet = 0
+            for pid in found:
+                with suppress_os():
+                    os.kill(pid, signal.SIGKILL)
+        else:
+            quiet += 1
+            if quiet == 3:
+                return
+        time.sleep(0.02)
 
 
 def _wait_children(work, timeout=30):
@@ -562,7 +579,8 @@ def _quiet_command(argv, **extra):
                                  stderr=subprocess.DEVNULL, **extra)
 
 
-def test_ctrl_c_while_a_timed_out_command_is_ended_is_raised_after_the_cleanup(tmp_path, monkeypatch):
+def test_ctrl_c_while_a_timed_out_command_is_ended_is_raised_after_the_cleanup(request, tmp_path, monkeypatch):
+    request.addfinalizer(_kill_stray_sleeps)
     pids = []
     real_end = usage_process.end_tree
 
@@ -623,7 +641,8 @@ def test_sigint_ignored_by_the_caller_stays_ignored_for_the_command(tmp_path):
     assert int(line.split()[1], 16) & (1 << (signal.SIGINT - 1)), line
 
 
-def test_a_former_handler_is_called_after_the_cleanup_and_decides(tmp_path):
+def test_a_former_handler_is_called_after_the_cleanup_and_decides(request, tmp_path):
+    request.addfinalizer(_kill_stray_sleeps)
     pids, seen = [], []
 
     def former(signum, frame):
@@ -651,21 +670,24 @@ def test_a_handler_not_set_from_python_is_left_alone(tmp_path, monkeypatch):
     assert calls == [signal.SIGINT]
 
 
-def test_default_sigint_action_ends_the_process_after_the_cleanup(tmp_path):
+def test_default_sigint_action_ends_the_process_after_the_cleanup(request, tmp_path):
+    pidfile = tmp_path / "pid"
+    request.addfinalizer(lambda: _kill_pid_in(pidfile))
     script = (
-        "import os, signal, subprocess\n"
+        "import os, signal, subprocess, sys\n"
         "from agroute import usage_process\n"
         "signal.signal(signal.SIGINT, signal.SIG_DFL)\n"
         "try:\n"
         "    with usage_process.Command(['sleep', '300'], stdin=subprocess.DEVNULL,\n"
         "                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as cmd:\n"
+        "        open(sys.argv[1], 'w').write(str(cmd.proc.pid))\n"
         "        print(cmd.proc.pid, flush=True)\n"
         "        os.kill(os.getpid(), signal.SIGINT)\n"
         "except KeyboardInterrupt:\n"
         "    print('caught', flush=True)\n"
         "print('survived', flush=True)\n"
     )
-    proc = subprocess.run([sys.executable, "-c", script], cwd=tmp_path, env=_env(tmp_path),
+    proc = subprocess.run([sys.executable, "-c", script, str(pidfile)], cwd=tmp_path, env=_env(tmp_path),
                           capture_output=True, text=True, timeout=60)
     pid = int(proc.stdout.split()[0])
     assert proc.returncode == -signal.SIGINT, (proc.returncode, proc.stdout, proc.stderr)
@@ -702,3 +724,121 @@ def test_forking_threads_inside_a_timed_out_probe_leave_nothing_behind(request, 
     _assert_ended(work)
     _assert_no_leftovers(work)
     assert len(_children(work)) >= 2
+
+
+def _kill_stray_sleeps():
+    """Finalizer: SIGKILL the sleep processes that are children of this test process (no test keeps one)."""
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat", encoding="utf-8") as handle:
+                text = handle.read()
+        except OSError:
+            continue
+        name = text[text.index("(") + 1:text.rindex(")")]
+        if name == "sleep" and int(text.rsplit(")", 1)[1].split()[1]) == os.getpid():
+            with suppress_os():
+                os.kill(int(entry), signal.SIGKILL)
+
+
+@contextmanager
+def suppress_os():
+    try:
+        yield
+    except OSError:
+        pass
+
+
+@pytest.mark.parametrize("code", [errno.EPERM, errno.ENOSYS], ids=["EPERM", "ENOSYS"])
+def test_refused_pidfd_still_ends_the_command_and_its_children(request, tmp_path, monkeypatch, code):
+    listed = tmp_path / "listed"
+    request.addfinalizer(lambda: _kill_listed(listed))
+
+    def refuse(pid, flags=0):
+        raise OSError(code, os.strerror(code))
+
+    monkeypatch.setattr(os, "pidfd_open", refuse)
+    script = f'echo $$ > {listed}; sleep 300 & echo $! >> {listed}; wait'
+    with pytest.raises(subprocess.TimeoutExpired):
+        usage_process.run(["sh", "-c", script], cwd=tmp_path, timeout=LIMIT, stdin=subprocess.DEVNULL)
+    leader, child = (int(text) for text in listed.read_text().split()[:2])
+    assert _wait_dead([leader, child]), (leader, child)
+
+
+def test_the_command_itself_is_ended_even_when_no_tree_is_found(request, tmp_path, monkeypatch):
+    request.addfinalizer(_kill_stray_sleeps)
+    monkeypatch.setattr(usage_process, "_freeze_tree", lambda *args, **kwargs: {})
+    with _quiet_command(["sleep", "300"]) as cmd:
+        pid = cmd.proc.pid
+        cmd.end()
+    assert not _alive(pid)
+
+
+def test_a_command_whose_main_thread_ended_while_a_thread_runs_is_ended(request, tmp_path, monkeypatch):
+    out = tmp_path / "out"
+    monkeypatch.setenv("AGR359_WORK", str(tmp_path))  # its children inherit the tag, so _reap finds them
+    request.addfinalizer(lambda: (_kill_listed(out), _reap(tmp_path)))
+    script = (
+        "import ctypes, os, subprocess, sys, threading, time\n"
+        "out = sys.argv[1]\n"
+        "def forker():\n"
+        "    for _ in range(3):\n"
+        "        child = subprocess.Popen(['sleep', '300'], stdin=subprocess.DEVNULL,\n"
+        "                                 stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)\n"
+        "        with open(out, 'a') as handle:\n"
+        "            handle.write('%d\\n' % child.pid)\n"
+        "    time.sleep(300)\n"
+        "with open(out, 'w') as handle:\n"
+        "    handle.write('%d\\n' % os.getpid())\n"
+        "threading.Thread(target=forker, daemon=True).start()\n"
+        "time.sleep(0.2)\n"
+        "ctypes.CDLL(None).pthread_exit(None)\n"
+    )
+    with pytest.raises(subprocess.TimeoutExpired):
+        usage_process.run([sys.executable, "-c", script, str(out)], cwd=tmp_path, timeout=LIMIT,
+                          stdin=subprocess.DEVNULL)
+    pids = [int(text) for text in out.read_text().split()]
+    assert len(pids) >= 2
+    assert _wait_dead(pids), [pid for pid in pids if _alive(pid)][:5]
+
+
+def test_a_signal_between_the_stop_and_the_kill_still_ends_the_stopped_processes(request, tmp_path, monkeypatch):
+    request.addfinalizer(_kill_stray_sleeps)
+    pids, raised = [], []
+    real_wait = usage_process._wait_stopped
+
+    def interrupt_after_the_first_stop(pid):
+        real_wait(pid)
+        raised.append(pid)
+        raise KeyboardInterrupt  # another handler runs while the tree is stopped, at every stop
+
+    monkeypatch.setattr(usage_process, "_wait_stopped", interrupt_after_the_first_stop)
+    with pytest.raises(KeyboardInterrupt):
+        with _quiet_command(["sleep", "300"]) as cmd:
+            pids.append(cmd.proc.pid)
+            cmd.end()
+    assert pids and _wait_dead(pids)
+
+
+def _kill_listed(path):
+    """Finalizer: SIGKILL every pid written, one per line, to `path` by a test, if it still lives."""
+    if path.exists():
+        for text in path.read_text().split():
+            if text.isdigit() and _alive(int(text)):
+                with suppress_os():
+                    os.kill(int(text), signal.SIGKILL)
+
+
+def _kill_pid_in(pidfile):
+    """Finalizer: SIGKILL the process whose pid a test wrote to `pidfile`, if it still lives."""
+    if pidfile.exists() and pidfile.read_text().strip():
+        with suppress_os():
+            os.kill(int(pidfile.read_text()), signal.SIGKILL)
+
+
+def _wait_dead(pids, timeout=5):
+    deadline = time.monotonic() + timeout
+    while any(_alive(pid) for pid in pids) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    return not any(_alive(pid) for pid in pids)

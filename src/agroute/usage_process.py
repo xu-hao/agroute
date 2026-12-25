@@ -164,49 +164,54 @@ def stop_leader(proc: subprocess.Popen, wait: float = 2.0) -> None:
 
 
 def end_tree(proc: subprocess.Popen) -> None:
-    """SIGKILL proc and its descendants. Returns with proc reaped."""
-    if proc.returncode is None:  # a reaped pid may already belong to another process
-        members = _freeze_tree(proc.pid)
+    """SIGKILL proc and its descendants, then proc itself whatever /proc said. Returns with proc reaped.
+
+    The kill is in a finally: a signal handler that runs while the tree is stopped cannot leave it stopped.
+    """
+    members: dict[int, dict] = {}
+    try:
+        if proc.returncode is None:  # a reaped pid may already belong to another process
+            _freeze_tree(proc.pid, members)
+    finally:
         for member in members.values():
             info = _stat(member["pid"])
-            if info is not None and info.start == member["start"] and info.state != "Z":
+            if info is not None and info.start == member["start"]:
                 _send(member["pid"], member["fd"], signal.SIGKILL)
             _close(member["fd"])
-    with suppress(subprocess.TimeoutExpired):
-        proc.wait(timeout=2)
+        if proc.poll() is None:
+            proc.kill()
+        with suppress(subprocess.TimeoutExpired):
+            proc.wait(timeout=2)
 
 
-def _freeze_tree(root: int) -> dict[int, dict]:
-    """Stop root and every descendant, reading each one's children only after it is stopped."""
-    members: dict[int, dict] = {}
+def _freeze_tree(root: int, members: dict[int, dict]) -> None:
+    """Stop root and every descendant into `members`, reading each one's children only after it is stopped."""
     attempted: set[int] = set()
     pending = [(root, os.getpid())]
     while pending:
         for pid, parent in pending:
-            if pid in attempted:
-                continue
-            attempted.add(pid)
-            member = _freeze(pid, parent)
-            if member is not None:
-                members[pid] = member
-        pending = [(kid, pid) for pid in members for kid in _children(pid) if kid not in attempted]
-    return members
+            if pid not in attempted:
+                attempted.add(pid)
+                _freeze(pid, parent, members)
+        pending = [(kid, pid) for pid in list(members) for kid in _children(pid) if kid not in attempted]
 
 
-def _freeze(pid: int, parent: int) -> dict | None:
+def _freeze(pid: int, parent: int, members: dict[int, dict]) -> None:
     fd = None
     if _PIDFD:  # the descriptor pins the process, so the pid cannot be reused under it
         try:
             fd = os.pidfd_open(pid)
+        except ProcessLookupError:
+            return
         except OSError:
-            return None
+            fd = None  # refused (old kernel, container): the process is signalled by pid instead
     info = _stat(pid)
-    if info is None or info.ppid != parent or info.state == "Z":
+    if info is None or info.ppid != parent:
         _close(fd)
-        return None
+        return
+    members[pid] = {"pid": pid, "fd": fd, "start": info.start}  # recorded first, so the kill can reach it
     _send(pid, fd, signal.SIGSTOP)
     _wait_stopped(pid)
-    return {"pid": pid, "fd": fd, "start": info.start}
 
 
 def _wait_stopped(pid: int) -> None:
