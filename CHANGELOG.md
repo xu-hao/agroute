@@ -2,13 +2,10 @@
 
 ## Unreleased
 
-- **Read route lists without per-decision writes or repeated index checks (#365).**
-  `agr list`, `agr tui`, and `agr plan`'s `pre_plan` check now batch missing `howhard` decision
-  summaries in one read-only store lookup and one `payloads.sqlite3` query outside any write lock,
-  persist newly found summaries in at most one write transaction (zero write transactions when
-  nothing new is found), remember unknown decisions in memory while `payloads.sqlite3` is
-  unchanged (including when it does not exist), and avoid re-checking `route_index` once its
-  current change stamp is verified in the process.
+- **Make `agr list` and `agr tui` fast on large route stores (#365).** Reading a store of 3,000
+  routes took 9–170 seconds on the first `agr list` (and 8–12 seconds on every read without
+  `howhard` data) and could stop with `database is locked` when readers overlapped; reads now
+  finish in around a second or less without blocking each other, with the same output.
 
 - **One state for every agent, and a states screen (#353).** Every route that `agr` planned now has one
   of 19 states, such as `working`, `finished`, `clean`, `abandoned` or `expired`, derived in one place

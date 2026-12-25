@@ -101,7 +101,9 @@ def _isolated_env(tmp_path, monkeypatch):
     _clear_caches()
 
 
-def _insert_decisions(hh_root: Path, decisions: list[tuple[str, str, str, dict]], *, empty: bool = False) -> None:
+def _insert_decisions(
+    hh_root: Path, decisions: list[tuple[str, str, str, dict]], *, empty: bool = False, blob_mode: str = "valid",
+) -> None:
     hh_root.mkdir(parents=True, exist_ok=True)
     compressor = zstd.ZstdCompressor(level=1)
     with closing(sqlite3.connect(hh_root / "payloads.sqlite3")) as db:
@@ -123,22 +125,28 @@ def _insert_decisions(hh_root: Path, decisions: list[tuple[str, str, str, dict]]
         if not empty:
             rows = []
             for dec_id, created_at, task_text, chosen in decisions:
-                doc = {
-                    "format": "howhard-decision-v9",
-                    "decision_id": dec_id,
-                    "created_at": created_at,
-                    "task_type": "implementation",
-                    "risk_class": "medium",
-                    "chosen": chosen,
-                    "selection": {"cap_met": True, "needs_review": False, "cells": _SAMPLE_FORECASTS},
-                    "context": {"task_text": task_text},
-                    "forecasts": _SAMPLE_FORECASTS,
-                }
-                raw = (json.dumps(doc, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+                if blob_mode == "summary_only":
+                    blob = b""
+                elif blob_mode == "bad_payload":
+                    blob = b"not-valid-zstd"
+                else:
+                    doc = {
+                        "format": "howhard-decision-v9",
+                        "decision_id": dec_id,
+                        "created_at": created_at,
+                        "task_type": "implementation",
+                        "risk_class": "medium",
+                        "chosen": chosen,
+                        "selection": {"cap_met": True, "needs_review": False, "cells": _SAMPLE_FORECASTS},
+                        "context": {"task_text": task_text},
+                        "forecasts": _SAMPLE_FORECASTS,
+                    }
+                    raw = (json.dumps(doc, sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+                    blob = compressor.compress(raw)
                 rows.append(
                     (
                         dec_id,
-                        compressor.compress(raw),
+                        blob,
                         created_at,
                         json.dumps(chosen, sort_keys=True, separators=(",", ":")),
                         json.dumps({"task_text": task_text}, sort_keys=True, separators=(",", ":")),
@@ -233,8 +241,8 @@ def _make_store(
     append_route_records(router.config.state_root, records)
     if mode == "none_known":
         _insert_decisions(hh_root, decisions, empty=True)
-    elif mode == "all_known":
-        _insert_decisions(hh_root, decisions, empty=False)
+    elif mode in ("all_known", "summary_only", "bad_payload"):
+        _insert_decisions(hh_root, decisions, empty=False, blob_mode="valid" if mode == "all_known" else mode)
 
     # Warm route_index on disk, then clear decision summary caches so reads start cold on summaries.
     router.snapshot(now=NOW, limit=0)
@@ -501,3 +509,134 @@ def test_readonly_wal_and_concurrent_readers_never_write_or_block(tmp_path, monk
     assert results == [100, 100]
     assert stats["write_txs"] == 0
     assert stats["routes_rw_connects"] == 0
+
+
+@pytest.mark.parametrize("mode", ["summary_only", "bad_payload"])
+def test_summary_only_and_bad_payload_no_writes_after_first_run_and_no_lock_wait(tmp_path, monkeypatch, capsys, mode):
+    repo, cfg, router, _ = _make_store(tmp_path, f"fb-{mode}", mode, n_routes=60)
+    monkeypatch.chdir(repo)
+    db_path = router.config.state_root / DATABASE
+    stats = _instrument(monkeypatch)
+
+    # 3 fresh runs (clearing in-memory caches each time): only run 1 stores fallback rows.
+    for run in range(3):
+        _clear_caches()
+        for k in stats:
+            if k != "_rw_paths":
+                stats[k] = 0
+        rc = main(["list", "--config", str(cfg), "--no-user-config", "--now", NOW, "--json", "--all"])
+        assert rc == 0
+        listed = json.loads(capsys.readouterr().out)
+        assert len(listed["routes"]) == 60
+        expected_tx = 1 if run == 0 else 0
+        assert stats["write_txs"] == expected_tx, f"{mode} run {run}: write_txs={stats['write_txs']}"
+        assert stats["routes_rw_connects"] == expected_tx, f"{mode} run {run}: rw={stats['routes_rw_connects']}"
+
+    # Foreign write lock held on routes.sqlite3: a fresh read must succeed with zero writes and no lock wait.
+    _clear_caches()
+    holder = sqlite3.connect(db_path, isolation_level=None)
+    try:
+        holder.execute("BEGIN IMMEDIATE")
+        for k in stats:
+            if k != "_rw_paths":
+                stats[k] = 0
+        with monkeypatch.context() as patch:
+            patch.setattr(route_store, "allowed_wait", lambda _seconds: 0.5)
+            rc = main(["list", "--config", str(cfg), "--no-user-config", "--now", NOW, "--json", "--all"])
+        assert rc == 0
+        listed = json.loads(capsys.readouterr().out)
+        assert len(listed["routes"]) == 60
+        assert stats["write_txs"] == 0
+        assert stats["routes_rw_connects"] == 0
+    finally:
+        if holder.in_transaction:
+            holder.rollback()
+        holder.close()
+
+    # In-process fallback memo: a second refresh in the same process does not re-query payloads.sqlite3.
+    _clear_caches()
+    r = Router(cfg, project=repo, include_user_config=False)
+    r.snapshot(now=NOW, limit=200)
+    for k in stats:
+        if k != "_rw_paths":
+            stats[k] = 0
+    r.snapshot(now=NOW, limit=200)
+    assert stats["write_txs"] == 0
+    assert stats["payloads_connects"] == 0
+    assert stats["index_checks"] == 0
+
+
+def test_prepare_write_rebuilds_decision_index_with_wrong_columns(tmp_path, monkeypatch, capsys):
+    repo, cfg, router, _ = _make_store(tmp_path, "bad-ix", "all_known", n_routes=5)
+    monkeypatch.chdir(repo)
+    db_path = router.config.state_root / DATABASE
+    with closing(sqlite3.connect(db_path)) as db:
+        db.execute("DROP TABLE IF EXISTS decision_index")
+        db.execute("CREATE TABLE decision_index (decision_id TEXT PRIMARY KEY, old_col TEXT)")
+        db.commit()
+    rc = main(["list", "--config", str(cfg), "--no-user-config", "--now", NOW, "--json", "--all"])
+    assert rc == 0
+    assert len(json.loads(capsys.readouterr().out)["routes"]) == 5
+    with closing(sqlite3.connect(db_path)) as db:
+        cols = tuple(row[1] for row in db.execute("PRAGMA table_info(decision_index)"))
+    assert cols == ("decision_id", "size", "summary")
+
+
+def test_change_counter_checks_catch_same_tick_and_post_commit_writes(tmp_path, monkeypatch):
+    def fake_stamp(counter: int, ino: int = 1):
+        hdr = bytearray(100)
+        hdr[24:28] = counter.to_bytes(4, "big")
+        return ((1, ino, 4096, (10, 10), bytes(hdr), b""), False, False, False)
+
+    assert route_store._stepped_stamp(fake_stamp(1), fake_stamp(2)) is True
+    assert route_store._stepped_stamp(fake_stamp(1), fake_stamp(3)) is False
+    assert route_store._stepped_stamp(fake_stamp(1), fake_stamp(1)) is False
+    assert route_store._stepped_stamp(fake_stamp(1, ino=1), fake_stamp(2, ino=2)) is False
+
+    repo, cfg, router, _ = _make_store(tmp_path, "cc-race", "no_howhard", n_routes=3)
+    monkeypatch.chdir(repo)
+    state_root = router.config.state_root
+    db_path = state_root / DATABASE
+    router.snapshot(all_repos=False, now=NOW, limit=0)
+    assert str(state_root) in route_store._VERIFIED_STORES
+
+    # A concurrent commit before append_route_records (even with identical size/mtime) invalidates reuse.
+    orig_st = db_path.stat()
+    with closing(sqlite3.connect(db_path)) as db:
+        db.execute("CREATE TABLE IF NOT EXISTS reservation_state (singleton INTEGER PRIMARY KEY CHECK (singleton = 1), payload BLOB NOT NULL)")
+        db.execute("INSERT OR REPLACE INTO reservation_state VALUES (1, ?)", (b"{}",))
+        db.commit()
+    import os
+    os.utime(db_path, ns=(orig_st.st_atime_ns, orig_st.st_mtime_ns))
+
+    checked = {"count": 0}
+    orig_ensure = route_store._ensure_valid_main_index
+
+    def spy_ensure(db, *, verify_crc=False):
+        checked["count"] += 1
+        return orig_ensure(db, verify_crc=verify_crc)
+
+    monkeypatch.setattr(route_store, "_ensure_valid_main_index", spy_ensure)
+    append_route_records(
+        state_root,
+        [{
+            "format": "agroute-route-v1",
+            "route_id": "route-cc-new",
+            "created_at": NOW,
+            "repository": str(repo),
+            "repository_id": repo.name,
+            "host_agent": "codex",
+            "target_agent": "codex",
+            "execution_mode": "native",
+            "decision_id": "b" * 64,
+            "cap_met": True,
+            "needs_review": False,
+            "howhard_cell": {"model": "codex/gpt-5.4", "effort": "high"},
+            "resolved_target": {"agent": "codex", "model": "gpt-5.4", "effort": "high"},
+            "role": "Worker",
+            "task_text": "CC test",
+            "owner_session": {"host": "codex", "session_id": "sess-cc"},
+            "invocation": {"kind": "native_subagent", "parameters": {"prompt": "CC test"}},
+        }],
+    )
+    assert checked["count"] == 1

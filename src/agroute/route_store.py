@@ -288,17 +288,28 @@ def _roll_back_killed_write(root: Path, exc: sqlite3.OperationalError) -> bool:
     return True
 
 
-def _unchanged_locked(db_path: Path, stamp: tuple) -> bool:
-    """Check `db_path` against `stamp` using `lstat` only (never `open`/`close`, which drops SQLite's POSIX lock)."""
+def _change_counter(stamp: tuple | None) -> int | None:
+    if stamp is None or not isinstance(stamp[0], tuple) or len(stamp[0][4]) < 28 or stamp[1:] != (False, False, False):
+        return None
+    return int.from_bytes(stamp[0][4][24:28], "big")
+
+
+def _stepped_stamp(before: tuple | None, after: tuple | None) -> bool:
+    """Whether `after` reflects exactly one rollback-journal commit on the same DB file after `before`."""
+    c_before, c_after = _change_counter(before), _change_counter(after)
+    return (
+        c_before is not None
+        and c_after is not None
+        and before[0][:2] == after[0][:2]
+        and c_after == (c_before + 1) & 0xFFFFFFFF
+    )
+
+
+def _same_inode(db_path: Path, stamp: tuple | None) -> bool:
+    """Check `(dev, ino)` with `lstat` only (never `open`/`close`, which drops SQLite's POSIX lock)."""
     try:
         st = os.lstat(db_path)
-        part = stamp[0]
-        if not isinstance(part, tuple) or (st.st_dev, st.st_ino, st.st_size, (st.st_mtime_ns, st.st_ctime_ns)) != part[:4]:
-            return False
-        return all(
-            expected is False and not db_path.with_name(db_path.name + suffix).exists()
-            for suffix, expected in zip(("-wal", "-journal", "-shm"), stamp[1:])
-        )
+        return stamp is not None and isinstance(stamp[0], tuple) and (st.st_dev, st.st_ino) == stamp[0][:2]
     except OSError:
         return False
 
@@ -657,12 +668,20 @@ def indexed_store(root: Path, *, write: bool = True, wait: float = 30):
             else:
                 state, top_seq, count, crc = _inspect_main_index(db, verify_crc=True)
             if state != "valid" and may_write and _opportunistically_writable(root):
+                same_pre, pre_stamp = False, None
                 try:
                     rebuilt = (top_seq, count, crc)
                     with _connect(root, writable=True) as wdb:
                         if wdb is not None:
+                            v1 = wdb.execute("PRAGMA data_version").fetchone()[0]
+                            pre_stamp = db_change_stamp(db_path)
                             wdb.execute("BEGIN IMMEDIATE")
                             try:
+                                same_pre = (
+                                    pre_stamp is not None
+                                    and wdb.execute("PRAGMA data_version").fetchone()[0] == v1
+                                    and _same_inode(db_path, pre_stamp)
+                                )
                                 _prepare_write(wdb, root)
                                 rebuilt = _ensure_valid_main_index(wdb, verify_crc=True)
                                 wdb.commit()
@@ -673,8 +692,10 @@ def indexed_store(root: Path, *, write: bool = True, wait: float = 30):
                     pass
                 else:
                     new_stamp = db_change_stamp(db_path)
-                    if new_stamp is not None:
+                    if same_pre and _stepped_stamp(pre_stamp, new_stamp):
                         _VERIFIED_STORES[store_key] = (new_stamp, *rebuilt)
+                    else:
+                        _VERIFIED_STORES.pop(store_key, None)
                     continue
             if state == "valid" and stamp is not None and need_crc:
                 _VERIFIED_STORES[store_key] = (stamp, top_seq, count, crc)
@@ -841,14 +862,24 @@ def append_route_records(
     if not writable_store(root):
         raise AgRouteError(f"route store is read-only: {root}")
     store_key = str(root)
+    db_path = root / DATABASE
+    same_pre, pre_stamp = False, None
     with _connect(root, writable=True) as db:
+        v1 = db.execute("PRAGMA data_version").fetchone()[0]
+        pre_stamp = db_change_stamp(db_path)
         db.execute("BEGIN IMMEDIATE")
         try:
+            same_pre = (
+                pre_stamp is not None
+                and db.execute("PRAGMA data_version").fetchone()[0] == v1
+                and _same_inode(db_path, pre_stamp)
+            )
             _prepare_write(db, root)
             verified = _VERIFIED_STORES.get(store_key)
             if (
                 verified is not None
-                and _unchanged_locked(root / DATABASE, verified[0])
+                and same_pre
+                and pre_stamp == verified[0]
                 and db.execute(
                     "SELECT version, top_sequence, event_count, checksum FROM route_index_meta WHERE singleton = 1"
                 ).fetchone() == (_INDEX_VERSION, *verified[1:])
@@ -890,9 +921,14 @@ def append_route_records(
         except BaseException:
             db.rollback()
             raise
-    new_stamp = db_change_stamp(root / DATABASE)
-    if new_stamp is not None:
+    new_stamp = db_change_stamp(db_path)
+    if same_pre and new_stamp is not None and (
+        _stepped_stamp(pre_stamp, new_stamp)
+        or (not records and reservation_snapshot is None and new_stamp == pre_stamp)
+    ):
         _VERIFIED_STORES[store_key] = (new_stamp, top_seq, count, crc)
+    else:
+        _VERIFIED_STORES.pop(store_key, None)
 
 
 def _decompress_zstd(blob: bytes) -> bytes | None:
@@ -1196,20 +1232,21 @@ def decision_summary(root: Path, decision_id: str, hh_root: Path | None, extract
 
 
 def load_decision_summaries(
-    root: Path, decision_ids, hh_root: Path | None, extract, *, cache: bool = True, backfill=(),
+    root: Path, decision_ids, hh_root: Path | None, extract, *, cache: bool = True, backfill=None,
 ) -> dict[str, tuple[dict, bool]]:
-    """Load `(summary, is_final)` for `decision_ids` with zero writes on misses and at most one write tx."""
+    """Load `(summary, is_final)` for `decision_ids` with zero writes when nothing changes and at most one write tx."""
     wanted = sorted({dec_id for dec_id in decision_ids if dec_id})
     results: dict[str, tuple[dict, bool]] = {}
     fallbacks: dict[str, dict] = {}
-    backfill_rows = list(backfill)
+    backfill_rows = list(backfill or ())
     db_path = root / DATABASE
     if wanted and not db_path.is_symlink() and db_path.is_file():
         with _connect(root, writable=False) as db:
             if db is not None:
-                results, fallbacks, found_bf = _read_decision_rows(db, wanted, check_ix=cache and not backfill)
+                results, fallbacks, found_bf = _read_decision_rows(db, wanted, check_ix=cache and backfill is None)
                 backfill_rows.extend(found_bf)
     to_fetch = [dec_id for dec_id in wanted if dec_id not in results]
+
     def _fetch(hh_db: sqlite3.Connection) -> list[tuple]:
         found: list[tuple] = []
         for start in range(0, len(to_fetch), 500):
@@ -1227,18 +1264,23 @@ def load_decision_summaries(
 
     payload_rows: list[tuple] = (_query_howhard_payloads(hh_root, _fetch) or []) if to_fetch else []
 
+    def _try_inflate(raw_blob):
+        blob = bytes(raw_blob) if isinstance(raw_blob, (bytes, bytearray, memoryview)) else b""
+        raw = _decompress_zstd(blob) if blob else None
+        document = _decode(raw) if raw is not None else None
+        if document is None:
+            return None, 0
+        summary = extract(document)
+        del document, raw
+        return summary, max(1, len(blob))
+
     def _inflate(rows: list[tuple]) -> tuple[list[tuple], list[tuple]]:
         final_out, fb_out = [], []
         for dec_id, raw_blob, *cols in rows:
             if dec_id in results:
                 continue
-            blob = bytes(raw_blob) if isinstance(raw_blob, (bytes, bytearray, memoryview)) else b""
-            raw = _decompress_zstd(blob) if blob else None
-            document = _decode(raw) if raw is not None else None
-            if document is not None:
-                summary = extract(document)
-                del document, raw
-                size_marker = max(1, len(blob))
+            summary, size_marker = _try_inflate(raw_blob)
+            if summary is not None:
                 final_out.append((dec_id, size_marker, json.dumps(summary), _compact_json(list_summarize_decision(summary))))
                 results[dec_id] = (summary, True)
             elif dec_id in fallbacks:
@@ -1249,50 +1291,76 @@ def load_decision_summaries(
                 results[dec_id] = (summary, False)
         return final_out, fb_out
 
-    if (payload_rows or backfill_rows) and cache and _opportunistically_writable(root):
+    # For rows that already have a size=0 fallback, check whether inflation now succeeds BEFORE BEGIN IMMEDIATE.
+    pre_final: list[tuple] = []
+    pending_rows: list[tuple] = []
+    for row in payload_rows:
+        dec_id, raw_blob = row[0], row[1]
+        if dec_id in results:
+            continue
+        if dec_id in fallbacks:
+            summary, size_marker = _try_inflate(raw_blob)
+            if summary is not None:
+                pre_final.append((dec_id, size_marker, json.dumps(summary), _compact_json(list_summarize_decision(summary))))
+                results[dec_id] = (summary, True)
+            else:
+                results[dec_id] = (fallbacks[dec_id], False)
+        else:
+            pending_rows.append(row)
+
+    if (pre_final or pending_rows or backfill_rows) and cache and _opportunistically_writable(root):
         store_key = str(root)
-        verified, wrote = _VERIFIED_STORES.get(store_key), False
+        verified, wrote, same_pre, pre_stamp = _VERIFIED_STORES.get(store_key), False, False, None
         try:
             with _connect(root, writable=True) as wdb:
                 if wdb is not None:
+                    v1 = wdb.execute("PRAGMA data_version").fetchone()[0]
+                    pre_stamp = db_change_stamp(db_path)
                     wdb.execute("BEGIN IMMEDIATE")
                     try:
-                        keep_verified = verified is not None and _unchanged_locked(db_path, verified[0])
+                        same_pre = (
+                            pre_stamp is not None
+                            and wdb.execute("PRAGMA data_version").fetchone()[0] == v1
+                            and _same_inode(db_path, pre_stamp)
+                        )
                         _prepare_write(wdb, root)
-                        if payload_rows:
-                            rechecked, rec_fb, _ = _read_decision_rows(wdb, [r[0] for r in payload_rows], check_ix=False)
+                        if pending_rows:
+                            rechecked, rec_fb, _ = _read_decision_rows(wdb, [r[0] for r in pending_rows], check_ix=False)
                             results.update(rechecked)
                             for dec_id, fb in rec_fb.items():
                                 fallbacks.setdefault(dec_id, fb)
-                        final_rows, fallback_rows = _inflate(payload_rows)
+                        final_rows, fallback_rows = _inflate(pending_rows)
+                        all_final = pre_final + final_rows
                         if backfill_rows:
                             wdb.executemany("INSERT OR REPLACE INTO decision_index(decision_id, size, summary) VALUES (?,?,?)", backfill_rows)
-                        if final_rows:
-                            wdb.executemany("DELETE FROM decision_summaries WHERE decision_id=? AND mtime_ns=-1", [(d,) for d, _, _, _ in final_rows])
-                            wdb.executemany("INSERT OR REPLACE INTO decision_summaries VALUES (?, -1, ?, ?)", [(d, sz, txt) for d, sz, txt, _ in final_rows])
-                            wdb.executemany("INSERT OR REPLACE INTO decision_index(decision_id, size, summary) VALUES (?,?,?)", [(d, sz, ctxt) for d, sz, _, ctxt in final_rows])
+                        if all_final:
+                            wdb.executemany("DELETE FROM decision_summaries WHERE decision_id=? AND mtime_ns=-1", [(d,) for d, _, _, _ in all_final])
+                            wdb.executemany("INSERT OR REPLACE INTO decision_summaries VALUES (?, -1, ?, ?)", [(d, sz, txt) for d, sz, txt, _ in all_final])
+                            wdb.executemany("INSERT OR REPLACE INTO decision_index(decision_id, size, summary) VALUES (?,?,?)", [(d, sz, ctxt) for d, sz, _, ctxt in all_final])
                         if fallback_rows:
                             wdb.executemany(
                                 "INSERT INTO decision_summaries SELECT ?, -1, 0, ? "
                                 "WHERE NOT EXISTS (SELECT 1 FROM decision_summaries WHERE decision_id=? AND mtime_ns=-1)",
                                 [(d, txt, d) for d, txt in fallback_rows],
                             )
-                        if backfill_rows or final_rows or fallback_rows:
+                        if backfill_rows or all_final or fallback_rows:
                             wdb.commit()
-                            wrote = keep_verified
+                            wrote = True
                         else:
                             wdb.rollback()
                     except BaseException:
                         wdb.rollback()
                         raise
         except AgRouteError:
-            _inflate(payload_rows)
-        if wrote and verified is not None:
+            _inflate(pending_rows)
+        if wrote:
             new_stamp = db_change_stamp(db_path)
-            if new_stamp is not None:
+            if verified is not None and same_pre and pre_stamp == verified[0] and _stepped_stamp(pre_stamp, new_stamp):
                 _VERIFIED_STORES[store_key] = (new_stamp, *verified[1:])
+            else:
+                _VERIFIED_STORES.pop(store_key, None)
     else:
-        _inflate(payload_rows)
+        _inflate(pending_rows)
     for dec_id in to_fetch:
         if dec_id not in results and dec_id in fallbacks:
             results[dec_id] = (fallbacks[dec_id], False)

@@ -2881,13 +2881,15 @@ task excerpt, task/risk classification, review flags, chosen cell costs, and the
 forecasts. Cell and forecast entries keep `agent`, `credit_p80_usd`, `tier`, and `pi` when
 the receipt's rows have them, and the summary keeps the receipt's `host` when it names one. Missing
 summaries are first looked up in `payloads.sqlite3` without holding a write lock, so a read makes
-no write transaction when nothing new is found. On a writable store, newly found receipts are
-serialized inside at most one write transaction so each immutable `zstd`-compressed receipt blob is
-inflated at most once (falling back to uncompressed `decisions` summary columns if decompression is
-unavailable). Decisions absent from `payloads.sqlite3` (or when it does not exist) are remembered in
-memory until its change stamp changes, and `route_index` is checked at most once per unchanged store
-stamp. Raw `decision.semantic` objects are released immediately and never retained in memory.
-Read-only cache misses are extracted in memory without requiring a write.
+no decision-cache write transaction when no new or upgraded summary would be stored (including
+absent receipts, and summary-only or un-inflatable receipts once their fallback summary is stored).
+On a writable store, new receipts are serialized inside at most one write transaction so each
+immutable `zstd`-compressed receipt blob is inflated at most once (falling back to uncompressed
+`decisions` summary columns if decompression is unavailable). Absent and fallback decisions are
+remembered in memory while `payloads.sqlite3` (and the decompressor) is unchanged, and
+`route_index` is checked at most once per unchanged store stamp. Raw `decision.semantic` objects are
+released immediately and never retained in memory. Read-only cache misses are extracted in memory
+without requiring a write.
 
 Beside `route_events` and `decision_summaries`, `<state_root>/routes.sqlite3` maintains small
 derived indexes for bounded list reads and direct single-route lookups: `route_index` and

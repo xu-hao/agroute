@@ -34,7 +34,7 @@ from .liveness import (
     is_same_process,
     is_this_process_or_ancestor,
 )
-from . import observations
+from . import observations, route_store as _route_store
 from .observations import first_line as _first_line, label_hint, resolve_label
 from .route_store import (
     RouteStoreError,
@@ -2260,18 +2260,10 @@ class _Summaries:
         )
         hh_known = self._receipts is not None and self._receipts[1] is not None
         target = self._held_full if detail else self._held_list
-        missing: list[str] = []
-        seen: set[str] = set()
-        for dec_id in decision_ids:
-            if not dec_id or dec_id in seen or dec_id in target:
-                continue
-            seen.add(dec_id)
-            if not detail and dec_id in self._held_full:
-                self._held_list[dec_id] = list_summarize_decision(self._held_full[dec_id])
-                continue
-            if hh_known and self._misses.get(dec_id) == self._receipts:
-                continue
-            missing.append(dec_id)
+        missing = list(dict.fromkeys(
+            dec_id for dec_id in decision_ids
+            if dec_id and dec_id not in target and (detail or dec_id not in self._held_full)
+        ))
         backfill: list = []
         if hh_root is not None and missing:
             if detail:
@@ -2288,10 +2280,17 @@ class _Summaries:
             for dec_id in missing:
                 if dec_id in target:
                     continue
-                miss = self._misses.get(dec_id)
-                if hh_known and miss is not None and miss[1] == self._receipts[1]:
-                    self._misses[dec_id] = self._receipts
-                    self._temp[dec_id] = None
+                entry = self._misses.get(dec_id)
+                if (
+                    hh_known
+                    and entry is not None
+                    and entry[0][1] == self._receipts[1]
+                    and (entry[1] is None or entry[1] is _route_store._decompress_zstd)
+                ):
+                    self._misses[dec_id] = (self._receipts, entry[1], entry[2])
+                    self._temp[dec_id] = (
+                        None if entry[2] is None else (entry[2] if detail else list_summarize_decision(entry[2]))
+                    )
                     continue
                 still_missing.append(dec_id)
         if hh_root is not None and (still_missing or backfill):
@@ -2303,16 +2302,18 @@ class _Summaries:
                 item = fetched.get(dec_id)
                 if item is None:
                     if hh_known:
-                        self._misses[dec_id] = self._receipts
+                        self._misses[dec_id] = (self._receipts, None, None)
                     self._temp[dec_id] = None
                     continue
                 full, is_final = item
-                self._misses.pop(dec_id, None)
                 compact = list_summarize_decision(full)
                 if is_final:
+                    self._misses.pop(dec_id, None)
                     self._held_full[dec_id] = full
                     self._held_list[dec_id] = compact
                 else:
+                    if hh_known:
+                        self._misses[dec_id] = (self._receipts, _route_store._decompress_zstd, full)
                     self._temp[dec_id] = full if detail else compact
 
     def get(self, decision_id: str | None) -> dict | None:
@@ -2328,21 +2329,29 @@ class _Summaries:
             return compact
         if decision_id in self._temp:
             return self._temp[decision_id]
-        miss_stamp = self._misses.get(decision_id)
-        if miss_stamp is not None and self._receipts is not None and self._receipts[1] is not None and miss_stamp == self._receipts:
-            return None
+        entry = self._misses.get(decision_id)
+        if (
+            entry is not None
+            and self._receipts is not None
+            and self._receipts[1] is not None
+            and entry[0] == self._receipts
+            and (entry[1] is None or entry[1] is _route_store._decompress_zstd)
+        ):
+            return None if entry[2] is None else (entry[2] if self.detail else list_summarize_decision(entry[2]))
         full, is_final = decision_summary_ex(
             self.state_root, decision_id, self.hh_root, _summarize_decision, cache=self.cache_decisions
         )
         if full is None:
             if self._receipts is not None and self._receipts[1] is not None:
-                self._misses[decision_id] = self._receipts
+                self._misses[decision_id] = (self._receipts, None, None)
             return None
-        self._misses.pop(decision_id, None)
         compact = list_summarize_decision(full)
         if is_final:
+            self._misses.pop(decision_id, None)
             self._held_full[decision_id] = full
             self._held_list[decision_id] = compact
+        elif self._receipts is not None and self._receipts[1] is not None:
+            self._misses[decision_id] = (self._receipts, _route_store._decompress_zstd, full)
         return full if self.detail else compact
 
 
