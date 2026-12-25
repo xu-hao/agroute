@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **End the programs that a timed-out usage check started (#359).** A usage command (the built-in
+  codex, Antigravity and Claude probes, the Claude login check, and a custom `usage_probe_cmd`) now runs
+  in a process group of its own. When it runs past its time limit, agr sends SIGTERM to the group, then
+  SIGKILL after 1.5 seconds, and reads the output it wrote; a child that the command started no longer
+  outlives the check. Interrupting agr with Ctrl-C ends the command the same way. A command that ends in
+  time is not ended, so a process it leaves behind keeps running.
+
 - **Flag cancelled routes that carry a graded observation and block reusing a cancelled route's decision (#352).**
   `agr plan` without `--replaces` now refuses to reuse a `decision_id` from a `cancelled` route
   (checking other registered stores read-only without waiting before taking the usage lock, and

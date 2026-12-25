@@ -820,6 +820,10 @@ Codex RPC, or Antigravity `/usage` probe; the built-in Claude `/usage` probe and
 one-turn quota probe described below are each bounded to 60 seconds. See
 {ref}`One-turn quota probe for Claude subscriptions <claude-one-turn-quota-probe>` for when a
 Claude `/usage` timeout falls back instead of retrying.
+A usage command runs in a process group of its own. Past its limit agr sends SIGTERM to that group,
+then SIGKILL after 1.5 seconds, so a timed-out probe leaves none of the programs it started running.
+Interrupting agr with Ctrl-C ends the command the same way. A command that ends within its limit is not
+ended, and a process it leaves behind keeps running.
 Bucket-scoped failures do not disable an entire multi-pool provider: when at least one quota
 group on the agent has valid, fresh evidence (and no agent-wide failure is active), a sibling
 tier or bucket that failed to parse (`status = "invalid"`), remained stale, or reported an

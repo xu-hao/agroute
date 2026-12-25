@@ -8,6 +8,8 @@ import pytest
 
 from conftest import trusted_router
 
+from agroute import usage_process
+from agroute import usage_process
 from agroute import AgRouteError, Router, usage
 from agroute.adapters import get_adapter
 
@@ -155,14 +157,14 @@ def test_a_report_without_any_plan_keeps_the_free_plan(codex):
 
 def counted(monkeypatch):
     """The programs that a probe starts from now on."""
-    calls, real = [], usage.subprocess.run
+    calls, real = [], usage_process.run
 
     def run(argv, *args, **kwargs):
         if argv[0] == "cat":
             calls.append(argv)
         return real(argv, *args, **kwargs)
 
-    monkeypatch.setattr(usage.subprocess, "run", run)
+    monkeypatch.setattr(usage_process, "run", run)
     return calls
 
 
@@ -416,7 +418,7 @@ def claude(tmp_path, monkeypatch):
     """A router whose `claude` program is a stand-in, a function that sets the login, and its calls."""
     monkeypatch.setattr(get_adapter("claude"), "probe_usage", type(get_adapter("claude")).probe_usage.__get__(get_adapter("claude")))
     monkeypatch.setattr("agroute.adapters.shutil.which", lambda name: name)
-    router, auth, calls, real = Router(project=tmp_path), {}, [], subprocess.run
+    router, auth, calls, real = Router(project=tmp_path), {}, [], usage_process.run
     quota = {"type": "rate_limit_event", "rate_limit_info": {
         "status": "allowed", "rateLimitType": "five_hour", "utilization": 0.2, "resetsAt": 1796162400}}
 
@@ -427,7 +429,7 @@ def claude(tmp_path, monkeypatch):
         out = auth if argv[1:3] == ["auth", "status"] else quota
         return subprocess.CompletedProcess(argv, 0, json.dumps(out), "")
 
-    monkeypatch.setattr("agroute.adapters.subprocess.run", run)
+    monkeypatch.setattr("agroute.usage_process.run", run)
 
     def login(now, **fields):
         auth.clear()

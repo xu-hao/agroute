@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import time
 
+from . import usage_process
 from .adapters import get_adapter
 from .discovery import _claude_home, _codex_home
 from .files import atomic_write, locked, parse_json, read_regular, spool_root
@@ -3789,7 +3790,7 @@ def _probe_codex_app_server(cwd: Path) -> dict | None:
         return None
     proc = None
     try:
-        proc = subprocess.Popen(
+        proc = usage_process.start(
             ["codex", "app-server"],
             cwd=cwd,
             stdin=subprocess.PIPE,
@@ -3841,20 +3842,11 @@ def _probe_codex_app_server(cwd: Path) -> dict | None:
         raise AgRouteError(f"usage probe: Codex RPC failed: {exc}") from exc
     finally:
         if proc is not None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=2)
-            except (OSError, subprocess.TimeoutExpired):
-                try:
-                    proc.kill()
-                    proc.wait(timeout=2)
-                except OSError:
-                    pass
-            finally:
-                for handle in (proc.stdin, proc.stdout):
-                    if handle is not None:
-                        with suppress(BrokenPipeError):  # closing sends what is still buffered
-                            handle.close()
+            usage_process.end(proc)
+            for handle in (proc.stdin, proc.stdout):
+                if handle is not None:
+                    with suppress(BrokenPipeError):  # closing sends what is still buffered
+                        handle.close()
     return None
 
 
@@ -3941,10 +3933,7 @@ def probe_usage(config, agent=None, *, now=None, pending_refresh=None, contained
                     raise AgRouteError(f"usage probe: agents.{name}.usage_probe_cmd is not configured and no live telemetry found")
             else:
                 try:
-                    proc = subprocess.run(
-                        cmd, cwd=config.capture_root, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                        timeout=PROBE_TIMEOUT_SECONDS, check=False,
-                    )
+                    proc = usage_process.run(cmd, cwd=config.capture_root, timeout=PROBE_TIMEOUT_SECONDS)
                 except (OSError, subprocess.TimeoutExpired) as exc:
                     raise AgRouteError(f"usage probe: failed to run probe command for '{name}': {exc}") from exc
                 combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
