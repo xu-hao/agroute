@@ -103,7 +103,7 @@ _MISSING = (
 )
 
 _COMPACT_TABLE_WIDTH = 80
-_MODE_TABLE_WIDTH = 88  # from here on the table also has room for MODE and 2-unit AGE
+_MODE_TABLE_WIDTH = 92  # from here on MODE (6) and 2-unit AGE (7) fit with at least 10 cells for MODEL
 _COMPACT_MODEL_WIDTH = 5
 _COMPACT_LABEL_WIDTH = 5
 _WIDE_MODEL_WIDTH = 24
@@ -124,7 +124,7 @@ def _table_width(table: DataTable, row_count: int, fallback: DataTable | None = 
     ref = table if table.size.width > 0 else (fallback or table)
     width = ref.size.width or _COMPACT_TABLE_WIDTH
     if row_count + (table.header_height if table.show_header else 0) > ref.size.height > 0:
-        width -= table.scrollbar_size_vertical
+        width -= table.styles.scrollbar_size_vertical
     return max(1, width)
 
 
@@ -177,14 +177,19 @@ def _sync_columns(table: DataTable, wanted: list[tuple[str, int]]) -> None:
 
 
 def _short_model(model: object, width: int) -> str:
-    """Drop the maker's prefix when `model` does not fit `width`, so sibling models stay distinct."""
+    """Drop the maker prefix, then cut the middle so sibling models stay distinct."""
     name = displayable(str(model or "—"))
     if len(name) <= width:
         return name
     for prefix in ("claude-", "gemini-", "gpt-"):
         if name.startswith(prefix):
-            return name[len(prefix):]
-    return name
+            name = name[len(prefix):]
+            break
+    if len(name) <= width or width <= 1:
+        return name[:width]
+    head = (width - 1) // 2
+    tail = width - 1 - head
+    return f"{name[:head]}…{name[-tail:]}" if tail else name[: width - 1] + "…"
 
 
 async def _off_loop(operation: Callable[[], object]) -> object:
@@ -243,7 +248,7 @@ def _elapsed(start: datetime | None, end: datetime | None, *, compact: bool = Fa
     if hours < 48:
         return f"{hours}h" if compact else f"{hours}h{minutes:02d}m"
     days, hours = divmod(hours, 24)
-    return f"{days}d" if compact else f"{days}d{hours:02d}h"
+    return f"{days}d" if compact or days >= 1000 else f"{days}d{hours:02d}h"
 
 
 def _age(row: dict, now: datetime | None = None, *, compact: bool = False) -> str:
@@ -2495,6 +2500,7 @@ def build_app(
                 routes_table.focus()
             if self._snapshot is not None:
                 self._update_subject_and_status(self._snapshot)
+                self.call_after_refresh(self._render_resized_table)
             self._update_detail()
 
         def action_cycle_role_filter(self) -> None:
@@ -2510,7 +2516,8 @@ def build_app(
 
         def on_resize(self, _event: Resize) -> None:
             self._update_detail()
-            self.call_after_refresh(self._render_resized_table)
+            if self._view == "quotas":
+                self.call_after_refresh(self._render_resized_table)
 
         def on_data_table_row_highlighted(
             self, event: DataTable.RowHighlighted

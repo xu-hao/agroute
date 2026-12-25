@@ -1660,6 +1660,9 @@ def _row_slices(table: DataTable, line: str) -> dict[str, str]:
     [
         ((80, 24), 0),
         ((80, 16), 8),
+        ((88, 24), 0),
+        ((92, 24), 0),
+        ((92, 16), 8),
         ((100, 24), 0),
         ((200, 24), 0),
         ((55, 24), 0),
@@ -1720,7 +1723,7 @@ async def test_route_table_keeps_headers_and_short_columns_whole(size, extra_row
         outcome_source="mismatched_receipt",
         contradictions=["cancelled_and_graded"],
         effort="high",
-        created_at="2026-11-08T20:59:01Z",
+        created_at="2023-07-27T21:00:00Z",
     )
     snap["routes"].append(conflict_row)
     for idx in range(extra_rows):
@@ -1729,27 +1732,30 @@ async def test_route_table_keeps_headers_and_short_columns_whole(size, extra_row
         row["created_at"] = "2026-11-08T20:59:01Z"
         snap["routes"].append(row)
 
-    compact_age = size[0] < 88
-    expected_rows = [
-        ("interrupted*", "interrupted!", "medium", "59m" if compact_age else "59m59s"),
-        ("called off", "cancelled", "xhigh", "23h" if compact_age else "23h59m"),
-        ("cancelled", "cancelled", "std", "364d" if compact_age else "364d00h"),
-        ("conflict", "interrupted!?", "high", "59s"),
-        *[("interrupted*", "interrupted!", "medium", "59s")] * extra_rows,
-    ]
-
     app = build_app(lambda: deepcopy(snap), refresh_interval=60.0)
     async with app.run_test(size=size) as pilot:
         await settle(app, pilot)
         table = app.query_one("#routes", DataTable)
-        assert table.virtual_size.width <= table.size.width
+        assert table.virtual_size.width <= table.scrollable_content_region.width
+        assert table.max_scroll_x == 0
+
+        avail = table.scrollable_content_region.width
+        compact_age = avail < 92
+        expected_rows = [
+            ("interrupted*", "interrupted!", "medium", "59m" if compact_age else "59m59s"),
+            ("called off", "cancelled", "xhigh", "23h" if compact_age else "23h59m"),
+            ("cancelled", "cancelled", "std", "364d" if compact_age else "364d00h"),
+            ("conflict", "interrupted!?", "high", "1200d"),
+            *[("interrupted*", "interrupted!", "medium", "59s")] * extra_rows,
+        ]
 
         col_labels = [str(col.label) for col in table.ordered_columns]
         assert {"STATE", "MODEL", "AGE"} <= set(col_labels)
         if size[0] >= 80:
             assert {"STATE", "OUTCOME", "REPO", "AGENT", "MODEL", "EFFORT", "LABEL", "AGE"} <= set(col_labels)
-        if size[0] >= 100:
+        if avail >= 92:
             assert "MODE" in col_labels
+            assert next(c.width for c in table.ordered_columns if str(c.label) == "MODEL") >= 10
         else:
             assert "MODE" not in col_labels
 
@@ -1839,7 +1845,8 @@ async def test_quota_table_keeps_headers_and_cells_whole_at_80_and_100_columns(s
         await pilot.pause()
 
         quotas = app.query_one("#quotas", DataTable)
-        assert quotas.virtual_size.width <= quotas.size.width
+        assert quotas.virtual_size.width <= quotas.scrollable_content_region.width
+        assert quotas.max_scroll_x == 0
 
         col_labels = [str(col.label) for col in quotas.ordered_columns]
         assert {"POOL", "ROLE", "STATUS", "WIN", "%USED", "%LEFT"} <= set(col_labels)
@@ -1909,12 +1916,12 @@ async def test_route_table_strips_maker_prefix_so_models_stay_distinct_at_80_col
         shown_models = [_row_slices(table, lines[i + 1])["MODEL"] for i in range(len(models))]
         claude_models = shown_models[:4]
         assert len(set(claude_models)) == 4
-        assert claude_models[0].startswith("opus")
-        assert claude_models[1].startswith("fable")
-        assert claude_models[2].startswith("haiku")
-        assert claude_models[3].startswith("sonn")
-        assert shown_models[4].startswith("4-hyd")
-        assert shown_models[5].startswith("6.1-t")
+        if extra_rows:
+            assert claude_models == ["op…5-6", "fa…4-5", "ha…5-5", "so…4-6"]
+            assert shown_models[4:] == ["4-…igh", "6.…rra"]
+        else:
+            assert claude_models == ["opus-5-6", "fab…-4-5", "hai…-5-5", "son…-4-6"]
+            assert shown_models[4:] == ["4-h…high", "6.1…erra"]
         assert "claude/claude-opus-5-6" in str(app.query_one("#route-detail", Static).render())
 
 
@@ -2010,3 +2017,83 @@ async def test_column_rebuild_keeps_selection_and_scroll_position_in_both_tables
             await settle(app_q, pilot_q)
             assert app_q._selected_quota_id() == selected_q
             assert quotas.scroll_y == saved_qy
+
+
+@pytest.mark.asyncio
+async def test_route_table_keeps_sibling_models_distinct_and_fits_scrollbar_across_widths():
+    base = deepcopy(_make_snapshot()["routes"][0])
+    models = [
+        ("r-opus-5", "claude", "claude-opus-5-5"),
+        ("r-opus-6", "claude", "claude-opus-5-6"),
+        ("r-sonnet-5", "claude", "claude-sonnet-4-5"),
+        ("r-sonnet-6", "claude", "claude-sonnet-4-6"),
+        ("r-gpt-hi", "codex", "gpt-5.5-codex-high"),
+        ("r-gpt-xh", "codex", "gpt-5.5-codex-xhigh"),
+    ]
+    snap = _make_snapshot()
+    snap["routes"] = [
+        {**deepcopy(base), "route_id": rid, "host_agent": ag, "target_agent": ag,
+         "model": model, "qualified_model": f"{ag}/{model}", "label": f"Task {rid}"}
+        for rid, ag, model in models
+    ]
+    for i in range(6):
+        snap["routes"].append({**deepcopy(base), "route_id": f"r-pad-{i}", "label": f"Pad {i}"})
+
+    # Check both without scrollbar (height 30 -> 12 rows fit) and with scrollbar (height 21 -> 12 rows > table height).
+    for height, expect_vscroll in ((30, False), (21, True)):
+        app = build_app(lambda: deepcopy(snap), refresh_interval=60.0)
+        async with app.run_test(size=(60, height)) as pilot:
+            await settle(app, pilot)
+            table = app.query_one("#routes", DataTable)
+            for width in range(60, 121):
+                await pilot.resize_terminal(width, height)
+                await settle(app, pilot)
+                assert table.show_vertical_scrollbar is expect_vscroll, (width, height)
+                assert table.virtual_size.width <= table.scrollable_content_region.width, (width, height)
+                assert table.max_scroll_x == 0, (width, height)
+                lines = _drawn_lines(table)
+                shown = [_row_slices(table, lines[i + 1])["MODEL"] for i in range(len(models))]
+                assert shown[0] != shown[1], (width, height, shown[:2])
+                assert shown[2] != shown[3], (width, height, shown[2:4])
+                if next(c.width for c in table.ordered_columns if str(c.label) == "MODEL") >= 10:
+                    assert shown[4] != shown[5], (width, height, shown[4:6])
+                if next(c.width for c in table.ordered_columns if str(c.label) == "MODEL") == 7:
+                    assert shown[1] == "opu…5-6"
+
+
+@pytest.mark.asyncio
+async def test_scrollbar_width_and_single_resize_render_at_78_to_84_columns():
+    snap = _make_snapshot()
+    base = deepcopy(snap["routes"][0])
+    snap["routes"] = [{**deepcopy(base), "route_id": f"r-{i:02d}"} for i in range(12)]
+    app = build_app(lambda: deepcopy(snap), refresh_interval=60.0)
+    async with app.run_test(size=(77, 22)) as pilot:
+        await settle(app, pilot)
+        table = app.query_one("#routes", DataTable)
+        quotas = app.query_one("#quotas", DataTable)
+        calls: list[str] = []
+        orig = app._render_resized_table
+        app._render_resized_table = lambda: (calls.append(app._view), orig())[1]
+        table.resize_callback = app._render_resized_table
+
+        for width in range(78, 85):
+            calls.clear()
+            await pilot.resize_terminal(width, 22)
+            await settle(app, pilot)
+            assert len(calls) == 1, (width, calls)
+            assert table.show_vertical_scrollbar
+            assert table.virtual_size.width <= table.scrollable_content_region.width
+            assert table.max_scroll_x == 0
+
+        await pilot.press("u")
+        await settle(app, pilot)
+        await pilot.resize_terminal(77, 22)
+        await settle(app, pilot)
+        for width in range(78, 85):
+            calls.clear()
+            await pilot.resize_terminal(width, 22)
+            await settle(app, pilot)
+            assert len(calls) == 1, (width, calls)
+            assert quotas.show_vertical_scrollbar
+            assert quotas.virtual_size.width <= quotas.scrollable_content_region.width
+            assert quotas.max_scroll_x == 0
