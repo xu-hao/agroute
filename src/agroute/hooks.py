@@ -41,6 +41,7 @@ from .validation import AgRouteError, format_timestamp, registered_agents
 
 _SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,256}$")
 _ROUTE_ID_RE = re.compile(r"\broute-[0-9a-f]{12}\b")
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _AGR_BIN_RE = re.compile(r"(?:^|[\s/\"'])ag(?:r|route)\b")
 _AGR_PLAN_RE = re.compile(r"\bplan\b")
 _MODEL_FLAG_RE = re.compile(r"(?:--model(?:=|\s+)|-m\s+)['\"]?([A-Za-z0-9._:/-]+)['\"]?")
@@ -780,7 +781,9 @@ def _first_nonempty_str(mapping: dict, keys: tuple[str, ...]) -> str | None:
     return None
 
 
-def _codex_open_spawn_routes(config, payload: dict, *, open_only: bool = True) -> list[tuple[Path, Path, dict]]:
+def _codex_open_spawn_routes(
+    config, payload: dict, *, open_only: bool = True, skip_trackers_unless_ended: bool = True
+) -> list[tuple[Path, Path, dict]]:
     out: list[tuple[Path, Path, dict]] = []
     for repo in _candidate_repositories(config, payload):
         cr, sr = Path(repo["capture_root"]), Path(repo["state_root"])
@@ -794,7 +797,7 @@ def _codex_open_spawn_routes(config, payload: dict, *, open_only: bool = True) -
             detail=True,
             need_observations=True,
             run_trackers=True,
-            skip_trackers_unless_ended=True,
+            skip_trackers_unless_ended=skip_trackers_unless_ended,
         ):
             if (
                 (not open_only or route.get("route_status") in ("routed", "review"))
@@ -866,14 +869,25 @@ def _handle_codex_spawn_agent(config, payload: dict, tool_args: dict, sid: str, 
 
 def _handle_codex_close_agent(config, payload: dict, tool_args: dict, sid: str, now_iso: str) -> None:
     """End only the Codex route linked to `closed_id`, or a single unlinked route when `closed_id` has no link."""
-    all_routes = [
-        item
-        for item in _codex_open_spawn_routes(config, payload, open_only=False)
-        if _session_matches_or_unowned(item[2], sid)
-    ]
-    open_routes = [item for item in all_routes if item[2].get("route_status") in ("routed", "review")]
+    def load_routes(*, scan: bool) -> list[tuple[Path, Path, dict]]:
+        return _codex_open_spawn_routes(
+            config, payload, open_only=False, skip_trackers_unless_ended=not scan
+        )
+
+    def session_open(routes: list[tuple[Path, Path, dict]]) -> list[tuple[Path, Path, dict]]:
+        return [
+            item
+            for item in routes
+            if item[2].get("route_status") in ("routed", "review") and _session_matches_or_unowned(item[2], sid)
+        ]
+
+    all_routes = load_routes(scan=False)
+    open_routes = session_open(all_routes)
     if not open_routes:
         return
+    closed_id = _first_nonempty_str(tool_args, ("id", "agent_id", "agentId", "target", "subagent_id"))
+    if closed_id is None:
+        closed_id = _first_nonempty_str(_codex_tool_response_dict(payload), ("agent_id", "agentId", "id", "target"))
     tokens = route_tokens_in(tool_args)
     if tokens:
         chosen = _codex_select_single_route(open_routes, sid=sid, tokens=tokens, require_owner=False, unlinked_only=False)
@@ -881,21 +895,30 @@ def _handle_codex_close_agent(config, payload: dict, tool_args: dict, sid: str, 
     else:
         from .native_codex import agent_path_route_id
 
-        closed_id = _first_nonempty_str(tool_args, ("id", "agent_id", "agentId", "target", "subagent_id"))
-        if closed_id is None:
-            closed_id = _first_nonempty_str(_codex_tool_response_dict(payload), ("agent_id", "agentId", "id", "target"))
         closed_route_id = agent_path_route_id(closed_id)
-        linked_any = [
-            item
-            for item in all_routes
-            if closed_id is not None
-            and (
-                closed_id in (item[2].get("subagent_id"), item[2].get("agent_id"))
-                or (closed_route_id is not None and item[2].get("route_id") == closed_route_id)
-            )
-        ]
+
+        def find_linked(routes: list[tuple[Path, Path, dict]]) -> list[tuple[Path, Path, dict]]:
+            return [
+                item
+                for item in routes
+                if closed_id is not None
+                and (
+                    closed_id in (item[2].get("subagent_id"), item[2].get("agent_id"), *(item[2].get("agent_ids") or ()))
+                    or (closed_route_id is not None and item[2].get("route_id") == closed_route_id)
+                )
+            ]
+
+        linked_any = find_linked(all_routes)
+        if not linked_any and closed_id is not None:
+            all_routes = load_routes(scan=True)
+            open_routes = session_open(all_routes)
+            linked_any = find_linked(all_routes)
         if linked_any:
-            targets = [item for item in linked_any if item[2].get("route_status") in ("routed", "review")]
+            targets = [
+                item
+                for item in linked_any
+                if item[2].get("route_status") in ("routed", "review") and _session_matches_or_unowned(item[2], sid)
+            ]
         else:
             single = _codex_select_single_route(
                 open_routes, sid=sid, tokens=set(), require_owner=False, unlinked_only=True
@@ -904,10 +927,23 @@ def _handle_codex_close_agent(config, payload: dict, tool_args: dict, sid: str, 
 
     if not targets:
         return
+    from .native_codex import agent_event as codex_agent_event
+
     reason = get_adapter("codex").native_completion_tools().get("close_agent", ("spawn_agent", "agent_close"))[1]
     by_sr: dict[Path, tuple[Path, list[dict]]] = {}
     for cr, sr, route in targets:
-        by_sr.setdefault(sr, (cr, []))[1].append({
+        recs = by_sr.setdefault(sr, (cr, []))[1]
+        if closed_id is not None and _UUID_RE.fullmatch(closed_id):
+            recs.append(codex_agent_event(
+                agent_id=closed_id,
+                owner_session_id=sid,
+                event="ended",
+                reason=reason,
+                source="hook:PostToolUse:close_agent",
+                at=now_iso,
+                route_id=route["route_id"],
+            ))
+        recs.append({
             "format": ROUTE_ENDED_FORMAT,
             "route_id": route["route_id"],
             "ended_at": now_iso,
@@ -1026,42 +1062,95 @@ def _append_agent_events(config, payload: dict, sid: str, events: list[dict], *,
     _append_records_by_state_root(config, owned, filter_records=filter_repeated_kills if db_killed else None)
 
 
+def _launch_route(
+    config, payload: dict, *, host: str, tool: str, tool_args: dict, sid: str, launch_input: object = None
+) -> LaunchLink:
+    """Decide once which open route an Antigravity launch belongs to, using `link_native_launch`."""
+    model = str(tool_args.get("Model" if tool == "invoke_subagent" else "model") or "").strip() or None
+    return link_native_launch(
+        config, payload, host=host, tool=tool, model=model,
+        launch_input=tool_args if launch_input is None else launch_input, session_id=sid,
+    )
+
+
+def _record_agy_launch(
+    config, payload: dict, *, host: str, tool: str, sid: str, now_iso: str,
+    link: LaunchLink, agent_ids: list[str], model: str | None, attach_key: str, attach_val: str,
+    launch_input: object = None,
+) -> None:
+    """Append the `started` event and route attach link using one shared launch decision."""
+    started = []
+    if host == "agy" and agent_ids:
+        from .native_agy import agent_event
+
+        refused = sorted(route_tokens_in(launch_input)) if link.route_id is None and launch_input is not None else []
+        started = [
+            agent_event(agent_id=cid, owner_session_id=sid, event="started",
+                        source=f"hook:PostToolUse:{tool}", at=now_iso, route_id=link.route_id, route_refused=refused or None, model=model)
+            for cid in agent_ids
+        ]
+    attach = (
+        {"format": ROUTE_ATTACH_FORMAT, "route_id": link.route_id, "attached_at": now_iso, attach_key: attach_val}
+        if attach_val and link.route_id is not None else None
+    )
+    if link.route_id is not None and link.state_root is not None:
+        records = [*started, attach] if attach is not None else started
+        if records:
+            _append_records_by_state_root(config, {link.state_root: (link.capture_root, records)})
+    elif started:
+        _append_agent_events(config, payload, sid, started, db_killed=set())
+
+
+def _handle_agy_swarm_add(
+    config, host: str, tool_args: dict, payload: dict, sid: str, now_iso: str, name: str
+) -> None:
+    """Link and record a `swarm` `add` launch only when a present result confirms `status: added`."""
+    has_result = any(k in payload for k in ("result", "toolResult", "tool_response"))
+    added = next((d for d in _tool_result_dicts(_tool_result(payload)) if d.get("status") == "added"), None)
+    if has_result and added is None:
+        return
+    worker_name = name or (
+        added.get("name").strip() if isinstance(added, dict) and isinstance(added.get("name"), str) else ""
+    )
+    if not worker_name and added is None:
+        return
+    agent_ids: list[str] = []
+    model: str | None = None
+    if host == "agy" and added is not None:
+        from .native_agy import valid_conversation_id
+
+        cid, raw_model = added.get("conversation_id"), added.get("model")
+        if not valid_conversation_id(cid) or cid == sid:
+            return
+        agent_ids = [cid]
+        model = raw_model if isinstance(raw_model, str) and raw_model else None
+    launch_input = tool_args if name or not worker_name else {**tool_args, "name": worker_name}
+    link = _launch_route(
+        config, payload, host=host, tool="swarm", tool_args=tool_args, sid=sid, launch_input=launch_input
+    )
+    _record_agy_launch(
+        config, payload, host=host, tool="swarm", sid=sid, now_iso=now_iso,
+        link=link, agent_ids=agent_ids, model=model, attach_key="worker_name", attach_val=worker_name,
+        launch_input=launch_input,
+    )
+
+
 def _record_agy_post_tool_agent_events(
     config, tool_name: str, tool_args: dict, payload: dict, sid: str, now_iso: str
 ) -> None:
-    """Record Antigravity native launches and kills seen by PostToolUse."""
-    from .native_agy import AgyNativeTracker, agent_event, roster_route_id, route_token, valid_conversation_id
+    """Record Antigravity native kills seen by PostToolUse."""
+    from .native_agy import AgyNativeTracker, agent_event, valid_conversation_id
 
     source = f"hook:PostToolUse:{tool_name}"
-    result = _tool_result(payload)
     db_killed: set[str] = set()
-    if tool_name == "invoke_subagent":
-        child_ids = _launched_subagent_ids(payload, sid)
-        token = route_token(json.dumps(tool_args)) if len(child_ids) == 1 else None
-        events = [
-            agent_event(agent_id=c, owner_session_id=sid, event="started", source=source, at=now_iso,
-                        route_id=token)
-            for c in child_ids
-        ]
-    elif tool_name == "swarm":
+    if tool_name == "swarm":
         action = str(tool_args.get("action") or "").strip().lower()
         name = str(tool_args.get("name") or "").strip()
-        added = next((d for d in _tool_result_dicts(result) if d.get("status") == "added"), None)
-        if action == "add" and added is not None:
-            cid = added.get("conversation_id")
-            model = added.get("model")
-            if not valid_conversation_id(cid) or cid == sid:
-                return
-            events = [agent_event(
-                agent_id=cid, owner_session_id=sid, event="started", source=source, at=now_iso,
-                route_id=roster_route_id(added.get("name") or name),
-                model=model if isinstance(model, str) and model else None,
-            )]
-        elif action == "kill" and name:
+        if action == "kill" and name:
             members = AgyNativeTracker().swarm_members(sid)
             events = [
                 agent_event(agent_id=cid, owner_session_id=sid, event="ended", reason="killed", source=source,
-                            at=now_iso, route_id=roster_route_id(m["name"]), model=m["model"])
+                            at=now_iso, route_id=None, model=m["model"])
                 for cid, m in members.items()
                 if m["name"] == name
             ]
@@ -1116,7 +1205,7 @@ def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[s
         if tool_name == "TaskStop":
             return {}
 
-    if host == "agy" and tool_name in ("invoke_subagent", "swarm", "manage_subagents"):
+    if host == "agy" and tool_name in ("swarm", "manage_subagents"):
         _record_agy_post_tool_agent_events(config, tool_name, tool_args, payload, sid, now_iso)
 
     if tool_name == "spawn_agent":
@@ -1129,23 +1218,18 @@ def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[s
 
     if tool_name == "invoke_subagent":
         child_ids = _launched_subagent_ids(payload, sid)
-        if len(child_ids) != 1:
+        if not child_ids:
             return {}
-        child_id = child_ids[0]
-        link = link_native_launch(
-            config,
-            payload,
-            host=host,
-            tool="invoke_subagent",
-            model=str(tool_args.get("Model") or "").strip() or None,
-            launch_input=tool_args,
-            session_id=sid,
+        link = (
+            _launch_route(config, payload, host=host, tool="invoke_subagent", tool_args=tool_args, sid=sid)
+            if len(child_ids) == 1 else LaunchLink(None, "none")
         )
-        if link.route_id is not None and link.state_root is not None:
-            _append_records_by_state_root(config, {link.state_root: (link.capture_root, [{
-                "format": ROUTE_ATTACH_FORMAT, "route_id": link.route_id,
-                "attached_at": now_iso, "subagent_id": child_id.strip(),
-            }])})
+        _record_agy_launch(
+            config, payload, host=host, tool="invoke_subagent", sid=sid, now_iso=now_iso, link=link,
+            agent_ids=child_ids, model=None,
+            attach_key="subagent_id", attach_val=child_ids[0].strip() if len(child_ids) == 1 else "",
+            launch_input=tool_args if len(child_ids) == 1 else None,
+        )
         return {}
 
     completion_tools: dict[str, tuple[str, str, str]] = {}
@@ -1202,7 +1286,7 @@ def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[s
     if tool_name == "swarm":
         action = str(tool_args.get("action") or "").strip().lower()
         name = str(tool_args.get("name") or "").strip()
-        if not name or action not in ("add", "kill"):
+        if action not in ("add", "kill") or (action == "kill" and not name):
             return {}
         by_sr: dict[Path, tuple[Path, list[dict]]] = {}
         if action == "kill":
@@ -1234,24 +1318,8 @@ def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[s
                             }
                         )
         else:
-            link = link_native_launch(
-                config,
-                payload,
-                host=host,
-                tool="swarm",
-                model=str(tool_args.get("model") or "").strip() or None,
-                launch_input=tool_args,
-                session_id=sid,
-            )
-            if link.route_id is not None and link.state_root is not None:
-                by_sr.setdefault(link.state_root, (link.capture_root, []))[1].append(
-                    {
-                        "format": ROUTE_ATTACH_FORMAT,
-                        "route_id": link.route_id,
-                        "attached_at": now_iso,
-                        "worker_name": name,
-                    }
-                )
+            _handle_agy_swarm_add(config, host, tool_args, payload, sid, now_iso, name)
+            return {}
         _append_records_by_state_root(config, by_sr)
         return {}
 
@@ -1364,6 +1432,8 @@ def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[s
             for r in routes:
                 if r.get("execution_mode") != "cli" or not _is_unsettled_route(r):
                     continue
+                if r.get("worker_alive") is True:
+                    continue  # its worker runs, so this command neither is that worker nor ends it (#353)
                 if r.get("target_agent") != cli_agent:
                     continue
                 if cli_model is not None and r.get("model") != cli_model:
@@ -1375,7 +1445,6 @@ def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[s
         if all_candidates:
             all_candidates.sort(
                 key=lambda item: (
-                    item[2].get("worker_alive") is not True,
                     item[2].get("route_status") in ("routed", "review"),
                     item[2]["created_at"],
                 ),
@@ -1400,8 +1469,7 @@ def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[s
                 if target_route.get("owner_session") is None:
                     attach_rec["owner_session"] = {"host": host, "session_id": sid}
                 by_sr[sr] = (cr, [attach_rec])
-            elif (not bool(tool_args.get("IsDaemon")) and target_route.get("route_status") in ("routed", "review")
-                  and target_route.get("worker_alive") is not True):  # a worker that runs has not exited
+            elif not bool(tool_args.get("IsDaemon")) and target_route.get("route_status") in ("routed", "review"):
                 by_sr[sr] = (
                     cr,
                     [

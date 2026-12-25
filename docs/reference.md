@@ -706,6 +706,8 @@ When a budget is active, candidates without a rate card or `usd_per_mtok` are ex
 
 `agr usage show` and `agr models` expose agent-level `monthly_cost_usd` and
 `weekly_cost_usd`, plus per-model `cost_per_credit`, `credit_budget`, and `credit_calibration`.
+`agr usage show` also gives each enabled agent `automatic_check_due` (UTC time) while a failed automatic
+usage check makes the next one wait; `agr models` does not.
 `agr usage show` also exposes per-agent `quota_limits` (configured percentage cutoffs,
 `host_reserve_pct`, `min_remaining_credit_usd`, `host_reserve_credit_usd`, and
 `exclude_quota_groups`), `host_credit_calibration` (`is_host=True` pool summaries alongside
@@ -819,6 +821,18 @@ partial or failed report keeps existing valid tiers. `agr usage clear` (with `--
 or across all agents) also removes the cleared agent entries from the shared live usage cache
 (`$XDG_DATA_HOME/agroute/live_usage_cache.json`).
 
+Concurrent `agr` commands for the same agent, login, and project share one usage check using
+mode `0600` `flock` lock files next to `live_usage_cache.json`. Waiters poll without holding
+any lock and reuse fresh evidence or a final failure record as soon as a holder finishes, printing
+one short notice on stderr after waiting longer than two seconds (never on stdout, and not from
+hooks or `agr tui`). A failure caused by the settings of the other command is shared too. If the
+holder is killed, fails before finishing, or hangs past the wait limit (the sum of the needed
+agents' probe bounds plus 10 seconds), waiters make their own check. Without a shared cache or
+when a lock file cannot be opened for writing or is not a regular file, each command checks
+without locking. Explicit `agr usage probe` waits for any in-flight check and always runs a new
+one afterward, and separate projects do not wait for each other. The small lock files stay after
+commands finish.
+
 A refresh has at most two attempts, each bounded to 15 seconds for a custom `usage_probe_cmd`,
 Codex RPC, or Antigravity `/usage` probe; the built-in Claude `/usage` probe and the Claude
 one-turn quota probe described below are each bounded to 60 seconds. See
@@ -828,13 +842,15 @@ Claude `/usage` timeout falls back instead of retrying.
 A usage or `agy models` command runs in the process group and session of agr and keeps agr's stdin and terminal, so a signal that
 the terminal or a caller sends to the group reaches it as it reaches any other program agr starts.
 
-When a command runs past its time limit, fails, or agr is interrupted while it runs, agr ends the command and every
-process below it that it can find through `/proc`, at once and without a grace period. "Fails" means that agr gets
+When a command runs past its time limit, fails, or agr is interrupted while it runs, or `agr tui` closes, or agr gets
+SIGTERM or SIGHUP while it runs, agr ends the command and every process below it that it can find through `/proc`, at
+once and without a grace period. "Fails" means that agr gets
 an error while it reads the answer; a nonzero exit code does not end anything. Each process is stopped (all its
 threads, for up to half a second) before its children are read, so none can start a process that is not seen, and
 then all of them are killed. The command itself is killed in any case. A process that the command started in its
-own session or group is found as well, as long as its parent is alive. Output written before the end is kept; a
-pipe that a process outside that tree still holds is given up after half a second.
+own session or group is found as well, as long as its parent is alive. A process whose parent has already ended, such
+as one that double-forked and was left without a parent, is not found and is not ended; it keeps running. Output
+written before the end is kept; a pipe that a process outside that tree still holds is given up after half a second.
 
 A Ctrl-C that arrives while the end runs, or while a Codex or Antigravity answer is being stopped, is not lost: the
 end completes first, and then the interrupt takes effect, once. A Ctrl-C typed in the terminal reaches the command
@@ -843,6 +859,16 @@ before. If the calling program set its own SIGINT handler, agr calls that handle
 decides what the Ctrl-C does; if it returns without raising, the interrupted operation still stops with
 `KeyboardInterrupt`. An ignored SIGINT stays ignored, for agr and for the command it runs, and a handler that was
 not set from Python is left alone. Off the main thread agr does not change SIGINT.
+
+SIGTERM and SIGHUP end the commands the same way, and then agr takes the signal's default action, so its exit status is
+the same as before. The handler is installed from the main thread only, while a command runs, and only where the
+present handler is the default one. `agr tui` installs it there while its check runs in a thread of its own, so that
+check is ended too. In a program that uses agr as a library and runs a command only on other threads, no handler is
+installed: SIGTERM or SIGHUP takes the default action and that command keeps running. A SIGTERM, SIGHUP or Ctrl-C that
+arrives while a command is being started is passed on once the start has returned, so the command is ended: a SIGTERM
+or SIGHUP then ends agr by that signal, and a Ctrl-C raises `KeyboardInterrupt` once, as it does while the command runs.
+If the program cannot be started and a Ctrl-C came first, the Ctrl-C is raised instead of the start error. SIGKILL
+cannot be handled, so after SIGKILL to agr the command and its children keep running.
 
 When a Codex quota answer or an Antigravity plan answer has arrived, only the direct process of that command is
 stopped, as before, and anything it started keeps running. A command that ends within its limit is not touched, and
@@ -1968,6 +1994,15 @@ and target directory) that correct it (`--status done` if the route actually ran
     counts agents, so it can differ from the `working` numbers, usually for such a route and for a
     route whose records contradict each other, which is marked. The agents started outside agr are
     listed while they work or wait, marked `outside agr` in the `OUTCOME` column.
+    When the terminal is narrow, `#routes` shortens `MODEL` (dropping a leading `claude-`,
+    `gemini-`, or `gpt-` prefix first and then cutting the middle, so that the end of a name in
+    plain ASCII letters stays visible) and `LABEL` (cut at the end), uses one-unit `AGE` when the
+    table width without its vertical scroll bar is below 92 columns (at every width, only days from
+    1000 days on, and only whole years of 365 days from 10000 days on, such as `27y` for 10000
+    days), and omits optional columns as a whole (`MODE` below 92 usable columns, then `REPO`,
+    `AGENT`, `EFFORT`, `LABEL`, `OUTCOME` as needed, always keeping `STATE`, `MODEL`, and `AGE`) so
+    every shown header and `STATE`, `OUTCOME`, `EFFORT`, and `AGE` value stays whole; the detail
+    pane and `Enter` modal always show the whole model name and label.
     Repository, agent, and model filters apply to both kinds of row, including repositories and
     models represented only by unlinked workers. The same unlinked worker seen in multiple
     repository stores appears once and remains visible when either repository is selected.
@@ -2031,8 +2066,13 @@ and target directory) that correct it (`--status done` if the route actually ran
       `note`, and `task_text` are omitted from the rows of `agr list --json` and loaded on demand
       when inspecting a single route.
   - **`QUOTAS` view (`u` / `Tab`)**: full-height, cursor-navigable `#quotas` Textual `DataTable`
-    with 16 columns (`POOL`, `PLAN`, `ROLE`, `STATUS`, `WIN`, `%USED`, `%RSV(nom)`, `%RSV(eff)`,
-    `%LEFT`, `$CAP`, `$USED`, `$RSV(nom)`, `$LIVE`, `$RSV(eff)`, `$LEFT`, and `RESETS`) across multi-pool
+    with up to 16 columns (`POOL`, `PLAN`, `ROLE`, `STATUS`, `WIN`, `%USED`, `%RSV(nom)`, `%RSV(eff)`,
+    `%LEFT`, `$CAP`, `$USED`, `$RSV(nom)`, `$LIVE`, `$RSV(eff)`, `$LEFT`, and `RESETS`; at any width
+    where all 16 columns do not fit, optional columns—starting with reserve, `$LIVE`, `$USED`,
+    `$CAP`, `PLAN`, `RESETS`, and `$LEFT`—are omitted so every shown header and cell stays whole
+    while keeping `POOL`, `ROLE`, `STATUS`, `WIN`, `%USED`, and `%LEFT`, and the selected row's
+    `#route-detail` pane shows every omitted value including `plan`, reserves, credit cap/used/left,
+    and reset timestamp/countdown) across multi-pool
     quotas (`codex`, `claude/shared`, `claude/fable`, `agy/gemini`, `agy/3p`), where `STATUS`
     distinguishes `OK`, `BLOCKED` (quota, rate-limit, or credit reserve exhausted), `LOGIN` (CLI
     authentication expired or logged out), `FREE` (free plan without a subscription), `EXCLUDED`, and `OFF`. Rows are ordered
@@ -2057,8 +2097,19 @@ and target directory) that correct it (`--status done` if the route actually ran
     and resets, and eligible/total pool models), and pressing `Enter` opens the full `Agent Usage &
     Eligibility` per-model breakdown modal.
   Enabled providers with missing, stale, failed, or expired usage are probed off the UI loop
-  automatically, with a 60-second retry cooldown and one probe in flight. `P` probes all
-  enabled providers immediately outside that cooldown; `p` remains the repository filter.
+  automatically, with a 60-second cooldown counted from the end of the last check and one
+  probe in flight. After a failed automatic check, the next one waits 60 seconds, then twice as long for each
+  further failed check in a row, at most 30 minutes. The wait is kept in the usage check lock record of that
+  agent and login (`usage_probe_AGENT_LOGIN.lock`), not in `usage.json`. It is dated when the failed check ends, and it
+counts only while the store still shows that failure, so a later success (a check, `agr usage ingest` or `agr usage set`)
+ends it at once. A successful check writes a record
+  without a wait; a change of login (`CLAUDE_CONFIG_DIR`, `CODEX_HOME` or the home directory) uses another lock
+  and so starts at once; an auth failure never waits. Any other failed check (`agr usage probe`, `P`,
+  `agr candidates`, `agr plan`) counts as one failure, so the next automatic check waits 60 seconds. If no lock
+  file can be used, the automatic check runs once a minute as before. The quotas view (`u`) names the next
+  automatic check in `#route-status` while one waits, for example `next automatic check: claude 10:01 UTC (P: now)`.
+  `P` probes all enabled providers at once, also during a wait; `r` refreshes the screen and starts the automatic
+  check only when it is not waiting; `p` remains the repository filter.
   The display refreshes after a probe finishes. `--no-probe` disables these probes.
 - `agr list [--all] [--repo NAME] [--agent AGENT] [--model MODEL] [--state STATE] [--limit N] [--json]`:
   scriptable tabular or JSON view of the same route records (default `--limit 50`; `--all` removes
@@ -2132,12 +2183,15 @@ close or the end of its session settled, only stored records count: `agr close`,
 Missing facts are not guessed. A recorded start counts as work only while the session that runs the
 agent can still be alive: while the process that hosts it, as the start or else the session's plans
 and attaches name it, runs, or while the runtime scan sees the agent run. A wrapped worker works
-while its own process runs, whatever was recorded, an end of its route included. Once the session is
-gone or the route is graded, a recorded start alone does not show that the agent runs: only the
-runtime scan, or a start recorded after the grade, does; a correction of the grade
-(`observe --amends`, attached usage) does not grade the run again. A recorded end counts only for
-the run that it can end, not for a later start of the same agent. An end record of the route that its
-own launch hook wrote for one agent does not end the other agents of the route.
+while its own process runs, whatever was recorded, an end of its route included. A recorded end does
+stand against a worker record without a start token, which cannot tell its process apart. Once the
+session is gone or the route is graded, a recorded start alone does not show that the agent runs:
+only the runtime scan, or a start recorded after the grade, does; a correction of the grade
+(`observe --amends`, attached usage) does not grade the run again. A correction may name an earlier
+correction: the chain is applied in `howhard`'s order from the first grade, and its last correction
+gives the grade, tokens, seconds and cost. A recorded end counts only for the run that it can end, not
+for a later start of the same agent. An end record of the route that its own launch hook wrote for one
+agent does not end the other agents of the route.
 A graded route whose end was never recorded keeps its grade, `agr show` and the detail view say
 `end not recorded`, and the states screen counts it apart. An agent's end counts for a route only
 when a stored record (an agent event or an attach) names the route and that agent; a link that only
@@ -2241,8 +2295,8 @@ verified and model-reported counts:
   - `post-tool` (`run_command|swarm|invoke_subagent|manage_subagents` in Antigravity,
     `Bash|Agent|spawn_agent|close_agent|TaskStop` in Claude Code / Codex) backfills `owner_session` strictly from new route IDs emitted in `agr plan` or
     `agr close --switched-to` outputs (never from `agr list`, `agr show`, or input arguments),
-    links a `swarm` `action = "add"` worker to its route by route-ID name or, failing that,
-    by the one open matching route (never the newest; see {ref}`native-route-protocol`), links
+    links a `swarm` `action = "add"` worker when its result says `status = "added"` and a valid non-self `conversation_id` (or when no result field is present) to its route by route-ID token or, failing that,
+    by the one open matching route (never the newest; a token that may not be used never falls back to another route; see {ref}`native-route-protocol`), links
     `spawn_agent` to a single token-matched or unique open Codex route via
     `ROUTE_ATTACH_FORMAT` (`subagent_id`), ends `close_agent` strictly by closed `agent_id`
     (or a single unlinked Codex candidate when no open or ended route is linked to that
@@ -2255,7 +2309,9 @@ verified and model-reported counts:
     Discovery binds only a live worker (matching agent and model) that is a descendant of the
     route's live `owner_process`; a worker from another session is never bound. With no known
     owner, or no descendant, nothing is bound and the hook records the synchronous
-    `cli_exit` ended event as before, but never for a route whose worker process still runs.
+    `cli_exit` ended event as before. A route whose worker process runs is no candidate for a plain
+    `claude -p`, `codex exec` or `agy -p` command: the hook neither binds the command's process to it
+    nor ends it.
     On systems without `/proc`, start times stored by earlier versions have no time zone. A process with
     the same number that started within 14 hours of such a time counts as the recorded one, so its route
     can stay open; close it with `agr close`.
@@ -2671,19 +2727,32 @@ Nested children resolve liveness through their root conversation, because only r
 conversations hold presence locks. The database alone cannot show that the owner has exited:
 in a live probe, a child row kept `not_fully_idle` set for about 100 s after its owning
 process exited. `route_id` comes from an `agroute-route: route-<12 hex>` token in the
-child's launch prompt, or from a route ID embedded in the swarm roster name. Otherwise it is
-`null`.
+child's launch prompt, or from a route ID embedded in the swarm roster name; otherwise it is
+`null`. When resolving events for an agent, a refusal (`route_refused`) stops only scan links
+(`route_source = "agy"`), never a route link recorded by a hook; when no hook decided (no hook
+event, or a multi-child call), a scan link is rejected only when the route's owner session is
+known and differs from the agent's session (an unknown owner stays allowed).
 
 **Hook events.** `agr hook post-tool --host agy` appends the same records as they happen.
 The hook reads the documented `result` field, and `toolResult` or `tool_response` from older versions.
 The `source` is `hook:PostToolUse:<tool>` and `at` is the hook time:
 
 - `invoke_subagent` → `started` for each returned child `conversationId`. If the call
-  launched exactly one child, the record takes its `route_id` from the route token in the
-  tool input.
-- `swarm` `action = "add"` with result `status = "added"` → `started` for the result's
-  `conversation_id`, using the result's `model` and the route ID in the roster name.
-- `swarm` `action = "kill"` → `ended` / `killed` for the named worker. The worker's
+  launched exactly one child, the record and the route link (`subagent_id`) share one launch
+  decision (`link_native_launch`: the open route of the same session and tool named by the token,
+  or the one open matching route, else `null`); if the launch input named one or more routes
+  that `link_native_launch` refused, `started` records those route IDs in `route_refused`
+  (only then; untokenized or multi-child calls omit `route_refused`). If several children launch
+  in one call, the hook writes `started` with `route_id = null` and no route link.
+- `swarm` `action = "add"` with result `status = "added"` and a valid non-self
+  `conversation_id` → `started` for the result's `conversation_id` using the result's `model`,
+  and both the record and the route link (`worker_name`) take `route_id` from the same launch
+  decision (`link_native_launch`), recording refused named tokens in `route_refused` when
+  disallowed. When a present result does not say `status = "added"` (including an empty result),
+  or has an invalid or self `conversation_id`, nothing is linked or recorded; when no result
+  field is present, the hook keeps attaching `worker_name` alone.
+- `swarm` `action = "kill"` → `ended` / `killed` for the named worker without a `route_id` on the
+  agent event (a recorded `started` event already carries any route link). The worker's
   conversation is resolved from the coordinator's `swarm/members.json`.
 - `manage_subagents` `Action = "kill"` → `ended` / `killed` for each listed ID. `"kill_all"`
   does the same for each child in the conversation's `subagents/` directory whose
@@ -2697,8 +2766,9 @@ The `source` is `hook:PostToolUse:<tool>` and `at` is the hook time:
   Absent rows, finished rows with `killed = 0`, and unrecognized statuses with no killed flag
   produce no hook event.
 
-Failed tool calls and malformed IDs record nothing. Records go to the stores that hold
-routes owned by the conversation, or to the configured store when there are none. Agent
+Failed tool calls and malformed IDs record nothing. Records go to the linked route's store when
+matched, else to the stores that hold routes owned by the conversation, or to the configured store
+when there are none. Agent
 events never become routes. Hooks fire inside child conversations with the child's own
 `conversationId`. The tracker does not depend on Stop hooks for children, because no Stop
 hook for a child was observed directly.
@@ -2813,11 +2883,19 @@ piping or updated runtime hooks; `hooks/hooks.json` registers `Bash|Agent|spawn_
   `agroute-route-attach-v1` only when a single `agroute-route: route-<12 hex>` token in
   `tool_input` (`prompt` or `message`) or a unique unlinked open Codex route matches.
 - **`close_agent` (`agr hook post-tool`)**: matches `id` (`agent_id` / `target` / `subagent_id`)
-  against routes carrying a matching `subagent_id`, `agent_id`, or `agent_path` route suffix and
-  ends only the matching open route (`reason = "agent_close"`). If the closed ID already matches an
-  ended or closed route, `close_agent` changes nothing. Only when no route (open or ended) matches
-  that ID does `close_agent` fall back to ending an unlinked open Codex `spawn_agent` route, and
-  only when **exactly one** candidate matches, never picking the newest ambiguous route.
+  against routes carrying a matching `subagent_id`, `agent_id`, stored Codex agent event, stored
+  `spawn_agent` attach record, or `agent_path` route suffix (scanning runtime state only when no
+  stored link matches), and writes `agroute-route-ended-v1` (`reason = "agent_close"`) on the
+  matching open route. If the closed ID matches a route of another session, nothing is written and
+  there is no fallback. When the closed ID is a UUID (a Codex thread ID), the hook also records
+  that agent's `agroute-agent-event-v1` `ended` event so the route stays open while another agent
+  of it runs or waits. A route whose other agent is only attached ends when the closed agent ends.
+  When the closed ID is an agent path or task name, only the route end is written; with two agents
+  on the route, that ends the route as before. If the closed ID already matches an ended or closed
+  route, `close_agent` changes nothing. Only when neither stored links nor the runtime scan match
+  that ID does `close_agent` fall back to ending an unlinked open Codex `spawn_agent` route of the
+  session, and only when **exactly one** candidate matches, never picking the newest ambiguous
+  route.
 - **Outcome recording:** coordinators still record the task outcome and measured usage via
   `howhard observe` or `agr close` (enforced once on `Stop` when `stop_hook_active` is false).
 

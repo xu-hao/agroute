@@ -589,28 +589,34 @@ def owned_repo(tmp_path, monkeypatch):
 
 def test_agy_post_tool_hooks_record_native_launches_and_kills(owned_repo, agy_state, monkeypatch, capsys):
     repo, cfg, router, route = owned_repo
-    routes_before = router.snapshot(all_repos=False)["routed_count"]
+    with cfg.open("a", encoding="utf-8") as handle:
+        handle.write('[[agents.agy.native_candidates]]\nmodel = "flash"\neffort = "standard"\n')
+    sub_route = Router(cfg, project=repo, include_user_config=False).plan(
+        "agy", {"decision_id": "b" * 64, "chosen": {"model": "agy/flash", "effort": "standard"}},
+        prompt="Subagent task", session_id=ROOT, now="2026-12-09T17:59:10Z",
+    )
+    route_count_before = router.snapshot(all_repos=False)["route_count"]
     base = {"conversationId": ROOT, "workspacePaths": [str(repo)], "cwd": str(repo)}
 
     _hook(monkeypatch, capsys, cfg, {
         **base,
         "toolCall": {"name": "invoke_subagent", "args": {
             "TypeName": "self", "Model": "flash", "Role": "Parser",
-            "Prompt": f"Fix the parser.\nagroute-route: {route['route_id']}"}},
+            "Prompt": f"Fix the parser.\nagroute-route: {sub_route['route_id']}"}},
         "toolResult": {"conversationId": RUNNING},
     })
     _hook(monkeypatch, capsys, cfg, {
         **base,
-        "toolCall": {"name": "swarm", "args": {"action": "add", "name": f"w-{ROSTER_ROUTE}",
-                                               "model": "gemini-4-hydrogen-medium"}},
+        "toolCall": {"name": "swarm", "args": {"action": "add", "name": f"w-{route['route_id']}",
+                                               "model": "gemini-4-carbon-high"}},
         "toolResult": "Created At: 2026-12-09T18:00:00Z\n" + json.dumps({
-            "status": "added", "name": f"w-{ROSTER_ROUTE}", "model": "gemini-4-hydrogen-medium",
+            "status": "added", "name": f"w-{route['route_id']}", "model": "gemini-4-hydrogen-medium",
             "conversation_id": PARKED}),
     })
-    agy_state.swarm(ROOT, {f"w-{ROSTER_ROUTE}": {"conversation_id": PARKED, "role": "worker", "phase": "KILLED",
-                                                 "killed": True, "applied_model": "gemini-4-hydrogen-medium"}})
+    agy_state.swarm(ROOT, {f"w-{route['route_id']}": {"conversation_id": PARKED, "role": "worker", "phase": "KILLED",
+                                                      "killed": True, "applied_model": "gemini-4-hydrogen-medium"}})
     _hook(monkeypatch, capsys, cfg, {
-        **base, "toolCall": {"name": "swarm", "args": {"action": "kill", "name": f"w-{ROSTER_ROUTE}"}},
+        **base, "toolCall": {"name": "swarm", "args": {"action": "kill", "name": f"w-{route['route_id']}"}},
     })
     # kill_all stops BACKGROUND (still working) but must not relabel FINISHED (already done) as killed.
     agy_state.conversation(BACKGROUND, status=IDLE, not_fully_idle=True, parent=ROOT)
@@ -627,16 +633,17 @@ def test_agy_post_tool_hooks_record_native_launches_and_kills(owned_repo, agy_st
     events = [(e["agent_id"], e["event"], e["reason"], e["source"], e["route_id"], e["model"])
               for e in _agent_events(router)]
     assert events == [
-        (RUNNING, "started", None, "hook:PostToolUse:invoke_subagent", route["route_id"], None),
-        (PARKED, "started", None, "hook:PostToolUse:swarm", ROSTER_ROUTE, "gemini-4-hydrogen-medium"),
-        (PARKED, "ended", "killed", "hook:PostToolUse:swarm", ROSTER_ROUTE, "gemini-4-hydrogen-medium"),
+        (RUNNING, "started", None, "hook:PostToolUse:invoke_subagent", sub_route["route_id"], None),
+        (PARKED, "started", None, "hook:PostToolUse:swarm", route["route_id"], "gemini-4-hydrogen-medium"),
+        (PARKED, "ended", "killed", "hook:PostToolUse:swarm", None, "gemini-4-hydrogen-medium"),
         (BACKGROUND, "ended", "killed", "hook:PostToolUse:manage_subagents", None, None),
         (KILLED, "ended", "killed", "hook:PostToolUse:manage_subagents", None, None),
     ]
     for e in _agent_events(router):
         assert e["host"] == "agy" and e["owner_session_id"] == ROOT and e["at"] == "2026-12-09T18:00:00Z"
     # Agent events never become routes of their own, even when they name one.
-    assert router.snapshot(all_repos=False)["routed_count"] == routes_before
+    snap = router.snapshot(all_repos=False)
+    assert (snap["route_count"], snap["routed_count"]) == (route_count_before, 0)
 
 
 def test_agy_post_tool_hook_ignores_failed_or_foreign_tool_calls(owned_repo, agy_state, monkeypatch, capsys):
@@ -1466,6 +1473,12 @@ def test_lock_prefix_stability(tmp_path, monkeypatch, change, expected):
 def test_agy_post_tool_hook_reads_documented_result_field(owned_repo, agy_state, monkeypatch, capsys):
     """PostToolUse reads documented `result` (string/JSON-in-text) and `error: ""`."""
     repo, cfg, router, route = owned_repo
+    with cfg.open("a", encoding="utf-8") as handle:
+        handle.write('[[agents.agy.native_candidates]]\nmodel = "flash"\neffort = "standard"\n')
+    sub_route = Router(cfg, project=repo, include_user_config=False).plan(
+        "agy", {"decision_id": "b" * 64, "chosen": {"model": "agy/flash", "effort": "standard"}},
+        prompt="Subagent task", session_id=ROOT, now="2026-12-09T17:59:10Z",
+    )
     base = {
         "hookEventName": "PostToolUse",
         "conversationId": ROOT,
@@ -1478,7 +1491,7 @@ def test_agy_post_tool_hook_reads_documented_result_field(owned_repo, agy_state,
         **base,
         "toolCall": {"name": "invoke_subagent", "args": {
             "TypeName": "self", "Model": "flash", "Role": "Worker",
-            "Prompt": f"Do work.\nagroute-route: {route['route_id']}",
+            "Prompt": f"Do work.\nagroute-route: {sub_route['route_id']}",
         }},
         "result": (
             "Created At: 2026-12-09T18:00:00Z\n"
@@ -1496,13 +1509,13 @@ def test_agy_post_tool_hook_reads_documented_result_field(owned_repo, agy_state,
     # 2. swarm add with documented `result` (exact real form with time lines)
     _hook(monkeypatch, capsys, cfg, {
         **base,
-        "toolCall": {"name": "swarm", "args": {"action": "add", "name": f"w-{ROSTER_ROUTE}"}},
+        "toolCall": {"name": "swarm", "args": {"action": "add", "name": f"w-{route['route_id']}"}},
         "result": (
             "Created At: 2026-12-09T18:00:00Z\n"
             "Completed At: 2026-12-09T18:00:01Z\n"
             + json.dumps({
                 "status": "added",
-                "name": f"w-{ROSTER_ROUTE}",
+                "name": f"w-{route['route_id']}",
                 "model": "gemini-4-hydrogen-medium",
                 "model_display_name": "Gemini 4 Hydrogen (Medium)",
                 "conversation_id": PARKED,
@@ -1566,8 +1579,8 @@ def test_agy_post_tool_hook_reads_documented_result_field(owned_repo, agy_state,
     events = [(e["agent_id"], e["event"], e["source"], e["route_id"], e["model"])
               for e in _agent_events(router)]
     assert events == [
-        (RUNNING, "started", "hook:PostToolUse:invoke_subagent", route["route_id"], None),
-        (PARKED, "started", "hook:PostToolUse:swarm", ROSTER_ROUTE, "gemini-4-hydrogen-medium"),
+        (RUNNING, "started", "hook:PostToolUse:invoke_subagent", sub_route["route_id"], None),
+        (PARKED, "started", "hook:PostToolUse:swarm", route["route_id"], "gemini-4-hydrogen-medium"),
         (no_time_sub, "started", "hook:PostToolUse:invoke_subagent", None, None),
         (KILLED, "started", "hook:PostToolUse:swarm", None, "gemini-4-hydrogen-medium"),
     ]
@@ -1717,7 +1730,12 @@ def test_agy_post_tool_two_agents_do_not_link_route(tmp_path, monkeypatch, capsy
         ),
     })
     routes_now = [r for r in router.snapshot(all_repos=False)["routes"] if r.get("route_id") == sub_route["route_id"]]
-    assert routes_now and routes_now[0].get("subagent_id") is None
+    assert routes_now and routes_now[0].get("subagent_id") is None and routes_now[0].get("agent_id") is None
+    assert [(e["agent_id"], e["event"], e["route_id"]) for e in _agent_events(router)] == [
+        ("22222222-0000-4000-8000-000000000071", "started", None),
+        ("22222222-0000-4000-8000-000000000072", "started", None),
+    ]
+    assert all("route_refused" not in e for e in _agent_events(router))
 
 
 def test_agy_run_command_result_backfills_owner_session(owned_repo, monkeypatch, capsys):
@@ -1792,3 +1810,839 @@ def test_agy_invoke_subagent_tier_route_gets_subagent_id(tmp_path, monkeypatch, 
     listed = json.loads(capsys.readouterr().out)
     matched = [r for r in listed["routes"] if r.get("route_id") == sub_route["route_id"]]
     assert matched and matched[0].get("subagent_id") == RUNNING
+
+
+def _agy_launch_repo(tmp_path: Path, monkeypatch) -> tuple[Path, Path, Router]:
+    import subprocess
+    from agroute.router import Router
+
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+    cfg = repo / "agroute.toml"
+    cfg.write_text(
+        '[agents.agy]\nplan = "ultra-200"\n'
+        '[[agents.agy.native_candidates]]\nmodel = "gemini-4-carbon-medium"\neffort = "medium"\n'
+        '[[agents.agy.native_candidates]]\nmodel = "pro"\neffort = "standard"\n'
+        '[[agents.agy.native_candidates]]\nmodel = "flash"\neffort = "standard"\n',
+        encoding="utf-8",
+    )
+    monkeypatch.chdir(repo)
+    router = Router(cfg, project=repo, include_user_config=False)
+    router.usage_set(
+        "agy", session_used_pct=10.0, session_reset_at="2026-12-09T23:00:00Z",
+        weekly_used_pct=10.0, weekly_reset_at="2026-12-14T00:00:00Z", now="2026-12-09T17:58:30Z",
+    )
+    return repo, cfg, router
+
+
+def _list_json(cfg: Path, capsys) -> dict:
+    from agroute import cli
+
+    capsys.readouterr()
+    assert cli.main(["list", "--config", str(cfg), "--no-user-config", "--now", "2026-12-09T18:05:00Z", "--json"]) == 0
+    return json.loads(capsys.readouterr().out)
+
+
+def _subagent_result(child_id: str) -> str:
+    return (
+        "Created At: 2026-12-09T18:00:00Z\n"
+        "Completed At: 2026-12-09T18:00:01Z\n"
+        "Created the following subagent:\n"
+        + json.dumps({"conversationId": child_id, "logAbsoluteUri": "file:///workspace/logs/transcript.jsonl"})
+        + "\nThe subagent will send you a message when it has completed its task or requires guidance."
+    )
+
+
+def _swarm_added_result(worker_name: str, child_id: str, model: str = "gemini-4-carbon-medium") -> str:
+    return (
+        "Created At: 2026-12-09T18:00:00Z\n"
+        "Completed At: 2026-12-09T18:00:01Z\n"
+        + json.dumps({
+            "status": "added",
+            "name": worker_name,
+            "model": model,
+            "conversation_id": child_id,
+            "open_board": "board",
+            "note": "added",
+        }, separators=(",", ":"))
+    )
+
+
+@pytest.mark.parametrize("tool", ["invoke_subagent", "swarm"])
+def test_agy_launch_without_token_links_unique_route_and_counts_once(tmp_path, monkeypatch, capsys, tool):
+    """Case 1 (#385): untokenized launch matching one open route sets route_id on started and link."""
+    repo, cfg, router = _agy_launch_repo(tmp_path, monkeypatch)
+    if tool == "invoke_subagent":
+        target = router.plan("agy", {"decision_id": "1" * 64, "chosen": {"model": "agy/flash", "effort": "standard"}},
+                             prompt="do sub work", session_id=ROOT, now="2026-12-09T17:59:00Z")
+        # An unrelated open swarm route must not create ambiguity for invoke_subagent.
+        other = router.plan("agy", {"decision_id": "2" * 64,
+                                    "chosen": {"model": "agy/gemini-4-carbon-medium", "effort": "medium"}},
+                            prompt="other", session_id=ROOT, now="2026-12-09T17:59:10Z")
+        tool_args = {"TypeName": "self", "Model": "flash", "Role": "Worker", "Prompt": "Work without token."}
+        result = _subagent_result(RUNNING)
+        child_id = RUNNING
+    else:
+        target = router.plan("agy", {"decision_id": "1" * 64,
+                                     "chosen": {"model": "agy/gemini-4-carbon-medium", "effort": "medium"}},
+                             prompt="do swarm work", session_id=ROOT, now="2026-12-09T17:59:00Z")
+        other = router.plan("agy", {"decision_id": "2" * 64, "chosen": {"model": "agy/flash", "effort": "standard"}},
+                            prompt="other", session_id=ROOT, now="2026-12-09T17:59:10Z")
+        tool_args = {"action": "add", "name": "custom-worker", "model": "gemini-4-carbon-medium", "brief": "No token."}
+        result = _swarm_added_result("custom-worker", PARKED)
+        child_id = PARKED
+
+    _hook(monkeypatch, capsys, cfg, {
+        "hookEventName": "PostToolUse", "conversationId": ROOT,
+        "workspacePaths": [str(repo)], "cwd": str(repo), "error": "",
+        "toolCall": {"name": tool, "args": tool_args}, "result": result,
+    })
+
+    events = _agent_events(router)
+    assert [(e["agent_id"], e["event"], e["route_id"]) for e in events] == [(child_id, "started", target["route_id"])]
+    listed = _list_json(cfg, capsys)
+    by_id = {r["route_id"]: r for r in listed["routes"]}
+    assert by_id[target["route_id"]]["state"] == "working"
+    assert by_id[target["route_id"]]["run_state"] == "running"
+    assert by_id[target["route_id"]]["run_evidence"] == "deterministic"
+    assert by_id[target["route_id"]]["agent_id"] == child_id
+    if tool == "invoke_subagent":
+        assert by_id[target["route_id"]]["subagent_id"] == child_id
+    else:
+        assert by_id[target["route_id"]]["worker_name"] == "custom-worker"
+    assert by_id[other["route_id"]]["state"] == "planned"
+    assert listed["running_verified_count"] == 1
+    assert listed["running_reported_count"] == 0
+    assert listed["unrouted_agents"] == []
+    assert listed["state_counts"]["states"]["working"] == 1
+    assert listed["state_counts"]["states"]["planned"] == 1
+    assert listed["state_counts"]["outside_agr"] == {"working": 0, "waiting": 0}
+
+
+@pytest.mark.parametrize("reason", ["other_session", "wrong_tool", "cancelled"])
+@pytest.mark.parametrize("tool", ["invoke_subagent", "swarm"])
+def test_agy_launch_with_disallowed_token_counts_outside_agr(tmp_path, monkeypatch, capsys, reason, tool):
+    """Case 2 (#385): disallowed route token is omitted from both started event and attach link."""
+    repo, cfg, router = _agy_launch_repo(tmp_path, monkeypatch)
+    plan_session = "11111111-0000-4000-8000-000000000099" if reason == "other_session" else ROOT
+    if reason == "wrong_tool":
+        plan_chosen = (
+            {"model": "agy/gemini-4-carbon-medium", "effort": "medium"}
+            if tool == "invoke_subagent"
+            else {"model": "agy/flash", "effort": "standard"}
+        )
+    else:
+        plan_chosen = (
+            {"model": "agy/flash", "effort": "standard"}
+            if tool == "invoke_subagent"
+            else {"model": "agy/gemini-4-carbon-medium", "effort": "medium"}
+        )
+    disallowed = router.plan("agy", {"decision_id": "1" * 64, "chosen": plan_chosen},
+                             prompt="target", session_id=plan_session, now="2026-12-09T17:59:00Z")
+    if reason == "cancelled":
+        router.close_route(disallowed["route_id"], status="cancelled", now="2026-12-09T17:59:30Z")
+    # Also ensure an eligible open route of ROOT is NOT taken when a disallowed token is given.
+    own_chosen = (
+        {"model": "agy/flash", "effort": "standard"}
+        if tool == "invoke_subagent"
+        else {"model": "agy/gemini-4-carbon-medium", "effort": "medium"}
+    )
+    own_open = router.plan("agy", {"decision_id": "2" * 64, "chosen": own_chosen},
+                           prompt="own open", session_id=ROOT, now="2026-12-09T17:59:40Z")
+
+    if tool == "invoke_subagent":
+        tool_args = {"TypeName": "self", "Model": "flash", "Role": "Worker",
+                     "Prompt": f"Do work.\nagroute-route: {disallowed['route_id']}"}
+        result = _subagent_result(RUNNING)
+        child_id = RUNNING
+    else:
+        tool_args = {"action": "add", "name": disallowed["route_id"],
+                     "model": "gemini-4-carbon-medium", "brief": f"Work.\nagroute-route: {disallowed['route_id']}"}
+        result = _swarm_added_result(disallowed["route_id"], PARKED)
+        child_id = PARKED
+
+    _hook(monkeypatch, capsys, cfg, {
+        "hookEventName": "PostToolUse", "conversationId": ROOT,
+        "workspacePaths": [str(repo)], "cwd": str(repo), "error": "",
+        "toolCall": {"name": tool, "args": tool_args}, "result": result,
+    })
+
+    events = _agent_events(router)
+    assert [(e["agent_id"], e["event"], e["route_id"]) for e in events] == [(child_id, "started", None)]
+    listed = _list_json(cfg, capsys)
+    by_id = {r["route_id"]: r for r in listed["routes"]}
+    expected_disallowed_state = "cancelled" if reason == "cancelled" else "planned"
+    assert by_id[disallowed["route_id"]]["state"] == expected_disallowed_state
+    assert by_id[disallowed["route_id"]]["subagent_id"] is None
+    assert by_id[disallowed["route_id"]]["agent_id"] is None
+    assert by_id[own_open["route_id"]]["state"] == "planned"
+    assert by_id[own_open["route_id"]]["subagent_id"] is None
+    assert listed["running_verified_count"] == 1
+    assert listed["running_reported_count"] == 0
+    assert [(a["agent_id"], a["state"]) for a in listed["unrouted_agents"]] == [(child_id, "working")]
+    assert listed["state_counts"]["states"]["working"] == 0
+    assert listed["state_counts"]["states"]["called_off"] == 0
+    assert listed["state_counts"]["states"][expected_disallowed_state] == (1 if reason == "cancelled" else 2)
+    assert listed["state_counts"]["outside_agr"] == {"working": 1, "waiting": 0}
+
+
+def test_agy_launch_without_token_deduplicates_hook_and_tracker(tmp_path, agy_state, monkeypatch, capsys):
+    """Case 1 (#385) with live AgyNativeTracker state counts the linked agent once."""
+    repo, cfg, router = _agy_launch_repo(tmp_path, monkeypatch)
+    sub_route = router.plan("agy", {"decision_id": "1" * 64, "chosen": {"model": "agy/flash", "effort": "standard"}},
+                            prompt="sub task", session_id=ROOT, now="2026-12-09T17:59:00Z")
+    agy_state.hold(ROOT)
+    agy_state.conversation(ROOT, status=RUN, not_fully_idle=True)
+    agy_state.conversation(RUNNING, status=RUN, parent=ROOT)
+    agy_state.subagent(ROOT, RUNNING)
+    _hook(monkeypatch, capsys, cfg, {
+        "hookEventName": "PostToolUse", "conversationId": ROOT,
+        "workspacePaths": [str(repo)], "cwd": str(repo), "error": "",
+        "toolCall": {"name": "invoke_subagent",
+                     "args": {"TypeName": "self", "Model": "flash", "Prompt": "No token."}},
+        "result": _subagent_result(RUNNING),
+    })
+
+    listed = _list_json(cfg, capsys)
+    row = next(r for r in listed["routes"] if r["route_id"] == sub_route["route_id"])
+    assert (row["state"], row["subagent_id"], row["agent_id"]) == ("working", RUNNING, RUNNING)
+    assert listed["running_verified_count"] == 1
+    assert listed["running_reported_count"] == 0
+    assert listed["unrouted_agents"] == []
+    assert listed["state_counts"]["states"]["working"] == 1
+    assert listed["state_counts"]["outside_agr"] == {"working": 0, "waiting": 0}
+
+
+def test_agy_swarm_add_brief_token_and_missing_result_compatibility(tmp_path, monkeypatch, capsys):
+    """Swarm add links by brief token on added result and keeps legacy link when result keys are absent."""
+    repo, cfg, router = _agy_launch_repo(tmp_path, monkeypatch)
+    brief_route = router.plan("agy", {"decision_id": "1" * 64,
+                                      "chosen": {"model": "agy/gemini-4-carbon-medium", "effort": "medium"}},
+                              prompt="brief work", session_id=ROOT, now="2026-12-09T17:59:00Z")
+    _hook(monkeypatch, capsys, cfg, {
+        "hookEventName": "PostToolUse", "conversationId": ROOT,
+        "workspacePaths": [str(repo)], "cwd": str(repo), "error": "",
+        "toolCall": {"name": "swarm", "args": {
+            "action": "add", "name": "renamed-worker", "model": "gemini-4-carbon-medium",
+            "brief": f"brief work\n\nagroute-route: {brief_route['route_id']}",
+        }},
+        "result": _swarm_added_result("renamed-worker", PARKED),
+    })
+    listed = _list_json(cfg, capsys)
+    row = next(r for r in listed["routes"] if r["route_id"] == brief_route["route_id"])
+    assert (row["state"], row["worker_name"], row["agent_id"]) == ("working", "renamed-worker", PARKED)
+
+    legacy_route = router.plan("agy", {"decision_id": "2" * 64,
+                                       "chosen": {"model": "agy/gemini-4-carbon-medium", "effort": "medium"}},
+                               prompt="legacy work", session_id=ROOT, now="2026-12-09T17:59:10Z")
+    _hook(monkeypatch, capsys, cfg, {
+        "conversationId": ROOT, "workspacePaths": [str(repo)], "cwd": str(repo),
+        "toolCall": {"name": "swarm", "args": {"action": "add", "name": "legacy-worker",
+                                               "model": "gemini-4-carbon-medium"}},
+    })
+    assert router.show_route(legacy_route["route_id"], all_repos=False)["worker_name"] == "legacy-worker"
+
+
+@pytest.mark.parametrize("bad_result", [
+    "",
+    json.dumps({"status": "rejected", "error": "limit"}),
+    "Created At: 2026-12-09T18:00:00Z\nCompleted At: 2026-12-09T18:00:01Z\n" + json.dumps({"status": "rejected"}),
+    "Failed to add swarm worker",
+    None,
+])
+@pytest.mark.parametrize("use_token", [True, False])
+def test_agy_failed_swarm_add_does_not_link_worker_name(tmp_path, monkeypatch, capsys, bad_result, use_token):
+    """Case 3 (#385): failed swarm add with empty or non-added result leaves the route planned."""
+    repo, cfg, router = _agy_launch_repo(tmp_path, monkeypatch)
+    route = router.plan("agy", {"decision_id": "1" * 64,
+                                "chosen": {"model": "agy/gemini-4-carbon-medium", "effort": "medium"}},
+                        prompt="swarm work", session_id=ROOT, now="2026-12-09T17:59:00Z")
+    args = dict(route["invocation"]["parameters"]) if use_token else {
+        "action": "add", "name": "failed-worker", "model": "gemini-4-carbon-medium", "brief": "No token.",
+    }
+    _hook(monkeypatch, capsys, cfg, {
+        "hookEventName": "PostToolUse", "conversationId": ROOT,
+        "workspacePaths": [str(repo)], "cwd": str(repo), "error": "",
+        "toolCall": {"name": "swarm", "args": args}, "result": bad_result,
+    })
+
+    assert _agent_events(router) == []
+    listed = _list_json(cfg, capsys)
+    row = next(r for r in listed["routes"] if r["route_id"] == route["route_id"])
+    assert row["state"] == "planned"
+    assert row["run_state"] == "planned"
+    assert row["run_source"] is None
+    assert row["agent_id"] is None
+    assert listed["running_verified_count"] == 0
+    assert listed["running_reported_count"] == 0
+    assert listed["unrouted_agents"] == []
+    assert listed["state_counts"]["states"]["planned"] == 1
+    assert listed["state_counts"]["states"]["unknown"] == 0
+    assert listed["state_counts"]["outside_agr"] == {"working": 0, "waiting": 0}
+
+
+def _disallowed_agy_route(repo: Path, router: Router, reason: str, target_tool: str) -> tuple[dict, str]:
+    """Create one disallowed `agy` route (`other_session`, `cancelled`, `graded`, or `wrong_tool`)."""
+    plan_session = "11111111-0000-4000-8000-000000000099" if reason == "other_session" else ROOT
+    swarm_chosen = {"model": "agy/gemini-4-carbon-medium", "effort": "medium"}
+    sub_chosen = {"model": "agy/flash", "effort": "standard"}
+    plan_chosen = (sub_chosen if target_tool == "swarm" else swarm_chosen) if reason == "wrong_tool" else (
+        swarm_chosen if target_tool == "swarm" else sub_chosen
+    )
+    route = router.plan("agy", {"decision_id": "1" * 64, "chosen": plan_chosen},
+                        prompt="disallowed work", session_id=plan_session, now="2026-12-09T17:59:00Z")
+    if reason == "cancelled":
+        router.close_route(route["route_id"], status="cancelled", now="2026-12-09T17:59:30Z")
+        return route, "cancelled"
+    if reason == "graded":
+        hh_dir = repo / ".git" / "howhard"
+        hh_dir.mkdir(parents=True, exist_ok=True)
+        (hh_dir / "outcomes.jsonl").write_text(json.dumps({
+            "id": "obs-graded-disallowed", "decision_id": route["decision_id"],
+            "model": plan_chosen["model"], "effort": plan_chosen["effort"], "outcome": "clean",
+            "observed_at": "2026-12-09T17:59:30Z", "graded_at": "2026-12-09T17:59:30Z",
+        }) + "\n", encoding="utf-8")
+        return route, "clean"
+    return route, "planned"
+
+
+@pytest.mark.parametrize("reason,with_start", [
+    ("other_session", True),
+    ("wrong_tool", True),
+    ("other_session", False),
+    ("no_start", False),
+])
+def test_agy_swarm_kill_omits_route_and_preserves_disallowed_route(tmp_path, agy_state, monkeypatch, capsys, reason, with_start):
+    """Blocking 1 (#385): swarm kill writes ended without a route and never kills a disallowed/unstarted route."""
+    repo, cfg, router = _agy_launch_repo(tmp_path, monkeypatch)
+    disallowed, expected_state = _disallowed_agy_route(
+        repo, router, "other_session" if reason == "no_start" else reason, "swarm",
+    )
+    worker_name = "worker-unstarted" if reason == "no_start" else f"worker-{disallowed['route_id']}"
+    if with_start:
+        _hook(monkeypatch, capsys, cfg, {
+            "hookEventName": "PostToolUse", "conversationId": ROOT,
+            "workspacePaths": [str(repo)], "cwd": str(repo), "error": "",
+            "toolCall": {"name": "swarm", "args": {"action": "add", "name": worker_name,
+                                                   "model": "gemini-4-carbon-medium",
+                                                   "brief": f"Work.\nagroute-route: {disallowed['route_id']}"}},
+            "result": _swarm_added_result(worker_name, PARKED),
+        })
+    agy_state.swarm(ROOT, {worker_name: {"conversation_id": PARKED, "role": "worker",
+                                         "phase": "KILLED", "killed": True,
+                                         "applied_model": "gemini-4-carbon-medium"}})
+    _hook(monkeypatch, capsys, cfg, {
+        "hookEventName": "PostToolUse", "conversationId": ROOT,
+        "workspacePaths": [str(repo)], "cwd": str(repo), "error": "",
+        "toolCall": {"name": "swarm", "args": {"action": "kill", "name": worker_name}},
+    })
+
+    ended = [e for e in _agent_events(router) if e["event"] == "ended"]
+    assert [(e["agent_id"], e["reason"], e["route_id"]) for e in ended] == [(PARKED, "killed", None)]
+    listed = _list_json(cfg, capsys)
+    row = next(r for r in listed["routes"] if r["route_id"] == disallowed["route_id"])
+    assert (row["state"], row["route_status"], row["agent_id"]) == (expected_state, "routed", None)
+    assert listed["state_counts"]["states"]["killed"] == 0
+    assert listed["state_counts"]["outside_agr"] == {"working": 0, "waiting": 0}
+
+
+@pytest.mark.parametrize("reason", ["other_session", "cancelled", "graded", "wrong_tool"])
+def test_agy_scan_swarm_members_ignores_disallowed_route(tmp_path, agy_state, monkeypatch, capsys, reason):
+    """Point 2 (#385): hook writes route_refused on disallowed swarm add, so scan keeps it out of the route."""
+    from agroute.routes import load_hook_routes, load_repository_routes
+
+    repo, cfg, router = _agy_launch_repo(tmp_path, monkeypatch)
+    disallowed, expected_state = _disallowed_agy_route(repo, router, reason, "swarm")
+    own_open = router.plan("agy", {"decision_id": "2" * 64,
+                                    "chosen": {"model": "agy/gemini-4-carbon-medium", "effort": "medium"}},
+                           prompt="own open swarm", session_id=ROOT, now="2026-12-09T17:59:40Z")
+
+    _hook(monkeypatch, capsys, cfg, {
+        "hookEventName": "PostToolUse", "conversationId": ROOT,
+        "workspacePaths": [str(repo)], "cwd": str(repo), "error": "",
+        "toolCall": {"name": "swarm", "args": {
+            "action": "add", "name": disallowed["route_id"], "model": "gemini-4-carbon-medium",
+            "brief": f"Work.\nagroute-route: {disallowed['route_id']}",
+        }},
+        "result": _swarm_added_result(disallowed["route_id"], RUNNING),
+    })
+    events = _agent_events(router)
+    assert len(events) == 1
+    assert (events[0]["route_id"], events[0].get("route_refused")) == (None, [disallowed["route_id"]])
+
+    agy_state.hold(ROOT)
+    agy_state.conversation(ROOT, status=RUN, not_fully_idle=True)
+    agy_state.conversation(RUNNING, status=RUN, parent=ROOT)
+    agy_state.swarm(ROOT, {disallowed["route_id"]: {
+        "conversation_id": RUNNING, "role": "worker", "phase": "RUNNING", "killed": False,
+        "applied_model": "gemini-4-carbon-medium",
+    }})
+
+    listed = _list_json(cfg, capsys)
+    by_id = {r["route_id"]: r for r in listed["routes"]}
+    assert by_id[disallowed["route_id"]]["state"] == expected_state
+    assert by_id[disallowed["route_id"]]["agent_id"] is None
+    assert by_id[own_open["route_id"]]["state"] == "planned"
+    assert by_id[own_open["route_id"]]["agent_id"] is None
+    assert listed["running_verified_count"] == 1
+    assert [(a["agent_id"], a["state"]) for a in listed["unrouted_agents"]] == [(RUNNING, "working")]
+    assert listed["state_counts"]["states"]["working"] == 0
+    assert listed["state_counts"]["outside_agr"] == {"working": 1, "waiting": 0}
+    full = {r["route_id"]: r for r in load_repository_routes(repo, router.config.state_root, "repo")}
+    assert full[disallowed["route_id"]]["agent_id"] is None
+    hook_rows = {
+        r["route_id"]: r for r in load_hook_routes(
+            repo, router.config.state_root, "repo", route_ids={disallowed["route_id"]}, open_only=False,
+        )
+    }
+    assert hook_rows[disallowed["route_id"]]["agent_id"] is None
+
+
+@pytest.mark.parametrize("reason", ["other_session", "cancelled", "graded", "wrong_tool"])
+def test_agy_scan_transcript_ignores_disallowed_route(tmp_path, agy_state, monkeypatch, capsys, reason):
+    """Point 2 (#385): hook writes route_refused on disallowed invoke_subagent, so transcript scan keeps it out."""
+    from agroute.routes import load_hook_routes, load_repository_routes
+
+    repo, cfg, router = _agy_launch_repo(tmp_path, monkeypatch)
+    disallowed, expected_state = _disallowed_agy_route(repo, router, reason, "invoke_subagent")
+    own_open = router.plan("agy", {"decision_id": "2" * 64, "chosen": {"model": "agy/flash", "effort": "standard"}},
+                           prompt="own open sub", session_id=ROOT, now="2026-12-09T17:59:40Z")
+
+    _hook(monkeypatch, capsys, cfg, {
+        "hookEventName": "PostToolUse", "conversationId": ROOT,
+        "workspacePaths": [str(repo)], "cwd": str(repo), "error": "",
+        "toolCall": {"name": "invoke_subagent", "args": {
+            "TypeName": "self", "Model": "flash", "Role": "Worker",
+            "Prompt": f"Work.\nagroute-route: {disallowed['route_id']}",
+        }},
+        "result": _subagent_result(RUNNING),
+    })
+    events = _agent_events(router)
+    assert len(events) == 1
+    assert (events[0]["route_id"], events[0].get("route_refused")) == (None, [disallowed["route_id"]])
+
+    agy_state.hold(ROOT)
+    agy_state.conversation(ROOT, status=RUN, not_fully_idle=True)
+    agy_state.conversation(RUNNING, status=RUN, parent=ROOT)
+    agy_state.subagent(ROOT, RUNNING)
+    agy_state.transcript(RUNNING, f"Work.\nagroute-route: {disallowed['route_id']}", "gemini-3.5-flash")
+
+    listed = _list_json(cfg, capsys)
+    by_id = {r["route_id"]: r for r in listed["routes"]}
+    assert by_id[disallowed["route_id"]]["state"] == expected_state
+    assert by_id[disallowed["route_id"]]["subagent_id"] is None
+    assert by_id[disallowed["route_id"]]["agent_id"] is None
+    assert by_id[own_open["route_id"]]["state"] == "planned"
+    assert by_id[own_open["route_id"]]["agent_id"] is None
+    assert listed["running_verified_count"] == 1
+    assert [(a["agent_id"], a["state"]) for a in listed["unrouted_agents"]] == [(RUNNING, "working")]
+    assert listed["state_counts"]["states"]["working"] == 0
+    assert listed["state_counts"]["outside_agr"] == {"working": 1, "waiting": 0}
+    full = {r["route_id"]: r for r in load_repository_routes(repo, router.config.state_root, "repo")}
+    assert full[disallowed["route_id"]]["agent_id"] is None
+    hook_rows = {
+        r["route_id"]: r for r in load_hook_routes(
+            repo, router.config.state_root, "repo", route_ids={disallowed["route_id"]}, open_only=False,
+        )
+    }
+    assert hook_rows[disallowed["route_id"]]["agent_id"] is None
+
+
+@pytest.mark.parametrize("bad_cid", ["../escape", "bad id", "", None, ROOT])
+def test_agy_swarm_add_invalid_conversation_id_records_nothing(tmp_path, monkeypatch, capsys, bad_cid):
+    """Small 3 (#385): swarm add with status=added and missing/bad/own conversation_id records nothing."""
+    repo, cfg, router = _agy_launch_repo(tmp_path, monkeypatch)
+    route = router.plan("agy", {"decision_id": "1" * 64,
+                                "chosen": {"model": "agy/gemini-4-carbon-medium", "effort": "medium"}},
+                        prompt="swarm work", session_id=ROOT, now="2026-12-09T17:59:00Z")
+    result = {"status": "added", "name": "from-result-bad-cid", "model": "gemini-4-carbon-medium"}
+    if bad_cid is not None:
+        result["conversation_id"] = bad_cid
+    _hook(monkeypatch, capsys, cfg, {
+        "hookEventName": "PostToolUse", "conversationId": ROOT,
+        "workspacePaths": [str(repo)], "cwd": str(repo), "error": "",
+        "toolCall": {"name": "swarm", "args": {
+            "action": "add", "name": "from-args-bad-cid", "model": "gemini-4-carbon-medium",
+            "brief": f"Work.\nagroute-route: {route['route_id']}",
+        }},
+        "result": json.dumps(result),
+    })
+
+    assert _agent_events(router) == []
+    assert [r for r in read_route_records(router.config.state_root)
+            if r.get("format") == "agroute-route-attach-v1"] == []
+    listed = _list_json(cfg, capsys)
+    row = next(r for r in listed["routes"] if r["route_id"] == route["route_id"])
+    assert (row["state"], row["run_state"], row["agent_id"]) == ("planned", "planned", None)
+
+
+@pytest.mark.parametrize("with_token", [True, False])
+def test_agy_swarm_add_worker_name_from_result_only(tmp_path, monkeypatch, capsys, with_token):
+    """Small 4 (#385): worker name absent from swarm add args is taken from the added result."""
+    repo, cfg, router = _agy_launch_repo(tmp_path, monkeypatch)
+    route = router.plan("agy", {"decision_id": "1" * 64,
+                                "chosen": {"model": "agy/gemini-4-carbon-medium", "effort": "medium"}},
+                        prompt="swarm work", session_id=ROOT, now="2026-12-09T17:59:00Z")
+    brief = f"Work.\nagroute-route: {route['route_id']}" if with_token else "Work without token."
+    _hook(monkeypatch, capsys, cfg, {
+        "hookEventName": "PostToolUse", "conversationId": ROOT,
+        "workspacePaths": [str(repo)], "cwd": str(repo), "error": "",
+        "toolCall": {"name": "swarm", "args": {"action": "add", "model": "gemini-4-carbon-medium", "brief": brief}},
+        "result": _swarm_added_result("result-only-worker", PARKED),
+    })
+
+    assert [(e["agent_id"], e["event"], e["route_id"]) for e in _agent_events(router)] == [
+        (PARKED, "started", route["route_id"]),
+    ]
+    listed = _list_json(cfg, capsys)
+    row = next(r for r in listed["routes"] if r["route_id"] == route["route_id"])
+    assert (row["state"], row["worker_name"], row["agent_id"]) == ("working", "result-only-worker", PARKED)
+
+
+@pytest.mark.parametrize("tool", ["invoke_subagent", "swarm"])
+def test_agy_launch_unowned_route_in_other_repo_stores_started_and_attach_there(tmp_path, monkeypatch, capsys, tool):
+    """Small 4 (#385): unowned token route in another registered repo stores started and attach in its store."""
+    import subprocess
+    from agroute import routes
+
+    repos = {}
+    for label in ("repo_a", "repo_b"):
+        rpath = tmp_path / label
+        rpath.mkdir()
+        subprocess.run(["git", "-C", str(rpath), "init", "-q"], check=True)
+        cfg = rpath / "agroute.toml"
+        cfg.write_text(
+            '[agents.agy]\nplan = "ultra-200"\n'
+            '[[agents.agy.native_candidates]]\nmodel = "gemini-4-carbon-medium"\neffort = "medium"\n'
+            '[[agents.agy.native_candidates]]\nmodel = "flash"\neffort = "standard"\n',
+            encoding="utf-8",
+        )
+        rt = Router(cfg, project=rpath, include_user_config=False)
+        rt.usage_set("agy", session_used_pct=10.0, session_reset_at="2026-12-09T23:00:00Z",
+                     weekly_used_pct=10.0, weekly_reset_at="2026-12-14T00:00:00Z", now="2026-12-09T17:58:30Z")
+        routes.register_repository(rt.config)
+        repos[label] = (rpath, cfg, rt)
+
+    repo_a, cfg_a, router_a = repos["repo_a"]
+    _, _, router_b = repos["repo_b"]
+    chosen = ({"model": "agy/flash", "effort": "standard"} if tool == "invoke_subagent"
+              else {"model": "agy/gemini-4-carbon-medium", "effort": "medium"})
+    unowned = router_b.plan("agy", {"decision_id": "1" * 64, "chosen": chosen},
+                            prompt="other repo task", session_id=None, now="2026-12-09T17:59:00Z")
+    assert unowned.get("owner_session") is None
+
+    monkeypatch.chdir(repo_a)
+    if tool == "invoke_subagent":
+        tool_args = {"TypeName": "self", "Model": "flash",
+                     "Prompt": f"Do work.\nagroute-route: {unowned['route_id']}"}
+        result, child_id = _subagent_result(RUNNING), RUNNING
+    else:
+        tool_args = {"action": "add", "name": unowned["route_id"],
+                     "model": "gemini-4-carbon-medium", "brief": f"Do work.\nagroute-route: {unowned['route_id']}"}
+        result, child_id = _swarm_added_result(unowned["route_id"], PARKED), PARKED
+
+    _hook(monkeypatch, capsys, cfg_a, {
+        "hookEventName": "PostToolUse", "conversationId": ROOT,
+        "workspacePaths": [str(repo_a)], "cwd": str(repo_a), "error": "",
+        "toolCall": {"name": tool, "args": tool_args}, "result": result,
+    })
+
+    assert _agent_events(router_a) == []
+    assert [(e["agent_id"], e["event"], e["route_id"]) for e in _agent_events(router_b)] == [
+        (child_id, "started", unowned["route_id"]),
+    ]
+    attaches_b = [r for r in read_route_records(router_b.config.state_root)
+                  if r.get("format") == "agroute-route-attach-v1"]
+    assert len(attaches_b) == 1 and attaches_b[0]["route_id"] == unowned["route_id"]
+    listed = _list_json(cfg_a, capsys)
+    row = next(r for r in listed["routes"] if r["route_id"] == unowned["route_id"])
+    assert (row["state"], row["agent_id"]) == ("working", child_id)
+    assert listed["running_verified_count"] == 1
+    assert listed["unrouted_agents"] == []
+
+
+def test_agy_refused_routes_order_incremental_v2_and_other_child(tmp_path, agy_state, monkeypatch, capsys):
+    """Points 2 & 4 (#385): order-independent refusal, version-2 summary/incremental read, no cross-child leak."""
+    from agroute.route_store import indexed_store, read_event_summaries
+    from agroute.routes import _agent_events_by_agent, load_repository_routes
+
+    rid_bad = "route-000000000001"
+    rid_ok = "route-000000000002"
+    refuse_rec = {
+        "format": "agroute-agent-event-v1", "host": "agy", "agent_id": PARKED, "owner_session_id": ROOT,
+        "event": "started", "reason": None, "source": "hook:PostToolUse:swarm",
+        "at": "2026-12-09T18:00:00Z", "route_id": None, "route_refused": [rid_bad], "model": None,
+    }
+    scan_rec = {
+        "format": "agroute-agent-event-v1", "host": "agy", "agent_id": PARKED, "owner_session_id": ROOT,
+        "event": "started", "reason": None, "source": "state:conversation_summaries",
+        "at": "2026-12-09T18:00:01Z", "route_id": rid_bad, "route_source": "agy", "model": None,
+    }
+    other_child_rec = {**scan_rec, "agent_id": RUNNING}
+    allowed_same_child = {**scan_rec, "route_id": rid_ok}
+
+    for ordered in ([refuse_rec, scan_rec], [scan_rec, refuse_rec]):
+        by_ag = _agent_events_by_agent(ordered)
+        assert by_ag[("agy", PARKED)]["route_id"] is None
+    assert _agent_events_by_agent([refuse_rec, scan_rec, other_child_rec])[("agy", RUNNING)]["route_id"] == rid_bad
+    assert _agent_events_by_agent([refuse_rec, scan_rec, allowed_same_child])[("agy", PARKED)]["route_id"] == rid_ok
+
+    repo, cfg, router = _agy_launch_repo(tmp_path, monkeypatch)
+    sub_route = router.plan("agy", {"decision_id": "1" * 64, "chosen": {"model": "agy/flash", "effort": "standard"}},
+                            prompt="sub work", session_id=ROOT, now="2026-12-09T17:59:00Z")
+    # Also plan two matching swarm routes so an untokenized launch is ambiguous and gets NO route_refused field.
+    router.plan("agy", {"decision_id": "2" * 64, "chosen": {"model": "agy/gemini-4-carbon-medium", "effort": "medium"}},
+                prompt="swarm one", session_id=ROOT, now="2026-12-09T17:59:10Z")
+    router.plan("agy", {"decision_id": "3" * 64, "chosen": {"model": "agy/gemini-4-carbon-medium", "effort": "medium"}},
+                prompt="swarm two", session_id=ROOT, now="2026-12-09T17:59:20Z")
+    # Warm the version-2 index and _Store cache before the incremental hook append.
+    warm = router.snapshot(all_repos=False, now="2026-12-09T18:00:00Z")
+    assert warm["running_verified_count"] == 0
+
+    # Child 1 (PARKED) tries wrong tool (swarm add naming invoke_subagent route) -> refused;
+    # untokenized ambiguous swarm add gets NO route_refused field; Child 2 (RUNNING) links sub_route cleanly.
+    _hook(monkeypatch, capsys, cfg, {
+        "hookEventName": "PostToolUse", "conversationId": ROOT,
+        "workspacePaths": [str(repo)], "cwd": str(repo), "error": "",
+        "toolCall": {"name": "swarm", "args": {
+            "action": "add", "name": sub_route["route_id"], "model": "gemini-4-carbon-medium",
+            "brief": f"Wrong tool.\nagroute-route: {sub_route['route_id']}",
+        }},
+        "result": _swarm_added_result(sub_route["route_id"], PARKED),
+    })
+    _hook(monkeypatch, capsys, cfg, {
+        "hookEventName": "PostToolUse", "conversationId": ROOT,
+        "workspacePaths": [str(repo)], "cwd": str(repo), "error": "",
+        "toolCall": {"name": "swarm", "args": {"action": "add", "name": "ambiguous", "model": "gemini-4-carbon-medium"}},
+        "result": _swarm_added_result("ambiguous", "22222222-0000-4000-8000-000000000019"),
+    })
+    _hook(monkeypatch, capsys, cfg, {
+        "hookEventName": "PostToolUse", "conversationId": ROOT,
+        "workspacePaths": [str(repo)], "cwd": str(repo), "error": "",
+        "toolCall": {"name": "invoke_subagent", "args": {
+            "TypeName": "self", "Model": "flash", "Prompt": f"Good.\nagroute-route: {sub_route['route_id']}",
+        }},
+        "result": _subagent_result(RUNNING),
+    })
+
+    by_agent_ev = {e["agent_id"]: e for e in _agent_events(router)}
+    assert by_agent_ev[PARKED]["route_refused"] == [sub_route["route_id"]]
+    assert "route_refused" not in by_agent_ev["22222222-0000-4000-8000-000000000019"]
+    assert "route_refused" not in by_agent_ev[RUNNING]
+
+    agy_state.hold(ROOT)
+    agy_state.conversation(ROOT, status=RUN, not_fully_idle=True)
+    agy_state.conversation(PARKED, status=RUN, parent=ROOT)
+    agy_state.conversation(RUNNING, status=RUN, parent=ROOT)
+    agy_state.swarm(ROOT, {sub_route["route_id"]: {
+        "conversation_id": PARKED, "role": "worker", "phase": "RUNNING", "killed": False,
+        "applied_model": "gemini-4-carbon-medium",
+    }})
+    agy_state.subagent(ROOT, RUNNING)
+    agy_state.transcript(RUNNING, f"Good.\nagroute-route: {sub_route['route_id']}", "gemini-3.5-flash")
+
+    inc = router.snapshot(all_repos=False, now="2026-12-09T18:05:00Z")
+    with indexed_store(router.config.state_root) as db:
+        assert db is not None
+        assert db.execute("SELECT version FROM route_index_meta").fetchone() == (2,)
+        seqs = [r[0] for r in db.execute(
+            "SELECT sequence FROM indexed WHERE kind='agent' AND agent=?", (PARKED,)
+        )]
+        assert read_event_summaries(db, seqs)[seqs[0]].get("route_refused") == [sub_route["route_id"]]
+
+    full_rows = {r["route_id"]: r for r in load_repository_routes(repo, router.config.state_root, "repo")}
+    inc_sub = next(r for r in inc["routes"] if r["route_id"] == sub_route["route_id"])
+    assert inc_sub["state"] == full_rows[sub_route["route_id"]]["state"] == "working"
+    assert inc_sub["agent_id"] == full_rows[sub_route["route_id"]]["agent_id"] == RUNNING
+    assert inc["running_verified_count"] == 3
+    assert [(a["agent_id"], a["state"]) for a in inc["unrouted_agents"]] == [
+        (PARKED, "working"),
+        ("22222222-0000-4000-8000-000000000019", "working"),
+    ]
+
+
+@pytest.mark.parametrize("case", ["own_session", "unowned", "other_session", "graded_running"])
+@pytest.mark.parametrize("tool", ["swarm", "invoke_subagent"])
+def test_agy_scan_without_hook_session_ownership_and_graded(tmp_path, agy_state, monkeypatch, capsys, case, tool):
+    """Point 3 (#385): without a hook, scan links own/unowned/graded-running routes and rejects other sessions."""
+    repo, cfg, router = _agy_launch_repo(tmp_path, monkeypatch)
+    chosen = (
+        {"model": "agy/gemini-4-carbon-medium", "effort": "medium"}
+        if tool == "swarm" else {"model": "agy/flash", "effort": "standard"}
+    )
+    sess = (
+        "11111111-0000-4000-8000-000000000099" if case == "other_session"
+        else None if case == "unowned"
+        else ROOT
+    )
+    route = router.plan("agy", {"decision_id": "1" * 64, "chosen": chosen},
+                        prompt="scan work", session_id=sess, now="2026-12-09T17:59:00Z")
+    if case in ("other_session", "unowned"):
+        # Ensure ROOT is a known session of the repo so the scan inspects ROOT's runtime state.
+        own_open = router.plan("agy", {"decision_id": "2" * 64, "chosen": chosen},
+                               prompt="own open", session_id=ROOT, now="2026-12-09T17:59:10Z")
+    if case == "graded_running":
+        hh_dir = repo / ".git" / "howhard"
+        hh_dir.mkdir(parents=True, exist_ok=True)
+        (hh_dir / "outcomes.jsonl").write_text(json.dumps({
+            "id": "obs-graded-running", "decision_id": route["decision_id"],
+            "model": chosen["model"], "effort": chosen["effort"], "outcome": "clean",
+            "observed_at": "2026-12-09T17:59:30Z", "graded_at": "2026-12-09T17:59:30Z",
+        }) + "\n", encoding="utf-8")
+
+    agy_state.hold(ROOT)
+    agy_state.conversation(ROOT, status=RUN, not_fully_idle=True)
+    agy_state.conversation(RUNNING, status=RUN, parent=ROOT)
+    if tool == "swarm":
+        agy_state.swarm(ROOT, {route["route_id"]: {
+            "conversation_id": RUNNING, "role": "worker", "phase": "RUNNING", "killed": False,
+            "applied_model": "gemini-4-carbon-medium",
+        }})
+    else:
+        agy_state.subagent(ROOT, RUNNING)
+        agy_state.transcript(RUNNING, f"Work.\nagroute-route: {route['route_id']}", "gemini-3.5-flash")
+
+    listed = _list_json(cfg, capsys)
+    by_id = {r["route_id"]: r for r in listed["routes"]}
+    if case == "other_session":
+        assert by_id[route["route_id"]]["state"] == "planned"
+        assert by_id[route["route_id"]]["agent_id"] is None
+        assert by_id[own_open["route_id"]]["state"] == "planned"
+        assert listed["running_verified_count"] == 1
+        assert [(a["agent_id"], a["state"]) for a in listed["unrouted_agents"]] == [(RUNNING, "working")]
+        assert listed["state_counts"]["states"]["working"] == 0
+        assert listed["state_counts"]["outside_agr"] == {"working": 1, "waiting": 0}
+    else:
+        assert by_id[route["route_id"]]["state"] == "working"
+        assert by_id[route["route_id"]]["agent_id"] == RUNNING
+        assert listed["running_verified_count"] == 1
+        assert listed["unrouted_agents"] == []
+        assert listed["state_counts"]["states"]["working"] == 1
+        assert listed["state_counts"]["outside_agr"] == {"working": 0, "waiting": 0}
+
+
+@pytest.mark.parametrize("order", ["refused_then_allowed", "allowed_then_refused"])
+@pytest.mark.parametrize("tool", ["swarm", "invoke_subagent"])
+def test_agy_refused_then_allowed_same_agent_keeps_route(tmp_path, agy_state, monkeypatch, capsys, order, tool):
+    """Review 2 (#385): route_refused blocks only scan links; a hook-recorded route for the same agent wins."""
+    from agroute.routes import _agent_events_by_agent
+
+    rid_good = "route-000000000001"
+    rid_other = "route-000000000002"
+    refuse_ev = {
+        "format": "agroute-agent-event-v1", "host": "agy", "agent_id": PARKED, "owner_session_id": ROOT,
+        "event": "started", "reason": None, "source": f"hook:PostToolUse:{tool}",
+        "at": "2026-12-09T18:00:00Z", "route_id": None, "route_refused": [rid_good, rid_other], "model": None,
+    }
+    allow_ev = {
+        "format": "agroute-agent-event-v1", "host": "agy", "agent_id": PARKED, "owner_session_id": ROOT,
+        "event": "started", "reason": None, "source": f"hook:PostToolUse:{tool}",
+        "at": "2026-12-09T18:00:05Z", "route_id": rid_good, "model": None,
+    }
+    scan_ev = {
+        "format": "agroute-agent-event-v1", "host": "agy", "agent_id": PARKED, "owner_session_id": ROOT,
+        "event": "started", "reason": None, "source": "state:conversation_summaries",
+        "at": "2026-12-09T18:00:10Z", "route_id": rid_good, "route_source": "agy", "model": None,
+    }
+    for events in (
+        [refuse_ev, allow_ev],
+        [allow_ev, refuse_ev],
+        [scan_ev, refuse_ev, allow_ev],
+        [allow_ev, scan_ev, refuse_ev],
+    ):
+        assert _agent_events_by_agent(events)[("agy", PARKED)]["route_id"] == rid_good
+    for events in ([refuse_ev, scan_ev], [scan_ev, refuse_ev]):
+        assert _agent_events_by_agent(events)[("agy", PARKED)]["route_id"] is None
+
+    repo, cfg, router = _agy_launch_repo(tmp_path, monkeypatch)
+    chosen = (
+        {"model": "agy/gemini-4-carbon-medium", "effort": "medium"}
+        if tool == "swarm" else {"model": "agy/flash", "effort": "standard"}
+    )
+    target = router.plan("agy", {"decision_id": "1" * 64, "chosen": chosen},
+                         prompt="target work", session_id=ROOT, now="2026-12-09T17:59:00Z")
+    other = router.plan("agy", {"decision_id": "2" * 64, "chosen": chosen},
+                        prompt="other work", session_id=ROOT, now="2026-12-09T17:59:10Z")
+
+    def fire(kind: str, now: str) -> None:
+        if tool == "swarm":
+            brief = (
+                f"Both.\nagroute-route: {target['route_id']}\n\nagroute-route: {other['route_id']}"
+                if kind == "refuse" else f"Allowed.\nagroute-route: {target['route_id']}"
+            )
+            _hook(monkeypatch, capsys, cfg, {
+                "hookEventName": "PostToolUse", "conversationId": ROOT,
+                "workspacePaths": [str(repo)], "cwd": str(repo), "error": "",
+                "toolCall": {"name": "swarm", "args": {
+                    "action": "add", "name": target["route_id"], "model": "gemini-4-carbon-medium", "brief": brief,
+                }},
+                "result": _swarm_added_result(target["route_id"], PARKED),
+            }, now=now)
+        else:
+            prompt = (
+                f"Both.\nagroute-route: {target['route_id']}\n\nagroute-route: {other['route_id']}"
+                if kind == "refuse" else f"Allowed.\nagroute-route: {target['route_id']}"
+            )
+            _hook(monkeypatch, capsys, cfg, {
+                "hookEventName": "PostToolUse", "conversationId": ROOT,
+                "workspacePaths": [str(repo)], "cwd": str(repo), "error": "",
+                "toolCall": {"name": "invoke_subagent", "args": {
+                    "TypeName": "self", "Model": "flash", "Prompt": prompt,
+                }},
+                "result": _subagent_result(PARKED),
+            }, now=now)
+
+    first, second = ("refuse", "allow") if order == "refused_then_allowed" else ("allow", "refuse")
+    fire(first, "2026-12-09T18:00:00Z")
+    fire(second, "2026-12-09T18:00:05Z")
+
+    agy_state.hold(ROOT)
+    agy_state.conversation(ROOT, status=RUN, not_fully_idle=True)
+    agy_state.conversation(PARKED, status=RUN, parent=ROOT)
+    if tool == "swarm":
+        agy_state.swarm(ROOT, {target["route_id"]: {
+            "conversation_id": PARKED, "role": "worker", "phase": "RUNNING", "killed": False,
+            "applied_model": "gemini-4-carbon-medium",
+        }})
+    else:
+        agy_state.subagent(ROOT, PARKED)
+        agy_state.transcript(PARKED, f"Allowed.\nagroute-route: {target['route_id']}", "gemini-3.5-flash")
+
+    listed = _list_json(cfg, capsys)
+    by_id = {r["route_id"]: r for r in listed["routes"]}
+    assert by_id[target["route_id"]]["state"] == "working"
+    assert by_id[target["route_id"]]["agent_id"] == PARKED
+    assert by_id[other["route_id"]]["state"] == "planned"
+    assert listed["running_verified_count"] == 1
+    assert listed["unrouted_agents"] == []
+    assert listed["state_counts"]["outside_agr"] == {"working": 0, "waiting": 0}
+
+
+@pytest.mark.parametrize("result_key", ["toolResult", "tool_response"])
+@pytest.mark.parametrize("bad_result", ["", json.dumps({"status": "rejected"}), None])
+def test_agy_failed_swarm_add_legacy_result_fields_leave_route_planned(
+    tmp_path, monkeypatch, capsys, result_key, bad_result
+):
+    """Review 2 (#385): failed or empty swarm add in toolResult or tool_response leaves the route planned."""
+    repo, cfg, router = _agy_launch_repo(tmp_path, monkeypatch)
+    route = router.plan("agy", {"decision_id": "1" * 64,
+                                "chosen": {"model": "agy/gemini-4-carbon-medium", "effort": "medium"}},
+                        prompt="swarm work", session_id=ROOT, now="2026-12-09T17:59:00Z")
+    _hook(monkeypatch, capsys, cfg, {
+        "hookEventName": "PostToolUse", "conversationId": ROOT,
+        "workspacePaths": [str(repo)], "cwd": str(repo), "error": "",
+        "toolCall": {"name": "swarm", "args": {
+            "action": "add", "name": "failed-worker", "model": "gemini-4-carbon-medium",
+            "brief": f"Work.\nagroute-route: {route['route_id']}",
+        }},
+        result_key: bad_result,
+    })
+
+    assert _agent_events(router) == []
+    assert [r for r in read_route_records(router.config.state_root)
+            if r.get("format") == "agroute-route-attach-v1"] == []
+    listed = _list_json(cfg, capsys)
+    row = next(r for r in listed["routes"] if r["route_id"] == route["route_id"])
+    assert (row["state"], row["run_state"], row["agent_id"]) == ("planned", "planned", None)
+    assert listed["state_counts"]["states"]["planned"] == 1
