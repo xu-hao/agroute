@@ -543,7 +543,7 @@ def counted_world(setup, capsys):
             worker.wait()
 
 
-COUNTED = {"open", "switched", "finished", "cancelled", "wrapped"}  # plus the unrouted agent a-lone
+COUNTED = {"open", "switched", "finished", "cancelled", "wrapped", "outcome"}  # plus the unrouted agent a-lone
 
 
 def test_the_header_counts_a_running_agent_whose_route_is_closed(counted_world):
@@ -551,7 +551,7 @@ def test_the_header_counts_a_running_agent_whose_route_is_closed(counted_world):
     snap = router.snapshot(all_repos=False)
     by_name = {name: _route(snap, rid) for name, rid in ids.items()}
     assert by_name["switched"]["route_status"] == "switched" and by_name["switched"]["run_state"] == "running"
-    outcome = by_name["outcome"]  # the case the count leaves out: a finished route's worker process
+    outcome = by_name["outcome"]  # a worker process that still runs counts, though its route is finished
     assert (outcome["route_status"], outcome["run_state"], outcome["run_source"]) == ("done", "running", "process")
     assert snap["running_verified_count"] == len(COUNTED) + 1
 
@@ -593,8 +593,7 @@ def test_working_lists_exactly_the_agents_the_header_counts(counted_world, histo
 
     header, keys, row_count = asyncio.run(run())
     counted = int(re.search(r"(\d+) working", header).group(1))
-    # A graded route whose worker process still lives is working too (#353).
-    assert counted == len(COUNTED) + 2
+    assert counted == len(COUNTED) + 1
     assert row_count == counted and len(keys) == counted
-    assert {ids[name] for name in COUNTED | {"outcome"}} <= set(keys)
+    assert {ids[name] for name in COUNTED} <= set(keys)
     assert [key for key in keys if key.startswith("agent:")] == [f"agent:claude:a-lone:{router.config.project_identity}"]

@@ -28,6 +28,8 @@
     graded ones among them, no longer count as running. `SessionEnd` records the end of the
     session's open agents, and a hook names the session's process on a `started` record.
   - A finished second launch of a route no longer ends it while the first agent works.
+  - A wrapped worker that still runs now counts in `running_verified_count` when its route is
+    closed, graded or stale, and a closed route with such a worker reads `run_state` `running`.
   - Once a hook records the end of a route, an agent that started before it is no longer counted as
     running, also when the hook names no agent, as Codex `close_agent` by path.
 - **No state or outcome word is cut in 80 columns (#367).** `agr list` cut `cancelled` to `cancelle`

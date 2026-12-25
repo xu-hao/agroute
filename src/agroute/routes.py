@@ -1848,7 +1848,7 @@ def _route_run_fields(
     waiting = waiting_agent if route_status in ("routed", "review") else None
     if worker_proc is not None and worker_alive is not None and (worker_alive or not (running or waiting)):
         return {
-            "run_state": "running" if worker_alive and not closed and not ended else "ended",
+            "run_state": "running" if worker_alive and not ended else "ended",  # also on a closed route
             "run_evidence": "deterministic",
             "run_source": "process",
         }
@@ -3682,11 +3682,11 @@ def _selected_routes(
 
 
 def _wrapped_live(routes: list[dict]) -> set[str]:
+    # A worker that still runs counts, whatever was written about its route: closed, graded or stale (#353).
     return {
         r["route_id"]
         for r in routes
-        if r.get("route_status") in ("routed", "review")
-        and r.get("worker_process") is not None
+        if r.get("worker_process") is not None
         and r.get("worker_alive") is True
         and r.get("run_state") == "running"
         and r.get("run_evidence") == "deterministic"
