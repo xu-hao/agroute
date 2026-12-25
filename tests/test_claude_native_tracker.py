@@ -36,9 +36,11 @@ def _isolated_env(tmp_path, monkeypatch):
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
     monkeypatch.setenv("XDG_DATA_HOME", str(home / ".local" / "share"))
+    monkeypatch.setenv("CODEX_HOME", str(home / ".codex"))
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home / ".claude"))
     monkeypatch.setenv("TMPDIR", str(tmp_path / "tmp"))
     monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(tmp_path / "spool"))
+    monkeypatch.setenv("PATH", f"{Path(os.sys.executable).parent}:/usr/bin:/bin")
     for var in ("AGROUTE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID"):
         monkeypatch.delenv(var, raising=False)
 
@@ -1670,3 +1672,179 @@ def test_wrong_ended_followed_by_real_end_is_ended_and_needs_outcome(repo):
     assert shown["route_status"] == "done"
     assert shown["outcome"] is None
     assert _is_unsettled_route(shown) is True
+
+
+@pytest.mark.parametrize("repo_b_has_store", [True, False])
+@pytest.mark.parametrize("resume_kind", ["subagent-start", "untokenized-post-tool"])
+def test_resumed_agent_after_cwd_changes_to_another_repository_reads_working(
+    tmp_path, monkeypatch, capsys, repo_b_has_store, resume_kind
+):
+    repo_a, _, router_a, rid_a = _make_repo(tmp_path, "repo-a", session=SESSION, decision="a")
+    if repo_b_has_store:
+        repo_b, _, router_b, rid_b = _make_repo(tmp_path, "repo-b", session=OTHER_SESSION, decision="b")
+        router_b.close_route(rid_b, status="cancelled", now="2026-12-01T00:01:30Z")
+    else:
+        repo_b = tmp_path / "repo-b"
+        (repo_b / ".git" / "howhard").mkdir(parents=True)
+
+    def run_cli_hook(cwd: Path, event: str, payload: dict) -> None:
+        monkeypatch.chdir(cwd)
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": SESSION, "cwd": str(cwd), **payload})))
+        assert main(["hook", event, "--host", "claude", "--no-user-config"]) == 0
+        assert capsys.readouterr().out.strip() in ("", "{}")
+
+    def list_from(cwd: Path, *extra: str) -> dict:
+        monkeypatch.chdir(cwd)
+        assert main(["list", "--json", "--no-user-config", *extra]) == 0
+        return json.loads(capsys.readouterr().out)
+
+    # Launch background agent in repo_a, then finish turn 1.
+    run_cli_hook(repo_a, "post-tool", _agent_post("async_launched", "ag-res-1", token=rid_a))
+    run_cli_hook(repo_a, "subagent-stop", {"agent_id": "ag-res-1", "agent_type": "general-purpose"})
+    stopped = list_from(repo_a)
+    row_stopped = next(r for r in stopped["routes"] if r["route_id"] == rid_a)
+    assert (row_stopped["state"], row_stopped["run_state"], stopped["running_verified_count"]) == ("finished", "ended", 0)
+
+    # Session moves to repo_b and resumes the agent.
+    if resume_kind == "subagent-start":
+        run_cli_hook(repo_b, "subagent-start", {"agent_id": "ag-res-1", "agent_type": "general-purpose"})
+    else:
+        run_cli_hook(repo_b, "post-tool", {
+            "tool_name": "Agent",
+            "tool_input": {"prompt": "continue without route token", "run_in_background": True},
+            "tool_response": {"status": "async_launched", "agentId": "ag-res-1", "resolvedModel": "claude-opus-5-5"},
+        })
+
+    for view_cwd in (repo_a, repo_b):
+        all_doc = list_from(view_cwd)
+        row = next(r for r in all_doc["routes"] if r["route_id"] == rid_a)
+        assert (row["state"], row["run_state"], row["running_verified"], row["route_status"]) == (
+            "working", "running", True, "routed",
+        )
+        assert all_doc["running_verified_count"] == 1
+        assert all_doc["state_counts"]["states"]["working"] == 1
+        assert all_doc["state_counts"]["outside_agr"]["working"] == 0
+        assert all_doc["unrouted_agents"] == []
+
+    cur_a = list_from(repo_a, "--current-repo")
+    row_a = next(r for r in cur_a["routes"] if r["route_id"] == rid_a)
+    assert (row_a["state"], row_a["run_state"], row_a["running_verified"], cur_a["running_verified_count"]) == (
+        "working", "running", True, 1,
+    )
+    assert cur_a["unrouted_agents"] == []
+
+    cur_b = list_from(repo_b, "--current-repo")
+    assert cur_b["running_verified_count"] == 0
+    assert cur_b["state_counts"]["outside_agr"]["working"] == 0
+    assert cur_b["unrouted_agents"] == []
+    if not repo_b_has_store:
+        assert not (repo_b / ".git" / "agroute" / "routes.sqlite3").exists()
+
+    # Stopping from repo_b ends the resumed agent in repo_a.
+    run_cli_hook(repo_b, "subagent-stop", {"agent_id": "ag-res-1", "agent_type": "general-purpose"})
+    ended_doc = list_from(repo_a)
+    row_ended = next(r for r in ended_doc["routes"] if r["route_id"] == rid_a)
+    assert (row_ended["state"], row_ended["run_state"], ended_doc["running_verified_count"]) == ("finished", "ended", 0)
+
+
+def test_dual_store_starts_from_older_version_count_agent_once_in_list_all(tmp_path, monkeypatch, capsys):
+    from agroute.liveness import discover_owner_process
+    from agroute.route_store import append_route_records
+
+    repo_a, _, router_a, rid_a = _make_repo(tmp_path, "repo-a", session=SESSION, decision="a")
+    repo_b, _, router_b, rid_b = _make_repo(tmp_path, "repo-b", session=OTHER_SESSION, decision="b")
+    router_b.close_route(rid_b, status="cancelled", now="2026-12-01T00:01:30Z")
+    proc = discover_owner_process()
+    extra = {"owner_process": proc} if proc else {}
+    append_route_records(router_a.config.state_root, [
+        {**native_claude.agent_event(agent_id="ag-dup-routed", owner_session_id=SESSION, event="started",
+                                     source="hook:PostToolUse:Agent", at="2026-12-01T00:02:00Z", route_id=rid_a), **extra},
+        {**native_claude.agent_event(agent_id="ag-dup-unrouted", owner_session_id=SESSION, event="started",
+                                     source="hook:SubagentStart", at="2026-12-01T00:02:05Z"), **extra},
+    ])
+    append_route_records(router_b.config.state_root, [
+        {**native_claude.agent_event(agent_id="ag-dup-routed", owner_session_id=SESSION, event="started",
+                                     source="hook:SubagentStart", at="2026-12-01T00:03:00Z"), **extra},
+        {**native_claude.agent_event(agent_id="ag-dup-unrouted", owner_session_id=SESSION, event="started",
+                                     source="hook:SubagentStart", at="2026-12-01T00:03:05Z"), **extra},
+    ])
+
+    for cwd in (repo_a, repo_b):
+        monkeypatch.chdir(cwd)
+        assert main(["list", "--all", "--json", "--no-user-config"]) == 0
+        snap = json.loads(capsys.readouterr().out)
+        assert snap["running_verified_count"] == 2
+        assert snap["state_counts"]["states"]["working"] == 1
+        assert snap["state_counts"]["outside_agr"]["working"] == 1
+        assert [a["agent_id"] for a in snap["unrouted_agents"]] == ["ag-dup-unrouted"]
+
+    # SubagentStop ends both stores' copies of each agent.
+    for aid in ("ag-dup-routed", "ag-dup-unrouted"):
+        monkeypatch.chdir(repo_b)
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({
+            "session_id": SESSION, "cwd": str(repo_b), "agent_id": aid, "agent_type": "general-purpose",
+        })))
+        assert main(["hook", "subagent-stop", "--host", "claude", "--no-user-config"]) == 0
+        capsys.readouterr()
+
+    monkeypatch.chdir(repo_a)
+    assert main(["list", "--all", "--json", "--no-user-config"]) == 0
+    snap_after = json.loads(capsys.readouterr().out)
+    assert snap_after["running_verified_count"] == 0
+    assert snap_after["unrouted_agents"] == []
+
+
+def test_foreign_session_agent_with_same_id_never_receives_claude_hook_events(tmp_path, monkeypatch, capsys):
+    repo_a, _, router_a, rid_a = _make_repo(tmp_path, "repo-a", session=SESSION, decision="a")
+    repo_b, _, router_b, _ = _make_repo(tmp_path, "repo-b", session=OTHER_SESSION, decision="b")
+    rid_unowned = router_a.plan(
+        "claude",
+        {"decision_id": "c" * 64, "chosen": {"model": "claude/claude-opus-5-5", "effort": "high"}},
+        prompt="unowned worker",
+        session_id=None,
+        now="2026-12-01T00:01:10Z",
+    )["route_id"]
+
+    def fire(cwd: Path, sess: str, event: str, payload: dict) -> None:
+        monkeypatch.chdir(cwd)
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"session_id": sess, "cwd": str(cwd), **payload})))
+        assert main(["hook", event, "--host", "claude", "--no-user-config"]) == 0
+        capsys.readouterr()
+
+    fire(repo_a, SESSION, "post-tool", _agent_post("async_launched", "shared-ag", token=rid_a))
+    fire(repo_a, SESSION, "post-tool", _agent_post("async_launched", "shared-unowned", token=rid_unowned))
+    before_a = _events((repo_a, repo_a / "agroute.toml", router_a, rid_a))
+
+    # Foreign session tries to stop, kill, or complete SESSION's running agents from both repos.
+    for cwd in (repo_a, repo_b):
+        for aid in ("shared-ag", "shared-unowned"):
+            fire(cwd, OTHER_SESSION, "subagent-stop", {"agent_id": aid, "agent_type": "general-purpose"})
+            fire(cwd, OTHER_SESSION, "post-tool", {"tool_name": "TaskStop", "tool_input": {"task_id": aid}})
+        fire(cwd, OTHER_SESSION, "post-tool", _agent_post("completed", "shared-unowned", token=rid_unowned))
+
+    assert _events((repo_a, repo_a / "agroute.toml", router_a, rid_a)) == before_a
+    assert _events((repo_b, repo_b / "agroute.toml", router_b, "")) == []
+    monkeypatch.chdir(repo_a)
+    assert main(["list", "--all", "--json", "--no-user-config"]) == 0
+    snap = json.loads(capsys.readouterr().out)
+    by_id = {r["route_id"]: r for r in snap["routes"]}
+    assert by_id[rid_a]["state"] == "working"
+    assert by_id[rid_unowned]["state"] == "working"
+    assert snap["running_verified_count"] == 2
+
+    # Legitimately stop SESSION's agents, then verify OTHER_SESSION cannot revive them by same id.
+    for aid in ("shared-ag", "shared-unowned"):
+        fire(repo_a, SESSION, "subagent-stop", {"agent_id": aid, "agent_type": "general-purpose"})
+    after_stop_a = _events((repo_a, repo_a / "agroute.toml", router_a, rid_a))
+    for cwd in (repo_a, repo_b):
+        fire(cwd, OTHER_SESSION, "subagent-start", {"agent_id": "shared-ag", "agent_type": "general-purpose"})
+        fire(cwd, OTHER_SESSION, "post-tool", {
+            "tool_name": "Agent",
+            "tool_input": {"prompt": "foreign untokenized", "run_in_background": True},
+            "tool_response": {"status": "async_launched", "agentId": "shared-ag", "resolvedModel": "claude-opus-5-5"},
+        })
+    assert _events((repo_a, repo_a / "agroute.toml", router_a, rid_a)) == after_stop_a
+    assert _events((repo_b, repo_b / "agroute.toml", router_b, "")) == []
+    assert main(["list", "--all", "--json", "--no-user-config"]) == 0
+    snap_end = json.loads(capsys.readouterr().out)
+    assert snap_end["running_verified_count"] == 0
