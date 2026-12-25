@@ -34,7 +34,7 @@ from .liveness import (
     is_same_process,
     is_this_process_or_ancestor,
 )
-from . import observations
+from . import observations, route_store as _route_store
 from .observations import first_line as _first_line, label_hint, resolve_label
 from .route_store import (
     RouteStoreError,
@@ -52,7 +52,9 @@ from .route_store import (
     howhard_payload_task_type,
     indexed_store,
     list_summarize_decision,
+    load_decision_summaries,
     normalize_iso_utc,
+    payloads_change_stamp,
     read_event_summaries,
     read_events,
     read_index_rows,
@@ -1674,8 +1676,8 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
             bucket = {
                 "host": host,
                 "agent_id": agent_id,
-                "route_id": route_id,
-                "route_from_first_message": route_id is not None and rec.get("route_source") == "first_message",
+                "routes": [],
+                "refused": set(),
                 "owner_session_id": None,
                 "model": None,
                 "max_turn": 0,
@@ -1686,9 +1688,10 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
                 "hook_start": None,  # (time, host process) of the latest start a hook recorded
             }
             buckets[key] = bucket
-        if bucket["route_id"] is None and route_id is not None:
-            bucket["route_id"] = route_id
-            bucket["route_from_first_message"] = rec.get("route_source") == "first_message"
+        if route_id is not None:
+            bucket["routes"].append((route_id, rec.get("route_source")))
+        if isinstance(rec.get("route_refused"), list):
+            bucket["refused"].update(r for r in rec["route_refused"] if isinstance(r, str) and r)
         for field in ("owner_session_id", "model"):
             if bucket[field] is None and isinstance(rec.get(field), str):
                 bucket[field] = rec[field]
@@ -1753,10 +1756,14 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
         scan_winner = _pick_timed_vs_unseq(bucket["seq_scan"], bucket["unseq_scan"])
         winner = _combine_timed_and_scan(timed_winner, scan_winner)
         assert winner is not None
+        route_id, route_source = next(
+            ((r, s) for r, s in bucket["routes"] if s != "agy" or r not in bucket["refused"]),
+            (None, None),
+        )
         state_entry: dict = {
             "host": bucket["host"],
             "agent_id": bucket["agent_id"],
-            "route_id": bucket["route_id"],
+            "route_id": route_id,
             "state": winner["state"],
             "source": winner["source"],
             "at": winner["at"],
@@ -1764,8 +1771,8 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
         }
         if winner["resumable"]:
             state_entry["resumable"] = True
-        if bucket["route_from_first_message"]:
-            state_entry["route_from_first_message"] = True
+        if route_source:
+            state_entry["route_source"] = route_source
         if bucket["hook_start"] and isinstance(bucket["hook_start"][1], dict):
             state_entry["owner_process"] = bucket["hook_start"][1]
         for field in ("owner_session_id", "model"):
@@ -2257,8 +2264,19 @@ class _Summaries:
     ) -> None:
         self.state_root, self.hh_root, self.cache_decisions, self.detail = state_root, hh_root, cache_decisions, detail
         self._held_list, self._held_full, self._misses = _SUMMARIES.setdefault(str(state_root), ({}, {}, {}))
+        self._temp: dict[str, dict | None] = {}
+        self._receipts = (
+            (db_change_stamp(state_root / DATABASE), payloads_change_stamp(hh_root))
+            if hh_root is not None
+            else None
+        )
+        hh_known = self._receipts is not None and self._receipts[1] is not None
         target = self._held_full if detail else self._held_list
-        missing = [dec_id for dec_id in decision_ids if dec_id and dec_id not in target]
+        missing = list(dict.fromkeys(
+            dec_id for dec_id in decision_ids
+            if dec_id and dec_id not in target and (detail or dec_id not in self._held_full)
+        ))
+        backfill: list = []
         if hh_root is not None and missing:
             if detail:
                 loaded = stored_decision_summaries(state_root, missing)
@@ -2266,12 +2284,49 @@ class _Summaries:
                 for dec_id, full in loaded.items():
                     self._held_list.setdefault(dec_id, list_summarize_decision(full))
             else:
-                self._held_list.update(stored_decision_list_summaries(state_root, missing, cache=cache_decisions))
-        self._receipts = (
-            (db_change_stamp(state_root / DATABASE), db_change_stamp(hh_root / "payloads.sqlite3"))
-            if hh_root is not None
-            else None
-        )
+                self._held_list.update(
+                    stored_decision_list_summaries(state_root, missing, cache=False, backfill_out=backfill if cache_decisions else None)
+                )
+        still_missing: list[str] = []
+        if hh_root is not None:
+            for dec_id in missing:
+                if dec_id in target:
+                    continue
+                entry = self._misses.get(dec_id)
+                if (
+                    hh_known
+                    and entry is not None
+                    and entry[0][1] == self._receipts[1]
+                    and (entry[1] is None or entry[1] is _route_store._decompress_zstd)
+                ):
+                    self._misses[dec_id] = (self._receipts, entry[1], entry[2])
+                    self._temp[dec_id] = (
+                        None if entry[2] is None else (entry[2] if detail else list_summarize_decision(entry[2]))
+                    )
+                    continue
+                still_missing.append(dec_id)
+        if hh_root is not None and (still_missing or backfill):
+            fetch_hh = None if (self._receipts is not None and self._receipts[1] is False) else hh_root
+            fetched = load_decision_summaries(
+                state_root, still_missing, fetch_hh, _summarize_decision, cache=cache_decisions, backfill=backfill,
+            )
+            for dec_id in still_missing:
+                item = fetched.get(dec_id)
+                if item is None:
+                    if hh_known:
+                        self._misses[dec_id] = (self._receipts, None, None)
+                    self._temp[dec_id] = None
+                    continue
+                full, is_final = item
+                compact = list_summarize_decision(full)
+                if is_final:
+                    self._misses.pop(dec_id, None)
+                    self._held_full[dec_id] = full
+                    self._held_list[dec_id] = compact
+                else:
+                    if hh_known:
+                        self._misses[dec_id] = (self._receipts, _route_store._decompress_zstd, full)
+                    self._temp[dec_id] = full if detail else compact
 
     def get(self, decision_id: str | None) -> dict | None:
         if not decision_id or self.hh_root is None:
@@ -2284,26 +2339,31 @@ class _Summaries:
             compact = list_summarize_decision(self._held_full[decision_id])
             self._held_list[decision_id] = compact
             return compact
-        miss_stamp = self._misses.get(decision_id)
+        if decision_id in self._temp:
+            return self._temp[decision_id]
+        entry = self._misses.get(decision_id)
         if (
-            miss_stamp is not None
+            entry is not None
             and self._receipts is not None
             and self._receipts[1] is not None
-            and miss_stamp == self._receipts
+            and entry[0] == self._receipts
+            and (entry[1] is None or entry[1] is _route_store._decompress_zstd)
         ):
-            return None
+            return None if entry[2] is None else (entry[2] if self.detail else list_summarize_decision(entry[2]))
         full, is_final = decision_summary_ex(
             self.state_root, decision_id, self.hh_root, _summarize_decision, cache=self.cache_decisions
         )
         if full is None:
             if self._receipts is not None and self._receipts[1] is not None:
-                self._misses[decision_id] = self._receipts
+                self._misses[decision_id] = (self._receipts, None, None)
             return None
-        self._misses.pop(decision_id, None)
         compact = list_summarize_decision(full)
         if is_final:
+            self._misses.pop(decision_id, None)
             self._held_full[decision_id] = full
             self._held_list[decision_id] = compact
+        elif self._receipts is not None and self._receipts[1] is not None:
+            self._misses[decision_id] = (self._receipts, _route_store._decompress_zstd, full)
         return full if self.detail else compact
 
 
@@ -2966,20 +3026,24 @@ def load_repository_routes(
 
 
 def _validate_agent_routes(agent_states: dict[tuple[str, str], dict], records: _Records) -> None:
-    """Apply strict linking rules only to first-message-only links; recorded links stay as-is."""
+    """Apply strict linking rules only to scan-derived links (`first_message`, `agy`); recorded links stay as-is."""
     plan_by_route = {
         rec["route_id"]: rec for rec in records.plans if isinstance(rec.get("route_id"), str)
     }
     for state in agent_states.values():
-        route_id = state.get("route_id")
-        if not route_id or not state.get("route_from_first_message"):
+        route_id, route_source = state.get("route_id"), state.get("route_source")
+        if not route_id or route_source not in ("first_message", "agy"):
             continue
         plan_rec = plan_by_route.get(route_id)
         if plan_rec is None:
             state["route_id"] = None
             continue
-        sessions = (plan_rec.get("owner_session"), records.session_by_route.get(route_id))
-        if not any(
+        if route_source == "agy":
+            owner = records.session_by_route.get(route_id, plan_rec.get("owner_session"))
+            sessions = (owner,) if isinstance(owner, dict) and owner.get("session_id") else ()
+        else:
+            sessions = (plan_rec.get("owner_session"), records.session_by_route.get(route_id))
+        if sessions and not any(
             isinstance(s, dict)
             and s.get("session_id") == state.get("owner_session_id")
             and (s.get("host") is None or s.get("host") == state.get("host"))
@@ -4306,6 +4370,13 @@ def load_hook_routes(
                 extra_seqs -= wanted_seqs
                 if extra_seqs:
                     agent_records.extend(store.load_summaries(extra_seqs))
+            else:
+                with indexed_store(state_root) as db:
+                    if db is not None:
+                        extra = {s for h, sl in tracked.items() for se in sl for (s,) in db.execute(
+                            "SELECT sequence FROM indexed WHERE kind='agent' AND host=? AND session=?", (h, se["session_id"])
+                        )} - wanted_seqs
+                        agent_records.extend(read_event_summaries(db, sorted(extra)).values())
             has_codex = "codex" in tracked
             scanned, _, _ = _bounded_tracker_events(
                 [(tracked, {}, capture_root if has_codex else None, has_codex)],

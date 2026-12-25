@@ -6,6 +6,14 @@
   limits; now each login has its own (`usage-<agent>-<key>.json` and
   `live_usage_cache-<agent>-<key>.json`). `agr usage show` names a login that is not the default one
   (`login_key`), and the default login keeps its files.
+- **Fast lists of large route stores (#365).** With 3,000 routes the first `agr list --all` took about three
+  minutes and each later one about half a minute; both now take about three seconds, with the same output.
+  Several `agr list` and `agr tui` at once no longer stop each other with `database is locked`: reading writes
+  only when there is something new to store.
+- **Each Antigravity agent counts on the right route (#385).** An agent started without a route token was
+  listed as started outside agr while its route stayed `planned`, and an agent could end up on a cancelled
+  or graded route or on one of another session. A launch now belongs to one route or, when none fits, is
+  listed as started outside agr, and a launch that failed is not counted.
 - **Whole columns in `agr tui` on narrow screens (#382).** At 80 columns `agr tui` cut column names,
   effort names and ages, and the quotas view lost its right side. Every column that is shown is now
   whole: model names and labels get shorter, ages use one unit (`10m`, `23h`, `364d`), and less
