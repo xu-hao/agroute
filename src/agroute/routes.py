@@ -2044,8 +2044,8 @@ def _settle_agents(states: dict, events: list[dict], processes: dict, alive, *, 
 
 def _agent_ends(records) -> tuple[dict, dict, dict]:
     """`({agent: [(time, reason, None)]}, {agent: time}, {route id: agents})` of the stored `records`: the ends of
-    the latest run of each `(host, agent id)`, when that run started, and the agents that a record links to each
-    route, by an event that names the route or by an attach that names the agent.
+    each `(host, agent id)`, when its latest run started, and the agents that a record links to each route, by an
+    event that names the route or by an attach that names the agent.
     """
     ends: dict[tuple[str, str], list[tuple]] = {}
     starts: dict[tuple[str, str], datetime] = {}
@@ -2065,10 +2065,7 @@ def _agent_ends(records) -> tuple[dict, dict, dict]:
                 starts[key] = max(starts.get(key, _NO_TIME), _event_time(item.get("at")))
     for route_id, agent_id in _attached_agents(records):
         linked.setdefault(route_id, set()).update(by_id.get(agent_id, ()))
-    latest = {
-        key: [end for end in found if _event_time(end[0]) >= starts.get(key, _NO_TIME)] for key, found in ends.items()
-    }
-    return latest, starts, linked
+    return ends, starts, linked
 
 
 def _attached_agents(records) -> list[tuple[str, str]]:
@@ -2080,6 +2077,13 @@ def _attached_agents(records) -> list[tuple[str, str]]:
     ]
 
 
+def _latest_run_ends(agents, ends_of: dict, starts: dict) -> list[tuple]:
+    """The ends in `ends_of` of the latest run of each of `agents`."""
+    return [
+        end for agent in agents for end in ends_of.get(agent, ()) if _event_time(end[0]) >= starts.get(agent, _NO_TIME)
+    ]
+
+
 def _recorded_ends(agents, ends_of: dict, starts: dict, ended: tuple | None) -> tuple[list, list]:
     """`(recorded, agent ends)` of a route's latest run, from stored records alone, so that every read of the
     route finds the same (#353). `agents` are those that a record links to the route; a link that only the
@@ -2087,9 +2091,7 @@ def _recorded_ends(agents, ends_of: dict, starts: dict, ended: tuple | None) -> 
     `None`. `recorded` leaves out an end that only the end of a session shows: it says nothing about how the
     run ended.
     """
-    agent_ends = [
-        end for agent in agents for end in ends_of.get(agent, ()) if _event_time(end[0]) >= starts.get(agent, _NO_TIME)
-    ]
+    agent_ends = _latest_run_ends(agents, ends_of, starts)
     recorded = [end for end in agent_ends if end[1] != "owner_gone"]
     if ended is not None and _of_latest_run(ended[0], agents, starts):
         recorded.append(ended)
@@ -2101,15 +2103,14 @@ def _of_latest_run(at, agents, starts: dict) -> bool:
     return not agents or any(_event_time(at) >= starts.get(agent, _NO_TIME) for agent in agents)
 
 
-def _ends_one_agent(ended_record: dict, agents: list[dict], agent_ends: dict) -> bool:
+def _ends_one_agent(ended_record: dict, agents: list[dict], ends_of: dict, starts: dict) -> bool:
     """Whether a route's ended record is about one agent: the hook that wrote it recorded that agent's end too.
 
     Another agent of the route can then still work (#353).
     """
     at = ended_record.get("ended_at")
-    return isinstance(at, str) and any(
-        end[0] == at for a in agents for end in agent_ends.get((a["host"], a["agent_id"]), ())
-    )
+    keys = [(a["host"], a["agent_id"]) for a in agents]
+    return isinstance(at, str) and any(end[0] == at for end in _latest_run_ends(keys, ends_of, starts))
 
 
 class _Records(NamedTuple):
@@ -2489,7 +2490,7 @@ def _plan_routes(c: _Correlation, plans: list[dict]) -> list[dict]:
             route_agents = live
         ended_record = ended_by_route.get(route_id)
         waiting_agents = [a for a in route_agents if a.get("resumable")]
-        if ended_record is not None and not _ends_one_agent(ended_record, route_agents, c.agent_ends):
+        if ended_record is not None and not _ends_one_agent(ended_record, route_agents, c.agent_ends, c.agent_starts):
             ended_at = _event_time(ended_record.get("ended_at"))
             route_agents = [a for a in route_agents if a["state"] != "running" or _event_time(a.get("at")) > ended_at]
             # A scan time says when the agent was looked at, not that it ran after the recorded end.
