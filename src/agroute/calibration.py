@@ -480,16 +480,18 @@ def _read_hh_observations(
         return {}, []
 
     by_id: dict[str, dict] = {}
+    root_of: dict[str, str] = {}  # each row's id -> the id of the first row of its amends chain
     ordered_ids: list[str] = []
-    for item in raw_rows:
+    for item in observations.applied_order(raw_rows):
         obs_id = item.get("id")
         if not isinstance(obs_id, str) or not obs_id:
             continue
         amends = item.get("amends")
         if isinstance(amends, str) and amends:
-            if amends not in by_id:
+            root = root_of.get(amends)
+            if root is None:
                 continue
-            prior = by_id[amends]
+            prior = by_id[root]
             merged = deepcopy(prior)
             for field in ("outcome", "cause", "note"):
                 if field in item:
@@ -503,13 +505,14 @@ def _read_hh_observations(
                 for m_field in ("tokens", "seconds", "cost_usd", "credit_usd", "needed_credit_usd", "execution_usage"):
                     if item.get(m_field) is not None:
                         merged[m_field] = deepcopy(item[m_field])
-            by_id[amends] = merged
-            by_id[obs_id] = merged
+            by_id[root] = merged
+            root_of[obs_id] = root
         else:
             # The rows are kept between reads: copy what is nested in them, as `deepcopy` would.
             entry = {key: deepcopy(value) if isinstance(value, (dict, list)) else value for key, value in item.items()}
             entry["_orig_observed_at"] = item.get("observed_at")
             by_id[obs_id] = entry
+            root_of[obs_id] = obs_id
             ordered_ids.append(obs_id)
 
     from .routes import infer_agent_from_model

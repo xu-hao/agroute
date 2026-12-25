@@ -67,6 +67,11 @@
   when the machine is busy. For a `claude.ai` login, `agr` now runs the one-turn quota probe once
   after a `/usage` timeout to supply the shared windows; if that call fails too, the refresh stops
   after one pass and names both reasons. API-key and other logins still fail without the call.
+- **A correction of a correction counts (#381).** When a howhard row named an earlier correction
+  (`observe --amends` with the ID of that correction), `agr list`, `agr show`, `agr tui` and the credit
+  calibration kept the first correction. Every row of an amends chain now folds into the first grade
+  of its run, in the order `howhard` applies them, so the last correction gives the grade, tokens,
+  seconds and cost. The time of the first grade still marks when the run was graded.
 
 ## 0.17.0 — 2026-12-25
 

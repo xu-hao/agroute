@@ -655,14 +655,16 @@ def _fold_observations(entries: list[dict]) -> tuple[list[dict], dict[str, dict]
     if not entries:
         return [], {}, [], {}
     by_id: dict[str, dict] = {}
+    root_of: dict[str, str] = {}  # each row's id -> the id of the first row of its amends chain
     ordered_ids: dict[str, None] = {}
-    for item in entries:
+    for item in observations.applied_order(entries):
         obs_id = item.get("id")
         if not isinstance(obs_id, str) or not obs_id:
             continue
         amends = item.get("amends")
-        if isinstance(amends, str) and amends in by_id:
-            prior = by_id[amends]
+        root = root_of.get(amends) if isinstance(amends, str) else None
+        if root is not None:
+            prior = by_id[root]
             merged = dict(prior)
             if prior.get("outcome") in OBSERVED_STATUSES:  # a correction does not grade the run again
                 merged["graded_at"] = prior.get("graded_at") or prior.get("observed_at")
@@ -679,10 +681,11 @@ def _fold_observations(entries: list[dict]) -> tuple[list[dict], dict[str, dict]
                         merged[field] = corr[field]
             if not merged.get("decision_id") and prior.get("decision_id"):
                 merged["decision_id"] = prior["decision_id"]
-            by_id[amends] = merged
-            by_id[obs_id] = merged
+            by_id[root] = merged
+            root_of[obs_id] = root
         else:
             by_id[obs_id] = item
+            root_of[obs_id] = obs_id
             ordered_ids[obs_id] = None
 
     folded = [by_id[key] for key in ordered_ids]

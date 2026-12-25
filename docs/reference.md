@@ -2103,6 +2103,8 @@ and attaches name it, runs, or while the runtime scan sees the agent run. A wrap
 while its own process runs. Once the session is gone or the route is graded, a recorded start alone
 does not show that the agent runs: only the runtime scan, or a start recorded after the grade, does;
 a correction of the grade (`observe --amends`, attached usage) does not grade the run again. A
+correction may name an earlier correction: the chain is applied in `howhard`'s order from the first
+grade, and its last correction gives the grade, tokens, seconds and cost. A
 recorded end counts only for the run that it can end, not for a later start of the same agent. An
 end record of the route that its own launch hook wrote for one agent does not end the other agents
 of the route.

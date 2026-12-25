@@ -361,6 +361,33 @@ def rows(hh_root: Path, store_db: Path | None = None) -> list[dict]:
     return found
 
 
+def applied_order(entries: list[dict]) -> list[dict]:
+    """The rows in the order howhard applies them: every row after the row that it amends, wherever that row is.
+
+    Rows are taken in file order, and the first row of an amends chain is applied before the rows that
+    follow it, as `howhard` does. A loop is cut where it closes. Rows that name no known row keep their place.
+    """
+    position: dict[str, int] = {}
+    for index, item in enumerate(entries):
+        if isinstance(item.get("id"), str) and item["id"]:
+            position[item["id"]] = index
+    done: set[int] = set()
+    ordered: list[dict] = []
+    for index in range(len(entries)):
+        chain: list[int] = []
+        seen: set[int] = set()
+        current: int | None = index
+        while current is not None and current not in done and current not in seen:
+            seen.add(current)
+            chain.append(current)
+            amends = entries[current].get("amends")
+            current = position.get(amends) if isinstance(amends, str) else None
+        for hit in reversed(chain):
+            done.add(hit)
+            ordered.append(entries[hit])
+    return ordered
+
+
 def line_text(hh_root: Path, where, field: str):
     """The `field` of the line at `where` (`[file, offset, length]`), or `None` when it is no longer there."""
     if not isinstance(where, list) or len(where) != 3:
