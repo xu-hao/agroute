@@ -2219,7 +2219,8 @@ verified and model-reported counts:
 ### Claude Code native subagents (`Agent` tool)
 
 Claude Code `Agent` subagents are tracked from runtime-emitted hooks and runtime-written
-session state, never from model text. Every signal becomes an `agroute-agent-event-v1` record
+session state. The only model-written text they read is the route line in the first message of a
+subagent (see the table below). Every signal becomes an `agroute-agent-event-v1` record
 (`host = "claude"`, `agent_id`, `owner_session_id`, `event` = `started` or `ended`, `reason`
 = `completed`, `killed`, `failed` or `owner_gone`, `source`, `at`, `route_id`, `model`) in
 the owning repository's `<state_root>/routes.sqlite3` (the repository holding the `route_id`
@@ -2242,6 +2243,7 @@ counting never requires).
 | `SubagentStop` for internal side agents (empty `agent_type`) | Yes | Ignored. |
 | `SubagentStop` after `TaskStop` | Not documented | Not relied on; `TaskStop` ends the agent. |
 | `<projects>/<project>/<session>/subagents/agent-<id>.meta.json` with `toolUseId`, `model`, `finished` | No (measured on Claude Code 2.1.340) | Read by `scan`: `finished: true` is `ended`/`completed` (`state:subagent-meta`, stamped with the file's modified time). |
+| First `user` record of `<projects>/<project>/<session>/subagents/agent-<id>.jsonl` (read once per file identity, up to 1 MB) | No (same) | Read by `scan`: links the agent when it names one unquoted `agroute-route: route-<12 hex>` token, the route is known, and its owner session matches. A hook record that names a route takes precedence. |
 | The runtime's task-notification record in the parent transcript `<session>.jsonl`, written either as a `user` record (dequeued between turns) with string content, or as an `attachment` record (`attachment.type = "queued_command"`, `commandMode = "task-notification"`, text in `prompt`, absorbed mid-turn), both with `origin = {kind: "task-notification", producer: "session-task"}`; the text holds `<task-id>`, `<tool-use-id>` and `<status>` | No (same) | Read by `scan`: `completed`, `killed` or `failed` ends the agent at the record `timestamp` (`state:task-notification`). Only the envelope header before `<summary>` or `<result>` is parsed, because `<result>` is the subagent's own output. The same text in assistant messages, tool results, queue echoes or other records is ignored. |
 | Open handle on `<tasks_root>/<project>/<session>/tasks` (default `$TMPDIR/claude-<uid>`) per live `claude` process, read through `/proc/<pid>/fd` | No (same) | Read by `scan`: a session no live `claude` process holds ends its agents with `ended`/`owner_gone` (`process`). When a live process holds the session, an agent whose newest runtime file (`agent-<id>.meta.json` or `agent-<id>.jsonl` in the same `subagents` directory) was written before that process started also ends with `owner_gone`. A subagent cannot outlive the process that started it, and a killed process records no end. A subagent the live process started or resumed has a newer file and stays running. With several holders, the earliest start counts. |
 
