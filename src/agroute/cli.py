@@ -779,6 +779,16 @@ def main(argv=None):
                         "outcome!: recorded with the plan's receipt for a model that did not run "
                         "(agr show ROUTE_ID says how to correct it with raw native feedback)"
                     )
+                if any("cancelled_and_graded" in (r.get("contradictions") or ()) for r in routes):
+                    show_cmd = (
+                        f"agr show ROUTE_ID --state-dir {tui.shell_quote(str(router.config.state_root))}"
+                        if router.config.explicit_state
+                        else "agr show ROUTE_ID"
+                    )
+                    lines.append(
+                        f"outcome?: cancelled route whose decision has a graded outcome "
+                        f"({show_cmd} says how to correct it)"
+                    )
                 for agent in unrouted:
                     lines.append(
                         f"unrouted agent: {agent['host']} {agent['agent_id']} running "

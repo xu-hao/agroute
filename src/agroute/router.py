@@ -39,7 +39,10 @@ from .routes import (
     attach_plan_route,
     build_snapshot,
     build_worker_cli_invocation,
+    cancelled_route_in_other_stores,
+    cancelled_route_in_own_store,
     close_plan_route,
+    format_close_command,
     load_repository_routes,
     mint_route_id,
     record_plan_route,
@@ -363,6 +366,23 @@ def _superseded_versions(adapter, families, live_models):
             newest_model = next(model for model, version in live.items() if version == newest)
             superseded.update({model: newest_model for model, version in live.items() if version < newest})
     return superseded
+
+
+def _cancelled_decision_reuse_error(
+    decision_id: str, route_id: str, *, state_root: Path, repository: Path
+) -> AgRouteError:
+    done_cmd = format_close_command(
+        route_id, status="done", state_root=state_root, repository=repository
+    )
+    switched_cmd = format_close_command(
+        route_id, status="switched", superseded_by="<ROUTE_ID>", state_root=state_root, repository=repository
+    )
+    return AgRouteError(
+        f"plan: decision '{decision_id}' already belongs to cancelled route '{route_id}' "
+        f"in {state_root}; create a new howhard decision instead of reusing a cancelled "
+        f"route's decision (if it actually ran, run `{done_cmd}`; if another route replaced "
+        f"it on the same decision, run `{switched_cmd}`)"
+    )
 
 
 class Router:
@@ -1266,6 +1286,18 @@ class Router:
         owner_session = discover_owner_session(host, sid_txt)
         table(decision, "decision")
         decision_id = text(decision.get("decision_id"), "decision.decision_id", max_length=128)
+        if replaced_route_id is None:
+            own_conflict = cancelled_route_in_own_store(self.config, decision_id)
+            if own_conflict is not None:
+                raise _cancelled_decision_reuse_error(
+                    decision_id, own_conflict, state_root=self.config.state_root, repository=self.config.capture_root
+                )
+            other_conflict = cancelled_route_in_other_stores(self.config, decision_id)
+            if other_conflict is not None:
+                conflict_cr, conflict_sr, conflict_rid = other_conflict
+                raise _cancelled_decision_reuse_error(
+                    decision_id, conflict_rid, state_root=conflict_sr, repository=conflict_cr
+                )
         chosen = table(decision.get("chosen"), "decision.chosen")
         chosen_raw_model = text(chosen.get("model"), "decision.chosen.model", max_length=256)
         chosen_effort = effort_id(chosen.get("effort"), "decision.chosen.effort")
@@ -1613,6 +1645,8 @@ class Router:
         # it, including callers using a different configuration for the same state root.
         publication = pre_plan_locked(self.config) if pending_refresh is None else nullcontext()
         with publication, _usage_locked(self.config):
+            if pending_refresh is not None:
+                pending_refresh.commit_locked(self.config, now_dt)
             close_record: dict | None = None
             if replaced_route_id is not None:
                 resolve_open_plan_route(self.config.state_root, replaced_route_id, action="plan --replaces")
@@ -1623,8 +1657,12 @@ class Router:
                     "close_status": "switched",
                     "superseded_by": planned_route_id,
                 }
-            if pending_refresh is not None:
-                pending_refresh.commit_locked(self.config, now_dt)
+            else:
+                own_conflict = cancelled_route_in_own_store(self.config, decision_id)
+                if own_conflict is not None:
+                    raise _cancelled_decision_reuse_error(
+                        decision_id, own_conflict, state_root=self.config.state_root, repository=self.config.capture_root
+                    )
             live_mq = None
             if needs_reservation or pending_refresh is not None:
                 live_store = _read_store_locked(self.config, now_dt)

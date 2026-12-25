@@ -1094,10 +1094,25 @@ def _record_usage_calibration_snapshot_unlocked(
         # `hold_anchor`: an execution is still running at `t_curr`, so keep the anchor at `t_prev`
         # until a later snapshot covers its whole span. `contaminated`: part of an execution's
         # quota falls outside `(t_prev, t_curr]`, so skip the interval but advance the anchor.
+        non_cancelled_decisions = {
+            r["decision_id"]
+            for r in routes
+            if r["agent"] == agent_name
+            and r.get("decision_id")
+            and r.get("close_status") != "cancelled"
+            and pool_group in _model_pool_groups(agent_name, r["model"], agent_state, preset_credit)
+            and (
+                not r.get("linked_execution_id")
+                or obs_by_exec_id.get(r["linked_execution_id"]) is None
+                or obs_by_exec_id.get(r["linked_execution_id"]) is obs_by_decision.get(r["decision_id"])
+            )
+        }
         hold_anchor = False
         contaminated = False
         for route in routes:
             if route["agent"] != agent_name:
+                continue
+            if route.get("close_status") == "cancelled" and route.get("decision_id") in non_cancelled_decisions:
                 continue
             if pool_group not in _model_pool_groups(agent_name, route["model"], agent_state, preset_credit):
                 continue

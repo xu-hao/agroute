@@ -1166,7 +1166,9 @@ def _stop_reminder(open_items: list[tuple[Path, Path, dict]], *, closing: str) -
     linked_by_root: dict[Path, set[str]] = {}
     lines = [
         f"{len(open_items)} agroute route(s) from this conversation have no howhard observation or "
-        f"agr close yet. Whether these agents finished rests on what you report, so record the howhard outcome for finished work or cancel an abandoned route:"
+        f"agr close yet. Whether these agents finished rests on what you report, so record the howhard outcome "
+        f"for finished work or cancel an abandoned route (never cancel a running worker or a route whose "
+        f"decision you will re-plan; use agr plan --replaces instead):"
     ]
     for cr, sr, route in open_items[:_REMINDER_MAX_ROUTES]:
         rid = route["route_id"]

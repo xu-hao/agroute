@@ -615,7 +615,10 @@ Subscription quotas belong to the account, so the store's location follows state
   {ref}`reconciled with these observations <close-credit-reconciliation>`.
 - Routes for the same agent and pool group planned at or before `t_curr` bound the interval.
   A route ends at its matched `howhard` observation, otherwise at a priced `agr close`;
-  cancelled routes are ignored. A route still running at `t_curr` — planned before `t_curr`
+  cancelled routes without a matched observation, and cancelled routes whose `decision_id` also
+  belongs to a non-cancelled route, are ignored when bounding intervals, while any matched
+  observation still counts once and never has its measured use dropped because a route says
+  `cancelled`. A route still running at `t_curr` — planned before `t_curr`
   and ending after it, or neither observed nor closed within 5 hours (`18000` seconds) of
   planning — holds `last_snapshot` at `t_prev`, so mid-run probes (such as the `agr tui`
   auto-probe or concurrent `agr candidates` calls) never split an execution and the first
@@ -1862,8 +1865,17 @@ not count toward `routed_count` (`N routed`). The separate `OUTCOME` column belo
 howhard: `clean`, `loud`, `silent`, or `interrupted`; `—` means no observation. A route
 explicitly closed as `done` via `agr close` without an observation displays `unscored`, an agroute marker that does
 not create a howhard capability observation. JSON exposes `route_status`, `outcome`,
-`outcome_source`, `owner_session`, `owner_process`, `owner_alive`, `worker_process`, `worker_alive`, and `subagent_id`; linked receipts use
+`outcome_source`, `contradictions`, `owner_session`, `owner_process`, `owner_alive`, `worker_process`, `worker_alive`, and `subagent_id`; linked receipts use
 `matched_receipt` and explicitly linked raw observations use `linked_raw`.
+`contradictions` lists contradiction kinds on the route row (`["cancelled_and_graded"]` when a
+`cancelled` route also carries a `clean`, `loud`, or `silent` observation; `[]` otherwise,
+including `cancelled` with `interrupted`), without altering `route_status` or `outcome`.
+`agr list` and `agr tui` mark such an outcome with `?` (for example `clean?`, distinct from
+`!` on a mismatched receipt), `agr list` explains the mark (`outcome?:`) below the table, the
+detail pane adds `[contradicts cancelled route]`, and `agr show` / the detail modal name
+`Contradictions:` and the complete shell-quoted `agr close` commands (including `--state-dir`
+and target directory) that correct it (`--status done` if the route actually ran, or
+`--status switched --superseded-by <ROUTE_ID>` if another route replaced it on the same decision).
 
 - `agr tui [--repo NAME] [--agent AGENT] [--current-repo] [--limit N | --all] [--refresh-interval SEC] [--no-probe]`:
   interactive Textual terminal dashboard with two full-height `DataTable` views toggled with `u`
@@ -2796,7 +2808,13 @@ continuation’s outcome with `howhard observe <TASK> <MODEL> <EFFORT> <OUTCOME>
 (omit the effort for a fixed-effort model), then run `agr close CONTINUATION_ID --obs <EXECUTION_ID>`
 against the continuation’s route store.
 Alternatively, link separately planned routes with `--from` and `--superseded-by`, or re-plan
-with `agr plan --replaces ROUTE_ID`. Abandoned plans use `--status cancelled`.
+with `agr plan --replaces ROUTE_ID`. Abandoned plans whose `decision_id` will not be reused use
+`--status cancelled`; `agr plan` (without `--replaces`) refuses to reuse a `decision_id` that
+already belongs to a `cancelled` route in the store or (checked before taking the usage lock via a
+zero-wait, non-writing read-only probe that skips busy, WAL-mode, damaged, missing, or unreadable
+stores) another registered store, and inside the usage lock checks only the own store.
+`agr close --status cancelled` warns when a graded observation already exists (including a
+previously linked raw observation) or a launch is linked.
 Closed routes no longer hold calibration as in-flight work; measured close credit may
 contribute within cleanly bounded quota intervals. Cancellation releases its reservation.
 
