@@ -724,6 +724,170 @@ def test_codex_close_one_agent_keeps_second_agent_working(tmp_path, monkeypatch,
     assert snap["running_verified_count"] == 0
 
 
+@pytest.mark.parametrize("kind", ["path", "task_name"])
+def test_codex_close_agent_by_path_or_task_name_ends_route_with_thread_id(
+    tmp_path, monkeypatch, capsys, kind
+):
+    """Closing by agent path or task name must not strand a route whose started event uses its thread id."""
+    from agroute.hooks import run_hook
+    from agroute.liveness import discover_owner_process
+    from agroute.native_codex import agent_event
+
+    _isolate_homes(monkeypatch, tmp_path)
+    repo, _, _ = _seed_repo(tmp_path)
+    cfg = repo / "agroute.toml"
+    monkeypatch.chdir(repo)
+    router = Router(cfg, project=repo, include_user_config=False)
+    _seed_usage(router)
+
+    r1 = router.plan(
+        "codex",
+        {"decision_id": ("e" if kind == "path" else "f") * 64, "chosen": {"model": "codex/gpt-6.2-sol", "effort": "high"}},
+        prompt="single codex agent",
+        session_id="thread-alias",
+        now="2026-12-01T00:01:00Z",
+    )["route_id"]
+    hex12 = r1.removeprefix("route-")
+    target = f"/root/worker_{hex12}" if kind == "path" else "/root/runner"
+
+    if kind == "task_name":
+        assert _run_hook(
+            monkeypatch,
+            capsys,
+            ["post-tool", "--host", "codex", "--config", str(cfg), "--no-user-config"],
+            {
+                "thread_id": "thread-alias",
+                "cwd": str(repo),
+                "tool_name": "spawn_agent",
+                "tool_input": {"message": f"run\n\nagroute-route: {r1}", "task_name": "runner"},
+                "tool_response": {"task_name": target},
+            },
+        ) == (0, {})
+
+    owner_proc = discover_owner_process()
+    append_route_records(
+        router.config.state_root,
+        [
+            {
+                **agent_event(
+                    agent_id="thread-child-1",
+                    owner_session_id="thread-alias",
+                    event="started",
+                    source="hook:PostToolUse:spawn_agent",
+                    at="2026-12-01T00:01:10Z",
+                    route_id=r1,
+                ),
+                **({"owner_process": owner_proc} if owner_proc else {}),
+            }
+        ],
+    )
+
+    assert run_hook(
+        router.config,
+        "post-tool",
+        json.dumps({
+            "thread_id": "thread-alias",
+            "cwd": str(repo),
+            "tool_name": "close_agent",
+            "tool_input": {"target": target},
+        }),
+        host="codex",
+        now="2026-12-01T00:02:00Z",
+    ) == {}
+
+    for extra in ([], ["--all"]):
+        assert main(["list", "--json", *extra, "--config", str(cfg), "--no-user-config"]) == 0
+        snap = json.loads(capsys.readouterr().out)
+        row = next(r for r in snap["routes"] if r["route_id"] == r1)
+        assert row["route_status"] == "done"
+        assert row["state"] == "exited"
+        assert row["run_state"] == "ended"
+        assert snap["state_counts"]["states"]["working"] == 0
+        assert snap["state_counts"]["states"]["exited"] == 1
+
+    assert not any(
+        rec.get("format") == "agroute-agent-event-v1"
+        and rec.get("event") == "ended"
+        and rec.get("agent_id") == target
+        for rec in read_route_records(router.config.state_root)
+    )
+
+
+def test_codex_close_agent_queries_store_once_for_many_routes(tmp_path, monkeypatch):
+    """Closing a Codex agent opens the route store a constant number of times even with 300 routes."""
+    import agroute.hooks as hooks_mod
+    from agroute.native_codex import agent_event
+    from agroute.routes import ROUTE_CLOSE_FORMAT
+
+    _isolate_homes(monkeypatch, tmp_path)
+    repo, _, _ = _seed_repo(tmp_path)
+    cfg = repo / "agroute.toml"
+    monkeypatch.chdir(repo)
+    router = Router(cfg, project=repo, include_user_config=False)
+    _seed_usage(router)
+
+    # Seed 299 closed routes and 1 open route linked to agent-many-last.
+    bulk: list[dict] = []
+    for idx in range(300):
+        rid = f"route-{idx:012x}"
+        bulk.append({
+            "format": "agroute-route-v1",
+            "route_id": rid,
+            "created_at": "2026-12-01T00:01:00Z",
+            "host_agent": "codex",
+            "target_agent": "codex",
+            "execution_mode": "native",
+            "model": "gpt-6.2-sol",
+            "qualified_model": "codex/gpt-6.2-sol",
+            "effort": "high",
+            "invocation": {"tool_name": "spawn_agent", "parameters": {}},
+            "owner_session": {"host": "codex", "session_id": "thread-many"},
+            "repository": str(repo),
+            "repository_id": router.config.project_identity or repo.name,
+        })
+        if idx < 299:
+            bulk.append({
+                "format": ROUTE_CLOSE_FORMAT,
+                "route_id": rid,
+                "closed_at": "2026-12-01T00:02:00Z",
+                "close_status": "done",
+            })
+        else:
+            bulk.append(agent_event(
+                agent_id="agent-many-last",
+                owner_session_id="thread-many",
+                event="started",
+                source="hook:PostToolUse:spawn_agent",
+                at="2026-12-01T00:01:10Z",
+                route_id=rid,
+            ))
+    append_route_records(router.config.state_root, bulk)
+
+    real_indexed = hooks_mod.indexed_store
+    calls = 0
+
+    def counting_indexed(state_root):
+        nonlocal calls
+        calls += 1
+        return real_indexed(state_root)
+
+    monkeypatch.setattr(hooks_mod, "indexed_store", counting_indexed)
+    assert hooks_mod.run_hook(
+        router.config,
+        "post-tool",
+        json.dumps({
+            "thread_id": "thread-many",
+            "cwd": str(repo),
+            "tool_name": "close_agent",
+            "tool_input": {"id": "agent-many-last"},
+        }),
+        host="codex",
+        now="2026-12-01T00:03:00Z",
+    ) == {}
+    assert calls < 10, f"expected constant store connections, got {calls} for 300 routes"
+    assert router.show_route("route-00000000012b", all_repos=False)["route_status"] == "done"
+
+
 def test_codex_hooks_manifest_covers_spawn_and_close_agent():
     hooks_json = json.loads(
         (Path(__file__).resolve().parents[1] / "hooks" / "hooks.json").read_text(encoding="utf-8")

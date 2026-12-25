@@ -864,16 +864,26 @@ def _handle_codex_spawn_agent(config, payload: dict, tool_args: dict, sid: str, 
     }])})
 
 
-def _codex_route_has_agent(sr: Path, route_id: str, agent_id: str) -> bool:
-    """Whether `sr` recorded a Codex agent event linking `agent_id` to `route_id`."""
-    try:
-        with indexed_store(sr) as db:
-            return db is not None and db.execute(
-                "SELECT 1 FROM indexed WHERE kind='agent' AND host='codex' AND route_id=? AND agent=? LIMIT 1",
-                (route_id, agent_id),
-            ).fetchone() is not None
-    except RouteStoreError:
-        return False
+def _codex_routes_for_agent(state_roots, agent_id: str) -> dict[Path, set[str]]:
+    """For each state root, the Codex route IDs with a stored agent event for `agent_id`."""
+    found: dict[Path, set[str]] = {}
+    for sr in dict.fromkeys(state_roots):
+        try:
+            with indexed_store(sr) as db:
+                if db is not None:
+                    rids = {
+                        rid
+                        for (rid,) in db.execute(
+                            "SELECT DISTINCT route_id FROM indexed "
+                            "WHERE kind='agent' AND host='codex' AND agent=? AND route_id IS NOT NULL",
+                            (agent_id,),
+                        )
+                    }
+                    if rids:
+                        found[sr] = rids
+        except RouteStoreError:
+            continue
+    return found
 
 
 def _handle_codex_close_agent(config, payload: dict, tool_args: dict, sid: str, now_iso: str) -> None:
@@ -889,6 +899,9 @@ def _handle_codex_close_agent(config, payload: dict, tool_args: dict, sid: str, 
     closed_id = _first_nonempty_str(tool_args, ("id", "agent_id", "agentId", "target", "subagent_id"))
     if closed_id is None:
         closed_id = _first_nonempty_str(_codex_tool_response_dict(payload), ("agent_id", "agentId", "id", "target"))
+    agent_routes = (
+        _codex_routes_for_agent((item[1] for item in all_routes), closed_id) if closed_id is not None else {}
+    )
     tokens = route_tokens_in(tool_args)
     if tokens:
         chosen = _codex_select_single_route(open_routes, sid=sid, tokens=tokens, require_owner=False, unlinked_only=False)
@@ -904,7 +917,7 @@ def _handle_codex_close_agent(config, payload: dict, tool_args: dict, sid: str, 
             and (
                 closed_id in (item[2].get("subagent_id"), item[2].get("agent_id"))
                 or (closed_route_id is not None and item[2].get("route_id") == closed_route_id)
-                or _codex_route_has_agent(item[1], item[2]["route_id"], closed_id)
+                or item[2]["route_id"] in agent_routes.get(item[1], ())
             )
         ]
         if linked_any:
@@ -923,7 +936,9 @@ def _handle_codex_close_agent(config, payload: dict, tool_args: dict, sid: str, 
     by_sr: dict[Path, tuple[Path, list[dict]]] = {}
     for cr, sr, route in targets:
         recs = by_sr.setdefault(sr, (cr, []))[1]
-        if closed_id is not None:
+        if closed_id is not None and (
+            closed_id == route.get("agent_id") or route["route_id"] in agent_routes.get(sr, ())
+        ):
             recs.append(codex_agent_event(
                 agent_id=closed_id,
                 owner_session_id=sid,
