@@ -2,7 +2,7 @@
 
 ## Unreleased
 
-## 0.17.0 — 2026-12-24
+## 0.17.0 — 2026-12-25
 
 - **Keep the last known limit after a clock change until a probe has run (#345).**
   After the computer clock was moved back, an older or current passive report could clear a limit,
