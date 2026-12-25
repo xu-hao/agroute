@@ -1140,6 +1140,7 @@ def test_first_message_route_links_without_hook_and_enforces_strict_rules(
 
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(runtime.projects.parent))
     monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(runtime.state))
+    monkeypatch.setattr("agroute.native_claude.ClaudeNativeTracker._live_sessions", lambda self: {SESSION: time.time() - 60})
     root, _, router, _ = repo
 
     dec = {"decision_id": "b" * 64, "chosen": {"model": "claude/claude-opus-5-5", "effort": "high"}}
@@ -1166,22 +1167,34 @@ def test_first_message_route_links_without_hook_and_enforces_strict_rules(
         snap = router.snapshot(all_repos=False)
     assert read[0] <= 64 << 10
 
+    # (a) Session held by a live process: linked agents are running, unlinked appear once in unrouted_agents
     by_route = {r["route_id"]: r for r in snap["routes"]}
     assert by_route[r_ok]["route_status"] == "routed"
-    assert by_route[r_ok]["run_state"] == "ended"
+    assert by_route[r_ok]["run_state"] == "running"
     assert by_route[r_quoted]["route_status"] == "routed"
-    assert by_route[r_quoted]["run_state"] == "ended"
+    assert by_route[r_quoted]["run_state"] == "running"
     assert by_route[r_taken]["route_status"] == "routed"
     assert by_route[r_taken]["run_state"] == "planned"
-    assert snap["unrouted_agents"] == []
+    unrouted_ids = [a["agent_id"] for a in snap["unrouted_agents"]]
+    assert sorted(unrouted_ids) == ["ag_taken_1", "ag_taken_2", "ag_two", "ag_unknown", "ag_wrong_sess"]
 
-    # Also verify via build_snapshot and `agr list --json`
+    # Also verify via build_snapshot
     from agroute.routes import build_snapshot
     bsnap = build_snapshot(router, all_repos=False)
     b_by_route = {r["route_id"]: r for r in bsnap["routes"]}
-    assert b_by_route[r_ok]["run_state"] == "ended"
-    assert b_by_route[r_quoted]["run_state"] == "ended"
-    assert bsnap["unrouted_agents"] == []
+    assert b_by_route[r_ok]["run_state"] == "running"
+    assert b_by_route[r_quoted]["run_state"] == "running"
+    assert sorted(a["agent_id"] for a in bsnap["unrouted_agents"]) == [
+        "ag_taken_1", "ag_taken_2", "ag_two", "ag_unknown", "ag_wrong_sess"
+    ]
+
+    # (b) Agents end with finished=True in meta -> ended
+    runtime.meta("ag_ok", finished=True)
+    runtime.meta("ag_quoted", finished=True)
+    snap_ended = router.snapshot(all_repos=False)
+    by_route_ended = {r["route_id"]: r for r in snap_ended["routes"]}
+    assert by_route_ended[r_ok]["run_state"] == "ended"
+    assert by_route_ended[r_quoted]["run_state"] == "ended"
 
     # Competing first-message agents: neither links
     from agroute.routes import load_repository_routes
