@@ -83,7 +83,7 @@ custom `agents.<name>.usage_probe_cmd` commands. Custom probe commands, Codex RP
 `/usage` are bounded to 15 seconds per attempt, while the built-in Claude `/usage` probe and its
 one-turn fallback are bounded to 60 seconds. When a headless `claude -p /usage` answers with
 `rate_limits: null` (as in Claude Code 2.1.341+ before an API response), for a `claude.ai`
-subscription login the built-in Claude probe follows that null report with one minimal tool-free
+subscription login the built-in Claude probe follows that null report (or a `/usage` timeout) with one minimal tool-free
 `haiku` call and reads the live windows from its `rate_limit_event`. API-key logins never receive the
 call:
 

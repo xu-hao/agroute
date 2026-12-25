@@ -387,6 +387,11 @@ def _extract_tool_context(payload: dict) -> tuple[str, dict, bool]:
 
     has_error = bool(payload.get("error")) or bool(payload.get("isError")) or bool(payload.get("toolResultIsError"))
     resp = payload.get("tool_response")
+    if isinstance(resp, str):
+        try:
+            resp = json.loads(resp)
+        except ValueError:
+            resp = None
     if isinstance(resp, dict) and (bool(resp.get("is_error")) or bool(resp.get("isError"))):
         has_error = True
     return tool_name, tool_args, has_error
@@ -909,8 +914,26 @@ def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[s
 
     if tool_name in completion_tools:
         expected_host, expected_tool, ended_reason = completion_tools[tool_name]
-        if tool_name == "Agent" and bool(tool_args.get("run_in_background")):
-            return {}
+        if tool_name == "Agent":
+            raw_resp = payload.get("tool_response")
+            if raw_resp is not None:
+                resp = raw_resp
+                if isinstance(resp, str):
+                    try:
+                        resp = json.loads(resp)
+                    except ValueError:
+                        return {}
+                if not isinstance(resp, dict):
+                    return {}
+                if bool(resp.get("is_error")) or bool(resp.get("isError")):
+                    return {}
+                if resp.get("status") != "completed":
+                    return {}
+            else:
+                rib = tool_args.get("run_in_background")
+                is_bg = rib.strip().lower() not in ("", "false", "0", "no") if isinstance(rib, str) else bool(rib)
+                if is_bg:
+                    return {}
         requested_model = str(tool_args.get("model") or "").strip() if tool_name == "Agent" else ""
         if tool_name == "Agent" and not requested_model and not route_tokens_in(tool_args):
             # A synchronous `Agent` call is its own launch and completion, so no earlier
@@ -1143,7 +1166,9 @@ def _stop_reminder(open_items: list[tuple[Path, Path, dict]], *, closing: str) -
     linked_by_root: dict[Path, set[str]] = {}
     lines = [
         f"{len(open_items)} agroute route(s) from this conversation have no howhard observation or "
-        f"agr close yet. Whether these agents finished rests on what you report, so record the howhard outcome for finished work or cancel an abandoned route:"
+        f"agr close yet. Whether these agents finished rests on what you report, so record the howhard outcome "
+        f"for finished work or cancel an abandoned route (never cancel a running worker or a route whose "
+        f"decision you will re-plan; use agr plan --replaces instead):"
     ]
     for cr, sr, route in open_items[:_REMINDER_MAX_ROUTES]:
         rid = route["route_id"]

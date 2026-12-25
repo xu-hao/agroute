@@ -615,7 +615,10 @@ Subscription quotas belong to the account, so the store's location follows state
   {ref}`reconciled with these observations <close-credit-reconciliation>`.
 - Routes for the same agent and pool group planned at or before `t_curr` bound the interval.
   A route ends at its matched `howhard` observation, otherwise at a priced `agr close`;
-  cancelled routes are ignored. A route still running at `t_curr` — planned before `t_curr`
+  cancelled routes without a matched observation, and cancelled routes whose `decision_id` also
+  belongs to a non-cancelled route, are ignored when bounding intervals, while any matched
+  observation still counts once and never has its measured use dropped because a route says
+  `cancelled`. A route still running at `t_curr` — planned before `t_curr`
   and ending after it, or neither observed nor closed within 5 hours (`18000` seconds) of
   planning — holds `last_snapshot` at `t_prev`, so mid-run probes (such as the `agr tui`
   auto-probe or concurrent `agr candidates` calls) never split an execution and the first
@@ -814,7 +817,9 @@ or across all agents) also removes the cleared agent entries from the shared liv
 
 A refresh has at most two attempts, each bounded to 15 seconds for a custom `usage_probe_cmd`,
 Codex RPC, or Antigravity `/usage` probe; the built-in Claude `/usage` probe and the Claude
-one-turn quota probe described below are each bounded to 60 seconds.
+one-turn quota probe described below are each bounded to 60 seconds. See
+{ref}`One-turn quota probe for Claude subscriptions <claude-one-turn-quota-probe>` for when a
+Claude `/usage` timeout falls back instead of retrying.
 Bucket-scoped failures do not disable an entire multi-pool provider: when at least one quota
 group on the agent has valid, fresh evidence (and no agent-wide failure is active), a sibling
 tier or bucket that failed to parse (`status = "invalid"`), remained stale, or reported an
@@ -1004,17 +1009,22 @@ Some Claude Code releases (starting with 2.1.341) answer a headless `claude -p /
 response, so a null report cannot distinguish an active subscription from a stopped one. Only a
 real exchange carries either answer: a `rate_limit_event` with the live windows, or the billing
 refusal. The built-in probe therefore runs the zero-token `/usage` first (bounded to 60 seconds)
-and, when it reports only the null windows for an account that `claude auth status` reports as
-signed in with `authMethod` `claude.ai`, makes one minimal call (`claude -p` on the cheapest model
-alias, limited to one turn, with no built-in or MCP tools, no skills, a one-line system prompt, and
-`--no-session-persistence`, also bounded to 60 seconds) and applies the rules above to its stream.
-A `/usage` command that times out or fails without a null report fails the probe directly without
-making the one-turn call. `unifiedWindows.five_hour` and `seven_day` supply `session_5h` and
-`weekly_7d`, a stopped or past-due subscription yields its billing refusal, and a call that answers
-without windows, exits unsuccessfully, or exceeds 60 seconds fails the probe, naming both the null
-report and the call's reason; the usual two-attempt budget and infrastructure incident apply. An
-API-key login, which would be billed for the call and has no subscription windows, and any other
-authentication method keep failing on the null report without the call. `usageScopes` entries carry
+and, when it reports only the null windows or times out (Claude Code reads the whole local session
+history for `/usage`, which can pass 60 seconds under load) for an account that `claude auth status`
+reports as signed in with `authMethod` `claude.ai`, makes one minimal call (`claude -p` on the
+cheapest model alias, limited to one turn, with no built-in or MCP tools, no skills, a one-line
+system prompt, and `--no-session-persistence`, also bounded to 60 seconds) and applies the rules
+above to its stream. Other failures of `/usage` (such as a bad exit or a report with no quota
+evidence) fail the probe directly without making the one-turn call. `unifiedWindows.five_hour` and
+`seven_day` supply `session_5h` and `weekly_7d`, a stopped or past-due subscription yields its
+billing refusal, and a call that answers without windows, exits unsuccessfully, or exceeds 60
+seconds without having printed usable output fails the probe, naming both reasons. Output already
+printed before a timeout is used (for `/usage`, only when it is a refusal or carries evidence for
+both shared windows; otherwise the one-turn call runs). After a `/usage` timeout, the refresh stops after
+that first pass (whether the one-turn call failed or was skipped for a non-`claude.ai` login);
+after a null report, the usual two-attempt budget and infrastructure incident apply. An API-key
+login, which would be billed for the call and has no subscription windows, and any other
+authentication method keep failing without the call. `usageScopes` entries carry
 opaque identifiers and are not mapped to models, so per-model windows come only from a `/usage`
 report that lists them and otherwise follow the scoped-window rules above.
 
@@ -1855,8 +1865,17 @@ not count toward `routed_count` (`N routed`). The separate `OUTCOME` column belo
 howhard: `clean`, `loud`, `silent`, or `interrupted`; `—` means no observation. A route
 explicitly closed as `done` via `agr close` without an observation displays `unscored`, an agroute marker that does
 not create a howhard capability observation. JSON exposes `route_status`, `outcome`,
-`outcome_source`, `owner_session`, `owner_process`, `owner_alive`, `worker_process`, `worker_alive`, and `subagent_id`; linked receipts use
+`outcome_source`, `contradictions`, `owner_session`, `owner_process`, `owner_alive`, `worker_process`, `worker_alive`, and `subagent_id`; linked receipts use
 `matched_receipt` and explicitly linked raw observations use `linked_raw`.
+`contradictions` lists contradiction kinds on the route row (`["cancelled_and_graded"]` when a
+`cancelled` route also carries a `clean`, `loud`, or `silent` observation; `[]` otherwise,
+including `cancelled` with `interrupted`), without altering `route_status` or `outcome`.
+`agr list` and `agr tui` mark such an outcome with `?` (for example `clean?`, distinct from
+`!` on a mismatched receipt), `agr list` explains the mark (`outcome?:`) below the table, the
+detail pane adds `[contradicts cancelled route]`, and `agr show` / the detail modal name
+`Contradictions:` and the complete shell-quoted `agr close` commands (including `--state-dir`
+and target directory) that correct it (`--status done` if the route actually ran, or
+`--status switched --superseded-by <ROUTE_ID>` if another route replaced it on the same decision).
 
 - `agr tui [--repo NAME] [--agent AGENT] [--current-repo] [--limit N | --all] [--refresh-interval SEC] [--no-probe]`:
   interactive Textual terminal dashboard with two full-height `DataTable` views toggled with `u`
@@ -2196,7 +2215,8 @@ verified and model-reported counts:
 ### Claude Code native subagents (`Agent` tool)
 
 Claude Code `Agent` subagents are tracked from runtime-emitted hooks and runtime-written
-session state, never from model text. Every signal becomes an `agroute-agent-event-v1` record
+session state. The only model-written text they read is the route line in the first message of a
+subagent (see the table below). Every signal becomes an `agroute-agent-event-v1` record
 (`host = "claude"`, `agent_id`, `owner_session_id`, `event` = `started` or `ended`, `reason`
 = `completed`, `killed`, `failed` or `owner_gone`, `source`, `at`, `route_id`, `model`) in
 the owning repository's `<state_root>/routes.sqlite3` (the repository holding the `route_id`
@@ -2375,10 +2395,12 @@ A synchronous `Agent` call is its own launch and completion, so the hook cannot 
 earlier linked launch. Without a token it ends a route only when the call reports a model and
 exactly one open route in the session has that model and launch tool; a call that reports no
 model leaves every route open. Even then an unrelated synchronous `Agent` of the same model
-ends a planned route that was never launched, so such an end is model-reported. A background
-`Agent` launch (`run_in_background`) is never linked or ended by the hook: it returns before
-the agent runs, and tracking it needs the Claude Code tracker (#197). Its route shows `no
-linked launch` until then.
+ends a planned route that was never launched, so such an end is model-reported. A background `Agent` launch (`run_in_background` or
+`tool_response.status == "async_launched"`) is never ended by the hook: it returns before
+the agent runs, and tracking it uses the Claude Code tracker. Its route stays open until
+the agent finishes and an outcome is recorded. Wrong `completed` records from a launch
+without a route token cannot be filtered without guessing by session and timestamp, so
+only records linked by `route_id` are filtered.
 
 **Stop reconciliation.** `agr hook stop` (a `block` on Claude Code and Codex when
 `stop_hook_active` is false, a `continue` on Antigravity when idle) lists the coordinator's open
@@ -2397,7 +2419,7 @@ Failure modes and how they show (`agr list`, `agr tui`, snapshots):
 | Failure | What it looks like | What to do |
 | --- | --- | --- |
 | The model plans but never launches | `run_state = planned`, `run_evidence = model`; the Stop reminder says `no linked launch` | `agr close ROUTE_ID --status cancelled` |
-| The agent runs in the background (`run_in_background`) | The hook links nothing, so the route stays `planned` and the Stop reminder says `no linked launch` although the agent runs (the reminder names this case) | `howhard observe` or `agr close` when it finishes; runtime tracking is #197 |
+| The agent runs in the background (`run_in_background` or `async_launched`) | The hook records `started` and never `ended`; the route stays open until an outcome is recorded. Without a hook record the route stays `planned`. | `howhard observe` or `agr close` when it finishes |
 | The token was copied from another open route | The launch links to that other route, not the planned one | Launch once per route, with that route's own call |
 | The launch call was retyped, so the token is gone, and several routes match | The route stays unlinked (`planned`); the launch is not counted against any route | Launch once per route with the plan's call unchanged; close the stray route |
 | The launch used a different model than planned | No match by model; the route stays `planned` | Re-plan (`agr plan --replaces ROUTE_ID`) or close the route with `--status cancelled` |
@@ -2788,7 +2810,13 @@ continuation’s outcome with `howhard observe <TASK> <MODEL> <EFFORT> <OUTCOME>
 (omit the effort for a fixed-effort model), then run `agr close CONTINUATION_ID --obs <EXECUTION_ID>`
 against the continuation’s route store.
 Alternatively, link separately planned routes with `--from` and `--superseded-by`, or re-plan
-with `agr plan --replaces ROUTE_ID`. Abandoned plans use `--status cancelled`.
+with `agr plan --replaces ROUTE_ID`. Abandoned plans whose `decision_id` will not be reused use
+`--status cancelled`; `agr plan` (without `--replaces`) refuses to reuse a `decision_id` that
+already belongs to a `cancelled` route in the store or (checked before taking the usage lock via a
+zero-wait, non-writing read-only probe that skips busy, WAL-mode, damaged, missing, or unreadable
+stores) another registered store, and inside the usage lock checks only the own store.
+`agr close --status cancelled` warns when a graded observation already exists (including a
+previously linked raw observation) or a launch is linked.
 Closed routes no longer hold calibration as in-flight work; measured close credit may
 contribute within cleanly bounded quota intervals. Cancellation releases its reservation.
 
