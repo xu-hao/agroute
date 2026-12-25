@@ -2063,9 +2063,14 @@ and target directory) that correct it (`--status done` if the route actually ran
     and resets, and eligible/total pool models), and pressing `Enter` opens the full `Agent Usage &
     Eligibility` per-model breakdown modal.
   Enabled providers with missing, stale, failed, or expired usage are probed off the UI loop
-  automatically, with a 60-second retry cooldown counted from the end of the last check and one
-  probe in flight. `P` probes all
-  enabled providers immediately outside that cooldown; `p` remains the repository filter.
+  automatically, with a 60-second cooldown counted from the end of the last check and one
+  probe in flight. After an automatic check fails, the next one waits 60 seconds, then twice as long for
+  each further failure, at most 30 minutes, counted from the failure. The store keeps that count and the
+  login that failed in `probe.failures` and `probe.failed_login`. The wait ends at once after a success,
+  after a change of login (`CLAUDE_CONFIG_DIR`, `CODEX_HOME` or the home directory), and after an explicit
+  probe; a failure because of the login (an auth failure) never waits. The quotas view (`u`) names the next
+  automatic check in `#route-status` while one waits. `P` and `r` probe all enabled providers immediately,
+  outside the cooldown and any wait; `p` remains the repository filter.
   The display refreshes after a probe finishes. `--no-probe` disables these probes.
 - `agr list [--all] [--repo NAME] [--agent AGENT] [--model MODEL] [--state STATE] [--limit N] [--json]`:
   scriptable tabular or JSON view of the same route records (default `--limit 50`; `--all` removes

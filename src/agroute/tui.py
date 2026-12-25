@@ -19,7 +19,7 @@ from .decision_trace import build_decision_trace, render_decision_inputs, render
 from .message_log import read_agent_messages
 from .routes import DETAIL_FIELDS, OBSERVED_STATUSES, format_close_command, load_route_detail
 from .trust import shell_quote, shown_path
-from .validation import AgRouteError, displayable, registered_agents
+from .validation import AgRouteError, displayable, parse_timestamp, registered_agents
 
 App = None
 Text = None  # type: ignore[assignment,misc]
@@ -794,6 +794,15 @@ def _roles_for_agent(agent: str, role_filter: str) -> tuple[str, ...]:
     if role_filter == "host":
         return ("host",)
     return ("host",) if agent == role_filter else ("target",)
+
+
+def _automatic_check_wait(agents_info: dict) -> str:
+    """A status suffix naming the earliest automatic usage check that a failure makes wait, or "" when none waits."""
+    due = [(info["automatic_check_due"], name) for name, info in agents_info.items() if info.get("automatic_check_due")]
+    if not due:
+        return ""
+    when, name = min(due)
+    return f" · next automatic check: {name} {parse_timestamp(when).strftime('%H:%M UTC')}"
 
 
 def _agent_status_summary(agents_info: dict) -> str:
@@ -1690,7 +1699,7 @@ def build_app(
             Binding("a", "agent", "agent filter"),
             Binding("m", "model", "model filter"),
             Binding("s", "state", "state filter"),
-            Binding("r", "refresh", "refresh"),
+            Binding("r", "refresh_now", "refresh"),
             Binding("q", "quit", "quit"),
             Binding("question_mark", "keys", "keys"),
         ]
@@ -1903,6 +1912,11 @@ def build_app(
                 self._details.clear()
             self._details[row["route_id"]] = (shown, full)
             return full
+
+        def action_refresh_now(self) -> None:
+            """`r`: an explicit check of every provider, which a failed check's wait does not hold back (#362)."""
+            self._start_probe(True)
+            self.action_refresh()
 
         def action_probe(self) -> None:
             self._start_probe(True)
@@ -2239,6 +2253,9 @@ def build_app(
                 f"{agent_summary} · showing {self._visible_route_count}/{self._total_route_count} routes · "
                 f"read {snapshot.get('captured_at', '—')}"
             )
+            waiting = _automatic_check_wait(snapshot.get("agents") or {})
+            if self._view == "quotas" and waiting:
+                self._message = f"{agent_summary}{waiting}"
             status = self._main_widget("#route-status", Static)
             if status is not None:
                 status.update(self._message)

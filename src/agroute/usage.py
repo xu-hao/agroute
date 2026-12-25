@@ -49,6 +49,9 @@ RESERVATIONS_STORE_FORMAT = "agroute-reservations-v1"
 RESERVATION_TTL_SECONDS = 18000.0
 PROBE_TIMEOUT_SECONDS = 15
 REFRESH_ATTEMPTS = 2
+# An automatic check that failed waits this long, doubled with each further failure, up to the maximum (#362).
+AUTOMATIC_CHECK_SECONDS = 60.0
+AUTOMATIC_CHECK_MAX_SECONDS = 1800.0
 # Patch marker: the report covers every quota window the agent currently has.
 COMPLETE_REPORT = "complete_report"
 # `plan_reported_at` is stored as this scope without evidence, because an older release refuses a new key.
@@ -146,7 +149,10 @@ def _validate_window(win, where):
 
 def _validate_probe(raw, where):
     table(raw, where)
-    keys(raw, [], ["attempted_at", "succeeded_at", "failed_at", "error", "warnings"], where=where)
+    keys(
+        raw, [], ["attempted_at", "succeeded_at", "failed_at", "error", "warnings", "failures", "failed_login"],
+        where=where,
+    )
     result = {}
     for key in ("attempted_at", "succeeded_at", "failed_at"):
         if raw.get(key) is not None:
@@ -157,6 +163,12 @@ def _validate_probe(raw, where):
     if not isinstance(warnings, list) or any(not isinstance(value, str) for value in warnings):
         raise AgRouteError(f"{where}.warnings: expected warning strings")
     result["warnings"] = warnings
+    if raw.get("failures") is not None:
+        if type(raw["failures"]) is not int or raw["failures"] < 1:
+            raise AgRouteError(f"{where}.failures: expected a positive integer")
+        result["failures"] = raw["failures"]
+    if raw.get("failed_login") is not None:
+        result["failed_login"] = text(raw["failed_login"], f"{where}.failed_login", max_length=64)
     return result
 
 
@@ -1394,6 +1406,8 @@ def _reconcile_claude_access(state, probed=None):
     if failed_at and valid_at and parse_timestamp(valid_at) > parse_timestamp(failed_at):
         probe.pop("failed_at")
         probe.pop("error", None)
+        probe.pop("failures", None)
+        probe.pop("failed_login", None)
 
 
 def _claude_access_evidence_time(patch):
@@ -4098,6 +4112,8 @@ def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pendin
                                     warnings=patch.get("warnings", []))
             current["probe"].pop("error", None)
             current["probe"].pop("failed_at", None)
+            current["probe"].pop("failures", None)
+            current["probe"].pop("failed_login", None)
             seen_until = _latest(current["seen_until"], current.pop("late_until", None))
             current["seen_until"] = seen_until if seen_until and parse_timestamp(seen_until) > now_dt else None
         _clear_superseded_scoped_refresh_warning(agent, current)
@@ -4205,7 +4221,7 @@ def _builtin_probe_patch(name: str, cwd: Path, *, now=None) -> dict | None:
     return fn(cwd)
 
 
-def _record_probe_failure(config, name, exc, now, *, pending_refresh=None, contained=False):
+def _record_probe_failure(config, name, exc, now, *, pending_refresh=None, contained=False, automatic=False):
     """Persist a failed refresh; `contained` marks one owed only to optional scoped windows.
 
     A contained failure keeps the attempt time, which bounds repeats to one per freshness interval, and
@@ -4238,6 +4254,14 @@ def _record_probe_failure(config, name, exc, now, *, pending_refresh=None, conta
                 if share:
                     _write_shared_probe_cache(name, ag)
             return
+        if automatic and not isinstance(exc, AgRouteAuthError):
+            login = _agent_login_key(config, name)
+            continuing = _probe_failure_reason(ag) is not None and probe.get("failed_login") == login
+            probe["failures"] = (probe.get("failures", 0) if continuing else 0) + 1
+            probe["failed_login"] = login
+        else:
+            probe.pop("failures", None)
+            probe.pop("failed_login", None)
         probe.update(attempted_at=now_iso, failed_at=now_iso, error=str(exc)[:4096])
         if isinstance(exc, AgRouteAuthError):
             prev_auth = ag.get("auth") or {}
@@ -4261,8 +4285,26 @@ def _record_probe_failure(config, name, exc, now, *, pending_refresh=None, conta
             _write_shared_probe_cache(name, ag)
 
 
+def automatic_check_due(config, name: str, state: dict, now_dt) -> datetime | None:
+    """When the automatic check of `name` may run again after its stored failure, or None when it may run now.
+
+    Judged from the stored record, so every screen and process agrees. The wait starts at the failure: 60 seconds
+    after the first failure, doubled with each further one, at most 30 minutes. A failure of another login, and an
+    auth failure, do not wait.
+    """
+    probe = state.get("probe", {})
+    if not probe.get("failures") or _probe_failure_reason(state) is None:
+        return None
+    if probe.get("failed_login") != _agent_login_key(config, name):
+        return None
+    wait = min(AUTOMATIC_CHECK_MAX_SECONDS, AUTOMATIC_CHECK_SECONDS * 2 ** min(probe["failures"] - 1, 5))
+    due = parse_timestamp(probe["failed_at"]) + timedelta(seconds=wait)
+    return due if due > now_dt else None
+
+
 def probe_usage(
     config, agent=None, *, now=None, pending_refresh=None, contained=False, host=None, _probe_locked=False,
+    automatic=False,
 ):
     targets = [agent_id(agent, "agent")] if agent is not None else [
         name for name in registered_agents() if config.agents[name]["enabled"]
@@ -4273,14 +4315,14 @@ def probe_usage(
         if skip_lock:
             _probe_one_agent(
                 config, name, results, now=now, pending_refresh=pending_refresh,
-                contained=contained, host=host, single_agent=(agent is not None),
+                contained=contained, host=host, single_agent=(agent is not None), automatic=automatic,
             )
             continue
         with _acquire_usage_probe_locks(config, [name], accept_results=False) as locks:
             try:
                 _probe_one_agent(
                     config, name, results, now=now, pending_refresh=pending_refresh,
-                    contained=contained, host=host, single_agent=(agent is not None),
+                    contained=contained, host=host, single_agent=(agent is not None), automatic=automatic,
                 )
             finally:
                 if locks.is_locked(name):
@@ -4288,7 +4330,10 @@ def probe_usage(
     return results
 
 
-def _probe_one_agent(config, name, results, *, now=None, pending_refresh=None, contained=False, host=None, single_agent=False):
+def _probe_one_agent(
+    config, name, results, *, now=None, pending_refresh=None, contained=False, host=None, single_agent=False,
+    automatic=False,
+):
     if config.agents[name]["usage_probe_cmd"]:
         require_approval(config, f"agents.{name}.usage_probe_cmd")
     try:
@@ -4349,7 +4394,7 @@ def _probe_one_agent(config, name, results, *, now=None, pending_refresh=None, c
             exc = AgRouteError(f"usage probe: provider '{name}' failed: {exc}")
         _record_probe_failure(
             config, name, exc, now, pending_refresh=pending_refresh,
-            contained=contained and not isinstance(exc, AgRouteAuthError),
+            contained=contained and not isinstance(exc, AgRouteAuthError), automatic=automatic,
         )
         if single_agent or config.agents[name]["usage_probe_cmd"]:
             raise exc

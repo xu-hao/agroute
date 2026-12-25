@@ -59,6 +59,7 @@ from .usage import (
     active_reserved_credit_by_pool,
     apply_usage_patch,
     candidate_freshness_reason,
+    automatic_check_due,
     clear_usage,
     effective_agent_state,
     ensure_fresh_usage,
@@ -617,6 +618,9 @@ class Router:
                 "models": models_map,
             }
             agents_out[name] = state_for_output(agents_out[name])
+            due = automatic_check_due(self.config, name, store["agents"][name], now_dt)
+            if due is not None:
+                agents_out[name]["automatic_check_due"] = format_timestamp(due)
         return {
             "format": "agroute-usage-snapshot-v1",
             "evaluated_at": format_timestamp(now_dt),
@@ -705,7 +709,7 @@ class Router:
             scoped_only = False
             if not manual:
                 reason, scoped_only = _refresh_trigger(name, store["agents"][name], cfg, _now_utc(now))
-                if reason is None:
+                if reason is None or automatic_check_due(self.config, name, store["agents"][name], _now_utc(now)):
                     continue
                 with _acquire_usage_probe_locks(
                     self.config, [name], notify_wait=False, final_only=False, now=now
@@ -713,10 +717,13 @@ class Router:
                     now_dt = _now_utc(now)
                     store = read_store(self.config, now_dt)
                     reason, scoped_only = _refresh_trigger(name, store["agents"][name], cfg, now_dt)
-                    if reason is None or locks.reused_failure(name) is not None:
+                    waiting = automatic_check_due(self.config, name, store["agents"][name], now_dt)
+                    if reason is None or locks.reused_failure(name) is not None or waiting is not None:
                         continue
                     try:
-                        probe_usage(self.config, name, now=now, contained=scoped_only, _probe_locked=True)
+                        probe_usage(
+                            self.config, name, now=now, contained=scoped_only, _probe_locked=True, automatic=True,
+                        )
                     except AgRouteAuthError as exc:
                         locks.write_result(name, f"{name} authentication unavailable: {exc.auth_reason}", final=True)
                         continue
