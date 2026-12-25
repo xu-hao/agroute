@@ -2338,12 +2338,6 @@ def _validate_agent_routes(agent_states: dict[tuple[str, str], dict], records: _
     plan_by_route = {
         rec["route_id"]: rec for rec in records.plans if isinstance(rec.get("route_id"), str)
     }
-    recorded_routes = {
-        state["route_id"]
-        for state in agent_states.values()
-        if state.get("route_id") and not state.get("route_from_first_message")
-    }
-    candidates_by_route: dict[str, list[dict]] = {}
     for state in agent_states.values():
         route_id = state.get("route_id")
         if not route_id or not state.get("route_from_first_message"):
@@ -2358,16 +2352,6 @@ def _validate_agent_routes(agent_states: dict[tuple[str, str], dict], records: _
             or (owner_sess.get("host") is not None and owner_sess.get("host") != state.get("host"))
         ):
             state["route_id"] = None
-            continue
-        attached = records.subagent_by_route.get(route_id)
-        if (attached is not None and attached != state.get("agent_id")) or route_id in recorded_routes:
-            state["route_id"] = None
-            continue
-        candidates_by_route.setdefault(route_id, []).append(state)
-    for states in candidates_by_route.values():
-        if len(states) > 1:
-            for state in states:
-                state["route_id"] = None
 
 
 def _report_agents(agent_states, capture_root, state_root, repository_id, agents_out, agents_detail_out) -> None:

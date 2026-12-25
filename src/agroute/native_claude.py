@@ -9,8 +9,8 @@ Two sources feed `agroute-agent-event-v1` records (see `docs/reference.md`):
   notifications in the parent transcript, and the open `tasks` directory handle each live
   `claude` process holds under `$TMPDIR/claude-<uid>/<project>/<session>/tasks`.
 
-Only runtime-written fields are read, never model text. A format the tracker does not
-recognize yields no events.
+Only runtime-written fields are read, except for the first `user` record of `agent-<id>.jsonl`
+when reading its route token. A format the tracker does not recognize yields no events.
 """
 
 from __future__ import annotations
@@ -149,8 +149,10 @@ def _first_message_route_id(transcript: Path) -> tuple[str | None] | None:
             raw = handle.readline(_FIRST_LINE_MAX_BYTES)
     except OSError:
         return None
-    if not raw or not raw.endswith(b"\n"):
+    if not raw:
         return None
+    if not raw.endswith(b"\n"):
+        return (None,) if len(raw) == _FIRST_LINE_MAX_BYTES else None
     try:
         rec = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, ValueError):
