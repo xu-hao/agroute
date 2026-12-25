@@ -9,8 +9,8 @@ Two sources feed `agroute-agent-event-v1` records (see `docs/reference.md`):
   notifications in the parent transcript, and the open `tasks` directory handle each live
   `claude` process holds under `$TMPDIR/claude-<uid>/<project>/<session>/tasks`.
 
-Only runtime-written fields are read, never model text. A format the tracker does not
-recognize yields no events.
+Only runtime-written fields are read, except for the first `user` record of `agent-<id>.jsonl`
+when reading its route token. A format the tracker does not recognize yields no events.
 """
 
 from __future__ import annotations
@@ -28,6 +28,7 @@ from typing import BinaryIO
 
 from .files import atomic_write, expand_path, resolve_path
 from .liveness import _binary_base, _list_live_entries, process_start_time
+from .route_token import extract_route_token
 from .routes import AGENT_EVENT_FORMAT, _spool_dir
 from .source_reads import SourceReads, file_stamp, kept, listing
 from .validation import format_timestamp
@@ -45,6 +46,7 @@ _STATUS_RE = re.compile(r"<status>(completed|killed|failed)</status>")
 _META_NAME_RE = re.compile(r"^agent-([A-Za-z0-9_-]+)\.meta\.json$")
 _SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
 _READ_BUFFER_BYTES = 1 << 20
+_FIRST_LINE_MAX_BYTES = 1 << 20
 _CHECKPOINT_BYTES = 256 << 20
 _FINGERPRINT_BYTES = 4096  # how much of a transcript, ending at its saved offset, is digested
 _TEMP_FILE_RE = re.compile(r"tmp[a-z0-9_]{8}")  # the default name tempfile gives `atomic_write`'s files
@@ -71,11 +73,12 @@ def agent_event(
     at: str,
     reason: str | None = None,
     route_id: str | None = None,
+    route_source: str | None = None,
     model: str | None = None,
     host: str = "claude",
 ) -> dict:
     """Build one `agroute-agent-event-v1` record."""
-    return {
+    rec = {
         "format": AGENT_EVENT_FORMAT,
         "host": host,
         "agent_id": agent_id,
@@ -87,6 +90,9 @@ def agent_event(
         "route_id": route_id,
         "model": model,
     }
+    if route_source is not None:
+        rec["route_source"] = route_source
+    return rec
 
 
 def default_projects_dir() -> Path:
@@ -134,6 +140,29 @@ def _read_meta(path: Path) -> dict | None:
     if "finished" in raw and not isinstance(raw["finished"], bool):
         return None
     return raw
+
+
+def _first_message_route_id(transcript: Path) -> tuple[str | None] | None:
+    """Return `(route_id,)` from the first complete `user` record of `transcript`, or `None` if unreadable/incomplete."""
+    try:
+        with transcript.open("rb") as handle:
+            raw = handle.readline(_FIRST_LINE_MAX_BYTES)
+    except OSError:
+        return None
+    if not raw:
+        return None
+    if not raw.endswith(b"\n"):
+        return (None,) if len(raw) == _FIRST_LINE_MAX_BYTES else None
+    try:
+        rec = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        return (None,)
+    if not isinstance(rec, dict) or rec.get("type") != "user":
+        return (None,)
+    msg = rec.get("message")
+    if not isinstance(msg, dict):
+        return (None,)
+    return (extract_route_token(msg.get("content")),)
 
 
 def _meta_fields(meta: dict | None) -> dict | None:
@@ -454,6 +483,18 @@ class ClaudeNativeTracker:
                     continue
                 agent_id = name.group(1)
                 model = meta.get("model") if isinstance(meta.get("model"), str) else None
+                transcript_path = sub_dir / f"agent-{agent_id}.jsonl"
+                try:
+                    st = transcript_path.stat()
+                    file_id: tuple[int, int] | None = (st.st_dev, st.st_ino)
+                except OSError:
+                    file_id = None
+                kept_route = kept(
+                    ("claude-first-route", str(transcript_path)),
+                    file_id,
+                    lambda p=transcript_path: _first_message_route_id(p),
+                )
+                route_id = kept_route[0] if kept_route is not None else None
                 meta_at = meta_mtime or at
                 ended: tuple[str, str, str] | None = None
                 if meta.get("finished") is True:
@@ -476,7 +517,13 @@ class ClaudeNativeTracker:
                         written = _last_written(sub_dir, agent_id)
                         if written is not None and written < live[session]:
                             ended = ("owner_gone", SOURCE_PROCESS, _epoch_iso(live[session]))
-                common = {"agent_id": agent_id, "owner_session_id": session, "model": model}
+                common = {
+                    "agent_id": agent_id,
+                    "owner_session_id": session,
+                    "model": model,
+                    "route_id": route_id,
+                    "route_source": "first_message" if route_id is not None else None,
+                }
                 events.append(agent_event(event="started", source=SOURCE_META, at=meta_at, **common))
                 if ended is not None:
                     events.append(
