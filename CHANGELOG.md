@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Wait after a failed automatic usage check in `agr tui` (#362).**
+  After an automatic check fails, `agr tui` waits 60 seconds, then twice as long for each further failure in a row,
+  up to 30 minutes, instead of retrying every minute. A success or a change of login ends the wait, and `P`,
+  `agr candidates`, `agr plan` and `agr usage probe` check at once. The quotas view (`u`) shows when the next
+  automatic check is due. A login that has expired is still checked every minute.
 - **End a usage check when `agr tui` closes or agr is told to stop (#375).** Closing the screen (`q`,
   Ctrl-Q or an error) ends the usage check that it started, with the programs of that check, and
   stores no failure for it. SIGTERM and SIGHUP do the same for every `agr` command, and so does a

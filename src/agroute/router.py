@@ -61,6 +61,8 @@ from .usage import (
     candidate_freshness_reason,
     clear_usage,
     effective_agent_state,
+    automatic_wait,
+    failed_check_wait,
     ensure_fresh_usage,
     evaluate_agent_quota,
     evaluate_candidate_tier,
@@ -617,6 +619,9 @@ class Router:
                 "models": models_map,
             }
             agents_out[name] = state_for_output(agents_out[name])
+            due, _ = automatic_wait(self.config, name, store["agents"][name], now_dt)
+            if due is not None and cfg["enabled"]:
+                agents_out[name]["automatic_check_due"] = format_timestamp(due)
         return {
             "format": "agroute-usage-snapshot-v1",
             "evaluated_at": format_timestamp(now_dt),
@@ -688,11 +693,13 @@ class Router:
         return {"probed": probed, "warnings": [warning for state in probed.values() for warning in state.get("probe", {}).get("warnings", [])]}
 
     def tui_probe(self, manual=False, *, now=None):
-        """Probe enabled providers, restricting automatic attempts to stale data."""
+        """Probe enabled providers, restricting automatic attempts to stale data and to the wait after a failure."""
         from .usage import (
             _acquire_usage_probe_locks,
             _now_utc,
             _refresh_trigger,
+            automatic_wait,
+            failed_check_wait,
             format_refresh_failure_reason,
             read_store,
         )
@@ -705,7 +712,8 @@ class Router:
             scoped_only = False
             if not manual:
                 reason, scoped_only = _refresh_trigger(name, store["agents"][name], cfg, _now_utc(now))
-                if reason is None:
+                # Judged before the lock, and without creating the lock file: a wait that holds needs no check.
+                if reason is None or automatic_wait(self.config, name, store["agents"][name], _now_utc(now))[0]:
                     continue
                 with _acquire_usage_probe_locks(
                     self.config, [name], notify_wait=False, final_only=False, now=now
@@ -713,8 +721,10 @@ class Router:
                     now_dt = _now_utc(now)
                     store = read_store(self.config, now_dt)
                     reason, scoped_only = _refresh_trigger(name, store["agents"][name], cfg, now_dt)
-                    if reason is None or locks.reused_failure(name) is not None:
+                    due, failures = automatic_wait(self.config, name, store["agents"][name], now_dt)
+                    if reason is None or locks.reused_failure(name) is not None or due is not None:
                         continue
+                    # A failure of this check is dated when the check ends, and adds one to the failures in a row.
                     try:
                         probe_usage(self.config, name, now=now, contained=scoped_only, _probe_locked=True)
                     except AgRouteAuthError as exc:
@@ -730,10 +740,14 @@ class Router:
                             name,
                             format_refresh_failure_reason(name, read_store(self.config, refreshed_at)["agents"][name], refreshed_at, detail),
                             final=True,
+                            wait=None if scoped_only else failed_check_wait(now, failures + 1),
                         )
                         continue
                     except (AgRouteError, OSError) as exc:
-                        locks.write_result(name, str(exc), final=False)
+                        locks.write_result(
+                            name, str(exc), final=False,
+                            wait=None if scoped_only else failed_check_wait(now, failures + 1),
+                        )
                         continue
                     locks.write_result(name, None, final=True)
                 continue

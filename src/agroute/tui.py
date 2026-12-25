@@ -19,7 +19,7 @@ from .decision_trace import build_decision_trace, render_decision_inputs, render
 from .message_log import read_agent_messages
 from .routes import DETAIL_FIELDS, OBSERVED_STATUSES, format_close_command, load_route_detail
 from .trust import shell_quote, shown_path
-from .validation import AgRouteError, displayable, registered_agents
+from .validation import AgRouteError, displayable, parse_timestamp, registered_agents
 
 App = None
 Text = None  # type: ignore[assignment,misc]
@@ -794,6 +794,15 @@ def _roles_for_agent(agent: str, role_filter: str) -> tuple[str, ...]:
     if role_filter == "host":
         return ("host",)
     return ("host",) if agent == role_filter else ("target",)
+
+
+def _automatic_check_wait(agents_info: dict) -> str:
+    """The next automatic usage check that a failure makes wait, with the key that starts it now; "" when none waits."""
+    due = [(info["automatic_check_due"], name) for name, info in agents_info.items() if info.get("automatic_check_due")]
+    if not due:
+        return ""
+    when, name = min(due)
+    return f"next automatic check: {name} {parse_timestamp(when).strftime('%H:%M UTC')} (P: now)"
 
 
 def _agent_status_summary(agents_info: dict) -> str:
@@ -2241,6 +2250,10 @@ def build_app(
                 f"{agent_summary} · showing {self._visible_route_count}/{self._total_route_count} routes · "
                 f"read {snapshot.get('captured_at', '—')}"
             )
+            # A screen without probes never checks, so it names no automatic check.
+            waiting = _automatic_check_wait(snapshot.get("agents") or {}) if probe_factory is not None else ""
+            if self._view == "quotas" and waiting:
+                self._message = f"{waiting} · {self._message}"
             status = self._main_widget("#route-status", Static)
             if status is not None:
                 status.update(self._message)

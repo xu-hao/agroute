@@ -49,6 +49,8 @@ RESERVATIONS_STORE_FORMAT = "agroute-reservations-v1"
 RESERVATION_TTL_SECONDS = 18000.0
 PROBE_TIMEOUT_SECONDS = 15
 REFRESH_ATTEMPTS = 2
+AUTOMATIC_CHECK_SECONDS = 60.0
+AUTOMATIC_CHECK_MAX_SECONDS = 1800.0
 # Patch marker: the report covers every quota window the agent currently has.
 COMPLETE_REPORT = "complete_report"
 # `plan_reported_at` is stored as this scope without evidence, because an older release refuses a new key.
@@ -712,8 +714,8 @@ def _read_lock_record(handle) -> dict:
         return {}
 
 
-def _write_lock_record(handle, failure: str | None, *, final: bool) -> None:
-    record = {"id": uuid.uuid4().hex, "failure": failure, "final": final}
+def _write_lock_record(handle, failure: str | None, *, final: bool, wait: dict | None = None) -> None:
+    record = {"id": uuid.uuid4().hex, "failure": failure, "final": final, **(wait or {})}
     payload = json.dumps(record).encode("utf-8")
     if len(payload) > 65536:
         record["failure"] = failure[:4096] if failure else None
@@ -732,6 +734,52 @@ def _emit_wait_notice(agent_name: str) -> None:
             sys.stderr.flush()
 
 
+def failed_check_wait(now, count: int) -> dict:
+    """The lock-record fields of a failed check, dated when the check ends (#362)."""
+    return {"failed_at": format_timestamp(_now_utc(now)), "failures": count}
+
+
+def recorded_wait(record, now_dt):
+    """`(due, failures)` of the failed check that a usage lock record keeps: `due` is when the automatic check may run
+    again (None: now), `failures` the failures in a row (0: none). A damaged record, or one dated after now (a clock set
+    back), counts as none. The wait is 60 seconds, doubled per further failure, at most 30 minutes."""
+    failed_at = record.get("failed_at") if isinstance(record, dict) else None
+    failures = record.get("failures") if isinstance(record, dict) else None
+    if not (isinstance(failed_at, str) and type(failures) is int and failures > 0):
+        return None, 0
+    try:
+        failed_at = parse_timestamp(failed_at, "failed_at")
+    except (AgRouteError, *INVALID_TIME_ERRORS):
+        return None, 0
+    if failed_at > now_dt:
+        return None, 0
+    wait = min(AUTOMATIC_CHECK_MAX_SECONDS, AUTOMATIC_CHECK_SECONDS * 2 ** min(failures - 1, 5))
+    try:
+        due = failed_at + timedelta(seconds=wait)
+    except OverflowError:  # past the last representable time: the wait holds to the end of time
+        due = datetime.max.replace(tzinfo=timezone.utc)
+    return (due if due > now_dt else None), failures
+
+
+def automatic_wait(config, name: str, state, now_dt):
+    """`(due, failures)` of the wait of `name`, which counts only while the store still shows its failure (#362)."""
+    if _probe_failure_reason(state) is None:
+        return None, 0
+    return recorded_wait(read_usage_probe_record(config, name), now_dt)
+
+
+def read_usage_probe_record(config, name: str) -> dict:
+    """The record of the usage check lock of `name`, read without creating the lock file; {} if none is read."""
+    try:
+        path = _usage_probe_lock_path(config, name)
+        if path is None or not stat.S_ISREG(os.lstat(path).st_mode):
+            return {}
+        with open(path, "rb") as handle:
+            return _read_lock_record(handle)
+    except OSError:
+        return {}
+
+
 class _UsageProbeLocks:
     def __init__(self, handles: dict[str, object], shared_failures: dict[str, str]):
         self._handles = handles
@@ -743,10 +791,10 @@ class _UsageProbeLocks:
     def reused_failure(self, name: str) -> str | None:
         return self.shared_failures.get(name)
 
-    def write_result(self, name: str, failure: str | None, *, final: bool) -> None:
+    def write_result(self, name: str, failure: str | None, *, final: bool, wait: dict | None = None) -> None:
         handle = self._handles.get(name)
         if handle is not None:
-            _write_lock_record(handle, failure, final=final)
+            _write_lock_record(handle, failure, final=final, wait=wait)
 
 
 def _unlock_and_remove(handles: dict[str, object], locked_names: list[str], name: str) -> None:
@@ -2122,7 +2170,11 @@ def ensure_fresh_usage(config, targets, *, host=None, now=None, pending_refresh=
             _IN_REFRESH_LOOP.reset(token)
         for name in due:
             if name not in reused and locks.is_locked(name):
-                locks.write_result(name, failures.get(name), final=True)
+                failure = failures.get(name)
+                # The auth state that the failed check stored tells an auth failure apart from the others.
+                auth = _auth_failure_reason(name, final_store["agents"][name]) is not None
+                wait = failed_check_wait(now, 1) if failure and not auth else None
+                locks.write_result(name, failure, final=True, wait=wait)
         return final_store, failures
 
 
@@ -4279,14 +4331,19 @@ def probe_usage(
             )
             continue
         with _acquire_usage_probe_locks(config, [name], accept_results=False) as locks:
+            failed = None
             try:
-                _probe_one_agent(
+                failed = _probe_one_agent(
                     config, name, results, now=now, pending_refresh=pending_refresh,
                     contained=contained, host=host, single_agent=(agent is not None),
                 )
+            except AgRouteError as exc:
+                failed = exc
+                raise
             finally:
                 if locks.is_locked(name):
-                    locks.write_result(name, None, final=True)
+                    counts = failed is not None and not contained and not isinstance(failed, AgRouteAuthError)
+                    locks.write_result(name, None, final=True, wait=failed_check_wait(now, 1) if counts else None)
     return results
 
 
@@ -4355,3 +4412,4 @@ def _probe_one_agent(config, name, results, *, now=None, pending_refresh=None, c
         )
         if single_agent or config.agents[name]["usage_probe_cmd"]:
             raise exc
+        return exc
