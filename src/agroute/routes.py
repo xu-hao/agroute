@@ -1647,7 +1647,7 @@ def _combine_timed_and_scan(timed_cand: dict | None, scan_cand: dict | None) -> 
     return timed_cand if t_key >= s_key else scan_cand
 
 
-def _is_agy_launch_hook_source(source: str) -> bool:
+def _is_agy_launch_hook_source(source: str | None) -> bool:
     """Return True when source is an Antigravity PostToolUse invoke_subagent hook."""
     # Every invoke_subagent creates a new conversation; swarm add can bring one back.
     return source == "hook:PostToolUse:invoke_subagent"
@@ -1697,13 +1697,13 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
         source = str(rec.get("source") or "")
         reason = rec.get("reason")
         resumable = is_ended and reason == "completed" and rec.get("resumable") is True
+        rank_dt = _NO_TIME if not is_ended and _is_agy_launch_hook_source(source) else event_dt
         if not is_ended and source.startswith("hook:") and (
-            bucket["hook_start"] is None or event_dt >= bucket["hook_start"][0]
+            bucket["hook_start"] is None or rank_dt >= bucket["hook_start"][0]
         ):
-            bucket["hook_start"] = (event_dt, rec.get("owner_process"))
+            bucket["hook_start"] = (rank_dt, rec.get("owner_process"))
         raw_turn = rec.get("turn_seq")
         rec_turn = raw_turn if type(raw_turn) is int and raw_turn > 0 else None
-        rank_dt = datetime.min.replace(tzinfo=timezone.utc) if not is_ended and _is_agy_launch_hook_source(source) else event_dt
         time_rank = (rank_dt, is_ended)
         cand_rank = (rank_dt, is_ended, str(reason or ""), source)
 
@@ -2046,7 +2046,7 @@ def _agent_ends(records) -> tuple[dict, dict, dict]:
                 linked.setdefault(item["route_id"], set()).add(key)
             if item.get("event") == "ended":
                 ends.setdefault(key, []).append((item.get("at"), item.get("reason"), None))
-            elif item.get("event") == "started":
+            elif item.get("event") == "started" and not _is_agy_launch_hook_source(item.get("source")):
                 starts[key] = max(starts.get(key, _NO_TIME), _event_time(item.get("at")))
     for route_id, agent_id in _attached_agents(records):
         linked.setdefault(route_id, set()).update(by_id.get(agent_id, ()))
@@ -3060,8 +3060,6 @@ class _Store:
                 turn_txt, _, ev_name = (extra or "0:ended").partition(":")
                 t_num = int(turn_txt) if turn_txt.isdigit() else 0
                 rank = (_event_time(at), ev_name == "ended")
-                if ev_name == "started":
-                    self.agent_starts[ag_key] = max(self.agent_starts.get(ag_key, _NO_TIME), rank[0])
                 bucket = self.agent_buckets.setdefault(ag_key, [0, None, None])
                 if t_num > 0:
                     if t_num > bucket[0]:
@@ -3106,7 +3104,7 @@ class _Store:
             if db is None:
                 return
             facts = read_state_facts(db, self.untold)
-        for sequence, kind, route_id, at, _decision, _host, _target, _model, session, _agent, extra in self.untold:
+        for sequence, kind, route_id, at, _decision, host, _target, _model, session, agent, extra in self.untold:
             fact = facts.get(sequence, {})
             if kind in ("plan", "attach") and fact.get("owner") and route_id in self.plan_at:
                 plan_host, _, _, plan_session = self.plan_meta[self.plan_at[route_id][-1]]
@@ -3119,6 +3117,9 @@ class _Store:
                 ended = (extra or "0:ended").partition(":")[2] == "ended"
                 if ended:
                     self.agent_ends[sequence] = (at, fact.get("reason"), None)
+                elif not _is_agy_launch_hook_source(fact.get("source")):
+                    key = (host, agent)
+                    self.agent_starts[key] = max(self.agent_starts.get(key, _NO_TIME), _event_time(at))
                 if fact.get("hook") and route_id:
                     (self.hook_ended if ended else self.hook_started).add((route_id, at))
             elif kind == "close":

@@ -57,7 +57,8 @@ class World:
         self.cfg = self.repo / "agroute.toml"
         self.cfg.write_text(
             '[agents.claude]\nplan = "max_20x"\n'
-            '[[agents.claude.native_candidates]]\nmodel = "claude-opus-5-5"\neffort = "high"\n',
+            '[[agents.claude.native_candidates]]\nmodel = "claude-opus-5-5"\neffort = "high"\n'
+            '[[agents.agy.native_candidates]]\nmodel = "gemini-4-carbon-high"\neffort = "high"\n',
             encoding="utf-8",
         )
         self.router = Router(self.cfg, project=self.repo, include_user_config=False)
@@ -91,12 +92,15 @@ class World:
 
     # -- records ----------------------------------------------------------
 
-    def plan(self, *, session: str | None = None, pid: int | None = None, replaces: str | None = None) -> str:
+    def plan(self, *, session: str | None = None, pid: int | None = None, replaces: str | None = None,
+             host: str = "claude") -> str:
         self.planned += 1
         decision = f"{self.planned:064x}"
         route_id = self.router.plan(
-            "claude",
-            {"decision_id": decision, "chosen": {"model": "claude/claude-opus-5-5", "effort": "high"}},
+            host,
+            {"decision_id": decision, "chosen": {
+                "model": {"claude": "claude/claude-opus-5-5", "agy": "agy/gemini-4-carbon-high"}[host], "effort": "high",
+            }},
             prompt=f"task {self.planned}", session_id=session, pid=pid, replaces=replaces,
             now=PLAN_AT.format(*divmod(60 + self.planned, 60)),
         )["route_id"]
@@ -104,9 +108,9 @@ class World:
         return route_id
 
     def event(self, route_id, agent, event, *, reason=None, at=None, source="hook:SubagentStart",
-              session="s1", resumable=False) -> dict:
+              session="s1", resumable=False, host="claude") -> dict:
         record = {
-            "format": "agroute-agent-event-v1", "host": "claude", "agent_id": agent, "owner_session_id": session,
+            "format": "agroute-agent-event-v1", "host": host, "agent_id": agent, "owner_session_id": session,
             "event": event, "reason": reason, "source": source,
             "at": at or (RUN_AT if event == "started" else END_AT), "route_id": route_id, "model": None,
         }
@@ -884,6 +888,44 @@ def test_the_route_of_an_agent_seen_after_its_session_ended_is_read_at_every_lim
     for limit in (None, 0):
         counts = world.snapshot(limit=limit)["state_counts"]
         assert (counts["states"]["working"], counts["outside_agr"]["working"]) == (1, 0), limit
+
+
+def test_a_late_launch_answer_of_antigravity_does_not_start_a_new_run(world):
+    """The answer of invoke_subagent can come after its agent ended. swarm add can bring an agent back (#379)."""
+    dead, live = world.dead_process(), world.process()
+    cases = {  # settlement: (state, end not recorded, the starts after the recorded end as (second, tool, process))
+        "open": ("killed", False, [(3, "invoke_subagent", None)]),
+        "ended record": ("killed", False, [(3, "invoke_subagent", None)]),
+        "done": ("ungraded", False, [(3, "invoke_subagent", None)]),
+        "graded": ("clean", False, [(3, "invoke_subagent", None)]),
+        "graded, added again": ("clean", True, [(3, "swarm", dead)]),
+        "open, added again before the answer": ("working", False, [(2, "swarm", live), (3, "invoke_subagent", dead)]),
+    }
+    routes = {}
+    for number, (settlement, (_, _, starts)) in enumerate(cases.items()):
+        route = routes[settlement] = world.plan(host="agy", session=f"s{number}")
+        same = {"route_id": route, "agent": f"c{number}", "session": f"s{number}", "host": "agy"}
+        world.record(world.event(
+            **same, event="ended", reason="killed", at="2026-12-01T11:00:01Z",
+            source="hook:PostToolUse:manage_subagents",
+        ))
+        for second, tool, process in starts:
+            started = world.event(
+                **same, event="started", at=f"2026-12-01T11:00:0{second}Z", source=f"hook:PostToolUse:{tool}"
+            )
+            world.record({**started, "owner_process": process} if process else started)
+        if settlement == "ended record":
+            world.ended(route, "killed", ended_at="2026-12-01T11:00:01Z")
+        elif settlement == "done":
+            world.close(route, "done")
+        elif settlement.startswith("graded"):
+            world.grade(route, "clean")
+    everything = world.snapshot(limit=None)
+    assert world.snapshot(limit=0)["state_counts"] == everything["state_counts"]  # a bounded read loads fewer
+    rows = {row["route_id"]: row for row in everything["routes"]}
+    for settlement, (state, missing, _) in cases.items():
+        row = rows[routes[settlement]]
+        assert (row["state"], row["end_not_recorded"]) == (state, missing), settlement
 
 
 def test_a_resumed_session_counts_as_long_as_its_new_process_lives(world):
