@@ -605,6 +605,20 @@ def test_an_amended_grade_does_not_hide_an_agent_that_works_again(world, amendme
     assert world.state_of(route) == amendment["outcome"]
 
 
+@pytest.mark.parametrize("status, after", [("switched", "switched"), ("cancelled", "called_off"), ("done", "ungraded")])
+def test_a_close_does_not_hide_a_wrapped_worker_that_still_runs(world, status, after):
+    route = world.plan()
+    worker = world.process()
+    world.attach(route, worker_process=worker)
+    world.close(route, status)
+    for limit in (None, 0):  # a bounded read loads the closed route of a live worker too
+        doc = world.snapshot(limit=limit)
+        assert doc["state_counts"]["states"]["working"] == 1, limit
+        assert [row["state"] for row in doc["routes"] if row["route_id"] == route] == ["working"], limit
+    world.kill(worker["pid"])
+    assert world.state_of(route) == after
+
+
 def test_an_abandoned_agent_is_not_counted_as_running(world):
     route = abandoned_after_session_end(world)
     snap = world.snapshot()

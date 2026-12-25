@@ -2495,7 +2495,7 @@ def _plan_routes(c: _Correlation, plans: list[dict]) -> list[dict]:
         state = derive_state(
             contradictions=contradictions,
             busy=any(a["state"] == "running" for a in route_agents)
-            or (run_fields["run_state"], run_fields["run_source"]) == ("running", "process"),
+            or (worker_alive is True and not ended),  # work wins over a close
             grade=hh_outcome,
             close_status=str(close_rec["close_status"]) if close_rec is not None else None,
             launched=route_id in launched or bool(linked_agents),
@@ -3291,7 +3291,7 @@ class _Repository:
         store = self.store
         for route_id, facts in store.facts.items():
             worker = facts.get("worker")
-            if worker and not facts.get("ends") and route_id not in store.closed and alive(worker):
+            if worker and not facts.get("ends") and alive(worker):
                 self.selected.update(store.plan_at.get(route_id, ()))
 
     def unloaded_states(self, alive):
