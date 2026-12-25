@@ -347,7 +347,7 @@ async def test_tui_renders_separate_route_and_outcome_columns_and_done_review_ma
             now=now0,
         )
 
-    # Review-flagged route that subsequently completed cleanly -> ROUTE shows `done*`, OUTCOME shows `clean`.
+    # Review-flagged route that subsequently completed cleanly -> STATE shows `clean*`, OUTCOME shows `clean`.
     dec_rev_done = "e" * 64
     plan_rev_done = router.plan(
         "agy",
@@ -372,7 +372,7 @@ async def test_tui_renders_separate_route_and_outcome_columns_and_done_review_ma
         },
     )
 
-    # Active in-flight route -> ROUTE shows `routed`, OUTCOME shows `—`.
+    # A planned route -> STATE shows `planned`, OUTCOME shows `—`.
     dec_active = "f" * 64
     router.plan(
         "agy",
@@ -394,27 +394,27 @@ async def test_tui_renders_separate_route_and_outcome_columns_and_done_review_ma
         await settle(app, pilot)
         table = app.query_one("#routes", DataTable)
         col_labels = [str(col.label) for col in table.ordered_columns]
-        assert col_labels[:3] == ["ROUTE", "OUTCOME", "MODE"]
+        assert col_labels[:3] == ["STATE", "OUTCOME", "MODE"]
         assert table.row_count == 2
 
         rev_row = table.get_row(plan_rev_done["route_id"])
-        assert rev_row[0].plain == "done*"
+        assert rev_row[0].plain == "clean*"
         assert rev_row[1].plain == "clean"
 
-        # `?` help modal explains both ROUTE (agroute) and OUTCOME (howhard).
+        # `?` help modal explains the states, the route status (agroute) and OUTCOME (howhard).
         await pilot.press("question_mark")
         await pilot.pause()
         keys_text = str(app.screen.query_one("#show-body", Static).render())
-        assert "ROUTE" in keys_text and "OUTCOME" in keys_text
+        assert "STATE" in keys_text and "ROUTE STATUS" in keys_text and "OUTCOME" in keys_text
         assert "switched" in keys_text and "cancelled" in keys_text
         await pilot.press("escape")
         await pilot.pause()
 
-        # Filter by `done` in state picker ('s').
+        # Filter by `clean` in state picker ('s').
         await pilot.press("s")
         await pilot.pause()
         assert app.screen.query_one("#filter-query", Input) is not None
-        await pilot.press("d", "o", "n", "e")
+        await pilot.press("c", "l", "e", "a", "n")
         await pilot.pause()
         await pilot.press("enter")
         await pilot.pause()

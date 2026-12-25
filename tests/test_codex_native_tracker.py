@@ -1422,7 +1422,7 @@ async def test_tui_active_agents_and_strict_no_write_runtime_contract(codex_stat
         table = app.query_one("#routes", DataTable)
         await pilot.press("s")
         await pilot.pause()
-        app.screen.query_one("#filter-query", Input).value = "Active agents"
+        app.screen.query_one("#filter-query", Input).value = "Working"
         await pilot.pause()
         await pilot.press("enter")
         await pilot.pause()
@@ -1448,7 +1448,7 @@ async def test_tui_active_agents_and_strict_no_write_runtime_contract(codex_stat
         assert "ROUTED_TUI_LOG_BODY" in combined_modals
         assert "UNLINKED_TUI_LOG_BODY" in combined_modals
 
-        # Close the route and complete LIVE: with zero open plans left, UNLINKED_LIVE still shows in TUI Active agents.
+        # Close the route and complete LIVE: with zero open plans left, UNLINKED_LIVE still shows as working.
         router.close_route(rid, status="done", now="2026-12-13T00:10:00Z")
         codex_state.add_turn(LIVE, turn_id="t1", ordinal=2, status="completed", started_at=1797120060, completed_at=1797120600)
         before_writable = _snapshot_tree_state(codex_state.root)

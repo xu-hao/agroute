@@ -17,7 +17,10 @@ from .adapters import get_adapter
 from .config import FREE_PLAN
 from .decision_trace import build_decision_trace, render_decision_inputs, render_decision_trace
 from .message_log import read_agent_messages
-from .routes import DETAIL_FIELDS, OBSERVED_STATUSES, format_close_command, load_route_detail
+from .routes import (
+    CONTRADICTION_MEANINGS, DETAIL_FIELDS, GRADES, OBSERVED_STATUSES, STATE_MEANINGS, STATES,
+    format_close_command, load_route_detail, state_name,
+)
 from .trust import shell_quote, shown_path
 from .validation import AgRouteError, displayable, registered_agents
 
@@ -54,6 +57,7 @@ def _load_textual() -> bool:
     if App is None:
         try:
             import asyncio
+            from rich.table import Table as rich_table
             from rich.text import Text as rich_text
             from textual.app import App as textual_app, ComposeResult
             from textual.binding import Binding
@@ -88,6 +92,7 @@ def _load_textual() -> bool:
             OptionList=OptionList,
             Static=Static,
             Option=Option,
+            Table=rich_table,
         )
     return True
 
@@ -98,19 +103,34 @@ _MISSING = (
 )
 
 _COMPACT_TABLE_WIDTH = 80
+_MODE_TABLE_WIDTH = 88  # from here on the table also has room for MODE
 _COMPACT_MODEL_WIDTH = 10
 _COMPACT_LABEL_WIDTH = 4
 _WIDE_MODEL_WIDTH = 24
+# The longest state is `interrupted*`, the longest outcome with both marks `interrupted!?`.
+_STATE_WIDTH = 12
+_OUTCOME_WIDTH = 13
 
 
 def _flexible_widths(viewport_width: int) -> tuple[int, int]:
     """Grow MODEL to a useful cap, then give LABEL the remaining width."""
-    extra = max(0, viewport_width - _COMPACT_TABLE_WIDTH)
+    base = _MODE_TABLE_WIDTH if viewport_width >= _MODE_TABLE_WIDTH else _COMPACT_TABLE_WIDTH
+    extra = max(0, viewport_width - base)
     model_extra = min(extra, _WIDE_MODEL_WIDTH - _COMPACT_MODEL_WIDTH)
     return (
         _COMPACT_MODEL_WIDTH + model_extra,
         _COMPACT_LABEL_WIDTH + extra - model_extra,
     )
+
+
+def _route_columns(viewport_width: int) -> list[tuple[str, int]]:
+    """The route table's columns and widths; the compact ones fit 80 cells with no state or outcome cut."""
+    model_width, label_width = _flexible_widths(viewport_width)
+    columns = [
+        ("STATE", _STATE_WIDTH), ("OUTCOME", _OUTCOME_WIDTH), ("MODE", 6), ("REPO", 7), ("AGENT", 8),
+        ("MODEL", model_width), ("EFFORT", 5), ("LABEL", label_width), ("AGE", 5),
+    ]
+    return [c for c in columns if c[0] != "MODE" or viewport_width >= _MODE_TABLE_WIDTH]
 
 
 def _fitted_label_width(table: DataTable, row_count: int) -> int:
@@ -122,11 +142,10 @@ def _fitted_label_width(table: DataTable, row_count: int) -> int:
         return preferred
 
     columns = table.ordered_columns
-    label_index = 7
     fixed_render_width = sum(
         column.width
-        for index, column in enumerate(columns)
-        if index != label_index
+        for column in columns
+        if str(column.label) != "LABEL"
     ) + 2 * table.cell_padding * len(columns)
     available_width = table.size.width - table.scrollbar_size_vertical
     return max(1, min(preferred, available_width - fixed_render_width))
@@ -196,15 +215,9 @@ def _age(row: dict, now: datetime | None = None) -> str:
     return _elapsed(_moment(row.get("created_at")), now)
 
 
-_ROUTE_STYLES = {
-    "agent": "bold cyan",
-    "routed": "bold cyan",
-    "review": "bold yellow",
-    "stale": "dim",
-    "done": "bold green",
-    "done*": "bold yellow",
-    "switched": "bold dark_orange",
-    "cancelled": "dim",
+# Black on white, no tints: the word says the state; weight and one strong hue only draw the eye.
+_STATE_STYLES = {
+    "working": "bold", "waiting": "bold", "unknown": "bold", "failed": "bold red", "killed": "bold red",
 }
 
 _OUTCOME_STYLES = {
@@ -239,12 +252,29 @@ def _row_route_label(row: dict) -> str:
     return rs
 
 
-def _route_cell_label(row: dict) -> str:
-    """The `ROUTE` table cell: the route label, naming a waiting row in text (8 columns wide)."""
-    label = _row_route_label(row)
-    if row.get("run_state") != "waiting":
-        return label
-    return "rev/wait" if label == "review" else "waiting"
+def _row_state_label(row: dict) -> str:
+    """The `STATE` cell: the state, or `conflict` for contradicting records; `*` marks a route to review."""
+    if row.get("contradictions"):
+        return "conflict"
+    state = row.get("state")
+    if not state:
+        return "—"
+    review = "*" if row.get("needs_review") or row.get("cap_met") is False else ""
+    return f"{state_name(state)}{review}"
+
+
+def _state_style(row: dict) -> str | None:
+    return "bold red" if row.get("contradictions") else _STATE_STYLES.get(row.get("state"))
+
+
+def _state_text(row: dict) -> str:
+    """The state as the details give it, saying what the records lack or contradict."""
+    if row.get("contradictions"):
+        return f"conflict ({', '.join(row['contradictions'])})"
+    state = row.get("state")
+    if not state:
+        return "—"
+    return state_name(state) + (" (end not recorded)" if row.get("end_not_recorded") else "")
 
 
 def _row_outcome_label(row: dict) -> str:
@@ -260,8 +290,10 @@ def _row_outcome_label(row: dict) -> str:
 def _outcome_cell_label(row: dict, width: int | None = None) -> str:
     """The outcome as shown in a table: `!` marks a mismatched receipt and `?` marks a contradiction.
 
-    Within `width` the label is cut and the mark kept.
+    Within `width` the label is cut and the mark kept. An agent started outside agr has no outcome.
     """
+    if row.get("unrouted_agent"):
+        return "outside agr"
     label = _row_outcome_label(row)
     mark = (
         ("!" if row.get("outcome_source") == "mismatched_receipt" else "")
@@ -305,28 +337,37 @@ def _is_active_row(row: dict) -> bool:
     return rs in ("routed", "review")
 
 
-def _counts_as_running(row: dict) -> bool:
-    """Whether the header's running count includes this row.
-
-    The snapshot decides (`running_verified`), whatever the route's status, so the filter and the
-    count cannot drift apart. An unrouted agent is running by construction.
-    """
-    return bool(row.get("running_verified") or row.get("unrouted_agent"))
+def _is_live_row(row: dict) -> bool:
+    """A row that is working or waiting: listed however old, also when history is hidden."""
+    return row.get("state") in ("working", "waiting") or bool(row.get("running_verified"))
 
 
 def _row_matches_state(row: dict, needle: str) -> bool:
-    if needle == "active_agents":
-        return _counts_as_running(row)
-    rs = _row_route_status(row)
-    out = _row_outcome_label(row)
-    return needle in (
-        rs,
-        _row_route_label(row),
-        row.get("outcome"),
-        row.get("run_state"),
-        None if out == "—" else out,
-        row.get("status"),
-    )
+    """Whether the state filter `needle` selects `row`.
+
+    `s` offers the states, the contradiction kinds and `outside`. The states screen narrows to exactly
+    one of its counts: `planned:STATE`, `end:GRADE`, `contradiction:KIND` or `outside:STATE`.
+    """
+    scope, _, name = needle.rpartition(":")
+    planned = _row_route_status(row) is not None
+    if scope in ("planned", "end"):
+        return planned and row.get("state") == name and bool(row.get("end_not_recorded")) == (scope == "end")
+    if scope == "outside" or name == "outside":
+        return bool(row.get("unrouted_agent")) and name in ("outside", row.get("state"))
+    if name in CONTRADICTION_MEANINGS:
+        return name in (row.get("contradictions") or ())
+    if name in GRADES and not planned:
+        return _row_outcome_label(row) == name  # a graded receipt that agr did not plan
+    return row.get("state") == name
+
+
+def _state_filter_label(needle: str) -> str:
+    """A state filter as the header and the picker name it."""
+    scope, _, name = needle.rpartition(":")
+    if name == "outside":
+        return "Started outside agr"
+    suffix = {"end": ", end not recorded", "outside": ", outside agr"}.get(scope, "")
+    return state_name(name).capitalize() + suffix
 
 
 def _compact_cell(value: object, style: str | None = None, *, route_id: str = "") -> Text:
@@ -435,6 +476,55 @@ def _owner_session_summary(row: dict, *, compact: bool = False) -> str | None:
     return full
 
 
+def _shown(row: dict) -> tuple:
+    """What a listed row shows of its record; its details are read again when this changes."""
+    return tuple(row.get(key) for key in ("status", "route_status", "run_state", "state", "observed_at"))
+
+
+def _as_listed(full: dict, row: dict) -> dict:
+    """The full record with the state of the listed row, so that the table and the details agree."""
+    return {**full, **{key: row[key] for key in ("state", "end_not_recorded", "contradictions") if key in row}}
+
+
+def _main_numbers(counts: dict) -> str:
+    """The numbers on the top line. Agents started outside agr count as working or waiting, as listed."""
+    states, outside = counts.get("states") or {}, counts.get("outside_agr") or {}
+    shown = []
+    for name in ("working", "waiting", "finished", "exited", "failed", "killed", "unknown"):
+        count = states.get(name, 0) + outside.get(name, 0)
+        if count or name not in ("failed", "killed", "unknown"):
+            shown.append(f"{count} {name}")
+    if any((counts.get("contradictions") or {}).values()):
+        shown.append("! check records (S)")
+    return " · ".join(shown)
+
+
+def _state_options(counts: dict) -> list:
+    """The states screen: every state with its count, zeros too, then what is counted apart."""
+    states, missing = counts.get("states") or {}, counts.get("end_not_recorded") or {}
+    kinds, outside = counts.get("contradictions") or {}, counts.get("outside_agr") or {}
+
+    def line(key: str, name: str, count: int, meaning: str = ""):
+        grid = Table.grid(padding=(0, 1), expand=True)
+        grid.add_column(width=29, no_wrap=True)  # "Interrupted, end not recorded"
+        grid.add_column(width=5, justify="right")
+        grid.add_column(ratio=1)
+        grid.add_row(name, str(count), meaning)
+        return Option(grid, id=key)
+
+    return [
+        *(line(f"planned:{s}", state_name(s).capitalize(), states.get(s, 0), STATE_MEANINGS[s]) for s in STATES),
+        Option("End not recorded: graded, but the records hold no end", disabled=True),
+        *(line(f"end:{g}", f"{g.capitalize()}, end not recorded", missing.get(g, 0)) for g in GRADES),
+        Option("Records that contradict each other", disabled=True),
+        *(line(f"contradiction:{k}", state_name(k).capitalize(), kinds.get(k, 0), meaning)
+          for k, meaning in CONTRADICTION_MEANINGS.items()),
+        Option("Started outside agr", disabled=True),
+        *(line(f"outside:{s}", f"{state_name(s).capitalize()}, outside agr", outside.get(s, 0))
+          for s in ("working", "waiting")),
+    ]
+
+
 def _detail_text(row: dict) -> str:
     cap = "yes" if row.get("cap_met") is True else ("no" if row.get("cap_met") is False else "—")
     review = " · needs_review" if row.get("needs_review") else ""
@@ -469,7 +559,7 @@ def _detail_text(row: dict) -> str:
     eff_suffix = f" ({row['effort'] if row.get('effort') is not None else '—'})"
     launched = f" · launched as {row['actual_model']} (not as planned)" if row.get("model_mismatch") else ""
     return displayable(
-        f"run state: {_run_detail(row)}\n"
+        f"state: {_state_text(row)} · run state: {_run_detail(row)}\n"
         f"{row['route_id']} · route={route_lbl} · {row['execution_mode']} "
         f"({row['host_agent']} → {row['target_agent']}) · {shown_path(_repository_label(row['repository']))}\n"
         f"target: {row['qualified_model']}{eff_suffix}{launched} · type: {row['task_type']} · "
@@ -497,6 +587,7 @@ def _modal_detail(row: dict) -> str:
         f"Route ID: {row['route_id']}",
         f"Decision ID: {row.get('decision_id') or '—'}",
         f"Profile: {row.get('profile') or '—'}",
+        f"State: {_state_text(row)}",
         f"Route status (agroute): {route_lbl}",
         f"Status: {row['status']}",
         f"Execution mode: {row['execution_mode']}",
@@ -1641,6 +1732,42 @@ def build_app(
         def action_cancel(self) -> None:
             self.dismiss((False, None))
 
+    class States(ModalScreen[str | None]):
+        """Every state with its count; choosing one shows its agents."""
+
+        CSS = """
+        #states-list { height: 1fr; border: none; padding: 0 1; background: #ffffff; color: #111111; }
+        #states-list > .option-list--option-highlighted { background: #111111; color: #ffffff; }
+        #states-list > .option-list--option-disabled { color: #111111; text-style: bold; }
+        """
+        BINDINGS = [Binding("escape,q,S", "close", "close")]
+
+        def __init__(self, counts: dict) -> None:
+            super().__init__()
+            self.counts = counts
+
+        def compose(self) -> ComposeResult:
+            planned = sum(
+                sum(self.counts.get(part, {}).values()) for part in ("states", "end_not_recorded", "contradictions")
+            )
+            with Vertical(id="show", classes="wide"):
+                yield Label(f"Agent states · {planned} routes planned by agr", markup=False, id="states-title")
+                yield OptionList(id="states-list")
+                yield Static("Enter show these agents · Esc close", markup=False, id="show-keys", classes="status")
+
+        def on_mount(self) -> None:
+            self.query_one("#show", Vertical).styles.height = "94%"
+            options = self.query_one("#states-list", OptionList)
+            options.add_options(_state_options(self.counts))
+            options.highlighted = 0
+            options.focus()
+
+        def on_option_list_option_selected(self, event: OptionList.OptionSelected) -> None:
+            self.dismiss(event.option.id)
+
+        def action_close(self) -> None:
+            self.dismiss(None)
+
     class RouteTable(DataTable):
         BINDINGS = [
             Binding("d", "app.decision_trace", "decision trace", show=False),
@@ -1684,12 +1811,13 @@ def build_app(
             Binding("g", "messages", "agent messages"),
             Binding("u", "toggle_view", "quotas/routes"),
             Binding("H", "cycle_role_filter", "cycle quota role filter"),
-            Binding("h", "history", "hide/show observed"),
+            Binding("h", "history", "hide/show history"),
             Binding("p", "repository", "repository filter"),
             Binding("P", "probe", "probe"),
             Binding("a", "agent", "agent filter"),
             Binding("m", "model", "model filter"),
             Binding("s", "state", "state filter"),
+            Binding("S", "states", "states screen"),
             Binding("r", "refresh", "refresh"),
             Binding("q", "quit", "quit"),
             Binding("question_mark", "keys", "keys"),
@@ -1778,18 +1906,7 @@ def build_app(
                 return
             table.resize_callback = self._render_resized_table
             table.cell_padding = 1
-            model_width, label_width = _flexible_widths(table.size.width)
-            for label, width in (
-                ("ROUTE", 8),
-                ("OUTCOME", 8),
-                ("MODE", 6),
-                ("REPO", 8),
-                ("AGENT", 8),
-                ("MODEL", model_width),
-                ("EFFORT", 5),
-                ("LABEL", label_width),
-                ("AGE", 5),
-            ):
+            for label, width in _route_columns(table.size.width):
                 table.add_column(label, width=width)
             quotas.display = False
             quotas.cell_padding = 1
@@ -1861,14 +1978,15 @@ def build_app(
 
         def _needs_history(self) -> bool:
             """Whether active filters can match completed routes older than the bounded list read."""
-            return history_factory is not None and self._show_history and any(
-                (
-                    self._repository_filter,
-                    self._agent_filter,
-                    self._model_filter,
-                    # Running and waiting rows are in every list read, however old the route is.
-                    self._state_filter if self._state_filter not in ("active_agents", "waiting") else None,
-                )
+            if history_factory is None:
+                return False
+            # A state filter also shows rows that history hiding leaves out, except for working and
+            # waiting ones, which every list read holds however old the route is.
+            state = (self._state_filter or "").rpartition(":")[2]
+            if state not in ("", "working", "waiting", "outside"):
+                return True
+            return self._show_history and any(
+                (self._repository_filter, self._agent_filter, self._model_filter)
             )
 
         async def _read_history(self) -> None:
@@ -1889,10 +2007,10 @@ def build_app(
             """Load the full detail record of `row` once while the row displays the same state."""
             if row.get("unrouted_agent") or all(field in row for field in DETAIL_FIELDS):
                 return row
-            shown = (row.get("status"), row.get("route_status"), row.get("run_state"), row.get("observed_at"))
+            shown = _shown(row)
             held = self._details.get(row["route_id"])
             if held is not None and held[0] == shown:
-                return held[1]
+                return _as_listed(held[1], row)
             try:
                 full = await _off_loop(lambda: effective_detail_loader(row))
             except (AgRouteError, OSError, ValueError):
@@ -1902,7 +2020,7 @@ def build_app(
             if len(self._details) >= 256:
                 self._details.clear()
             self._details[row["route_id"]] = (shown, full)
-            return full
+            return _as_listed(full, row)
 
         def action_probe(self) -> None:
             self._start_probe(True)
@@ -1989,11 +2107,14 @@ def build_app(
             selected = self._selected_id()
             viewport = (table.scroll_x, table.scroll_y)
             all_rows = list(snapshot.get("routes") or [])
+            outside = self._unrouted_rows(snapshot)
             ordered = list(all_rows)
-            if self._state_filter == "active_agents":
-                ordered.extend(self._unrouted_rows(snapshot))
-            elif not self._show_history:
-                ordered = [row for row in ordered if _is_active_row(row)]
+            for row in outside:  # listed by their start, among the routes, which are newest first
+                started = str(row.get("created_at") or "")
+                at = next((i for i, other in enumerate(ordered) if str(other.get("created_at") or "") < started), None)
+                ordered.insert(len(ordered) if at is None else at, row)
+            if self._state_filter is None and not self._show_history:
+                ordered = [row for row in ordered if _is_active_row(row) or _is_live_row(row)]
             if self._repository_filter is not None:
                 ordered = [
                     row
@@ -2011,7 +2132,7 @@ def build_app(
                 completed = 0
                 visible = []
                 for row in ordered:
-                    if _is_active_row(row) or _counts_as_running(row):
+                    if _is_active_row(row) or _is_live_row(row):
                         visible.append(row)
                     elif completed < limit:
                         visible.append(row)
@@ -2019,39 +2140,38 @@ def build_app(
                 ordered = visible
 
             self._visible_route_count = len(ordered)
-            self._total_route_count = snapshot.get("route_count", len(all_rows)) + (
-                len(snapshot.get("unrouted_agents") or []) if self._state_filter == "active_agents" else 0
-            )
+            self._total_route_count = snapshot.get("route_count", len(all_rows)) + len(outside)
             self._rows = {row["route_id"]: row for row in ordered}
-            model_width, _ = _flexible_widths(table.size.width)
-            table.ordered_columns[5].width = model_width
-            table.ordered_columns[7].width = _fitted_label_width(table, len(ordered))
+            wanted = _route_columns(table.size.width)
+            if [str(c.label) for c in table.ordered_columns] != [label for label, _ in wanted]:
+                table.clear(columns=True)  # MODE comes or goes with the width
+                for label, width in wanted:
+                    table.add_column(label, width=width)
+            columns_by_label = {str(c.label): c for c in table.ordered_columns}
+            columns_by_label["MODEL"].width = _flexible_widths(table.size.width)[0]
+            columns_by_label["LABEL"].width = _fitted_label_width(table, len(ordered))
             table.virtual_size = table.virtual_size.with_width(
                 sum(column.get_render_width(table) for column in table.ordered_columns)
             )
             now = _moment(snapshot.get("captured_at")) or datetime.now(timezone.utc)
             rendered = {}
             for row in ordered:
-                rt_lbl = _row_route_label(row)
                 out_lbl = _row_outcome_label(row)
-                rendered[row["route_id"]] = (
-                    _compact_cell(
-                        _route_cell_label(row),
-                        style=_ROUTE_STYLES.get(rt_lbl),
-                        route_id=row["route_id"],
-                    ),
-                    _compact_cell(
-                        _outcome_cell_label(row),
+                cells = {
+                    "STATE": _compact_cell(_row_state_label(row), style=_state_style(row), route_id=row["route_id"]),
+                    "OUTCOME": _compact_cell(
+                        _outcome_cell_label(row, _OUTCOME_WIDTH),
                         style="bold red" if row.get("contradictions") else _OUTCOME_STYLES.get(out_lbl),
                     ),
-                    _compact_cell(row["execution_mode"]),
-                    _compact_cell(shown_path(_repository_label(row["repository"]))),
-                    _compact_cell(_agent_label(row)),
-                    _compact_cell(row["model"]),
-                    _compact_cell(_effort_label(row["effort"])),
-                    _compact_cell(row["label"]),
-                    _compact_cell(_age(row, now)),
-                )
+                    "MODE": _compact_cell(row["execution_mode"]),
+                    "REPO": _compact_cell(shown_path(_repository_label(row["repository"]))),
+                    "AGENT": _compact_cell(_agent_label(row)),
+                    "MODEL": _compact_cell(row["model"]),
+                    "EFFORT": _compact_cell(_effort_label(row["effort"])),
+                    "LABEL": _compact_cell(row["label"]),
+                    "AGE": _compact_cell(_age(row, now)),
+                }
+                rendered[row["route_id"]] = tuple(cells[label] for label, _ in wanted)
 
             existing = [str(row.key.value) for row in table.ordered_rows]
             existing_set = set(existing)
@@ -2192,15 +2312,6 @@ def build_app(
                 if status is not None:
                     status.update(self._message)
                 return
-            all_rows = list(snapshot.get("routes") or [])
-            routed_count = snapshot.get("routed_count", 0)
-            running_verified = snapshot.get("running_verified_count", 0)
-            running_reported = snapshot.get("running_reported_count", 0)
-            waiting = snapshot.get("waiting_count", 0)
-            need_outcome = sum(
-                1 for row in all_rows if _is_active_row(row) and row.get("run_state") not in ("running", "waiting")
-            )
-            observed_count = snapshot.get("observed_count", 0)
             history = "shown · h hide" if self._show_history else "hidden · h show"
             repository = "all repos"
             if self._repository_filter is not None:
@@ -2217,7 +2328,7 @@ def build_app(
                 )
             agent = self._agent_filter or "all agents"
             model = self._model_filter or "all models"
-            state = "Active agents" if self._state_filter == "active_agents" else (self._state_filter or "all states")
+            state = _state_filter_label(self._state_filter) if self._state_filter else "all states"
             subject = self._main_widget("#route-subject", Static)
             if subject is not None:
                 if self._view == "quotas":
@@ -2229,9 +2340,8 @@ def build_app(
                 else:
                     subject.update(
                         f"MACHINE │ AGROUTE │ [ROUTES] · quotas (u) │ "
-                        f"{routed_count} routed · {running_verified} running · {running_reported} reported · "
-                        f"{waiting} waiting · {need_outcome} need outcome · {observed_count} observed · "
-                        f"{shown_path(repository)} · {agent} · {model} · {state} · observed {history}"
+                        f"{_main_numbers(snapshot.get('state_counts') or {})} · "
+                        f"{shown_path(repository)} · {agent} · {model} · {state} · history {history}"
                     )
             agent_summary = _agent_status_summary(snapshot.get("agents") or {})
             self._message = (
@@ -2274,12 +2384,12 @@ def build_app(
             if row.get("unrouted_agent"):
                 self._stop_detail_timer()
                 detail_widget.update(
-                    f"{row['target_agent']} agent {row['agent_id']} · running · g message log"
+                    f"{row['target_agent']} agent {row['agent_id']} · {row['state']} · "
+                    f"started outside agr · g message log"
                 )
                 return
-            shown = (row.get("status"), row.get("route_status"), row.get("run_state"), row.get("observed_at"))
             held = self._details.get(row["route_id"])
-            full_row = held[1] if (held is not None and held[0] == shown) else row
+            full_row = _as_listed(held[1], row) if (held is not None and held[0] == _shown(row)) else row
             detail_widget.update(_detail_text(full_row))
             self._stop_detail_timer()
             if not all(field in full_row for field in DETAIL_FIELDS):
@@ -2359,7 +2469,11 @@ def build_app(
             row = self._selected()
             if row is not None:
                 if row.get("unrouted_agent"):
-                    self.push_screen(Show("Agent details", f"Agent: {row['agent_id']}\nHost: {row['target_agent']}\nState: running\nPress g for message log."))
+                    self.push_screen(Show(
+                        "Agent details",
+                        f"Agent: {row['agent_id']}\nHost: {row['target_agent']}\nState: {row['state']}\n"
+                        f"Started outside agr\nPress g for message log.",
+                    ))
                     return
                 self._stop_detail_timer()
                 eff_suffix = f" ({row['effort'] if row.get('effort') is not None else '—'})"
@@ -2413,7 +2527,7 @@ def build_app(
                 return []
             rows = list(self._snapshot.get("routes") or []) + self._unrouted_rows(self._snapshot)
             if not self._show_history:
-                rows = [r for r in rows if _is_active_row(r) or _counts_as_running(r)]
+                rows = [r for r in rows if _is_active_row(r) or _is_live_row(r)]
             return rows
 
         @staticmethod
@@ -2429,8 +2543,10 @@ def build_app(
                 "agent_id": a["agent_id"], "owner_session_id": a.get("owner_session_id"),
                 "model": a.get("model") or "—", "qualified_model": a.get("model") or "—",
                 "effort": None, "label": f"agent {a['agent_id']}",
-                "created_at": a.get("at"), "run_state": "running", "running_verified": True,
-            } for a in snapshot.get("unrouted_agents") or []]
+                "created_at": a.get("at"), "state": state,
+                "run_state": "running" if state == "working" else state, "running_verified": state == "working",
+            } for state, key in (("working", "unrouted_agents"), ("waiting", "waiting_unrouted_agents"))
+                for a in snapshot.get(key) or []]
 
         async def action_repository(self) -> None:
             await self._read_history()
@@ -2529,43 +2645,32 @@ def build_app(
             await self._read_history()
             if not self.is_running:
                 return
-            states: set[str] = set()
-            for row in self._filter_rows():
-                rs = _row_route_status(row)
-                if rs:
-                    states.add(rs)
-                out = _row_outcome_label(row)
-                if out != "—":
-                    states.add(out)
-            states.update(
-                (
-                    "routed",
-                    "review",
-                    "stale",
-                    "waiting",
-                    "done",
-                    "switched",
-                    "cancelled",
-                    "clean",
-                    "loud",
-                    "silent",
-                    "interrupted",
-                    "unscored",
-                )
-            )
-            if self._state_filter is not None and self._state_filter != "active_agents":
-                states.add(self._state_filter)
-            choices = [(st, st) for st in sorted(states)]
-            choices.insert(0, ("active_agents", "Active agents"))
+            choices = [(name, _state_filter_label(name)) for name in (*STATES, *CONTRADICTION_MEANINGS, "outside")]
+            current = self._state_filter
+            if current is not None and current not in dict(choices):
+                choices.append((current, _state_filter_label(current)))
             self.push_screen(
                 FilterPicker(
-                    "Route / run / outcome filter",
+                    "State filter",
                     "All states",
                     choices,
-                    self._state_filter,
+                    current,
                 ),
                 self._apply_state_filter,
             )
+
+        def action_states(self) -> None:
+            if self._snapshot is None:
+                return
+
+            def chosen(value: str | None) -> None:
+                if value is None or not self.is_running:
+                    return
+                if self._view != "routes":
+                    self.action_toggle_view()
+                self._apply_state_filter((True, value))
+
+            self.push_screen(States(self._snapshot.get("state_counts") or {}), chosen)
 
         def _apply_state_filter(
             self, result: tuple[bool, str | None] | None
@@ -2592,22 +2697,14 @@ def build_app(
                 Show(
                     "Keys",
                     "\n".join(lines)
-                    + "\n\nROUTE (agroute lifecycle):"
-                    + "\n  routed      planned route in flight, awaiting completion"
-                    + "\n  review      planned route in flight with silent-risk review required"
-                    + "\n  waiting     routed, and its worker is waiting (see RUN STATE); rev/wait is the same for review"
-                    + "\n  stale       session ended or owning process exited before outcome or agr close"
-                    + "\n  done/done*  route finished (done* preserves needs_review / cap_met=false)"
-                    + "\n  switched    route handed off mid-task via model switch (agr close --status switched)"
-                    + "\n  cancelled   planned route declined or abandoned before execution (agr close --status cancelled)"
-                    + "\n  —           unplanned howhard receipt or standalone raw observation"
-                    + "\n  Active agents  running routed and unlinked native workers"
-                    + "\n\nRUN STATE (each open route is running, waiting, or needs an outcome):"
-                    + "\n  running     continues on its own, also while its own background task is open"
-                    + "\n  waiting     stopped but resumable; needs a message or an outcome"
-                    + "\n  ended       killed, owner gone, route settled, or not known to be resumable"
-                    + "\n  planned     no launch linked"
-                    + "\n  need outcome  open routes neither running nor waiting"
+                    + "\n\nSTATE (one per agent; S shows every state with its count):"
+                    + "".join(f"\n  {state_name(s):12} {meaning}" for s, meaning in STATE_MEANINGS.items())
+                    + "\n  conflict     records that contradict each other; counted apart from the states"
+                    + "\n  —            a howhard receipt or raw observation that agr did not plan"
+                    + "\n  *            the route needs review (needs_review or cap_met=false)"
+                    + "\n  outside agr  an agent started outside agr, listed while it works or waits"
+                    + "\n\nROUTE STATUS (in the details; agroute's lifecycle): routed, review, stale, done,"
+                    + "\n  switched or cancelled. The run state there also says how it is known."
                     + "\n\nOUTCOME (howhard observation):"
                     + "\n  clean       observed execution completed without rework or escaped defect"
                     + "\n  loud        observed execution required caught rework/retry"

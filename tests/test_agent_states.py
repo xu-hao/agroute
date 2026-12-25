@@ -1,0 +1,769 @@
+"""Behavioral tests for the one state of every agent (#353)."""
+
+from __future__ import annotations
+
+import asyncio
+from collections import Counter
+import io
+import json
+import subprocess
+import sys
+
+import pytest
+
+from agroute import Router, adapters
+from agroute.cli import main
+from agroute.liveness import capture_process_identity
+from agroute.route_store import ROUTE_ENDED_FORMAT, append_route_records
+from agroute.routes import ROUTE_ATTACH_FORMAT
+from tui_helpers import settle
+
+textual = pytest.importorskip("textual", reason="the TUI dependency is not installed")
+from textual.geometry import Region  # noqa: E402
+from textual.widgets import DataTable, Input, OptionList, Static  # noqa: E402
+
+from agroute.tui import build_app  # noqa: E402
+
+STATES = (
+    "planned", "working", "waiting", "unknown", "finished", "exited", "failed", "killed", "clean", "loud",
+    "silent", "interrupted", "ungraded", "switched", "abandoned", "called_off", "cancelled", "replaced", "expired",
+)
+GRADES = ("clean", "loud", "silent", "interrupted")
+
+PLAN_AT = "2026-12-01T10:01:{:02d}Z"
+RUN_AT = "2026-12-01T11:00:00Z"
+END_AT = "2026-12-01T11:05:00Z"
+CLOSE_AT = "2026-12-01T12:00:00Z"
+GRADE_AT = "2026-12-01T12:00:00+00:00"
+AFTER_GRADE = "2026-12-01T13:00:00Z"
+
+
+def name_of(state: str) -> str:
+    return state.replace("_", " ")
+
+
+class World:
+    """One repository with agr routes, plus what the hooks recorded and what the runtime scan sees."""
+
+    def __init__(self, tmp_path, monkeypatch, capsys):
+        self.monkeypatch, self.capsys = monkeypatch, capsys
+        self.repo = tmp_path / "repo"
+        (self.repo / ".git" / "howhard").mkdir(parents=True)
+        self.cfg = self.repo / "agroute.toml"
+        self.cfg.write_text(
+            '[agents.claude]\nplan = "max_20x"\n'
+            '[[agents.claude.native_candidates]]\nmodel = "claude-opus-5-5"\neffort = "high"\n',
+            encoding="utf-8",
+        )
+        self.router = Router(self.cfg, project=self.repo, include_user_config=False)
+        self.router.usage_set(
+            "claude", session_used_pct=10.0, session_reset_at="2026-12-01T15:00:00Z",
+            weekly_used_pct=10.0, weekly_reset_at="2026-12-07T00:00:00Z", now="2026-12-01T10:00:00Z",
+        )
+        self.root = self.router.config.state_root
+        self.decisions: dict[str, str] = {}
+        self.runtime: list[dict] = []
+        self.processes: list[subprocess.Popen] = []
+        self.planned = 0
+        world = self
+
+        class Tracker:
+            def scan(self, owner_sessions):
+                return [dict(event) for event in world.runtime]
+
+        monkeypatch.setattr(
+            type(adapters.get_adapter("claude")), "native_agent_tracker", lambda self: Tracker(), raising=False
+        )
+
+    def stop(self) -> None:
+        for process in self.processes:
+            process.kill()
+            process.wait()
+
+    # -- records ----------------------------------------------------------
+
+    def plan(self, *, session: str | None = None) -> str:
+        self.planned += 1
+        decision = f"{self.planned:064x}"
+        route_id = self.router.plan(
+            "claude",
+            {"decision_id": decision, "chosen": {"model": "claude/claude-opus-5-5", "effort": "high"}},
+            prompt=f"task {self.planned}", session_id=session, now=PLAN_AT.format(self.planned),
+        )["route_id"]
+        self.decisions[route_id] = decision
+        return route_id
+
+    def event(self, route_id, agent, event, *, reason=None, at=None, source="hook:SubagentStart",
+              session="s1", resumable=False) -> dict:
+        record = {
+            "format": "agroute-agent-event-v1", "host": "claude", "agent_id": agent, "owner_session_id": session,
+            "event": event, "reason": reason, "source": source,
+            "at": at or (RUN_AT if event == "started" else END_AT), "route_id": route_id, "model": None,
+        }
+        if resumable:
+            record["resumable"] = True
+        return record
+
+    def record(self, *records) -> None:
+        append_route_records(self.root, list(records))
+
+    def see(self, *events) -> None:
+        self.runtime.extend(events)
+
+    def attach(self, route_id, **fields) -> None:
+        self.record({"format": ROUTE_ATTACH_FORMAT, "route_id": route_id, "attached_at": RUN_AT, **fields})
+
+    def ended(self, route_id, reason, **fields) -> None:
+        self.record({"format": ROUTE_ENDED_FORMAT, "route_id": route_id, "ended_at": END_AT, "reason": reason, **fields})
+
+    def grade(self, route_id, outcome) -> None:
+        row = {
+            "id": f"obs-{route_id}", "decision_id": self.decisions[route_id], "model": "claude/claude-opus-5-5",
+            "effort": "high", "outcome": outcome, "observed_at": GRADE_AT,
+        }
+        with (self.repo / ".git" / "howhard" / "outcomes.jsonl").open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row) + "\n")
+
+    def close(self, route_id, status) -> None:
+        self.router.close_route(route_id, status=status, now=CLOSE_AT)
+
+    def session_end(self, session: str) -> None:
+        payload = {"session_id": session, "cwd": str(self.repo), "reason": "exit"}
+        self.monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+        assert main(["hook", "session-end", "--host", "claude", "--config", str(self.cfg), "--no-user-config"]) == 0
+        self.capsys.readouterr()
+
+    def process(self) -> dict:
+        process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+        self.processes.append(process)
+        return capture_process_identity(process.pid)
+
+    def dead_process(self) -> dict:
+        identity = self.process()
+        self.processes[-1].kill()
+        self.processes[-1].wait()
+        return identity
+
+    # -- reads ------------------------------------------------------------
+
+    def snapshot(self, limit=None) -> dict:
+        return self.router.snapshot(all_repos=False, limit=limit)
+
+    def cli(self, *args) -> str:
+        assert main([*args, "--current-repo", "--config", str(self.cfg), "--no-user-config"]) == 0
+        return self.capsys.readouterr().out
+
+
+@pytest.fixture
+def world(tmp_path, monkeypatch, capsys):
+    made = World(tmp_path, monkeypatch, capsys)
+    yield made
+    made.stop()
+
+
+# -- the table of cases ------------------------------------------------------
+
+
+def _started_and_ended(w, route_id, agent, reason="completed", **fields):
+    w.record(w.event(route_id, agent, "started", **fields), w.event(route_id, agent, "ended", reason=reason, **fields))
+
+
+def planned(w):
+    return w.plan()
+
+
+def working_seen_by_the_runtime(w):
+    route = w.plan(session="s1")  # the runtime scan reads the sessions that routes name
+    w.see(w.event(route, "run-1", "started", source="state:subagent-meta"))
+    return route
+
+
+def working_by_a_start_record(w):
+    route = w.plan()
+    w.record(w.event(route, "run-2", "started"))
+    return route
+
+
+def working_wrapped_worker(w):
+    route = w.plan()
+    w.attach(route, worker_process=w.process())
+    return route
+
+
+def graded_then_works_again(w):
+    route = w.plan()
+    _started_and_ended(w, route, "again-1")
+    w.grade(route, "clean")
+    w.see(w.event(route, "again-1", "started", at=AFTER_GRADE, source="state:subagent-meta"))
+    return route
+
+
+def graded_then_restarted_by_a_hook(w):
+    route = w.plan()
+    _started_and_ended(w, route, "again-2")
+    w.grade(route, "loud")
+    w.record(w.event(route, "again-2", "started", at=AFTER_GRADE))
+    return route
+
+
+def closed_while_still_running(w):
+    route = w.plan()
+    w.record(w.event(route, "run-3", "started"))
+    w.close(route, "done")
+    return route
+
+
+def one_of_two_agents_still_works(w):
+    """A second, foreground launch finished, so its hook wrote an ended record for the route."""
+    route = w.plan()
+    source = "hook:PostToolUse:Agent"
+    w.record(
+        w.event(route, "first", "started"),
+        w.event(route, "second", "started", at=END_AT, source=source),
+        w.event(route, "second", "ended", at=END_AT, reason="completed", source=source),
+    )
+    w.ended(route, "completed")
+    return route
+
+
+def waiting(w):
+    route = w.plan(session="s1")
+    w.see(w.event(route, "wait-1", "ended", reason="completed", source="state:conversation", resumable=True))
+    return route
+
+
+def unknown(w):
+    route = w.plan()
+    w.attach(route, subagent_id="reported-only")
+    return route
+
+
+def finished(w):
+    route = w.plan()
+    _started_and_ended(w, route, "done-1")
+    return route
+
+
+def finished_in_the_foreground(w):
+    route = w.plan()
+    _started_and_ended(w, route, "done-2", source="hook:PostToolUse:Agent", at=END_AT)
+    w.ended(route, "completed")
+    return route
+
+
+def exited_with_status_zero(w):
+    route = w.plan()
+    w.attach(route, worker_process=w.dead_process())
+    w.ended(route, "cli_exit", exit_code=0)
+    return route
+
+
+def exited_without_an_end_record(w):
+    route = w.plan()
+    w.attach(route, worker_process=w.dead_process())
+    return route
+
+
+def exited_closed_by_its_parent(w):
+    route = w.plan()
+    w.attach(route, subagent_id="closed-child")
+    w.ended(route, "agent_close")
+    return route
+
+
+def failed_with_an_error_status(w):
+    route = w.plan()
+    w.attach(route, worker_process=w.dead_process())
+    w.ended(route, "cli_exit", exit_code=1)
+    return route
+
+
+def failed_agent(w):
+    route = w.plan()
+    _started_and_ended(w, route, "fail-1", "failed")
+    return route
+
+
+def killed_agent(w):
+    route = w.plan()
+    _started_and_ended(w, route, "kill-1", "killed")
+    return route
+
+
+def killed_by_a_signal(w):
+    route = w.plan()
+    w.attach(route, worker_process=w.dead_process())
+    w.ended(route, "cli_exit", exit_code=-15)
+    return route
+
+
+def graded(outcome):
+    def arrange(w):
+        route = w.plan()
+        _started_and_ended(w, route, f"graded-{outcome}")
+        w.grade(route, outcome)
+        return route
+
+    return arrange
+
+
+def graded_without_a_recorded_end(w):
+    route = w.plan()
+    w.record(w.event(route, "lost-end", "started"))
+    w.grade(route, "clean")
+    return route
+
+
+def graded_without_any_record(w):
+    route = w.plan()
+    w.grade(route, "silent")
+    return route
+
+
+def cancelled_but_interrupted(w):
+    route = w.plan()
+    w.attach(route, subagent_id="stopped-early")
+    w.close(route, "cancelled")
+    w.grade(route, "interrupted")
+    return route
+
+
+def ungraded(w):
+    route = w.plan()
+    _started_and_ended(w, route, "no-grade")
+    w.close(route, "done")
+    return route
+
+
+def switched(w):
+    route = w.plan()
+    _started_and_ended(w, route, "switch-1")
+    w.close(route, "switched")
+    return route
+
+
+def abandoned_after_session_end(w):
+    """The stored start record stays, the session ended, and the runtime scan cannot see it."""
+    route = w.plan(session="session-end-1")
+    w.record(w.event(route, "left-1", "started", session="session-end-1"))
+    w.session_end("session-end-1")
+    return route
+
+
+def abandoned_after_the_agent_finished(w):
+    route = w.plan(session="session-end-2")
+    _started_and_ended(w, route, "left-2", session="session-end-2")
+    w.session_end("session-end-2")
+    return route
+
+
+def abandoned_planning_process_gone(w):
+    route = w.plan()
+    w.attach(route, subagent_id="orphan")
+    w.attach(route, owner_process=w.dead_process())
+    return route
+
+
+def abandoned_runtime_says_owner_gone(w):
+    route = w.plan(session="s1")
+    w.see(
+        w.event(route, "left-3", "started", source="state:subagent-meta"),
+        w.event(route, "left-3", "ended", reason="owner_gone", source="state:process"),
+    )
+    return route
+
+
+def called_off(w):
+    route = w.plan()
+    w.attach(route, subagent_id="started-then-cancelled")
+    w.close(route, "cancelled")
+    return route
+
+
+def cancelled(w):
+    route = w.plan()
+    w.close(route, "cancelled")
+    return route
+
+
+def replaced(w):
+    route = w.plan()
+    w.close(route, "switched")
+    return route
+
+
+def expired_session_ended(w):
+    route = w.plan(session="session-end-3")
+    w.session_end("session-end-3")
+    return route
+
+
+def expired_planning_process_gone(w):
+    route = w.plan()
+    w.attach(route, owner_process=w.dead_process())
+    return route
+
+
+def cancelled_and_graded(w):
+    route = w.plan()
+    w.close(route, "cancelled")
+    w.grade(route, "clean")
+    return route
+
+
+# (arrange, state or None for a contradiction, whether the end is missing from the records)
+CASES = [
+    (planned, "planned", False),
+    (working_seen_by_the_runtime, "working", False),
+    (working_by_a_start_record, "working", False),
+    (working_wrapped_worker, "working", False),
+    (graded_then_works_again, "working", False),
+    (graded_then_restarted_by_a_hook, "working", False),
+    (closed_while_still_running, "working", False),
+    (one_of_two_agents_still_works, "working", False),
+    (waiting, "waiting", False),
+    (unknown, "unknown", False),
+    (finished, "finished", False),
+    (finished_in_the_foreground, "finished", False),
+    (exited_with_status_zero, "exited", False),
+    (exited_without_an_end_record, "exited", False),
+    (exited_closed_by_its_parent, "exited", False),
+    (failed_with_an_error_status, "failed", False),
+    (failed_agent, "failed", False),
+    (killed_agent, "killed", False),
+    (killed_by_a_signal, "killed", False),
+    (graded("clean"), "clean", False),
+    (graded("loud"), "loud", False),
+    (graded("silent"), "silent", False),
+    (graded("interrupted"), "interrupted", False),
+    (graded_without_a_recorded_end, "clean", True),
+    (graded_without_any_record, "silent", True),
+    (cancelled_but_interrupted, "interrupted", True),
+    (ungraded, "ungraded", False),
+    (switched, "switched", False),
+    (abandoned_after_session_end, "abandoned", False),
+    (abandoned_after_the_agent_finished, "abandoned", False),
+    (abandoned_planning_process_gone, "abandoned", False),
+    (abandoned_runtime_says_owner_gone, "abandoned", False),
+    (called_off, "called_off", False),
+    (cancelled, "cancelled", False),
+    (replaced, "replaced", False),
+    (expired_session_ended, "expired", False),
+    (expired_planning_process_gone, "expired", False),
+    (cancelled_and_graded, None, False),
+]
+CASE_IDS = [getattr(a, "__name__", "") if getattr(a, "__name__", "") != "arrange" else f"graded_{s}"
+            for a, s, _ in CASES]
+
+
+def _expected_counts(cases) -> dict:
+    states = dict.fromkeys(STATES, 0)
+    missing = dict.fromkeys(GRADES, 0)
+    contradictions = Counter()
+    for _, state, no_end in cases:
+        if state is None:
+            contradictions["cancelled_and_graded"] += 1
+        elif no_end:
+            missing[state] += 1
+        else:
+            states[state] += 1
+    return {
+        "states": states, "end_not_recorded": missing,
+        "contradictions": {"cancelled_and_graded": contradictions["cancelled_and_graded"]},
+        "outside_agr": {"working": 0, "waiting": 0},
+    }
+
+
+@pytest.mark.parametrize("arrange, state, no_end", CASES, ids=CASE_IDS)
+def test_every_state_follows_from_the_records(world, arrange, state, no_end):
+    route = arrange(world)
+    snap = world.snapshot()
+    row = next(r for r in snap["routes"] if r["route_id"] == route)
+    assert (row["state"], row["end_not_recorded"]) == (state, no_end)
+    if state is None:
+        assert row["contradictions"] == ["cancelled_and_graded"]
+    assert world.router.show_route(route, all_repos=False)["state"] == state
+    assert snap["state_counts"] == _expected_counts([(arrange, state, no_end)])
+    # A read that loads no finished route counts the same from its indexes.
+    assert world.snapshot(limit=0)["state_counts"] == snap["state_counts"]
+
+
+def test_every_planned_route_is_counted_exactly_once(world):
+    routes = {arrange(world): state for arrange, state, _ in CASES}
+    assert len(routes) == len(CASES)
+    for limit in (None, 0, 3):
+        counts = world.snapshot(limit=limit)["state_counts"]
+        assert counts == _expected_counts(CASES), limit
+        total = sum(sum(part.values()) for part in counts.values())
+        assert total == len(CASES)
+    rows = world.snapshot()["routes"]
+    assert {r["route_id"]: r["state"] for r in rows if r["route_id"] in routes} == routes
+
+
+def test_a_graded_agent_that_works_again_returns_to_its_grade(world):
+    route = graded_then_restarted_by_a_hook(world)
+
+    def row():
+        return next(r for r in world.snapshot()["routes"] if r["route_id"] == route)
+
+    assert row()["state"] == "working"
+    world.record(world.event(route, "again-2", "ended", reason="completed", at="2026-12-01T14:00:00Z"))
+    assert (row()["state"], row()["end_not_recorded"]) == ("loud", False)
+
+
+def test_an_abandoned_agent_is_not_counted_as_running(world):
+    route = abandoned_after_session_end(world)
+    snap = world.snapshot()
+    row = next(r for r in snap["routes"] if r["route_id"] == route)
+    assert (row["route_status"], row["run_state"]) == ("stale", "ended")
+    assert snap["running_verified_count"] == 0
+    assert row["state"] == "abandoned"
+
+
+def test_a_finished_second_launch_does_not_end_a_route_while_the_first_agent_works(world):
+    route = one_of_two_agents_still_works(world)
+    snap = world.snapshot()
+    row = next(r for r in snap["routes"] if r["route_id"] == route)
+    assert (row["route_status"], row["run_state"]) == ("routed", "running")
+    assert snap["running_verified_count"] == 1
+    assert row["state"] == "working"
+
+
+def test_agents_started_outside_agr_are_counted_apart(world):
+    world.plan()
+    world.record(world.event(None, "outside-1", "started"))
+    world.see(world.event(None, "outside-2", "ended", reason="completed", resumable=True,
+                          source="state:conversation"))
+    for limit in (None, 0):
+        snap = world.snapshot(limit=limit)
+        assert snap["state_counts"]["outside_agr"] == {"working": 1, "waiting": 1}
+        assert snap["state_counts"]["states"]["working"] == 0
+        assert snap["state_counts"]["states"]["planned"] == 1
+    assert [(a["agent_id"], a["state"]) for a in snap["unrouted_agents"]] == [("outside-1", "working")]
+    assert [(a["agent_id"], a["state"]) for a in snap["waiting_unrouted_agents"]] == [("outside-2", "waiting")]
+    text = world.cli("list")
+    assert "unrouted agent: claude outside-1 running (verified via hook:SubagentStart) · started outside agr" in text
+    assert "unrouted agent: claude outside-2 waiting (verified via state:conversation) · started outside agr" in text
+    world.record(world.event(None, "outside-1", "ended"))
+    assert world.snapshot()["state_counts"]["outside_agr"] == {"working": 0, "waiting": 1}
+
+
+# -- list, show and --state --------------------------------------------------
+
+
+def test_list_and_show_name_the_state(world):
+    routes = {
+        "working": working_by_a_start_record(world), "called_off": called_off(world),
+        "interrupted": graded("interrupted")(world), "abandoned": abandoned_planning_process_gone(world),
+        "switched": switched(world), "replaced": replaced(world), None: cancelled_and_graded(world),
+    }
+    lines = world.cli("list").splitlines()
+    assert lines[0].split()[:2] == ["STATE", "OUTCOME"]
+    for state, route in routes.items():
+        line = next(line for line in lines if route in line)
+        assert line.startswith((name_of(state) if state else "conflict") + " "), line
+    doc = json.loads(world.cli("list", "--json"))
+    assert {r["route_id"]: r["state"] for r in doc["routes"]} == {route: state for state, route in routes.items()}
+    assert doc["state_counts"]["states"]["called_off"] == 1
+    for word, state in (("called_off", "called_off"), ("called off", "called_off"), ("switched", "switched"),
+                        ("replaced", "replaced"), ("abandoned", "abandoned"), ("working", "working")):
+        found = json.loads(world.cli("list", "--json", "--state", word))["routes"]
+        assert [r["route_id"] for r in found] == [routes[state]], word
+    assert [r["route_id"] for r in json.loads(world.cli("list", "--json", "--state", "stale"))["routes"]] == [
+        routes["abandoned"]
+    ]
+    assert "State: called off" in world.cli("show", routes["called_off"])
+
+
+# -- the TUI -----------------------------------------------------------------
+
+
+def drawn(widget) -> str:
+    """The text a widget draws."""
+    strips = widget.render_lines(Region(0, 0, widget.outer_size.width, widget.outer_size.height))
+    return "\n".join("".join(segment.text for segment in strip) for strip in strips)
+
+
+def words(widget) -> str:
+    return " ".join(drawn(widget).split())
+
+
+def _app(world, **kwargs):
+    kwargs.setdefault("history_factory", lambda: world.snapshot())
+    return build_app(lambda: world.snapshot(limit=0), refresh_interval=3600, probe_factory=None, **kwargs)
+
+
+def _drive(app, size, body):
+    async def run():
+        async with app.run_test(size=size) as pilot:
+            await settle(app, pilot)
+            await body(pilot)
+
+    asyncio.run(run())
+
+
+@pytest.mark.parametrize("width", [80, 200])
+def test_top_line_shows_the_main_numbers(world, width):
+    working_by_a_start_record(world)
+    waiting(world)
+    finished(world)
+    exited_with_status_zero(world)
+    world.record(world.event(None, "outside-1", "started"))
+    app = _app(world)
+
+    async def quiet(pilot):
+        line = words(app.query_one("#route-subject", Static))
+        assert "[ROUTES] · quotas (u) │ 2 working · 1 waiting · 1 finished · 1 exited · all repos" in line
+        for gone in ("routed", "reported", "need outcome", "observed", "failed", "killed", "unknown", "check"):
+            assert gone not in line
+        assert "history shown · h hide" in line
+
+    _drive(app, (width, 30), quiet)
+    failed_agent(world)
+    killed_agent(world)
+    unknown(world)
+    cancelled_and_graded(world)
+    app = _app(world)
+
+    async def loud(pilot):
+        line = words(app.query_one("#route-subject", Static))
+        assert ("2 working · 1 waiting · 1 finished · 1 exited · 1 failed · 1 killed · 1 unknown · "
+                "! check records (S) · all repos") in line
+
+    _drive(app, (width, 30), loud)
+
+
+@pytest.mark.parametrize("width", [80, 200])
+def test_states_screen_adds_up_and_shows_the_agents_of_a_state(world, width):
+    for arrange, _, _ in CASES:
+        arrange(world)
+    world.record(world.event(None, "outside-1", "started"))
+    abandoned = {r["route_id"] for r in world.snapshot()["routes"] if r["state"] == "abandoned"}
+    counts = _expected_counts(CASES)
+    app = _app(world)
+
+    async def body(pilot):
+        await pilot.press("S")
+        await settle(app, pilot)
+        options = app.screen.query_one(OptionList)
+        lines = [" ".join(line.split()) for line in drawn(options).splitlines()]
+        text = "\n".join(lines)
+        for state in STATES:
+            shown = name_of(state).capitalize()
+            assert any(line.startswith(f"{shown} {counts['states'][state]} ") for line in lines), (shown, text)
+        for grade in GRADES:
+            assert f"{grade.capitalize()}, end not recorded {counts['end_not_recorded'][grade]}" in text
+        assert "Cancelled and graded 1" in text
+        assert "Started outside agr" in text and "Working, outside agr 1" in text
+        assert "Waiting, outside agr 0" in text
+        title = words(app.screen.query_one("#states-title"))
+        assert f"{len(CASES)} routes planned by agr" in title
+        options.highlighted = options.get_option_index("planned:abandoned")
+        await pilot.press("enter")
+        await settle(app, pilot)
+        table = app.query_one("#routes", DataTable)
+        assert {str(row.key.value) for row in table.ordered_rows} == abandoned
+        assert "Abandoned" in words(app.query_one("#route-subject", Static))
+
+    _drive(app, (width, 200), body)
+
+
+def test_state_filter_offers_the_names_of_the_states_screen(world):
+    working_by_a_start_record(world)
+    world.record(world.event(None, "outside-1", "started"))
+    cancelled_and_graded(world)
+    expired = expired_planning_process_gone(world)
+    app = _app(world)
+
+    async def body(pilot):
+        table = app.query_one("#routes", DataTable)
+        await pilot.press("s")
+        await settle(app, pilot)
+        options = app.screen.query_one("#filter-options", OptionList)
+        offered = [str(options.get_option_at_index(i).prompt) for i in range(options.option_count)]
+        assert offered == [
+            "All states", *(name_of(s).capitalize() for s in STATES), "Cancelled and graded", "Started outside agr",
+        ]
+        app.screen.query_one("#filter-query", Input).value = "Expired"
+        await pilot.pause()
+        await pilot.press("enter")
+        await settle(app, pilot)
+        assert [str(row.key.value) for row in table.ordered_rows] == [expired]
+        await pilot.press("s")
+        await settle(app, pilot)
+        app.screen.query_one("#filter-query", Input).value = "Working"
+        await pilot.pause()
+        await pilot.press("enter")
+        await settle(app, pilot)
+        assert table.row_count == 2  # the route and the agent started outside agr
+        await pilot.press("question_mark")
+        await pilot.pause()
+        keys = str(app.screen.query_one("#show-body", Static).render())
+        assert "states screen" in keys and "outside agr" in keys
+
+    _drive(app, (110, 40), body)
+
+
+def every_state_and_marked_outcome(world) -> list[dict]:
+    """Synthetic rows with every state and every outcome with every mark."""
+    planned(world)
+    template = world.snapshot()["routes"][0]
+    rows = []
+
+    def row(**fields):
+        rows.append({**template, "route_id": f"route-{len(rows):012d}", "needs_review": False, **fields})
+
+    for state in STATES:
+        row(state=state, outcome=None)
+        row(state=state, outcome=None, needs_review=True)
+    for outcome in (*GRADES, "unscored"):
+        for source in ("matched_receipt", "mismatched_receipt"):
+            for contradictions in ([], ["cancelled_and_graded"]):
+                state = None if contradictions else (outcome if outcome in GRADES else "ungraded")
+                row(state=state, outcome=outcome, outcome_source=source, contradictions=contradictions)
+    row(state=None, outcome=None, route_status=None, status="unrouted", unrouted_agent=False)
+    return rows
+
+
+def cells_of(entry: dict) -> tuple[str, str]:
+    """The expected STATE and OUTCOME words of a row."""
+    state = entry["state"]
+    if state:
+        state_cell = name_of(state) + ("*" if entry["needs_review"] else "")
+    else:
+        state_cell = "conflict" if entry.get("contradictions") else "—"
+    mark = ("!" if entry.get("outcome_source") == "mismatched_receipt" else "") + (
+        "?" if entry.get("contradictions") else "")
+    return state_cell, (entry["outcome"] + mark if entry["outcome"] else "—")
+
+
+def test_list_prints_every_state_and_marked_outcome_whole(world, monkeypatch):
+    rows = every_state_and_marked_outcome(world)
+    snap = {**world.snapshot(), "routes": rows}
+    monkeypatch.setattr(Router, "snapshot", lambda self, **kwargs: snap)
+    lines = world.cli("list", "--all").splitlines()
+    for entry in rows:
+        line = next(line for line in lines if entry["route_id"] in line)
+        state_cell, outcome_cell = cells_of(entry)
+        assert line.startswith(f"{state_cell:<12} {outcome_cell} "), line
+
+
+@pytest.mark.parametrize("width", [80, 200])
+def test_every_state_and_marked_outcome_is_drawn_whole(world, width):
+    rows = every_state_and_marked_outcome(world)
+    snap = {**world.snapshot(), "routes": rows}
+    app = build_app(lambda: snap, refresh_interval=3600, probe_factory=None, limit=None)
+
+    async def body(pilot):
+        table = app.query_one("#routes", DataTable)
+        assert table.virtual_size.width <= table.size.width
+        lines = drawn(table).splitlines()
+        assert lines[0].split()[:2] == ["STATE", "OUTCOME"]
+        for index, entry in enumerate(rows):
+            state_cell, outcome_cell = (cell.plain for cell in table.get_row(entry["route_id"])[:2])
+            assert (state_cell, outcome_cell) == cells_of(entry)
+            line = lines[index + 1]
+            assert line[1:].startswith(state_cell + " ")
+            assert outcome_cell in line and "…" not in line[: line.index(outcome_cell) + len(outcome_cell)]
+
+    _drive(app, (width, len(rows) + 30), body)

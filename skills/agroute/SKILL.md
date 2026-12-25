@@ -165,13 +165,14 @@ while `howhard` owns model/effort selection, execution accounting, and writable 
      Calibration counts the execution once: close credit fills a missing or zero `howhard`
      credit, and a positive `howhard` measurement wins.
 
-6. Keep route lifecycle separate from howhard outcome: `ROUTE` is `routed` / `review` across both
-   `native` and `cli` modes while the worker execution, owning conversation (`owner_session`), and
+6. Keep route lifecycle separate from howhard outcome: `route_status` is `routed` / `review` across
+   both `native` and `cli` modes while the worker execution, owning conversation (`owner_session`), and
    owning process remain active (dropping out of `routed_count` to `done` with `OUTCOME=—` once a
    `swarm` worker is killed or a CLI `worker_process` exits before scoring, or turning `stale` with
    no wall-clock TTL via the plugin `SessionEnd` hook or coordinator exit if abandoned), then
-   `done` / `switched` / `cancelled`; `done*` retains a plan review warning, and unplanned
-   `howhard` receipts display `—`. For a mid-task
+   `done` / `switched` / `cancelled`. `agr list` and `agr tui` show one state per route (`STATE`,
+   such as `working`, `finished` or `abandoned`), where `*` keeps a plan review warning, and
+   unplanned `howhard` receipts display `—`. For a mid-task
    model switch, score only the first model's interruption (`--cause usage_limit`), use
    `agr close ROUTE_ID --switched-to AGENT/MODEL --effort EFFORT` to create an unscored
    continuation (offline; does not re-run `--profile` admission and leaves `profile` unset),

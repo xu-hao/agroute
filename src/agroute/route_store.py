@@ -34,9 +34,10 @@ ROUTE_STALE_FORMAT = "agroute-route-stale-v1"
 AGENT_EVENT_FORMAT = "agroute-agent-event-v1"
 CLOSE_STATUSES = ("done", "switched", "cancelled")
 _HEX64 = frozenset("0123456789abcdef")
-_INDEX_VERSION = 2
+_INDEX_VERSION = 3
 _INDEX_COL_TUPLE = (
     "sequence", "kind", "route_id", "at", "decision_id", "host", "target_agent", "model", "session", "agent", "extra",
+    "fact",
 )
 _INDEX_COLUMNS = ", ".join(_INDEX_COL_TUPLE)
 _SUMMARY_COL_TUPLE = ("sequence", "summary")
@@ -54,7 +55,8 @@ _INDEX_TABLE = """CREATE TABLE IF NOT EXISTS {name} (
     model TEXT,
     session TEXT,
     agent TEXT,
-    extra TEXT
+    extra TEXT,
+    fact TEXT
 )"""
 _SUMMARY_TABLE = """CREATE TABLE IF NOT EXISTS {name} (
     sequence INTEGER PRIMARY KEY,
@@ -364,22 +366,29 @@ def _event_summary_text(kind: str, record: dict | None) -> str | None:
 
 
 def index_row(sequence: int, record: dict | None) -> tuple:
-    """`(sequence, kind, route_id, at, decision_id, host, target_agent, model, session, agent, extra)`."""
+    """`(sequence, kind, route_id, at, decision_id, host, target_agent, model, session, agent, extra, fact)`.
+
+    `fact` is JSON with what the state of a route that a list read does not load is derived from (#353): the
+    close status, the owning and worker processes, a launch, and how and when an agent or a launch ended.
+    """
     kind = "other"
     route_id = at = decision_id = host = target_agent = model = session = agent = extra = None
+    fact: dict = {}
     if record is None:
-        return sequence, kind, route_id, at, decision_id, host, target_agent, model, session, agent, extra
+        return sequence, kind, route_id, at, decision_id, host, target_agent, model, session, agent, extra, None
     fmt = record.get("format")
     route_id = _text(record.get("route_id"))
     owner = record.get("owner_session")
     if fmt == ROUTE_CLOSE_FORMAT:
         if route_id and record.get("close_status") in CLOSE_STATUSES:
             kind = "close"
+            fact["status"] = record["close_status"]
             ext = record.get("external_observation")
             linked = _text(record.get("linked_execution_id"))
             if isinstance(ext, dict):
                 ext_id = _text(ext.get("id")) or linked
                 extra = f"ext:{ext_id}" if ext_id else None
+                fact["outcome"] = _text(ext.get("outcome"))
             else:
                 extra = linked
     elif fmt == ROUTE_ATTACH_FORMAT:
@@ -388,9 +397,19 @@ def index_row(sequence: int, record: dict | None) -> tuple:
             session = _text(owner.get("session_id")) if isinstance(owner, dict) else None
             if isinstance(record.get("owner_process"), dict) or isinstance(record.get("worker_process"), dict):
                 extra = "process"
+            fact["owner"] = record.get("owner_process") if isinstance(record.get("owner_process"), dict) else None
+            fact["worker"] = record.get("worker_process") if isinstance(record.get("worker_process"), dict) else None
+            fact["launch"] = bool(
+                _text(record.get("subagent_id")) or _text(record.get("worker_name")) or fact["worker"]
+            )
     elif fmt in (ROUTE_ENDED_FORMAT, ROUTE_STALE_FORMAT):
         if route_id:
             kind = "ended" if fmt == ROUTE_ENDED_FORMAT else "stale"
+            if kind == "ended":
+                code = record.get("exit_code")
+                fact["at"] = _text(record.get("ended_at"))
+                fact["reason"] = _text(record.get("reason"))
+                fact["exit_code"] = code if type(code) is int else None
     elif fmt == AGENT_EVENT_FORMAT:
         host, agent = _text(record.get("host")), _text(record.get("agent_id"))
         if host and agent and record.get("event") in ("started", "ended"):
@@ -400,6 +419,8 @@ def index_row(sequence: int, record: dict | None) -> tuple:
             raw_turn = record.get("turn_seq")
             turn_seq = raw_turn if type(raw_turn) is int and raw_turn > 0 else 0
             extra = f"{turn_seq}:{record['event']}"
+            fact["reason"] = _text(record.get("reason")) if record["event"] == "ended" else None
+            fact["hook"] = record.get("source") == "hook:PostToolUse:Agent"
     else:
         if route_id:
             kind = "plan"
@@ -410,7 +431,10 @@ def index_row(sequence: int, record: dict | None) -> tuple:
             target_agent = str(record.get("target_agent") or resolved.get("agent") or host)
             model = str(resolved.get("model") or "unknown")
             session = _text(owner.get("session_id")) if isinstance(owner, dict) else None
-    return sequence, kind, route_id, at, decision_id, host, target_agent, model, session, agent, extra
+            fact["owner"] = record.get("owner_process") if isinstance(record.get("owner_process"), dict) else None
+    fact = {key: value for key, value in fact.items() if value is not None and value is not False}  # 0 is kept
+    text = _compact_json(fact) if fact else None
+    return sequence, kind, route_id, at, decision_id, host, target_agent, model, session, agent, extra, text
 
 
 def _entry_crc(row: tuple, summary_text: str | None) -> int:
@@ -468,7 +492,7 @@ def _inspect_main_index(db: sqlite3.Connection, *, verify_crc: bool) -> tuple[st
                 "FROM route_index i LEFT JOIN route_summaries s ON s.sequence = i.sequence "
                 "ORDER BY i.sequence"
             ):
-                ix_row, sum_txt = joined[:11], joined[11]
+                ix_row, sum_txt = joined[:-1], joined[-1]
                 if ix_row[1] not in _VALID_KINDS:
                     return "invalid", 0, 0, 0
                 if (ix_row[1] == "other") != (sum_txt is None):

@@ -185,7 +185,8 @@ def test_tui_status_line_separates_counts(setup):
             return str(app.query_one("#route-subject", Static).render())
 
     text = asyncio.run(run())
-    assert "2 routed · 1 running · 1 reported · 0 waiting · 0 need outcome" in text
+    # A launch that only the model reported is not counted as working.
+    assert "1 working · 0 waiting · 0 finished · 0 exited · 1 unknown" in text
 
 
 def test_list_text_names_unrouted_agents_without_routes(setup, capsys):
@@ -331,7 +332,7 @@ def test_unrouted_agents_are_deduplicated_across_repositories(setup, tmp_path):
             table = app.query_one("#routes", DataTable)
             await pilot.press("s")
             await pilot.pause()
-            app.screen.query_one("#filter-query", Input).value = "Active agents"
+            app.screen.query_one("#filter-query", Input).value = "Working"
             await pilot.pause()
             await pilot.press("enter")
             await pilot.pause()
@@ -486,12 +487,12 @@ def test_stored_agy_subagent_hook_records_are_read_as_claude(setup, monkeypatch)
     assert {"host": "claude", "session_id": "s1"} in scanned["claude"]
 
 
-# -- #275: the Active agents filter lists exactly what the header counts ----------------------
+# -- #275: the Working filter lists exactly what the header counts ----------------------------
 
 
 @pytest.fixture
 def counted_world(setup, capsys):
-    """Routes in every state the header count and the Active agents filter must agree on."""
+    """Routes in every state the header count and the Working filter must agree on."""
     router, cfg, _ = setup
     root = router.config.state_root
     ids: dict[str, str] = {}
@@ -565,7 +566,7 @@ def test_snapshot_marks_the_routes_the_header_counts(counted_world):
 
 
 @pytest.mark.parametrize("history", ["shown", "hidden"])
-def test_active_agents_lists_exactly_the_agents_the_header_counts(counted_world, history):
+def test_working_lists_exactly_the_agents_the_header_counts(counted_world, history):
     pytest.importorskip("textual")
     import asyncio
     from agroute.tui import build_app
@@ -582,7 +583,7 @@ def test_active_agents_lists_exactly_the_agents_the_header_counts(counted_world,
                 await pilot.pause()
             await pilot.press("s")
             await pilot.pause()
-            app.screen.query_one("#filter-query", Input).value = "Active agents"
+            app.screen.query_one("#filter-query", Input).value = "Working"
             await pilot.pause()
             await pilot.press("enter")
             await pilot.pause()
@@ -591,8 +592,9 @@ def test_active_agents_lists_exactly_the_agents_the_header_counts(counted_world,
                     [str(row.key.value) for row in table.ordered_rows], table.row_count)
 
     header, keys, row_count = asyncio.run(run())
-    counted = int(re.search(r"(\d+) running", header).group(1))
-    assert counted == len(COUNTED) + 1
+    counted = int(re.search(r"(\d+) working", header).group(1))
+    # A graded route whose worker process still lives is working too (#353).
+    assert counted == len(COUNTED) + 2
     assert row_count == counted and len(keys) == counted
-    assert {ids[name] for name in COUNTED} <= set(keys)
+    assert {ids[name] for name in COUNTED | {"outcome"}} <= set(keys)
     assert [key for key in keys if key.startswith("agent:")] == [f"agent:claude:a-lone:{router.config.project_identity}"]

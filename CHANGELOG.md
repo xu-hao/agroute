@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- **One state for every agent, and a states screen (#353).** Every route that `agr` planned now has one
+  of 19 states, such as `working`, `finished`, `clean`, `abandoned` or `expired`, derived in one place
+  from the stored records and a live check; records that contradict each other read `conflict` and are
+  counted apart. `agr list`, `agr list --json` (`state`, `end_not_recorded`, `state_counts`,
+  `waiting_unrouted_agents`), `agr show`, `agr tui` and the state filters use it. The top line of
+  `agr tui` shows `working · waiting · finished · exited`, plus `failed`, `killed`, `unknown` and
+  `! check records` when needed, instead of `routed`, `reported`, `need outcome` and `observed`.
+  `S` opens a screen with every state and its count. The diagram of the states is in
+  [the reference](docs/reference.md).
+  - The `STATE` column replaces `ROUTE` in `agr list` and `agr tui`, which shows `MODE` only in 88
+    columns or more. Agents started outside agr are listed while they work or wait, and the
+    **Working** filter replaces **Active agents**.
+  - `--state` with a state name now selects by the state: `switched`, `cancelled`, `planned`,
+    `waiting` and `unknown` mean the state of that name.
+  - A stale session's Claude agent with only a recorded start is `abandoned`, no longer counted as
+    running, and a finished second launch of a route no longer ends it while the first agent works.
+- **No state or outcome word is cut in 80 columns (#367).** `agr list` cut `cancelled` to `cancelle`
+  and `agr tui` cut `interrupted!` to `interru…`; both now show every word whole with its mark.
 - **Link Claude subagents from the first transcript message when no hook record exists (#351).**
   `ClaudeNativeTracker` now reads the first `user` record of `agent-<id>.jsonl` (up to 1 MB, cached
   by file identity) and links the agent when it names one unquoted route token for a known route

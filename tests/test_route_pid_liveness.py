@@ -135,18 +135,20 @@ async def test_unplanned_howhard_receipts_do_not_inflate_routed_count(tmp_path, 
     app = build_app(lambda: snap, refresh_interval=60.0)
     async with app.run_test(size=(130, 28)) as pilot:
         await settle(app, pilot)
-        assert "1 routed" in str(app.query_one("#route-subject", Static).render())
+        # Unplanned receipts have no state and are not counted: one route is planned.
+        assert "0 working · 0 waiting · 0 finished · 0 exited" in str(app.query_one("#route-subject", Static).render())
+        assert snap["state_counts"]["states"]["planned"] == sum(snap["state_counts"]["states"].values()) == 1
         table = app.query_one("#routes", DataTable)
         assert table.row_count == 3
         assert table.get_row(f"hh-{dec_unplanned[:12]}")[0].plain == "—"
         assert table.get_row(f"hh-{dec_observed[:12]}")[0].plain == "—"
-        assert table.get_row(planned["route_id"])[0].plain == "routed"
+        assert table.get_row(planned["route_id"])[0].plain == "planned"
 
         # Pressing `h` hides inactive/observed history, leaving only the 1 genuinely routed entry.
         await pilot.press("h")
         await pilot.pause()
         assert table.row_count == 1
-        assert table.get_row(planned["route_id"])[0].plain == "routed"
+        assert table.get_row(planned["route_id"])[0].plain == "planned"
 
 
 def test_real_subprocess_pid_liveness_has_no_ttl_and_recovers_on_late_observation(tmp_path, monkeypatch):
@@ -506,21 +508,22 @@ async def test_agr_plan_replaces_is_atomic_hands_off_credit_and_tui_supports_sta
     app = build_app(lambda: snap, refresh_interval=60.0)
     async with app.run_test(size=(130, 28)) as pilot:
         await settle(app, pilot)
-        assert "1 routed · 0 running · 0 reported · 0 waiting · 1 need outcome · 2 observed" in str(app.query_one("#route-subject", Static).render())
+        assert "0 working · 0 waiting · 0 finished · 0 exited" in str(app.query_one("#route-subject", Static).render())
         table = app.query_one("#routes", DataTable)
-        assert table.get_row(plan_stale["route_id"])[0].plain == "stale"
+        # The stale route was never launched, so it expired.
+        assert table.get_row(plan_stale["route_id"])[0].plain == "expired"
 
-        # Open state filter `s` and verify `stale` is offered as a filter option.
+        # Open state filter `s` and verify `Expired` is offered as a filter option.
         await pilot.press("s")
         await pilot.pause()
         options = app.screen.query_one(OptionList)
         prompts = [str(options.get_option_at_index(i).prompt) for i in range(options.option_count)]
-        assert any("stale" in p for p in prompts)
+        assert "Expired" in prompts and "Abandoned" in prompts
         await pilot.press("escape")
         await pilot.pause()
 
-        # Open `?` help modal and verify `stale` is documented.
+        # Open `?` help modal and verify `expired` and the `stale` route status are documented.
         await pilot.press("question_mark")
         await pilot.pause()
         help_text = "\n".join(str(s.render()) for s in app.screen.query(Static))
-        assert "stale" in help_text
+        assert "expired" in help_text and "stale" in help_text

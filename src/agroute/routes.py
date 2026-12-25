@@ -77,6 +77,101 @@ TERMINAL_ROUTE_STATUSES = frozenset(CLOSE_STATUSES)
 # Fields loaded only when one route is opened (`agr show`, the detail view of `agr tui`).
 DETAIL_FIELDS = ("invocation", "forecasts", "note", "task_text")
 
+# One state for every agent (#353), in the order the states screen lists them. `derive_state` is the only
+# place that chooses one; docs/reference.md states the order of its rules.
+STATE_MEANINGS = {
+    "planned": "a model was picked, no launch yet",
+    "working": "busy now",
+    "waiting": "stopped, continues when it gets a message",
+    "unknown": "launched, but agr cannot see it",
+    "finished": "the agent reported that it is done; no grade yet",
+    "exited": "its process ended without an error; no grade yet",
+    "failed": "its process ended with an error; no grade yet",
+    "killed": "someone stopped it; no grade yet",
+    "clean": "graded clean: done without rework or an escaped defect",
+    "loud": "graded loud: needed caught rework or a retry",
+    "silent": "graded silent: had an escaped defect",
+    "interrupted": "graded interrupted: stopped for an operational reason, such as a usage limit",
+    "ungraded": "closed on purpose without a grade",
+    "switched": "the model was changed during the work",
+    "abandoned": "it started, and the session that started it is gone without a grade",
+    "called_off": "cancelled after it started",
+    "cancelled": "cancelled before it started",
+    "replaced": "another plan took its place before it started",
+    "expired": "it never started, and the session that planned it is gone",
+}
+STATES = tuple(STATE_MEANINGS)
+GRADES = ("clean", "loud", "silent", "interrupted")
+CONTRADICTION_MEANINGS = {"cancelled_and_graded": "cancelled, yet its decision has a graded outcome"}
+_END_REASONS = {
+    "completed": "finished", "failed": "failed", "killed": "killed", "swarm_kill": "killed",
+    "subagent_kill": "killed", "subagent_kill_all": "killed",
+}
+# The exit status of a stopped process: `-N` from `subprocess`, `128 + N` from a shell (HUP INT QUIT KILL TERM).
+_STOPPED_EXIT_CODES = frozenset({-1, -2, -3, -9, -15, 129, 130, 131, 137, 143})
+
+
+def state_name(state: str) -> str:
+    """The state as text: `called_off` reads `called off`."""
+    return state.replace("_", " ")
+
+
+def matches_state(row: dict, word: str) -> bool:
+    """Whether `--state word` selects `row`: a state, a contradiction kind, or another status word."""
+    name = word.lower().replace("-", "_")
+    if name in STATE_MEANINGS:
+        if name in GRADES and row.get("route_status") is None:
+            return row.get("outcome") == name  # a graded howhard receipt that agr did not plan
+        return row.get("state") == name
+    if name in CONTRADICTION_MEANINGS:
+        return name in (row.get("contradictions") or ())
+    return word in (row.get("status"), row.get("route_status"), row.get("outcome"), row.get("run_state"))
+
+
+def _end_evidence(reason, exit_code=None) -> tuple[bool, str]:
+    """`(explained, state)` of one end. An unexplained end says only that the run is over."""
+    if reason == "cli_exit" and exit_code is not None:
+        if exit_code == 0:
+            return True, "exited"
+        return True, "killed" if exit_code in _STOPPED_EXIT_CODES else "failed"
+    if reason == "owner_gone":
+        return False, "abandoned"
+    state = _END_REASONS.get(reason)
+    return (True, state) if state else (False, "exited")
+
+
+def derive_state(
+    *, contradictions, busy: bool, grade: str | None, close_status: str | None, launched: bool, gone: bool,
+    waiting: bool, ends,
+) -> str | None:
+    """The one state of a route agr planned, or `None` when its records contradict each other.
+
+    The first rule that applies wins (docs/reference.md, "Agent states"). `grade` is the howhard outcome,
+    `launched` says that a launch is on record, `gone` that the session that planned it is gone, and `ends`
+    holds `(time, reason, exit code)` of every end of the run.
+    """
+    if contradictions:
+        return None
+    if busy:
+        return "working"
+    if grade:
+        return grade
+    if close_status == "done":
+        return "ungraded"
+    if close_status == "switched":
+        return "switched" if launched else "replaced"
+    if close_status == "cancelled":
+        return "called_off" if launched else "cancelled"
+    if gone:
+        return "abandoned" if launched else "expired"
+    if waiting:
+        return "waiting"
+    if ends:
+        # The newest end that says what happened; an unexplained one only when there is no other.
+        evidence = [(*_end_evidence(reason, code), _event_time(at)) for at, reason, code in ends]
+        return max(evidence, key=lambda item: (item[0], item[2]))[1]
+    return "unknown" if launched else "planned"
+
 _JSON_CACHE: dict[str, tuple[int, int, object]] = {}
 # `<howhard journal>` -> `((outcomes_rows, pending_rows), (all_obs, obs_by_decision, raw_obs, obs_by_id))`
 _OBSERVATIONS: dict[str, tuple[tuple, tuple]] = {}
@@ -1783,6 +1878,33 @@ def store_holds_route(state_root: Path, route_id: str) -> bool:
         )
 
 
+def _running_agents(events: list[dict]) -> frozenset[tuple[str, str]]:
+    """The agents that runtime scan events show as running."""
+    return frozenset(key for key, state in _agent_events_by_agent(events).items() if state["state"] == "running")
+
+
+def _agent_ends(records) -> dict[tuple[str, str], list[tuple]]:
+    """`{(host, agent id): [(time, reason, None)]}` of the recorded agent ends."""
+    ends: dict[tuple[str, str], list[tuple]] = {}
+    for item in records:
+        if item.get("format") == AGENT_EVENT_FORMAT and item.get("event") == "ended":
+            host, agent_id = item.get("host"), item.get("agent_id")
+            if isinstance(host, str) and isinstance(agent_id, str):
+                ends.setdefault((host, agent_id), []).append((item.get("at"), item.get("reason"), None))
+    return ends
+
+
+def _ends_one_agent(ended_record: dict, agents: list[dict], agent_ends: dict) -> bool:
+    """Whether a route's ended record is about one agent: the hook that wrote it recorded that agent's end too.
+
+    Another agent of the route can then still work (#353).
+    """
+    at = ended_record.get("ended_at")
+    return isinstance(at, str) and any(
+        end[0] == at for a in agents for end in agent_ends.get((a["host"], a["agent_id"]), ())
+    )
+
+
 class _Records(NamedTuple):
     """Stored route events sorted by kind; every map is keyed by route id."""
 
@@ -1796,6 +1918,7 @@ class _Records(NamedTuple):
     ended_by_route: dict[str, dict]
     session_by_route: dict[str, dict]
     stale_by_route: dict[str, dict]
+    launched: set[str]  # routes with a launch on record
 
 
 def _wrong_async_ended_keys(records) -> set[tuple[str, str]]:
@@ -1833,6 +1956,7 @@ def _sort_route_records(raw_route_records: list[dict]) -> _Records:
     ended_by_route: dict[str, dict] = {}
     session_by_route: dict[str, dict] = {}
     stale_by_route: dict[str, dict] = {}
+    launched: set[str] = set()
     wrong_ended = _wrong_async_ended_keys(raw_route_records)
     for item in raw_route_records:
         fmt = item.get("format")
@@ -1856,9 +1980,13 @@ def _sort_route_records(raw_route_records: list[dict]) -> _Records:
                 wn = item.get("worker_name")
                 if isinstance(wn, str) and wn.strip():
                     worker_name_by_route[rid] = wn.strip()
+                    launched.add(rid)
                 subagent_id = item.get("subagent_id")
                 if isinstance(subagent_id, str) and subagent_id:
                     subagent_by_route[rid] = subagent_id
+                    launched.add(rid)
+                if isinstance(wp, dict):
+                    launched.add(rid)
                 osess = item.get("owner_session")
                 if isinstance(osess, dict):
                     session_by_route[rid] = osess
@@ -1869,17 +1997,19 @@ def _sort_route_records(raw_route_records: list[dict]) -> _Records:
                 if _is_wrong_async_ended(item, wrong_ended):
                     continue
                 ended_by_route[rid] = item
+                launched.add(rid)
         elif fmt == ROUTE_STALE_FORMAT:
             rid = item.get("route_id")
             if isinstance(rid, str) and rid:
                 stale_by_route[rid] = item
         elif fmt == AGENT_EVENT_FORMAT:
-            continue
+            if isinstance(item.get("route_id"), str) and item["route_id"]:
+                launched.add(item["route_id"])
         else:
             plan_records.append(item)
     return _Records(
         raw_route_records, plan_records, close_by_route, attach_by_route, worker_by_route,
-        worker_name_by_route, subagent_by_route, ended_by_route, session_by_route, stale_by_route,
+        worker_name_by_route, subagent_by_route, ended_by_route, session_by_route, stale_by_route, launched,
     )
 
 
@@ -2048,11 +2178,16 @@ class _Correlation:
         *,
         alive=None,
         detail: bool = True,
+        seen: frozenset = frozenset(),
+        agent_ends: dict | None = None,
     ) -> None:
         self.capture_root, self.state_root, self.repository_id = capture_root, state_root, repository_id
         self.records, self.hh_root, self.journal = records, hh_root, journal
         self.summaries, self.detail = summaries, detail
         self.alive = is_process_alive if alive is None else alive
+        self.seen = seen  # agents the runtime scan reports as running
+        self.agent_ends = agent_ends or {}  # recorded ends, see `_agent_ends`
+        self.stopped: set[tuple[str, str]] = set()  # agents a start record alone no longer shows as running
         self.obs_by_decision = obs_by_decision
         self.observations_by_id = observations_by_id
         self.agents_by_route: dict[str, list[dict]] = {}
@@ -2068,7 +2203,7 @@ def _plan_routes(c: _Correlation, plans: list[dict]) -> list[dict]:
     journal, summaries, alive, detail = c.journal, c.summaries, c.alive, c.detail
     (
         _, _, close_by_route, attach_by_route, worker_by_route, worker_name_by_route,
-        subagent_by_route, ended_by_route, session_by_route, stale_by_route,
+        subagent_by_route, ended_by_route, session_by_route, stale_by_route, launched,
     ) = c.records
     agents_by_route, obs_by_decision, observations_by_id = c.agents_by_route, c.obs_by_decision, c.observations_by_id
     covered_decisions, linked_raw_ids = c.covered_decisions, c.linked_raw_ids
@@ -2128,16 +2263,33 @@ def _plan_routes(c: _Correlation, plans: list[dict]) -> list[dict]:
             # The receipt scores the planned model, which did not run. Its measured credit still
             # counts for quota calibration, because that use was real.
             outcome_source = "mismatched_receipt"
+        hh_outcome = obs.get("outcome") if isinstance(obs, dict) and obs.get("outcome") in OBSERVED_STATUSES else None
+        stale = stale_by_route.get(route_id)
+        gone = stale is not None or owner_alive is False
+        over = [_event_time(stale.get("stale_at"))] if stale is not None else []
+        if hh_outcome:
+            over.append(_event_time(obs.get("observed_at")))
+        if over:
+            # After the session ended, or the run was graded, an earlier start record says nothing about now:
+            # only the runtime scan shows that such an agent still works (#353).
+            live = []
+            for agent in route_agents:
+                key = (agent["host"], agent["agent_id"])
+                if agent["state"] != "running" or key in c.seen or _event_time(agent.get("at")) > max(over):
+                    live.append(agent)
+                else:
+                    c.stopped.add(key)
+            route_agents = live
         ended_record = ended_by_route.get(route_id)
         waiting_agents = [a for a in route_agents if a.get("resumable")]
-        if ended_record is not None:
+        if ended_record is not None and not _ends_one_agent(ended_record, route_agents, c.agent_ends):
             ended_at = _event_time(ended_record.get("ended_at"))
             route_agents = [a for a in route_agents if a["state"] != "running" or _event_time(a.get("at")) > ended_at]
             # A scan time says when the agent was looked at, not that it ran after the recorded end.
             waiting_agents = [
                 a for a in waiting_agents if not isinstance(a.get("at"), ScanTime) and _event_time(a.get("at")) > ended_at
             ]
-        elif worker_alive is False:
+        elif ended_record is None and worker_alive is False:
             # The wrapped worker's exit has no recorded time, so nothing shows a parked agent is newer.
             waiting_agents = []
         live_agent = any(a["state"] == "running" for a in route_agents)
@@ -2146,7 +2298,6 @@ def _plan_routes(c: _Correlation, plans: list[dict]) -> list[dict]:
         live_worker = worker_alive is True and ended_record is None
         dead_owner = owner_alive is False and not (live_agent or live_worker)
 
-        hh_outcome = obs.get("outcome") if isinstance(obs, dict) and obs.get("outcome") in OBSERVED_STATUSES else None
         if close_rec is not None:
             route_status = str(close_rec["close_status"])
         elif hh_outcome:
@@ -2244,6 +2395,27 @@ def _plan_routes(c: _Correlation, plans: list[dict]) -> list[dict]:
             waiting_agent=waiting_agents[0] if waiting_agents else None,
         )
 
+        linked_agents = agents_by_route.get(route_id, [])
+        recorded = [end for a in linked_agents for end in c.agent_ends.get((a["host"], a["agent_id"]), ())]
+        if ended_record is not None:
+            recorded.append((ended_record.get("ended_at"), ended_record.get("reason"), ended_record.get("exit_code")))
+        # Recorded ends come first; without one, what the runtime scan or the worker process shows.
+        ends = recorded or [(a.get("at"), a.get("reason"), None) for a in route_agents if a["state"] == "ended"]
+        if not ends and worker_alive is False:
+            ends = [(None, None, None)]
+        contradictions = _route_contradictions(route_status, outcome)
+        state = derive_state(
+            contradictions=contradictions,
+            busy=any(a["state"] == "running" for a in route_agents)
+            or (run_fields["run_state"], run_fields["run_source"]) == ("running", "process"),
+            grade=hh_outcome,
+            close_status=str(close_rec["close_status"]) if close_rec is not None else None,
+            launched=route_id in launched or bool(linked_agents),
+            gone=gone,
+            waiting=run_fields["run_state"] == "waiting",
+            ends=ends,
+        )
+
         route_entry: dict = {
             "route_id": route_id,
             "decision_id": dec_id,
@@ -2273,7 +2445,9 @@ def _plan_routes(c: _Correlation, plans: list[dict]) -> list[dict]:
             "observed_at": observed_at,
             "outcome": outcome,
             "outcome_source": outcome_source,
-            "contradictions": _route_contradictions(route_status, outcome),
+            "contradictions": contradictions,
+            "state": state,
+            "end_not_recorded": state in GRADES and not recorded,
             "cause": str(obs.get("cause")) if isinstance(obs, dict) and obs.get("cause") else None,
             "execution_id": str(obs.get("id")) if isinstance(obs, dict) and obs.get("id") else None,
             "switched_from": str(switched_from_val) if switched_from_val else None,
@@ -2398,6 +2572,8 @@ def _decision_routes(c: _Correlation, events: list[dict]) -> list[dict]:
             "outcome": outcome,
             "outcome_source": "matched_receipt" if outcome else None,
             "contradictions": [],
+            "state": None,
+            "end_not_recorded": False,
             "cause": str(obs.get("cause")) if isinstance(obs, dict) and obs.get("cause") else None,
             "execution_id": str(obs.get("id")) if isinstance(obs, dict) and obs.get("id") else None,
             "switched_from": None,
@@ -2478,6 +2654,8 @@ def _observation_routes(c: _Correlation, observations_: list[dict]) -> list[dict
             "outcome": outcome if outcome in OBSERVED_STATUSES else None,
             "outcome_source": "standalone_raw",
             "contradictions": [],
+            "state": None,
+            "end_not_recorded": False,
             "cause": str(obs.get("cause")) if obs.get("cause") else None,
             "execution_id": obs_id,
             "switched_from": None,
@@ -2524,9 +2702,8 @@ def load_repository_routes(
             owner_sid = rec.get("owner_session_id")
             if isinstance(host, str) and host and isinstance(owner_sid, str) and owner_sid:
                 tracked_sessions.setdefault(host, []).append({"host": host, "session_id": owner_sid})
-    agent_states = _agent_events_by_agent(
-        records.raw + _tracker_events(tracked_sessions, project_root=capture_root)
-    )
+    tracked = _tracker_events(tracked_sessions, project_root=capture_root)
+    agent_states = _agent_events_by_agent(records.raw + tracked)
     _validate_agent_routes(agent_states, records)
     hh_root = _resolve_howhard_root(capture_root, state_root)
     journal = _observation_root(capture_root, hh_root)
@@ -2546,6 +2723,8 @@ def load_repository_routes(
         obs_by_decision, observations_by_id,
         _Summaries(state_root, hh_root, cache_decisions, decision_ids, detail=True),
         detail=True,
+        seen=_running_agents(tracked),
+        agent_ends=_agent_ends(records.raw),
     )
     routes = _plan_routes(c, records.plans) + _decision_routes(c, hh_events) + _observation_routes(c, raw_observations)
     _report_agents(agent_states, capture_root, state_root, repository_id, agents_out, agents_detail_out)
@@ -2616,6 +2795,11 @@ class _Store:
         self.session_agents: dict[tuple[str, str], set[tuple[str, str]]] = {}
         self.sessions: set[tuple[str, str]] = set()
         self.attached: list[tuple[str, str]] = []
+        # What the state of a route that a list read does not load is derived from (`index_row`'s `fact`).
+        self.facts: dict[str, dict] = {}
+        self.agent_ends: dict[int, tuple] = {}
+        self.hook_started: set[tuple[str, str]] = set()
+        self.hook_ended: set[tuple[str, str]] = set()
         self.decisions: set[str] = set()
         self.summaries: dict[int, dict] = {}
         self.records: dict[int, dict] = {}
@@ -2642,10 +2826,13 @@ class _Store:
             if ev_top < self.top or self.count + after_count != ev_count:
                 self._reset()
             rows = read_index_rows(db, self.top)
-        for sequence, kind, route_id, at, decision_id, host, _target, _model, session, agent, extra in rows:
+        for sequence, kind, route_id, at, decision_id, host, _target, _model, session, agent, extra, told in rows:
             self.top = sequence
             self.count += 1
+            fact = json.loads(told) if told else {}
             if kind == "plan":
+                if "owner" in fact:
+                    self.facts.setdefault(route_id, {})["plan_owner"] = fact["owner"]
                 self.plans[sequence] = (route_id, at, decision_id)
                 self.plan_at.setdefault(route_id, []).append(sequence)
                 self.hosts[route_id] = host
@@ -2662,6 +2849,10 @@ class _Store:
                     self.sessions.add((host, session))
                     self.session_agents.setdefault((host, session), set()).add(ag_key)
                 turn_txt, _, ev_name = (extra or "0:ended").partition(":")
+                if ev_name == "ended":
+                    self.agent_ends[sequence] = (at, fact.get("reason"), None)
+                if fact.get("hook") and route_id:
+                    (self.hook_ended if ev_name == "ended" else self.hook_started).add((route_id, at))
                 t_num = int(turn_txt) if turn_txt.isdigit() else 0
                 rank = (_event_time(at), ev_name == "ended")
                 bucket = self.agent_buckets.setdefault(ag_key, [0, None, None])
@@ -2685,16 +2876,28 @@ class _Store:
                     self.running_agents.discard(ag_key)
             elif kind != "other":
                 self.events.setdefault(route_id, []).append(sequence)
+                known = self.facts.setdefault(route_id, {})
                 if kind == "close":
                     self.closed[route_id] = extra
+                    known["status"], known["outcome"] = fact.get("status"), fact.get("outcome")
                 elif kind == "attach":
                     self.over["stale"].discard(route_id)
                     if extra == "process":
                         self.over["ended"].discard(route_id)
+                        known["ends"] = []
+                        known["worker"] = fact.get("worker")  # an owner-only attach ends the worker binding
+                    if "owner" in fact:
+                        known["attach_owner"] = fact["owner"]
+                    known["launch"] = known.get("launch") or fact.get("launch", False)
                     if session:
                         self.attached.append((route_id, session))
                 else:
                     self.over[kind].add(route_id)
+                    if kind == "ended":
+                        known["launch"] = True
+                        known.setdefault("ends", []).append(
+                            (fact.get("at"), fact.get("reason"), fact.get("exit_code"))
+                        )
         # Re-fetch current stamp in case `indexed_store` repaired/updated `route_index` on disk.
         self.stamp = db_change_stamp(self.state_root / DATABASE) or stamp
         self.dev_ino = self.stamp[0][:2] if isinstance(self.stamp[0], tuple) else dev_ino
@@ -2816,6 +3019,9 @@ class _Repository:
         self.shown_decisions: list[dict] = []
         self.shown_standalone: list[dict] = []
         self.agent_states: dict[tuple[str, str], dict] = {}
+        self.seen: frozenset = frozenset()  # see `_running_agents`
+        self.stored_agent_records: list[dict] = []
+        self.stopped: set[tuple[str, str]] = set()
 
     @property
     def count(self) -> int:
@@ -2931,6 +3137,7 @@ class _Repository:
         agents.update(agent for agent in store.agents if agent[0] not in bounded)
         stored = store.load_summaries(sequence for agent in agents for sequence in store.agents.get(agent, ()))
         self.agent_states = _agent_events_by_agent(stored + events)
+        self.seen, self.stored_agent_records = _running_agents(events), stored
         return {
             (host, state["owner_session_id"])
             for (host, agent), state in self.agent_states.items()
@@ -2947,13 +3154,67 @@ class _Repository:
             self.capture_root, self.state_root, self.repository_id, records, self.agent_states,
             self.hh_root, self.journal, self.obs_by_decision, self.observations_by_id,
             _Summaries(self.state_root, self.hh_root, self.cache_decisions, decision_ids, detail=detail),
-            alive=alive, detail=detail,
+            alive=alive, detail=detail, seen=self.seen,
+            agent_ends=_agent_ends(records.raw + self.stored_agent_records),
         )
-        return (
+        routes = (
             _plan_routes(c, records.plans)
             + _decision_routes(c, self.shown_decisions)
             + _observation_routes(c, self.shown_standalone)
         )
+        self.stopped = c.stopped
+        return routes
+
+    def select_live_workers(self, alive) -> None:
+        """Load the routes whose wrapped worker still runs: only its process shows that it works (#353)."""
+        store = self.store
+        for route_id, facts in store.facts.items():
+            worker = facts.get("worker")
+            if worker and not facts.get("ends") and route_id not in store.closed and alive(worker):
+                self.selected.update(store.plan_at.get(route_id, ()))
+
+    def unloaded_states(self, alive):
+        """`(route id, state, end not recorded, contradictions)` of the planned routes this read did not load.
+
+        They come from the indexes alone. A route with a running agent or a live worker is loaded
+        (`_selected_routes`), and so is a reopenable one with a waiting agent; a closed or stale one never waits.
+        """
+        store = self.store
+        loaded = {store.plans[sequence][0] for sequence in self.selected}
+        wrong = store.hook_started - store.hook_ended  # as `_wrong_async_ended_keys`
+        for route_id, sequences in store.plan_at.items():
+            if route_id in loaded:
+                continue
+            facts = store.facts.get(route_id, {})
+            decision_id = store.plans[sequences[-1]][2]
+            obs = self.obs_by_decision.get(decision_id) if decision_id else None
+            link = store.closed.get(route_id)
+            if link:
+                if link.startswith("ext:"):
+                    obs = {"outcome": facts.get("outcome")}
+                else:
+                    obs = self.observations_by_id.get(link, obs)
+            grade = obs.get("outcome") if obs and obs.get("outcome") in OBSERVED_STATUSES else None
+            close_status = facts.get("status") if route_id in store.closed else None
+            recorded = [
+                store.agent_ends[sequence]
+                for agent in store.route_agents.get(route_id, ())
+                for sequence in store.agents.get(agent, ())
+                if sequence in store.agent_ends
+            ]
+            recorded += [
+                (at, reason, code) for at, reason, code in facts.get("ends", ())
+                if not (reason == "completed" and (route_id, at) in wrong)
+            ][-1:]
+            owner = facts.get("attach_owner") or facts.get("plan_owner")
+            contradictions = _route_contradictions(close_status, grade)
+            state = derive_state(
+                contradictions=contradictions, busy=False, grade=grade, close_status=close_status,
+                launched=bool(facts.get("launch")) or route_id in store.route_agents,
+                gone=route_id in store.over["stale"] or (owner is not None and not alive(owner)),
+                waiting=False, ends=recorded,
+            )
+            yield route_id, state, state in GRADES and not recorded, contradictions
 
 
 def _bounded_tracker_events(
@@ -3050,6 +3311,16 @@ def _skipping_unreadable(router, all_repos: bool, read):
             router.unreadable_stores[root] = str(exc)
 
 
+def _liveness(reads: SourceReads):
+    """`is_process_alive`, checked once per process in one read."""
+
+    def alive(process: dict) -> bool:
+        key = ("alive", process.get("pid"), process.get("boot_id"), process.get("start_token"))
+        return reads.once(key, lambda: is_process_alive(process))
+
+    return alive
+
+
 def _selected_routes(
     repositories: list[_Repository],
     *,
@@ -3058,10 +3329,10 @@ def _selected_routes(
     scan_all_named: bool = True,
 ) -> tuple[list[dict], list[dict]]:
     reads = SourceReads()
-
-    def alive(process: dict) -> bool:
-        key = ("alive", process.get("pid"), process.get("boot_id"), process.get("start_token"))
-        return reads.once(key, lambda: is_process_alive(process))
+    alive = _liveness(reads)
+    if follow_agents:
+        for repository in repositories:
+            repository.select_live_workers(alive)
 
     owners: dict[str, list[_Repository]] = {}
     for repository in repositories:
@@ -3112,9 +3383,14 @@ def _selected_routes(
     agent_states: list[dict] = []
     for repository in repositories:
         routes.extend(repository.build(alive, detail=detail))
+        reported: list[dict] = []
         _report_agents(
             repository.agent_states, repository.capture_root, repository.state_root, repository.repository_id,
-            None, agent_states,
+            None, reported,
+        )
+        agent_states.extend(
+            a for a in reported
+            if a["state"] != "running" or (a["host"], a["agent_id"]) not in repository.stopped
         )
     routes.sort(key=lambda r: (r["created_at"], r["route_id"]), reverse=True)
     wrapped_live = _wrapped_live(routes)
@@ -3136,15 +3412,56 @@ def _wrapped_live(routes: list[dict]) -> set[str]:
     }
 
 
+def _unrouted(agent_states: list[dict], linked: set[tuple[str, str]], state: str) -> dict[tuple[str, str], dict]:
+    """The agents started outside agr that are `working` or `waiting`, one entry per (host, agent id)."""
+    found: dict[tuple[str, str], dict] = {}
+    for agent in sorted(agent_states, key=lambda a: (a["host"], a["agent_id"], a["repository_id"])):
+        identity = (agent["host"], agent["agent_id"])
+        running = agent["state"] == "running"
+        wanted = running if state == "working" else not running and bool(agent.get("resumable"))
+        if not wanted or identity in linked:
+            continue
+        repository = {k: agent.get(k) for k in ("repository", "repository_id", "state_root")}
+        entry = found.setdefault(identity, {
+            **{k: agent.get(k) for k in ("host", "agent_id", "source", "at", "model",
+                                          "owner_session_id", "repository", "repository_id", "state_root")},
+            "state": state,
+        })
+        memberships = entry.setdefault("repositories", [])
+        if repository not in memberships:
+            memberships.append(repository)
+    return found
+
+
+def _state_counts(counted, working_outside: int, waiting_outside: int) -> dict:
+    """The states screen's numbers: each planned route under one state, or under one contradiction."""
+    states = dict.fromkeys(STATES, 0)
+    end_not_recorded = dict.fromkeys(GRADES, 0)
+    contradictions = dict.fromkeys(CONTRADICTION_MEANINGS, 0)
+    for state, missing, kinds in counted:
+        if state is None:
+            contradictions[kinds[0]] += 1
+        elif missing:
+            end_not_recorded[state] += 1
+        else:
+            states[state] += 1
+    return {
+        "states": states,
+        "end_not_recorded": end_not_recorded,
+        "contradictions": contradictions,
+        "outside_agr": {"working": working_outside, "waiting": waiting_outside},
+    }
+
+
 def build_snapshot(
     router, *, all_repos: bool = True, now=None, limit: int | None = 200, detail: bool = False
 ) -> dict:
     """Build a usage + routes snapshot for the TUI and CLI.
 
-    `routes` holds every route that is open (`routed` or `review`) or has a verified running agent,
+    `routes` holds every route that is open (`routed` or `review`), works, or has a verified running agent,
     plus the `limit` newest finished routes (`limit=None` loads all of them). By default (`detail=False`),
     rows omit `DETAIL_FIELDS` (`invocation`, `forecasts`, `note`, `task_text`) and read only the compact
-    indexes. Counts (`route_count`, `routed_count`, `observed_count`) cover all history.
+    indexes. Counts (`route_count`, `routed_count`, `observed_count`, `state_counts`) cover all history.
     """
     if limit is not None and (isinstance(limit, bool) or not isinstance(limit, int) or limit < 0):
         raise AgRouteError("limit: expected a non-negative integer")
@@ -3156,13 +3473,25 @@ def build_snapshot(
             keys = heapq.nlargest(limit, keys, key=lambda item: item[0][:2])
         for (_, _, what), repository in keys:
             repository.select(what)
-        return repositories, *_selected_routes(repositories, detail=detail, follow_agents=True, scan_all_named=True)
+        routes, agent_states = _selected_routes(repositories, detail=detail, follow_agents=True, scan_all_named=True)
+        alive = _liveness(SourceReads())
+        unloaded = [
+            (str(repository.state_root), *found)
+            for repository in repositories for found in repository.unloaded_states(alive)
+        ]
+        return repositories, routes, agent_states, unloaded
 
     with _SNAPSHOT_LOCK:
         now_dt = _now_utc(now)
-        repositories, routes, agent_states = _skipping_unreadable(router, all_repos, read)
+        repositories, routes, agent_states, unloaded = _skipping_unreadable(router, all_repos, read)
         usage = router.usage_show(now=now)
 
+    # Every route agr planned once, loaded or not: the state counts cover all history.
+    counted = {(root, route_id): (state, missing, kinds) for root, route_id, state, missing, kinds in unloaded}
+    counted.update(
+        ((r["state_root"], r["route_id"]), (r["state"], r["end_not_recorded"], r["contradictions"]))
+        for r in routes if r.get("route_status") is not None
+    )
     route_count = sum(repository.count for repository in repositories)
     routed_count = sum(1 for r in routes if r.get("route_status") in ("routed", "review"))
     wrapped_live = _wrapped_live(routes)
@@ -3180,24 +3509,19 @@ def build_snapshot(
     )
     waiting_count = sum(1 for r in routes if r.get("run_state") == "waiting")
     if limit is not None:
-        over = [r for r in routes if r.get("route_status") not in ("routed", "review") and not r["running_verified"]]
+        over = [
+            r for r in routes
+            if r.get("route_status") not in ("routed", "review") and not r["running_verified"]
+            and r.get("state") != "working"  # a working route is always listed
+        ]
         beyond = {id(r) for r in over[limit:]}
         routes = [r for r in routes if id(r) not in beyond]
     route_ids = {route_id for repository in repositories for route_id in repository.store.plan_at}
     linked_agents = {(a["host"], a["agent_id"]) for a in agent_states if a.get("route_id") in route_ids}
-    unrouted_by_identity: dict[tuple[str, str], dict] = {}
-    for agent in sorted(agent_states, key=lambda a: (a["host"], a["agent_id"], a["repository_id"])):
-        identity = (agent["host"], agent["agent_id"])
-        if agent["state"] != "running" or identity in linked_agents:
-            continue
-        repository = {k: agent.get(k) for k in ("repository", "repository_id", "state_root")}
-        entry = unrouted_by_identity.setdefault(identity, {
-            k: agent.get(k) for k in ("host", "agent_id", "source", "at", "model",
-                                       "owner_session_id", "repository", "repository_id", "state_root")
-        })
-        memberships = entry.setdefault("repositories", [])
-        if repository not in memberships:
-            memberships.append(repository)
+    unrouted_by_identity, waiting_by_identity = (
+        _unrouted(agent_states, linked_agents, state) for state in ("working", "waiting")
+    )
+    waiting_unrouted = [v for k, v in waiting_by_identity.items() if k not in unrouted_by_identity]
     return {
         "format": SNAPSHOT_FORMAT,
         "captured_at": format_timestamp(now_dt),
@@ -3209,7 +3533,9 @@ def build_snapshot(
         "running_verified_count": len(wrapped_live) + len(running_agents),
         "running_reported_count": running_reported_count,
         "waiting_count": waiting_count,
+        "state_counts": _state_counts(counted.values(), len(unrouted_by_identity), len(waiting_unrouted)),
         "unrouted_agents": list(unrouted_by_identity.values()),
+        "waiting_unrouted_agents": waiting_unrouted,
         "routes": routes,
     }
 

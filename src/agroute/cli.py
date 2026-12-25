@@ -319,7 +319,7 @@ def _build_parser():
     p_list.add_argument(
         "--state",
         default=None,
-        help="Filter by route lifecycle (routed|review|stale|done|switched|cancelled) or howhard outcome (clean|loud|silent|interrupted|unscored) or running state (running|waiting|ended|planned|unknown)",
+        help="Filter by state (planned|working|waiting|unknown|finished|exited|failed|killed|clean|loud|silent|interrupted|ungraded|switched|abandoned|called_off|cancelled|replaced|expired), by cancelled_and_graded, or by route status, outcome or run state (routed|review|stale|done|unscored|running|ended)",
     )
     shown = p_list.add_mutually_exclusive_group()
     shown.add_argument("--limit", type=int, default=50, help="Maximum routes to display (default: 50)")
@@ -752,21 +752,21 @@ def main(argv=None):
                 lines = []
                 if routes:
                     lines.append(
-                        f"{'ROUTE':<8} {'OUTCOME':<11} {'MODE':<6} {'REPO':<12} {'AGENT':<11} {'MODEL':<22} {'EFFORT':<7} {'RUN':<8} {'ID':<18} LABEL"
+                        f"{'STATE':<12} {'OUTCOME':<13} {'MODE':<6} {'REPO':<12} {'AGENT':<11} {'MODEL':<22} {'EFFORT':<7} {'RUN':<8} {'ID':<18} LABEL"
                     )
                     for r in routes:
                         repo_lbl = shown_path(tui._repository_label(r["repository"]))[:12]
                         ag_lbl = tui._agent_label(r)[:11]
-                        rt_lbl = tui._row_route_label(r)[:8]
-                        out_lbl = tui._outcome_cell_label(r, 11)
+                        out_lbl = tui._outcome_cell_label(r, 13)
                         eff_lbl = tui._effort_label(r["effort"])[:7]
                         lines.append(
-                            f"{rt_lbl:<8} {out_lbl:<11} {r['execution_mode']:<6} {repo_lbl:<12} {ag_lbl:<11} "
+                            f"{tui._row_state_label(r):<12} {out_lbl:<13} {r['execution_mode']:<6} {repo_lbl:<12} {ag_lbl:<11} "
                             f"{r['model'][:22]:<22} {eff_lbl:<7} {tui._run_label(r):<8} {r['route_id']:<18} {r['label'][:44]}"
                         )
                 else:
                     lines.append("no model routes recorded")
-                if routes or unrouted:
+                waiting_unrouted = res.get("waiting_unrouted_agents") or []
+                if routes or unrouted or waiting_unrouted:
                     lines.append(
                         f"running: {res.get('running_verified_count', 0)} verified, "
                         f"{res.get('running_reported_count', 0)} model-reported (running? = model-reported)"
@@ -789,10 +789,13 @@ def main(argv=None):
                         f"outcome?: cancelled route whose decision has a graded outcome "
                         f"({show_cmd} says how to correct it)"
                     )
-                for agent in unrouted:
+                if any(tui._row_state_label(r).endswith("*") for r in routes):
+                    lines.append("state*: the route needs review")
+                for agent in [*unrouted, *waiting_unrouted]:
+                    doing = "waiting" if agent.get("state") == "waiting" else "running"
                     lines.append(
-                        f"unrouted agent: {agent['host']} {agent['agent_id']} running "
-                        f"(verified via {agent.get('source') or 'host'})"
+                        f"unrouted agent: {agent['host']} {agent['agent_id']} {doing} "
+                        f"(verified via {agent.get('source') or 'host'}) · started outside agr"
                     )
                 _emit("\n".join(lines), as_json=False)
             return 0

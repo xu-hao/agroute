@@ -520,13 +520,14 @@ async def test_swarm_kill_and_subagent_kill_all_drop_routed_count_immediately_wh
     assert by_id[r_beta["route_id"]]["route_status"] == "done"
     assert by_id[r_beta["route_id"]]["outcome"] is None
 
-    # TUI immediately shows `2 routed`, renders `done*` / `—` for `rev-beta`, and hides it on `h`!
+    # The TUI immediately shows `rev-beta` as killed (`*` keeps its review mark), and hides it on `h`.
     app = build_app(lambda: snap_after_kill, refresh_interval=60.0)
     async with app.run_test(size=(130, 28)) as pilot:
         await settle(app, pilot)
-        assert "2 routed · 0 running · 1 reported · 0 waiting · 1 need outcome · 1 observed" in str(app.query_one("#route-subject", Static).render())
+        assert "0 working · 0 waiting · 0 finished · 0 exited · 1 killed · 1 unknown" in str(
+            app.query_one("#route-subject", Static).render())
         table = app.query_one("#routes", DataTable)
-        assert table.get_row(r_beta["route_id"])[0].plain == "done*"
+        assert table.get_row(r_beta["route_id"])[0].plain == "killed*"
         assert table.get_row(r_beta["route_id"])[1].plain == "—"
         await pilot.press("h")
         await pilot.pause()
