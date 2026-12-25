@@ -21,7 +21,7 @@ import uuid
 
 from . import usage_process
 from .adapters import get_adapter
-from .files import atomic_write, locked, parse_json, read_regular, resolve_path, spool_root
+from .files import atomic_write, locked, parse_json, read_regular, spool_root
 from .source_reads import file_stamp, kept
 from .route_store import append_route_records, read_reservation_snapshot
 from .state import StoreWriteError, _is_writable_dir, check, claim, identity_locked, store_write_error
@@ -49,6 +49,8 @@ RESERVATIONS_STORE_FORMAT = "agroute-reservations-v1"
 RESERVATION_TTL_SECONDS = 18000.0
 PROBE_TIMEOUT_SECONDS = 15
 REFRESH_ATTEMPTS = 2
+AUTOMATIC_CHECK_SECONDS = 60.0
+AUTOMATIC_CHECK_MAX_SECONDS = 1800.0
 # Patch marker: the report covers every quota window the agent currently has.
 COMPLETE_REPORT = "complete_report"
 # `plan_reported_at` is stored as this scope without evidence, because an older release refuses a new key.
@@ -642,31 +644,23 @@ PROBE_WAIT_NOTICE_SECONDS = 2.0
 PROBE_WAIT_BUFFER_SECONDS = 10.0
 
 
-_LOGIN_FILE_TTL_SECONDS = 30 * 86400
-_USAGE_LOGIN_RE = re.compile(r"^usage-[a-z0-9_-]+-[0-9a-f]{12}\.json$")
-_CACHE_LOGIN_RE = re.compile(r"^live_usage_cache-[a-z0-9_-]+-[0-9a-f]{12}\.json$")
-
-
-def _agent_login_key(agent_name: str, *, always: bool = False) -> str | None:
-    from .discovery import _claude_home, _codex_home
-
+def _agent_login_dir(agent_name: str) -> tuple[str | None, str]:
+    """Return `(env_value_or_None, default_dir)` for `agent_name`."""
     if agent_name == "claude":
-        home = _claude_home()
-        if not always:
-            if not os.environ.get("CLAUDE_CONFIG_DIR"):
-                return None
-            if home == resolve_path(Path.home() / ".claude", "Claude home", denied_ok=True):
-                return None
-    elif agent_name == "codex":
-        home = _codex_home()
-        if not always:
-            if not os.environ.get("CODEX_HOME"):
-                return None
-            if home == resolve_path(Path.home() / ".codex", "Codex home", denied_ok=True):
-                return None
-    else:
-        return hashlib.sha256(agent_name.encode("utf-8")).hexdigest()[:12] if always else None
-    return hashlib.sha256(os.fsencode(home)).hexdigest()[:12]
+        return os.environ.get("CLAUDE_CONFIG_DIR") or None, "~/.claude"
+    if agent_name == "codex":
+        return os.environ.get("CODEX_HOME") or None, "~/.codex"
+    return None, agent_name
+
+
+def _agent_login_key(agent_name: str) -> str | None:
+    env_val, default_dir = _agent_login_dir(agent_name)
+    if not env_val:
+        return None
+    login = os.path.realpath(os.path.expanduser(env_val))
+    if login == os.path.realpath(os.path.expanduser(default_dir)):
+        return None
+    return hashlib.sha256(os.fsencode(login)).hexdigest()[:12]
 
 
 def _agent_usage_paths(config, agent_name: str) -> tuple[Path | None, Path | None]:
@@ -680,24 +674,20 @@ def _agent_usage_paths(config, agent_name: str) -> tuple[Path | None, Path | Non
     )
 
 
-def _prune_old_login_files(directory: Path, pattern: re.Pattern[str], keep_name: str) -> None:
-    cutoff = time.time() - _LOGIN_FILE_TTL_SECONDS
-    with suppress(OSError):
-        for entry in os.scandir(directory):
-            if entry.name == keep_name or not pattern.fullmatch(entry.name):
-                continue
-            with suppress(OSError):
-                st = entry.stat(follow_symlinks=False)
-                if stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
-                    os.unlink(entry.path)
-
-
 def _usage_probe_lock_path(config, agent_name: str) -> Path | None:
     try:
         cache_path = _live_usage_cache_file()
         if cache_path is None:
             return None
-        return cache_path.parent / f"usage_probe_{agent_name}_{_agent_login_key(agent_name, always=True)}.lock"
+        env_val, default_dir = _agent_login_dir(agent_name)
+        login = (
+            os.path.realpath(os.path.expanduser(env_val or default_dir))
+            if agent_name in ("claude", "codex")
+            else agent_name
+        )
+        raw = f"{login}\0{config.state_root.resolve()}"
+        key = hashlib.sha256(os.fsencode(raw)).hexdigest()[:12]
+        return cache_path.parent / f"usage_probe_{agent_name}_{key}.lock"
     except (OSError, RuntimeError, ValueError, AgRouteError):  # an unusable folder: check without the lock
         return None
 
@@ -753,8 +743,8 @@ def _read_lock_record(handle) -> dict:
         return {}
 
 
-def _write_lock_record(handle, failure: str | None, *, final: bool) -> None:
-    record = {"id": uuid.uuid4().hex, "failure": failure, "final": final}
+def _write_lock_record(handle, failure: str | None, *, final: bool, wait: dict | None = None) -> None:
+    record = {"id": uuid.uuid4().hex, "failure": failure, "final": final, **(wait or {})}
     payload = json.dumps(record).encode("utf-8")
     if len(payload) > 65536:
         record["failure"] = failure[:4096] if failure else None
@@ -773,6 +763,52 @@ def _emit_wait_notice(agent_name: str) -> None:
             sys.stderr.flush()
 
 
+def failed_check_wait(now, count: int) -> dict:
+    """The lock-record fields of a failed check, dated when the check ends (#362)."""
+    return {"failed_at": format_timestamp(_now_utc(now)), "failures": count}
+
+
+def recorded_wait(record, now_dt):
+    """`(due, failures)` of the failed check that a usage lock record keeps: `due` is when the automatic check may run
+    again (None: now), `failures` the failures in a row (0: none). A damaged record, or one dated after now (a clock set
+    back), counts as none. The wait is 60 seconds, doubled per further failure, at most 30 minutes."""
+    failed_at = record.get("failed_at") if isinstance(record, dict) else None
+    failures = record.get("failures") if isinstance(record, dict) else None
+    if not (isinstance(failed_at, str) and type(failures) is int and failures > 0):
+        return None, 0
+    try:
+        failed_at = parse_timestamp(failed_at, "failed_at")
+    except (AgRouteError, *INVALID_TIME_ERRORS):
+        return None, 0
+    if failed_at > now_dt:
+        return None, 0
+    wait = min(AUTOMATIC_CHECK_MAX_SECONDS, AUTOMATIC_CHECK_SECONDS * 2 ** min(failures - 1, 5))
+    try:
+        due = failed_at + timedelta(seconds=wait)
+    except OverflowError:  # past the last representable time: the wait holds to the end of time
+        due = datetime.max.replace(tzinfo=timezone.utc)
+    return (due if due > now_dt else None), failures
+
+
+def automatic_wait(config, name: str, state, now_dt):
+    """`(due, failures)` of the wait of `name`, which counts only while the store still shows its failure (#362)."""
+    if _probe_failure_reason(state) is None:
+        return None, 0
+    return recorded_wait(read_usage_probe_record(config, name), now_dt)
+
+
+def read_usage_probe_record(config, name: str) -> dict:
+    """The record of the usage check lock of `name`, read without creating the lock file; {} if none is read."""
+    try:
+        path = _usage_probe_lock_path(config, name)
+        if path is None or not stat.S_ISREG(os.lstat(path).st_mode):
+            return {}
+        with open(path, "rb") as handle:
+            return _read_lock_record(handle)
+    except OSError:
+        return {}
+
+
 class _UsageProbeLocks:
     def __init__(self, handles: dict[str, object], shared_failures: dict[str, str]):
         self._handles = handles
@@ -784,10 +820,10 @@ class _UsageProbeLocks:
     def reused_failure(self, name: str) -> str | None:
         return self.shared_failures.get(name)
 
-    def write_result(self, name: str, failure: str | None, *, final: bool) -> None:
+    def write_result(self, name: str, failure: str | None, *, final: bool, wait: dict | None = None) -> None:
         handle = self._handles.get(name)
         if handle is not None:
-            _write_lock_record(handle, failure, final=final)
+            _write_lock_record(handle, failure, final=final, wait=wait)
 
 
 def _unlock_and_remove(handles: dict[str, object], locked_names: list[str], name: str) -> None:
@@ -965,7 +1001,6 @@ def _write_shared_probe_cache(agent_name: str, state: dict) -> None:
         agents_map[agent_name] = cached
         existing["agents"] = agents_map
         atomic_write(cache_path, json.dumps(existing, indent=2, sort_keys=True) + "\n")
-        _prune_old_login_files(cache_path.parent, _CACHE_LOGIN_RE, cache_path.name)
     except OSError:
         pass
 
@@ -1220,20 +1255,10 @@ def _read_reconciled_store(config, raw_store=None, *, now_dt=None):
             late = [patch.pop("_late", {}), _read_shared_probe_cache(name)]
             patch = _without_replaced(ag, patch, cfg, now_dt)
             cached = _without_future(late[1], now_dt)
-            for key, win in _patch_windows(_without_replaced(ag, cached, cfg, now_dt)):
-                validated = _validate_window(win, f"cached.claude.{key}")
-                previous = _get_window(ag, key)
-                prev_obs, new_obs = previous.get("observed_at"), validated.get("observed_at")
-                if not new_obs and (_window_has_evidence(previous) or ag["updated_at"]):
-                    continue
-                if prev_obs and new_obs and parse_timestamp(new_obs) <= parse_timestamp(prev_obs):
-                    continue
-                _put_window(ag, key, _merge_window(previous, validated))
-                if ag["source"] is None:
-                    ag["source"] = "discovered"
-            cached_auth = _validate_auth(cached.get("auth", {}), "cached.claude.auth") if cached else {}
+            # A cache is fallback data, never a new successful probe.
             if ag["updated_at"] is None and not patch:
                 if cached:
+                    cached_auth = _validate_auth(cached.get("auth", {}), "cached.claude.auth")
                     local_auth = ag.get("auth") or {}
                     local_fail = ag.get("probe", {}).get("failed_at")
                     cached_success = (cached.get("probe") or {}).get("succeeded_at") or cached.get("updated_at")
@@ -1243,6 +1268,8 @@ def _read_reconciled_store(config, raw_store=None, *, now_dt=None):
                         and not cached_auth.get("status")
                         and parse_timestamp(cached_success) > parse_timestamp(local_block_time)
                     ):
+                        for key, win in _patch_windows(cached):
+                            _put_window(ag, key, _validate_window(win, f"cached.claude.{key}"))
                         for key in ("updated_at", "source", "rate_limited", "cooldown_until", "probe", "detected_plan", "plan_reported_at", "auth"):
                             if key in cached:
                                 ag[key] = deepcopy(cached[key])
@@ -1258,51 +1285,8 @@ def _read_reconciled_store(config, raw_store=None, *, now_dt=None):
                         )
                     ):
                         ag["auth"] = cached_auth
-            elif cached:
-                cached_valid = _claude_access_evidence_time(cached)
-                local_auth = ag.get("auth") or {}
-                if cached_auth.get("status"):
-                    superseded = set(local_auth.get("superseded_events", []))
-                    valid_clocks = [t for t in (ag.get("probe", {}).get("succeeded_at"), ag.get("updated_at")) if t]
-                    newest_valid = max(valid_clocks, key=parse_timestamp) if valid_clocks else None
-                    c_obs = cached_auth.get("observed_at")
-                    if (
-                        (cached_auth.get("event_id") is None or cached_auth["event_id"] not in superseded)
-                        and (newest_valid is None or (c_obs is not None and parse_timestamp(c_obs) >= parse_timestamp(newest_valid)))
-                        and (local_auth.get("observed_at") is None or (c_obs is not None and parse_timestamp(c_obs) >= parse_timestamp(local_auth["observed_at"])))
-                    ):
-                        ag["auth"] = cached_auth
-                elif local_auth.get("status") and cached_valid and (
-                    not local_auth.get("observed_at")
-                    or parse_timestamp(cached_valid) > parse_timestamp(_order_time(ag, local_auth["observed_at"]))
-                ):
-                    sup = list(local_auth.get("superseded_events", []))
-                    if local_auth.get("event_id"):
-                        sup.append(local_auth["event_id"])
-                    ag["auth"] = {"superseded_events": list(dict.fromkeys(sup))[-256:]} if sup else {}
             for key, win in _patch_windows(patch):
                 _put_window(ag, key, _merge_window(_get_window(ag, key), win))
-            avail = ag.get("availability", {})
-            s_at = (cached.get("probe") or {}).get("succeeded_at") if cached else None
-            if (
-                avail.get("status") == "rejected"
-                and not avail.get("error")
-                and s_at
-                and cached.get("source") == "probe"
-                and all(
-                    (win := cached.get(k))
-                    and _claude_access_evidence_time({k: win})
-                    and win.get("observed_at")
-                    and parse_timestamp(win["observed_at"]) >= parse_timestamp(s_at)
-                    and (not win.get("reset_at") or now_dt < parse_timestamp(win["reset_at"]))
-                    for k in ("session_5h", "weekly_7d")
-                )
-            ):
-                refusal_at = _order_time(ag, avail.get("observed_at"))
-                if not refusal_at or parse_timestamp(s_at) > parse_timestamp(refusal_at):
-                    recovered = _merge_window(avail, {**_empty_window(), "status": "allowed", "observed_at": s_at})
-                    recovered.pop("status")
-                    ag["availability"] = recovered
             _reconcile_claude_access(ag)
             if isinstance(patch.get("auth"), dict) and patch["auth"].get("status"):
                 t_auth = _validate_auth(patch["auth"], "discovered.claude.auth")
@@ -1402,7 +1386,6 @@ def write_store(config, store):
         elif state != empty or login_path.exists() or login_path.is_symlink():
             payload = {"format": USAGE_STORE_FORMAT, "agents": {name: _serialize_agent_state(state)}}
             atomic_write(login_path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
-            _prune_old_login_files(config.state_root, _USAGE_LOGIN_RE, login_path.name)
     if default_names and (
         len(default_names) == len(validated["agents"])
         or common_path.exists()
@@ -1416,7 +1399,6 @@ def write_store(config, store):
             "agents": {name: _serialize_agent_state(state) for name, state in common_store["agents"].items()},
         }
         atomic_write(common_path, json.dumps(stored, indent=2, sort_keys=True) + "\n")
-        _prune_old_login_files(config.state_root, _USAGE_LOGIN_RE, common_path.name)
     return validated
 
 
@@ -2253,7 +2235,11 @@ def ensure_fresh_usage(config, targets, *, host=None, now=None, pending_refresh=
             _IN_REFRESH_LOOP.reset(token)
         for name in due:
             if name not in reused and locks.is_locked(name):
-                locks.write_result(name, failures.get(name), final=True)
+                failure = failures.get(name)
+                # The auth state that the failed check stored tells an auth failure apart from the others.
+                auth = _auth_failure_reason(name, final_store["agents"][name]) is not None
+                wait = failed_check_wait(now, 1) if failure and not auth else None
+                locks.write_result(name, failure, final=True, wait=wait)
         return final_store, failures
 
 
@@ -4344,6 +4330,8 @@ def _record_probe_failure(config, name, exc, now, *, pending_refresh=None, conta
     """
     from .config import FREE_PLAN
 
+    if usage_process.screen_closed():  # the screen of this check is closed: its end is no failure of the store (#375)
+        return
     now_dt = _now_utc(now)
     now_iso = format_timestamp(now_dt)
     with _usage_update(config, now_dt, pending_refresh, probed=name) as store:
@@ -4408,14 +4396,19 @@ def probe_usage(
             )
             continue
         with _acquire_usage_probe_locks(config, [name], accept_results=False) as locks:
+            failed = None
             try:
-                _probe_one_agent(
+                failed = _probe_one_agent(
                     config, name, results, now=now, pending_refresh=pending_refresh,
                     contained=contained, host=host, single_agent=(agent is not None),
                 )
+            except AgRouteError as exc:
+                failed = exc
+                raise
             finally:
                 if locks.is_locked(name):
-                    locks.write_result(name, None, final=True)
+                    counts = failed is not None and not contained and not isinstance(failed, AgRouteAuthError)
+                    locks.write_result(name, None, final=True, wait=failed_check_wait(now, 1) if counts else None)
     return results
 
 
@@ -4484,3 +4477,4 @@ def _probe_one_agent(config, name, results, *, now=None, pending_refresh=None, c
         )
         if single_agent or config.agents[name]["usage_probe_cmd"]:
             raise exc
+        return exc

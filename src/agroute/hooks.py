@@ -13,21 +13,26 @@ import shlex
 
 from .adapters import get_adapter
 from .config import load_config
-from .liveness import discover_live_cli_worker_process
+from .liveness import discover_live_cli_worker_process, discover_owner_process, is_process_alive
 from .native_claude import agent_event as claude_agent_event, route_token as claude_route_token
 from .files import waiting_at_most
 from .route_store import RouteStoreError, append_route_records, indexed_store, read_events, writable_store
 from .route_token import route_tokens_in
 from .routes import (
+    AGENT_EVENT_FORMAT,
     ROUTE_ATTACH_FORMAT,
     ROUTE_ENDED_FORMAT,
     ROUTE_STALE_FORMAT,
+    SESSION_END_SOURCE,
     _observation_root,
     _resolve_howhard_root,
     launched_qualified_model,
     live_bound_worker_pids,
+    latest_session_process,
     load_hook_routes,
+    open_session_agents,
     registered_repositories,
+    scanned_launch_link,
 )
 from .state import claim
 from .usage import _now_utc, _usage_locked
@@ -36,6 +41,7 @@ from .validation import AgRouteError, format_timestamp, registered_agents
 
 _SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,256}$")
 _ROUTE_ID_RE = re.compile(r"\broute-[0-9a-f]{12}\b")
+_UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _AGR_BIN_RE = re.compile(r"(?:^|[\s/\"'])ag(?:r|route)\b")
 _AGR_PLAN_RE = re.compile(r"\bplan\b")
 _MODEL_FLAG_RE = re.compile(r"(?:--model(?:=|\s+)|-m\s+)['\"]?([A-Za-z0-9._:/-]+)['\"]?")
@@ -363,6 +369,26 @@ def _repo_config_for(config, cr: Path, sr: Path):
     return repo_cfg
 
 
+def _with_host_process(state_root: Path, records: list[dict]) -> list[dict]:
+    """A start record names the process that hosts its session, unless the latest plan or attach of that
+    session names a live one, so that the record stops counting as work once that process ends (#353).
+    """
+    over = {r.get("agent_id") for r in records if r.get("event") == "ended" and not r.get("resumable")}
+    found: list[dict | None] = []
+    out = []
+    for record in records:
+        if record.get("format") == AGENT_EVENT_FORMAT and record.get("event") == "started" \
+                and record.get("agent_id") not in over:
+            known = latest_session_process(state_root, record["owner_session_id"])
+            if known is None or not is_process_alive(known):
+                if not found:
+                    found.append(discover_owner_process())
+                if found[0] is not None:
+                    record = {**record, "owner_process": found[0]}
+        out.append(record)
+    return out
+
+
 def _append_records_by_state_root(
     config,
     records_by_sr: dict[Path, tuple[Path, list[dict]]],
@@ -380,7 +406,25 @@ def _append_records_by_state_root(
                 records = filter_records(sr, records)
             if records:
                 claim(repo_cfg)
-                append_route_records(sr, records)
+                append_route_records(sr, _with_host_process(sr, records))
+
+
+def _record_agents_gone(config, payload: dict, session_id: str, now_iso: str) -> None:
+    """A session that ends takes its native agents with it: record their end too, for agents started outside
+    agr and on closed routes, which no stale record reaches (#353).
+    """
+    by_sr: dict[Path, tuple[Path, list[dict]]] = {}
+    for repo in _candidate_repositories(config, payload):
+        cr, sr = Path(repo["capture_root"]), Path(repo["state_root"])
+        events = [  # the plugin's hooks say "claude" for Codex sessions too: take each agent's own host
+            claude_agent_event(agent_id=agent["agent_id"], owner_session_id=session_id, event="ended",
+                               reason="owner_gone", source=SESSION_END_SOURCE, at=now_iso,
+                               route_id=agent["route_id"], host=agent["host"])
+            for agent in open_session_agents(sr, session_id)
+        ]
+        if events:
+            by_sr[sr] = (cr, events)
+    _append_records_by_state_root(config, by_sr)
 
 
 def _mark_routes_stale(
@@ -402,7 +446,11 @@ def _mark_routes_stale(
         repo_cfg = _repo_config_for(config, cr, sr)
         if repo_cfg is None:
             continue
-        records = [
+        links = [
+            scanned_launch_link(cr, sr, repo_cfg.project_identity or cr.name, r["route_id"], stale_iso, route=r)
+            for r in routes
+        ]
+        records = [link for link in links if link is not None] + [
             {
                 "format": ROUTE_STALE_FORMAT,
                 "route_id": r["route_id"],
@@ -733,7 +781,9 @@ def _first_nonempty_str(mapping: dict, keys: tuple[str, ...]) -> str | None:
     return None
 
 
-def _codex_open_spawn_routes(config, payload: dict, *, open_only: bool = True) -> list[tuple[Path, Path, dict]]:
+def _codex_open_spawn_routes(
+    config, payload: dict, *, open_only: bool = True, skip_trackers_unless_ended: bool = True
+) -> list[tuple[Path, Path, dict]]:
     out: list[tuple[Path, Path, dict]] = []
     for repo in _candidate_repositories(config, payload):
         cr, sr = Path(repo["capture_root"]), Path(repo["state_root"])
@@ -747,7 +797,7 @@ def _codex_open_spawn_routes(config, payload: dict, *, open_only: bool = True) -
             detail=True,
             need_observations=True,
             run_trackers=True,
-            skip_trackers_unless_ended=True,
+            skip_trackers_unless_ended=skip_trackers_unless_ended,
         ):
             if (
                 (not open_only or route.get("route_status") in ("routed", "review"))
@@ -819,14 +869,25 @@ def _handle_codex_spawn_agent(config, payload: dict, tool_args: dict, sid: str, 
 
 def _handle_codex_close_agent(config, payload: dict, tool_args: dict, sid: str, now_iso: str) -> None:
     """End only the Codex route linked to `closed_id`, or a single unlinked route when `closed_id` has no link."""
-    all_routes = [
-        item
-        for item in _codex_open_spawn_routes(config, payload, open_only=False)
-        if _session_matches_or_unowned(item[2], sid)
-    ]
-    open_routes = [item for item in all_routes if item[2].get("route_status") in ("routed", "review")]
+    def load_routes(*, scan: bool) -> list[tuple[Path, Path, dict]]:
+        return _codex_open_spawn_routes(
+            config, payload, open_only=False, skip_trackers_unless_ended=not scan
+        )
+
+    def session_open(routes: list[tuple[Path, Path, dict]]) -> list[tuple[Path, Path, dict]]:
+        return [
+            item
+            for item in routes
+            if item[2].get("route_status") in ("routed", "review") and _session_matches_or_unowned(item[2], sid)
+        ]
+
+    all_routes = load_routes(scan=False)
+    open_routes = session_open(all_routes)
     if not open_routes:
         return
+    closed_id = _first_nonempty_str(tool_args, ("id", "agent_id", "agentId", "target", "subagent_id"))
+    if closed_id is None:
+        closed_id = _first_nonempty_str(_codex_tool_response_dict(payload), ("agent_id", "agentId", "id", "target"))
     tokens = route_tokens_in(tool_args)
     if tokens:
         chosen = _codex_select_single_route(open_routes, sid=sid, tokens=tokens, require_owner=False, unlinked_only=False)
@@ -834,21 +895,30 @@ def _handle_codex_close_agent(config, payload: dict, tool_args: dict, sid: str, 
     else:
         from .native_codex import agent_path_route_id
 
-        closed_id = _first_nonempty_str(tool_args, ("id", "agent_id", "agentId", "target", "subagent_id"))
-        if closed_id is None:
-            closed_id = _first_nonempty_str(_codex_tool_response_dict(payload), ("agent_id", "agentId", "id", "target"))
         closed_route_id = agent_path_route_id(closed_id)
-        linked_any = [
-            item
-            for item in all_routes
-            if closed_id is not None
-            and (
-                closed_id in (item[2].get("subagent_id"), item[2].get("agent_id"))
-                or (closed_route_id is not None and item[2].get("route_id") == closed_route_id)
-            )
-        ]
+
+        def find_linked(routes: list[tuple[Path, Path, dict]]) -> list[tuple[Path, Path, dict]]:
+            return [
+                item
+                for item in routes
+                if closed_id is not None
+                and (
+                    closed_id in (item[2].get("subagent_id"), item[2].get("agent_id"), *(item[2].get("agent_ids") or ()))
+                    or (closed_route_id is not None and item[2].get("route_id") == closed_route_id)
+                )
+            ]
+
+        linked_any = find_linked(all_routes)
+        if not linked_any and closed_id is not None:
+            all_routes = load_routes(scan=True)
+            open_routes = session_open(all_routes)
+            linked_any = find_linked(all_routes)
         if linked_any:
-            targets = [item for item in linked_any if item[2].get("route_status") in ("routed", "review")]
+            targets = [
+                item
+                for item in linked_any
+                if item[2].get("route_status") in ("routed", "review") and _session_matches_or_unowned(item[2], sid)
+            ]
         else:
             single = _codex_select_single_route(
                 open_routes, sid=sid, tokens=set(), require_owner=False, unlinked_only=True
@@ -857,10 +927,23 @@ def _handle_codex_close_agent(config, payload: dict, tool_args: dict, sid: str, 
 
     if not targets:
         return
+    from .native_codex import agent_event as codex_agent_event
+
     reason = get_adapter("codex").native_completion_tools().get("close_agent", ("spawn_agent", "agent_close"))[1]
     by_sr: dict[Path, tuple[Path, list[dict]]] = {}
     for cr, sr, route in targets:
-        by_sr.setdefault(sr, (cr, []))[1].append({
+        recs = by_sr.setdefault(sr, (cr, []))[1]
+        if closed_id is not None and _UUID_RE.fullmatch(closed_id):
+            recs.append(codex_agent_event(
+                agent_id=closed_id,
+                owner_session_id=sid,
+                event="ended",
+                reason=reason,
+                source="hook:PostToolUse:close_agent",
+                at=now_iso,
+                route_id=route["route_id"],
+            ))
+        recs.append({
             "format": ROUTE_ENDED_FORMAT,
             "route_id": route["route_id"],
             "ended_at": now_iso,
@@ -1317,6 +1400,8 @@ def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[s
             for r in routes:
                 if r.get("execution_mode") != "cli" or not _is_unsettled_route(r):
                     continue
+                if r.get("worker_alive") is True:
+                    continue  # its worker runs, so this command neither is that worker nor ends it (#353)
                 if r.get("target_agent") != cli_agent:
                     continue
                 if cli_model is not None and r.get("model") != cli_model:
@@ -1328,7 +1413,6 @@ def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[s
         if all_candidates:
             all_candidates.sort(
                 key=lambda item: (
-                    item[2].get("worker_alive") is not True,
                     item[2].get("route_status") in ("routed", "review"),
                     item[2]["created_at"],
                 ),
@@ -1494,6 +1578,7 @@ def _handle_session_end(config, payload: dict, now_dt) -> dict:
     if open_items:
         reason = str(payload.get("reason") or "session_end")
         _mark_routes_stale(config, open_items, session_id=sid, reason=reason, now_dt=now_dt)
+    _record_agents_gone(config, payload, sid, format_timestamp(now_dt))
     return {}
 
 

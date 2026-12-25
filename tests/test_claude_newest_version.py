@@ -428,9 +428,9 @@ def test_every_flagged_outcome_keeps_its_mark_in_the_list_column(planned, monkey
     _observe(planned, id="by-receipt", decision_id=DECISION, model="claude/claude-opus-5-5", outcome="interrupted")
     listed = _list_text(capsys, planned)
     (line,) = [ln for ln in listed.splitlines() if planned[3] in ln]
-    column = line[9:20]  # ROUTE is 8 wide, then one space, then OUTCOME is 11 wide
-    assert column.rstrip().endswith("!") and column.startswith("interrupt"), line
-    assert line[20] == " " and line[21:].startswith("native")
+    column = line[13:26]  # STATE is 12 wide, then one space, then OUTCOME is 13 wide
+    assert column.rstrip() == "interrupted!", line
+    assert line[26] == " " and line[27:].startswith("native")
     row = planned[2].show_route(planned[3], all_repos=False)
     assert _outcome_cell_label(row) == "interrupted!"  # the TUI table sizes its column to the cell
 

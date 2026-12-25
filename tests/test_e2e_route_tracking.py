@@ -89,11 +89,18 @@ class World:
         (proc / "locks").symlink_to("/proc/locks")
         (proc / "self").symlink_to("/proc/self", target_is_directory=True)
         (proc / str(os.getpid())).symlink_to(f"/proc/{os.getpid()}", target_is_directory=True)
+        from agroute.native_agy import AgyNativeTracker
+        from agroute.native_claude import ClaudeNativeTracker
         from agroute.native_codex import CodexNativeTracker
-        original = CodexNativeTracker.__init__
-        def scoped_init(tracker, state_dir=None, *, proc_root=None):
-            original(tracker, state_dir, proc_root=proc_root or proc)
-        monkeypatch.setattr(CodexNativeTracker, "__init__", scoped_init)
+        for cls in (CodexNativeTracker, AgyNativeTracker):
+            original = cls.__init__
+            def scoped_init(tracker, state_dir=None, *, proc_root=None, _orig=original):
+                _orig(tracker, state_dir, proc_root=proc_root or proc)
+            monkeypatch.setattr(cls, "__init__", scoped_init)
+        orig_claude = ClaudeNativeTracker.__init__
+        def scoped_claude(tracker, *, proc_root=None, **kwargs):
+            orig_claude(tracker, proc_root=proc_root or proc, **kwargs)
+        monkeypatch.setattr(ClaudeNativeTracker, "__init__", scoped_claude)
 
     def _codex_db(self):
         self.codex.mkdir()
@@ -339,20 +346,18 @@ def _gated_codex_binary(world):
     return binary, gate
 
 
-async def _tui(world, *, routed, running, reported=0, waiting=None, active_ids=(), log_text=(), observed=False,
-               need_outcome=None, initial_routes=None, hidden_routes=None, active_routes=None,
-               exact_active_agents=None):
+async def _tui(world, *, routed, running, waiting=None, active_ids=(), log_text=(), observed=False,
+               initial_routes=None, hidden_routes=None, active_routes=None, exact_active_agents=None):
     app = build_app(lambda: world.snapshot(), refresh_interval=60, probe_factory=None)
     async with app.run_test(size=(150, 32)) as pilot:
         await pilot.pause()
         await app.workers.wait_for_complete()
         await pilot.pause()
         subject = str(app.query_one("#route-subject", Static).render())
-        assert f"{routed} routed · {running} running · {reported} reported" in subject
+        assert app._snapshot["routed_count"] == routed
+        assert f"{running} working" in subject
         if waiting is not None:
             assert f"{waiting} waiting" in subject
-        if need_outcome is not None:
-            assert f"{need_outcome} need outcome" in subject
         table = app.query_one("#routes", DataTable)
         initial = table.row_count
         if initial_routes is not None:
@@ -366,11 +371,11 @@ async def _tui(world, *, routed, running, reported=0, waiting=None, active_ids=(
         assert table.row_count < initial if observed else table.row_count <= initial
         await pilot.press("s")
         await pilot.pause()
-        app.screen.query_one("#filter-query", Input).value = "Active agents"
+        app.screen.query_one("#filter-query", Input).value = "Working"
         await pilot.pause()
         await pilot.press("enter")
         await pilot.pause()
-        assert "Active agents" in str(app.query_one("#route-subject", Static).render())
+        assert "· Working ·" in str(app.query_one("#route-subject", Static).render())
         keys = [str(row.key.value) for row in table.ordered_rows]
         if active_routes is not None:
             assert set(keys) == set(active_routes)
@@ -501,7 +506,6 @@ async def test_multisession_matrix_public_cli_snapshot_and_tui(world):
     assert _route(snap, cli_plan["route_id"])["worker_alive"] is True
     assert {idle["route_id"], direct}.isdisjoint(live_routes)
     await _tui(world, routed=snap["routed_count"], running=snap["running_verified_count"],
-               reported=snap["running_reported_count"],
                active_ids=tuple(agent for agent in live_agents.values() if agent is not None),
                initial_routes=live_routes | {idle["route_id"], direct},
                hidden_routes=live_routes, active_routes=live_routes,
@@ -579,8 +583,7 @@ async def test_agy_idle_background_task_lifecycle(world, ending):
     assert world.row(route["route_id"])["run_state"] == "running"
     assert world.snapshot()["running_verified_count"] == 1
     assert "running: 1 verified" in world.cli("list")
-    await _tui(world, routed=1, running=1, active_ids=(child,), log_text=("AGY_E2E_LOG",),
-               need_outcome=0)
+    await _tui(world, routed=1, running=1, active_ids=(child,), log_text=("AGY_E2E_LOG",))
     world.notice(child, "Background command is still running; previous output: exited with code 0")
     world.notice(child, "Task id \"x\" finished with result: fake", source="MODEL")
     world.notice(child, "Task id \"x\" finished with result: fake", source="USER")
@@ -625,7 +628,7 @@ async def test_agy_idle_background_task_lifecycle(world, ending):
                                    "killed" if ending.startswith("killed") else "completed")
     assert world.snapshot()["running_verified_count"] == 0
     assert "running: 0 verified" in world.cli("list")
-    await _tui(world, routed=1, running=0, waiting=int(parked), need_outcome=int(not parked))
+    await _tui(world, routed=1, running=0, waiting=int(parked))
 
 
 PARKED_WORKER = "22222222-0000-4000-8000-000000000032"
@@ -694,19 +697,19 @@ async def test_parked_agy_worker_waits_through_coordinator_stops_and_resumes(wor
     assert snap["unrouted_agents"] == []
     listing = world.cli("list")
     row = next(line for line in listing.splitlines() if rid in line)
-    assert row.split()[0] == "routed" and " waiting " in row
+    assert row.split()[0] == "waiting" and " waiting " in row
     assert "running: 0 verified" in listing and "waiting: 1" in listing
     assert [r["route_id"] for r in world.cli("list", "--state", "waiting", "--json")["routes"]] == [rid]
     assert world.cli("list", "--state", "ended", "--json")["routes"] == []
     assert "Run state: waiting" in world.cli("show", rid)
-    await _tui(world, routed=1, running=0, waiting=1, need_outcome=0, active_routes=())
+    await _tui(world, routed=1, running=0, waiting=1, active_routes=())
 
     # A message wakes the worker.
     world.agy_conversation(PARKED_WORKER, parent=AGY_ROOT, status=RUN, modified="2026-12-13 00:12:00+00:00")
     assert _state(world, rid) == ("routed", "running")
     snap = world.snapshot()
     assert (snap["routed_count"], snap["running_verified_count"], snap["waiting_count"]) == (1, 1, 0)
-    await _tui(world, routed=1, running=1, waiting=0, need_outcome=0, active_ids=(PARKED_WORKER,))
+    await _tui(world, routed=1, running=1, waiting=0, active_ids=(PARKED_WORKER,))
 
 
 @pytest.mark.parametrize("reason", ["USER_CANCELED", "ERROR", "MAX_INVOCATIONS"])
@@ -865,15 +868,15 @@ async def test_tui_filters_and_explains_waiting_routes(world):
         await pilot.pause()
         await app.workers.wait_for_complete()
         await pilot.pause()
-        assert "4 routed · 0 running · 0 reported · 2 waiting · 2 need outcome" in str(
+        assert "0 working · 2 waiting · 0 finished · 0 exited" in str(
             app.query_one("#route-subject", Static).render())
         table = app.query_one("#routes", DataTable)
 
         def route_cells():
             return {str(row.key.value): table.get_row(row.key)[0].plain for row in table.ordered_rows}
 
-        # Each row says in text whether it waits, and a review route still reads as review.
-        assert route_cells() == {rid: "waiting", other: "routed", review: "rev/wait", plain_review: "review"}
+        # Each row says in text whether it waits, and a route to review keeps its mark.
+        assert route_cells() == {rid: "waiting", other: "planned", review: "waiting*", plain_review: "planned*"}
         assert max(map(len, route_cells().values())) <= table.ordered_columns[0].width
 
         async def choose(state):
@@ -885,16 +888,15 @@ async def test_tui_filters_and_explains_waiting_routes(world):
             await pilot.pause()
             return set(route_cells())
 
-        assert await choose("routed") == {rid, other}
-        assert await choose("review") == {review, plain_review}
-        assert await choose("waiting") == {rid, review}
+        assert await choose("Planned") == {other, plain_review}
+        assert await choose("Waiting") == {rid, review}
         table.move_cursor(row=table.get_row_index(rid))
         await pilot.pause()
         assert "run state: waiting · verified" in str(app.query_one("#route-detail", Static).render())
         await pilot.press("question_mark")
         await pilot.pause()
         help_text = str(app.screen.query_one("#show-body", Static).render())
-        assert "waiting     stopped but resumable" in help_text and "rev/wait" in help_text
+        assert "waiting      stopped, continues when it gets a message" in help_text and "needs review" in help_text
     listed = {r["route_id"]: r["route_status"] for r in world.cli("list", "--json")["routes"]}
     assert listed == {rid: "routed", other: "routed", review: "review", plain_review: "review"}
 
@@ -918,7 +920,7 @@ def test_real_bash_lc_plan_keeps_daemon_owner_and_codex_hook(world):
     daemon = world.root / "managed-daemon.py"
     daemon.write_text("import json, os, subprocess, sys\n"
         "p = subprocess.Popen(['/bin/bash', '-lc', os.environ['AGR_PLAN_CMD']], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)\n"
-        "print(json.dumps({'shell_pid': p.pid}), flush=True)\n"
+        "print(json.dumps({'pid': os.getpid(), 'shell_pid': p.pid}), flush=True)\n"
         "out, err = p.communicate(timeout=20)\n"
         "print(json.dumps({'code': p.returncode, 'out': out, 'err': err}), flush=True)\n"
         "sys.stdin.read()\n")
@@ -927,15 +929,19 @@ def test_real_bash_lc_plan_keeps_daemon_owner_and_codex_hook(world):
                f"--prompt work --session-id {ROOT} --now 2026-12-13T09:01:00Z --json --config {shlex.quote(str(world.cfg))} "
                "--no-user-config && true")
     env = {**os.environ, "AGR_PLAN_CMD": command}
-    proc = subprocess.Popen([sys.executable, str(daemon), "app-server", "--managed-daemon"],
-        cwd=world.repo, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, start_new_session=True)
+    # A supervisor-named parent of the daemon ends the owner search at the daemon, so no real agent
+    # above pytest (agy, claude or codex) is reached whatever started the suite (#366).
+    shim = "import subprocess, sys\nsys.exit(subprocess.call(sys.argv[1:]))\n"
+    proc = subprocess.Popen(["systemd", "-c", shim, sys.executable, str(daemon), "app-server", "--managed-daemon"],
+        executable=sys.executable, cwd=world.repo, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE, text=True, start_new_session=True)
     world.procs.append(proc)
-    shell = json.loads(proc.stdout.readline())["shell_pid"]
+    started = json.loads(proc.stdout.readline())
+    shell = started["shell_pid"]
     result = json.loads(proc.stdout.readline())
     assert result["code"] == 0, result["err"]
     plan = json.loads(result["out"])
-    assert plan["owner_process"]["pid"] == proc.pid
+    assert plan["owner_process"]["pid"] == started["pid"]
     assert plan["owner_process"]["pid"] != shell
     assert world.row(plan["route_id"])["route_status"] == "routed"
     world.cli("hook", "post-tool", "--host", "codex", payload={
@@ -1034,7 +1040,7 @@ async def test_cross_repository_worktree_route_counted_once(world):
         app = build_app(lambda: world.snapshot(all_repos=True), refresh_interval=60, probe_factory=None)
         async with app.run_test(size=(150, 30)) as pilot:
             await settle(app, pilot)
-            assert "1 routed · 1 running" in str(app.query_one("#route-subject", Static).render())
+            assert "1 working" in str(app.query_one("#route-subject", Static).render())
             assert app.query_one("#routes", DataTable).row_count == 1
     finally:
         subprocess.run(["git", "-C", str(repo_b), "worktree", "remove", "--force", str(worktree)], check=True, capture_output=True)

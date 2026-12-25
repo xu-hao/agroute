@@ -1150,7 +1150,7 @@ def test_filters_all_flag_label_precedence_and_immutability_match_full_correlati
         repo_a_rows = json.loads(capsys.readouterr().out)["routes"]
         assert len(repo_a_rows) == 3
 
-        assert main(["list", "--state", "switched", *common]) == 0
+        assert main(["list", "--state", "replaced", *common]) == 0  # switched before it ever started
         switched_rows = json.loads(capsys.readouterr().out)["routes"]
         assert len(switched_rows) == 1 and switched_rows[0]["repository"] == str(repo_a)
 

@@ -2,11 +2,47 @@
 
 ## Unreleased
 
-- **Each login has its own usage limits (#378).** With two logins of one agent (another `CLAUDE_CONFIG_DIR`
-  or `CODEX_HOME`), `agr` mixed their limits: the numbers of one login decided for the other. Now each
-  login keeps its own numbers, and `agr usage show` names a login that is not the default one
-  (`login_key`). Several projects of one login share a check, its result and its failure. The default
-  login keeps its files; files of a login that was not used for 30 days are deleted.
+- **Each login has its own usage limits (#378).** With two logins of one agent `agr` mixed their
+  limits; now each login has its own (`usage-<agent>-<key>.json` and
+  `live_usage_cache-<agent>-<key>.json`). `agr usage show` names a login that is not the default one
+  (`login_key`), and the default login keeps its files.
+- **Whole columns in `agr tui` on narrow screens (#382).** At 80 columns `agr tui` cut column names,
+  effort names and ages, and the quotas view lost its right side. Every column that is shown is now
+  whole: model names and labels get shorter, ages use one unit (`10m`, `23h`, `364d`), and less
+  important columns are left out. The detail pane and `Enter` still show everything.
+- **Closing one Codex agent ends only that agent (#374).** When Codex closed one of several agents of a
+  route, `agr` could stop counting the others as working, or end a different route. Now the route
+  stays open while another of its agents works, and an agent of another session is left alone.
+- **The last correction of a grade counts (#381).** When a grade was corrected twice, `agr` showed the
+  first correction. Now the last one counts for the grade, tokens, seconds and cost in `agr list`,
+  `agr show`, `agr tui` and the calibration.
+- **One state for every agent, and a states screen (#353).** Every route that `agr` planned now has exactly
+  one of 19 states, such as `working`, `finished`, `clean`, `abandoned` or `expired`, and is counted once.
+  Records that contradict each other read `conflict` and are counted apart.
+  - The top line of `agr tui` shows `working · waiting · finished · exited`, then `failed`, `killed`,
+    `unknown` and `! check records` when there are any. `S` opens a screen with every state, its count and
+    its meaning. The reference has a diagram of all states ("Agent states").
+  - `agr list` and `agr tui` show a `STATE` column in place of `ROUTE`. Agents started outside agr are
+    listed while they work or wait. The **Working** filter replaces **Active agents**.
+  - `agr list --state` with the name of a state selects by that state, so a graded agent that works again is
+    listed under `working`. `running`, `ended`, `done` and `routed` still work, but can select other routes
+    than before. `agr list --json` adds `state`, `end_not_recorded`, `state_counts` and
+    `waiting_unrouted_agents`.
+  - An agent no longer counts as running when its session is gone or its end is recorded, and one that still
+    runs is no longer shown as ended because of a close, a grade, a second launch or another agent command.
+- **No state or outcome word is cut in 80 columns (#367).** `agr list` cut `cancelled` to `cancelle`
+  and `agr tui` cut `interrupted!` to `interru…`; both now show every word whole with its mark.
+- **Wait after a failed automatic usage check in `agr tui` (#362).**
+  After an automatic check fails, `agr tui` waits 60 seconds, then twice as long for each further failure in a row,
+  up to 30 minutes, instead of retrying every minute. A success or a change of login ends the wait, and `P`,
+  `agr candidates`, `agr plan` and `agr usage probe` check at once. The quotas view (`u`) shows when the next
+  automatic check is due. A login that has expired is still checked every minute.
+- **End a usage check when `agr tui` closes or agr is told to stop (#375).** Closing the screen (`q`,
+  Ctrl-Q or an error) ends the usage check that it started, with the programs of that check, and
+  stores no failure for it. SIGTERM and SIGHUP do the same for every `agr` command, and so does a
+  Ctrl-C while the check is just starting. Before, the check went on in the background until
+  its time limit. A program that has detached itself from the check keeps running, and nothing can be
+  ended after SIGKILL.
 - **Share one usage check across concurrent `agr` processes (#361).**
   Concurrent `agr` commands for the same agent, login, and project now share one usage check and
   reuse its final result or failure reason.

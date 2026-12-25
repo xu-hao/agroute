@@ -44,8 +44,10 @@ from .routes import (
     close_plan_route,
     format_close_command,
     load_repository_routes,
+    matches_state,
     mint_route_id,
     record_plan_route,
+    scanned_launch_link,
     register_repository,
     resolve_open_plan_route,
     show_route,
@@ -62,6 +64,8 @@ from .usage import (
     candidate_freshness_reason,
     clear_usage,
     effective_agent_state,
+    automatic_wait,
+    failed_check_wait,
     ensure_fresh_usage,
     evaluate_agent_quota,
     evaluate_candidate_tier,
@@ -621,6 +625,9 @@ class Router:
             login_key = _agent_login_key(name)
             if login_key is not None:
                 agents_out[name]["login_key"] = login_key
+            due, _ = automatic_wait(self.config, name, store["agents"][name], now_dt)
+            if due is not None and cfg["enabled"]:
+                agents_out[name]["automatic_check_due"] = format_timestamp(due)
         return {
             "format": "agroute-usage-snapshot-v1",
             "evaluated_at": format_timestamp(now_dt),
@@ -692,11 +699,13 @@ class Router:
         return {"probed": probed, "warnings": [warning for state in probed.values() for warning in state.get("probe", {}).get("warnings", [])]}
 
     def tui_probe(self, manual=False, *, now=None):
-        """Probe enabled providers, restricting automatic attempts to stale data."""
+        """Probe enabled providers, restricting automatic attempts to stale data and to the wait after a failure."""
         from .usage import (
             _acquire_usage_probe_locks,
             _now_utc,
             _refresh_trigger,
+            automatic_wait,
+            failed_check_wait,
             format_refresh_failure_reason,
             read_store,
         )
@@ -709,7 +718,8 @@ class Router:
             scoped_only = False
             if not manual:
                 reason, scoped_only = _refresh_trigger(name, store["agents"][name], cfg, _now_utc(now))
-                if reason is None:
+                # Judged before the lock, and without creating the lock file: a wait that holds needs no check.
+                if reason is None or automatic_wait(self.config, name, store["agents"][name], _now_utc(now))[0]:
                     continue
                 with _acquire_usage_probe_locks(
                     self.config, [name], notify_wait=False, final_only=False, now=now
@@ -717,8 +727,10 @@ class Router:
                     now_dt = _now_utc(now)
                     store = read_store(self.config, now_dt)
                     reason, scoped_only = _refresh_trigger(name, store["agents"][name], cfg, now_dt)
-                    if reason is None or locks.reused_failure(name) is not None:
+                    due, failures = automatic_wait(self.config, name, store["agents"][name], now_dt)
+                    if reason is None or locks.reused_failure(name) is not None or due is not None:
                         continue
+                    # A failure of this check is dated when the check ends, and adds one to the failures in a row.
                     try:
                         probe_usage(self.config, name, now=now, contained=scoped_only, _probe_locked=True)
                     except AgRouteAuthError as exc:
@@ -734,10 +746,14 @@ class Router:
                             name,
                             format_refresh_failure_reason(name, read_store(self.config, refreshed_at)["agents"][name], refreshed_at, detail),
                             final=True,
+                            wait=None if scoped_only else failed_check_wait(now, failures + 1),
                         )
                         continue
                     except (AgRouteError, OSError) as exc:
-                        locks.write_result(name, str(exc), final=False)
+                        locks.write_result(
+                            name, str(exc), final=False,
+                            wait=None if scoped_only else failed_check_wait(now, failures + 1),
+                        )
                         continue
                     locks.write_result(name, None, final=True)
                 continue
@@ -1687,6 +1703,12 @@ class Router:
             ))
         # Hook-enabled plans already own the admission lock. Every plan publishes under
         # it, including callers using a different configuration for the same state root.
+        replaced_link = None
+        if replaced_route_id is not None:  # before the close below: see `scanned_launch_link`
+            replaced_link = scanned_launch_link(
+                self.config.capture_root, self.config.state_root,
+                self.config.project_identity or self.config.capture_root.name, replaced_route_id, evaluated_iso,
+            )
         publication = pre_plan_locked(self.config) if pending_refresh is None else nullcontext()
         with publication, _usage_locked(self.config):
             if pending_refresh is not None:
@@ -1771,6 +1793,7 @@ class Router:
                 owner_session=owner_session,
                 switched_from=replaced_route_id,
                 close_record=close_record,
+                launch_link=replaced_link,
                 reservation_snapshot=reservation_snapshot,
             )
         return result
@@ -1875,12 +1898,9 @@ class Router:
             mod = text(model, "model").strip()
             routes = [r for r in routes if mod in (r["model"], r["qualified_model"])]
         if state is not None:
-            st = text(state, "state", label=True, max_length=32)
-            routes = [
-                r
-                for r in routes
-                if st in (r.get("status"), r.get("route_status"), r.get("outcome"), r.get("run_state"))
-            ]
+            word = state.replace(" ", "_") if isinstance(state, str) else state  # "called off"
+            st = text(word, "state", label=True, max_length=32)
+            routes = [r for r in routes if matches_state(r, st)]
         if limit is not None:
             routes = routes[:limit]
         return {

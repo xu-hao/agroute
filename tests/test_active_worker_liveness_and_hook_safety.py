@@ -520,13 +520,14 @@ async def test_swarm_kill_and_subagent_kill_all_drop_routed_count_immediately_wh
     assert by_id[r_beta["route_id"]]["route_status"] == "done"
     assert by_id[r_beta["route_id"]]["outcome"] is None
 
-    # TUI immediately shows `2 routed`, renders `done*` / `—` for `rev-beta`, and hides it on `h`!
+    # The TUI immediately shows `rev-beta` as killed (`*` keeps its review mark), and hides it on `h`.
     app = build_app(lambda: snap_after_kill, refresh_interval=60.0)
     async with app.run_test(size=(130, 28)) as pilot:
         await settle(app, pilot)
-        assert "2 routed · 0 running · 1 reported · 0 waiting · 1 need outcome · 1 observed" in str(app.query_one("#route-subject", Static).render())
+        assert "0 working · 0 waiting · 0 finished · 0 exited · 1 killed · 1 unknown" in str(
+            app.query_one("#route-subject", Static).render())
         table = app.query_one("#routes", DataTable)
-        assert table.get_row(r_beta["route_id"])[0].plain == "done*"
+        assert table.get_row(r_beta["route_id"])[0].plain == "killed*"
         assert table.get_row(r_beta["route_id"])[1].plain == "—"
         await pilot.press("h")
         await pilot.pause()
@@ -1039,3 +1040,70 @@ def test_cli_hook_does_not_bind_unrelated_live_worker_outside_owner_tree(tmp_pat
     assert shown["worker_process"] is None
     assert shown["route_status"] == "done"
     assert router.snapshot(all_repos=False, now="2026-12-01T01:08:05Z")["routed_count"] == 0
+
+
+@pytest.mark.parametrize("other_route", [False, True], ids=["only-route", "other-route"])
+@pytest.mark.parametrize("background", [False, True], ids=["foreground", "background"])
+def test_a_plain_cli_command_leaves_the_route_of_a_running_worker_alone(
+    tmp_path, monkeypatch, capsys, background, other_route
+):
+    """The session of a wrapped worker runs a `claude -p` command of its own while that worker works (#353)."""
+    from agroute.route_store import read_route_records
+
+    _clear_session_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "coordinator")
+    monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(tmp_path / "spool"))
+    repo, _, _ = _seed_repo(tmp_path)
+    monkeypatch.chdir(repo)
+    flags = ["--config", str(repo / "agroute.toml"), "--no-user-config"]
+    router = Router(repo / "agroute.toml", project=repo, include_user_config=False)
+    _seed_usage(router)
+
+    def plan(digit: str) -> str:
+        return router.plan("agy", {
+            "decision_id": digit * 64, "chosen": {"model": "claude/claude-opus-5-5", "effort": "high"},
+        }, prompt="worker task", now=f"2026-12-01T00:0{digit}:00Z")["route_id"]
+
+    def agr(*argv: str) -> dict:
+        assert main([*argv, *flags, "--json"]) == 0
+        return json.loads(capsys.readouterr().out)
+
+    other = plan("1") if other_route else None
+    wrapped = plan("2")  # the newer route: without its worker, a plain command would go to it
+    claude = tmp_path / "claude"
+    claude.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(60)\n", encoding="utf-8")
+    claude.chmod(0o755)
+    proc = tmp_path / "fake-proc"
+    proc.mkdir()
+    _use_fake_proc_root(monkeypatch, proc)
+    with _sleeping_process(sys.executable, "-c", "import time; time.sleep(60)") as worker, _sleeping_process(
+        str(claude), "-p", "Summarize the log"
+    ) as plain:
+        owner = ["--owner-pid", str(os.getpid())]  # an ancestor of the plain command, as discovery asks
+        agr("attach", wrapped, "--worker-pid", str(worker.pid), *owner)
+        if other:
+            agr("attach", other, *owner)
+        if background:
+            _clone_real_proc_entry(proc, plain)  # the hook finds its process
+        else:
+            plain.kill()  # a foreground command has ended when its hook runs
+            plain.wait(timeout=5)
+        recorded = read_route_records(router.config.state_root)
+        rc, _ = _run_hook(monkeypatch, capsys, ["post-tool", "--host", "agy", *flags], {
+            "conversationId": "coordinator", "workspacePaths": [str(repo)], "cwd": str(repo),
+            "toolCall": {"name": "run_command", "args": {
+                "CommandLine": "claude -p 'Summarize the log'", "IsDaemon": background,
+            }},
+        })
+        assert rc == 0
+        written = read_route_records(router.config.state_root)[len(recorded):]
+        if other is None:
+            assert written == []
+        elif background:
+            assert [(r["route_id"], r["worker_process"]["pid"]) for r in written] == [(other, plain.pid)]
+        else:
+            assert [(r["route_id"], r["reason"]) for r in written] == [(other, "cli_exit")]
+        listed = agr("list")
+        assert listed["running_verified_count"] == (2 if other and background else 1)
+        shown = agr("show", wrapped)
+        assert (shown["state"], shown["worker_process"]["pid"]) == ("working", worker.pid)

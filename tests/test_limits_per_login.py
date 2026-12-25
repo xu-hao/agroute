@@ -1,12 +1,9 @@
 from __future__ import annotations
 
-import asyncio
 import json
 import os
 import subprocess
 import sys
-import time
-from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -105,6 +102,7 @@ def _write_fake_claude(
         f"#!{sys.executable}\n"
         "import json, os, sys, time\n"
         "from datetime import datetime, timedelta, timezone\n"
+        "from pathlib import Path\n"
         f"pct_map = {pct_map_repr}\n"
         "args = sys.argv[1:]\n"
         "cfg_dir = os.environ.get('CLAUDE_CONFIG_DIR') or os.path.join(os.path.expanduser('~'), '.claude')\n"
@@ -117,6 +115,14 @@ def _write_fake_claude(
         "    sys.exit(0)\n"
         f"with open({str(calls_log)!r}, 'ab') as f:\n"
         "    f.write(os.fsencode(cfg_dir) + b'\\n')\n"
+        "if os.environ.get('TEST_READY_FILE'):\n"
+        "    Path(os.environ['TEST_READY_FILE']).write_text('ready', encoding='utf-8')\n"
+        "if os.environ.get('TEST_WAIT_FILE'):\n"
+        "    dl = time.monotonic() + 20.0\n"
+        "    while not Path(os.environ['TEST_WAIT_FILE']).exists():\n"
+        "        if time.monotonic() > dl:\n"
+        "            sys.exit(1)\n"
+        "        time.sleep(0.02)\n"
         f"if {sleep_seconds!r} > 0:\n"
         f"    time.sleep({sleep_seconds!r})\n"
         f"if {fail!r}:\n"
@@ -156,6 +162,7 @@ def _write_fake_codex(
     script.write_text(
         f"#!{sys.executable}\n"
         "import json, os, sys, time\n"
+        "from pathlib import Path\n"
         f"pct_map = {pct_map_repr}\n"
         "cfg_dir = os.environ.get('CODEX_HOME') or os.path.join(os.path.expanduser('~'), '.codex')\n"
         "try:\n"
@@ -168,6 +175,14 @@ def _write_fake_codex(
         "        if msg.get('id') == 2:\n"
         f"            with open({str(calls_log)!r}, 'a', encoding='utf-8') as f:\n"
         "                f.write(cfg_dir + '\\n')\n"
+        "            if os.environ.get('TEST_READY_FILE'):\n"
+        "                Path(os.environ['TEST_READY_FILE']).write_text('ready', encoding='utf-8')\n"
+        "            if os.environ.get('TEST_WAIT_FILE'):\n"
+        "                dl = time.monotonic() + 20.0\n"
+        "                while not Path(os.environ['TEST_WAIT_FILE']).exists():\n"
+        "                    if time.monotonic() > dl:\n"
+        "                        sys.exit(1)\n"
+        "                    time.sleep(0.02)\n"
         f"            if {sleep_seconds!r} > 0:\n"
         f"                time.sleep({sleep_seconds!r})\n"
         f"            if {fail!r}:\n"
@@ -194,36 +209,6 @@ def _write_fake_codex(
     script.chmod(0o755)
 
 
-def _write_fake_agy(
-    bin_dir: Path,
-    calls_log: Path,
-    *,
-    pct: float = 20.0,
-    sleep_seconds: float = 0.0,
-    fail: bool = False,
-) -> None:
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    script = bin_dir / "agy"
-    script.write_text(
-        f"#!{sys.executable}\n"
-        "import json, sys, time\n"
-        "from datetime import datetime, timedelta, timezone\n"
-        "if '/usage' not in sys.argv:\n"
-        "    sys.exit(0)\n"
-        f"with open({str(calls_log)!r}, 'a', encoding='utf-8') as f:\n"
-        "    f.write('agy\\n')\n"
-        f"if {sleep_seconds!r} > 0:\n"
-        f"    time.sleep({sleep_seconds!r})\n"
-        f"if {fail!r}:\n"
-        "    sys.stderr.write('simulated agy failure\\n')\n"
-        "    sys.exit(1)\n"
-        "reset = (datetime.now(timezone.utc) + timedelta(hours=3)).isoformat().replace('+00:00', 'Z')\n"
-        f"print(json.dumps({{'session_5h': {{'used_pct': {pct!r}, 'reset_at': reset}}, 'weekly_7d': {{'used_pct': {pct!r}, 'reset_at': reset}}}}))\n",
-        encoding="utf-8",
-    )
-    script.chmod(0o755)
-
-
 def _run_agr(cwd: Path, env: dict, *args: str) -> subprocess.CompletedProcess[str]:
     return subprocess.run(
         [_agr_bin(), *args],
@@ -236,18 +221,22 @@ def _run_agr(cwd: Path, env: dict, *args: str) -> subprocess.CompletedProcess[st
 
 
 def _run_tui_for_env(project: Path, env: dict) -> dict:
+    tests_dir = str(Path(__file__).resolve().parent)
     code = (
-        "import asyncio, json\n"
+        "import asyncio, json, sys\n"
         "from pathlib import Path\n"
+        f"sys.path.insert(0, {tests_dir!r})\n"
+        "from tui_helpers import settle\n"
         "from agroute import Router\n"
         "from agroute.tui import build_app\n"
         f"router = Router(project=Path({str(project)!r}))\n"
         "app = build_app(lambda: router.snapshot(all_repos=False), probe_factory=lambda manual: router.tui_probe(manual))\n"
         "async def run():\n"
         "    async with app.run_test(size=(120, 40)) as pilot:\n"
-        "        await pilot.pause(0.1)\n"
+        "        await settle(app, pilot)\n"
         "        app.action_probe()\n"
-        "        await pilot.pause(0.3)\n"
+        "        await app.workers.wait_for_complete()\n"
+        "        await settle(app, pilot)\n"
         "        return app._snapshot\n"
         "snap = asyncio.run(run())\n"
         "print(json.dumps(snap))\n"
@@ -383,73 +372,34 @@ def test_two_concurrent_logins_do_not_wait_for_each_other(tmp_path: Path, agent:
     login2 = tmp_path / f"{agent}_2"
     login2.mkdir()
     if agent == "claude":
-        _write_fake_claude(bin_dir, calls, sleep_seconds=1.5)
+        _write_fake_claude(bin_dir, calls)
     else:
-        _write_fake_codex(bin_dir, calls, sleep_seconds=1.5)
-    env1 = _isolated_env(tmp_path / "r", bin_dir, spool_dir=spool)
-    env2 = _isolated_env(
-        tmp_path / "r",
-        bin_dir,
-        spool_dir=spool,
-        claude_dir=(login2 if agent == "claude" else None),
-        codex_dir=(login2 if agent == "codex" else None),
-    )
+        _write_fake_codex(bin_dir, calls)
+    ready1 = tmp_path / "ready_1"
+    ready2 = tmp_path / "ready_2"
+    env1 = {**_isolated_env(tmp_path / "r", bin_dir, spool_dir=spool), "TEST_READY_FILE": str(ready1), "TEST_WAIT_FILE": str(ready2)}
+    env2 = {
+        **_isolated_env(
+            tmp_path / "r",
+            bin_dir,
+            spool_dir=spool,
+            claude_dir=(login2 if agent == "claude" else None),
+            codex_dir=(login2 if agent == "codex" else None),
+        ),
+        "TEST_READY_FILE": str(ready2),
+        "TEST_WAIT_FILE": str(ready1),
+    }
 
-    t0 = time.monotonic()
     p1 = subprocess.Popen([_agr_bin(), "candidates", "--host", agent, "--json"], cwd=proj, env=env1, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     p2 = subprocess.Popen([_agr_bin(), "candidates", "--host", agent, "--json"], cwd=proj, env=env2, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     o1, e1 = p1.communicate(timeout=60)
     o2, e2 = p2.communicate(timeout=60)
-    elapsed = time.monotonic() - t0
     assert p1.returncode == 0, e1
     assert p2.returncode == 0, e2
     assert len(calls.read_text(encoding="utf-8").splitlines()) == 2
-    assert elapsed < 2.8, f"two logins serialized ({elapsed:.2f}s)"
 
 
-@pytest.mark.parametrize("outcome", ["success", "failure"])
-@pytest.mark.parametrize("agent", ["claude", "codex", "agy"])
-def test_two_projects_of_one_login_share_one_check(tmp_path: Path, agent: str, outcome: str) -> None:
-    bin_dir = tmp_path / "bin"
-    calls = tmp_path / "calls.txt"
-    spool = tmp_path / "spool"
-    proj1 = tmp_path / "proj1"
-    proj2 = tmp_path / "proj2"
-    _init_project(proj1, claude=(agent == "claude"), codex=(agent == "codex"), agy=(agent == "agy"))
-    _init_project(proj2, claude=(agent == "claude"), codex=(agent == "codex"), agy=(agent == "agy"))
-    login_dir = tmp_path / f"{agent}_custom"
-    login_dir.mkdir()
-    fail = outcome == "failure"
-    if agent == "claude":
-        _write_fake_claude(bin_dir, calls, default_pct=21.0, sleep_seconds=1.2, fail=fail)
-    elif agent == "codex":
-        _write_fake_codex(bin_dir, calls, default_pct=22.0, sleep_seconds=1.2, fail=fail)
-    else:
-        _write_fake_agy(bin_dir, calls, pct=23.0, sleep_seconds=1.2, fail=fail)
-
-    env = _isolated_env(
-        tmp_path / "r",
-        bin_dir,
-        spool_dir=spool,
-        claude_dir=(login_dir if agent == "claude" else None),
-        codex_dir=(login_dir if agent == "codex" else None),
-    )
-
-    p1 = subprocess.Popen([_agr_bin(), "candidates", "--host", agent, "--json"], cwd=proj1, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    p2 = subprocess.Popen([_agr_bin(), "candidates", "--host", agent, "--json"], cwd=proj2, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    o1, e1 = p1.communicate(timeout=60)
-    o2, e2 = p2.communicate(timeout=60)
-    n_calls = len(calls.read_text(encoding="utf-8").splitlines())
-    if outcome == "success":
-        assert p1.returncode == 0, e1
-        assert p2.returncode == 0, e2
-        assert n_calls == 1, f"expected 1 shared probe across 2 projects, got {n_calls}"
-    else:
-        assert p1.returncode == 1 and p2.returncode == 1
-        assert n_calls == 2, f"expected 1 holder (2 attempts) across 2 projects, got {n_calls}"
-
-
-def test_project_takes_newer_claude_numbers_of_same_login_from_shared_file(tmp_path: Path) -> None:
+def test_separate_projects_do_not_share_check_or_failure(tmp_path: Path) -> None:
     bin_dir = tmp_path / "bin"
     calls = tmp_path / "calls.txt"
     spool = tmp_path / "spool"
@@ -457,20 +407,17 @@ def test_project_takes_newer_claude_numbers_of_same_login_from_shared_file(tmp_p
     proj2 = tmp_path / "proj2"
     _init_project(proj1, claude=True)
     _init_project(proj2, claude=True)
-    _write_fake_claude(bin_dir, calls, default_pct=37.0)
-    env = _isolated_env(tmp_path / "r", bin_dir, spool_dir=spool)
+    _write_fake_claude(bin_dir, calls, fail=True)
+    login_dir = tmp_path / "claude_custom"
+    login_dir.mkdir()
+    env = _isolated_env(tmp_path / "r", bin_dir, spool_dir=spool, claude_dir=login_dir)
 
-    t_old = (datetime.now(timezone.utc) - timedelta(minutes=45)).isoformat().replace("+00:00", "Z")
-    assert _run_agr(proj2, env, "usage", "set", "--agent", "claude", "--session-used-pct", "5", "--weekly-used-pct", "5", "--now", t_old).returncode == 0
-    assert _run_agr(proj1, env, "candidates", "--host", "claude", "--json").returncode == 0
-    assert len(calls.read_text(encoding="utf-8").splitlines()) == 1
-
-    # proj2 had old local Claude numbers; it must take newer 37% from the shared file without probing again.
-    c2 = _run_agr(proj2, env, "candidates", "--host", "claude", "--json")
-    assert c2.returncode == 0, c2.stderr
-    assert len(calls.read_text(encoding="utf-8").splitlines()) == 1
-    shown2 = json.loads(_run_agr(proj2, env, "usage", "show", "--agent", "claude", "--json").stdout)["agents"]["claude"]
-    assert shown2["session_5h"]["used_pct"] == 37.0
+    p1 = subprocess.Popen([_agr_bin(), "candidates", "--host", "claude", "--json"], cwd=proj1, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    p2 = subprocess.Popen([_agr_bin(), "candidates", "--host", "claude", "--json"], cwd=proj2, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    p1.communicate(timeout=60)
+    p2.communicate(timeout=60)
+    assert p1.returncode == 1 and p2.returncode == 1
+    assert len(calls.read_text(encoding="utf-8").splitlines()) == 4
 
 
 def test_manual_limit_of_login1_is_not_used_for_login2(tmp_path: Path) -> None:
@@ -628,51 +575,56 @@ def test_faulty_login_cache_behaves_like_live_usage_cache(tmp_path: Path, fault:
     assert alt_state["session_5h"]["used_pct"] == 16.0
 
 
-def test_thirty_day_cleanup_deletes_only_old_other_login_files(tmp_path: Path) -> None:
+def test_symlink_loop_default_dir_and_missing_home_without_passwd(tmp_path: Path, monkeypatch) -> None:
+    import pwd
+    from agroute.config import load_config
+    from agroute.usage import _agent_login_key, _usage_probe_lock_path
+
     bin_dir = tmp_path / "bin"
     calls = tmp_path / "calls.txt"
     spool = tmp_path / "spool"
     proj = tmp_path / "proj"
     _init_project(proj, claude=True)
-    _write_fake_claude(bin_dir, calls, default_pct=11.0)
-    login1 = tmp_path / "login1"
-    login2 = tmp_path / "login2"
-    login3 = tmp_path / "login3"
-    for d in (login1, login2, login3):
-        d.mkdir()
+    _write_fake_claude(bin_dir, calls, default_pct=19.0)
     root = tmp_path / "r"
-    env_def = _isolated_env(root, bin_dir, spool_dir=spool)
-    env1 = _isolated_env(root, bin_dir, spool_dir=spool, claude_dir=login1)
-    env2 = _isolated_env(root, bin_dir, spool_dir=spool, claude_dir=login2)
-    env3 = _isolated_env(root, bin_dir, spool_dir=spool, claude_dir=login3)
+    env = _isolated_env(root, bin_dir, spool_dir=spool)
+    loop_default = Path(env["HOME"]) / ".claude"
+    loop_default.symlink_to(loop_default)
+    other = tmp_path / "other_claude"
+    other.mkdir()
+    env_other = {**env, "CLAUDE_CONFIG_DIR": str(other)}
 
-    assert _run_agr(proj, env_def, "usage", "set", "--agent", "claude", "--session-used-pct", "5").returncode == 0
-    assert _run_agr(proj, env2, "usage", "probe", "--agent", "claude").returncode == 0
-    assert _run_agr(proj, env3, "usage", "probe", "--agent", "claude").returncode == 0
-    k2 = json.loads(_run_agr(proj, env2, "usage", "show", "--agent", "claude", "--json").stdout)["agents"]["claude"]["login_key"]
-    k3 = json.loads(_run_agr(proj, env3, "usage", "show", "--agent", "claude", "--json").stdout)["agents"]["claude"]["login_key"]
+    # Symlink loop at ~/.claude must not fail when CLAUDE_CONFIG_DIR is set.
+    shown_loop = _run_agr(proj, env_other, "usage", "show", "--agent", "claude", "--json")
+    assert shown_loop.returncode == 0, shown_loop.stderr
+    assert json.loads(shown_loop.stdout)["agents"]["claude"]["login_key"]
+    assert _run_agr(proj, env_other, "usage", "set", "--agent", "claude", "--session-used-pct", "33").returncode == 0
+    assert _run_agr(proj, env_other, "candidates", "--host", "claude", "--json").returncode == 0
 
-    state_root = Path(json.loads(_run_agr(proj, env_def, "paths").stdout)["state_root"])
-    old_ts = time.time() - 31 * 86400
-    recent_ts = time.time() - 10 * 86400
-    for f in (
-        state_root / "usage.json",
-        spool / "live_usage_cache.json",
-        state_root / f"usage-claude-{k2}.json",
-        spool / f"live_usage_cache-claude-{k2}.json",
-    ):
-        if f.exists():
-            os.utime(f, (old_ts, old_ts))
-    for f in (
-        state_root / f"usage-claude-{k3}.json",
-        spool / f"live_usage_cache-claude-{k3}.json",
-    ):
-        os.utime(f, (recent_ts, recent_ts))
+    # Missing HOME and missing passwd entry must not raise RuntimeError.
+    monkeypatch.delenv("HOME", raising=False)
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(other))
+    monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(spool))
+    def no_passwd(_uid):
+        raise KeyError("no passwd")
+    monkeypatch.setattr(pwd, "getpwuid", no_passwd)
+    assert isinstance(_agent_login_key("claude"), str)
+    cfg = load_config(project=proj)
+    assert _usage_probe_lock_path(cfg, "claude") is not None
 
-    # Writing login 1's files deletes login 2's >30d files, keeps login 3's 10d files and common files.
-    assert _run_agr(proj, env1, "usage", "probe", "--agent", "claude").returncode == 0
-    assert not (state_root / f"usage-claude-{k2}.json").exists()
-    assert not (spool / f"live_usage_cache-claude-{k2}.json").exists()
-    assert (state_root / f"usage-claude-{k3}.json").exists()
-    assert (spool / f"live_usage_cache-claude-{k3}.json").exists()
-    assert (state_root / "usage.json").exists()
+
+@pytest.mark.parametrize("filename", ["usage-claude-0123456789ab.json", "usage-codex-0123456789ab.json"])
+def test_validate_store_refuses_unclaimed_login_usage_files(tmp_path: Path, filename: str) -> None:
+    from agroute import AgRouteError
+    from agroute.state import validate_store
+
+    store = tmp_path / "store"
+    store.mkdir()
+    (store / filename).write_text('{"format":"agroute-usage-store-v1","agents":{}}', encoding="utf-8")
+    with pytest.raises(AgRouteError, match="refusing unclaimed store"):
+        validate_store(store)
+    (store / "usage.lock").write_bytes(b"")
+    with pytest.raises(AgRouteError, match="refusing unclaimed store"):
+        validate_store(store)
+    (store / "store.json").write_text('{"format":"agroute-store-v1","project":"' + "0" * 32 + '"}', encoding="utf-8")
+    validate_store(store)

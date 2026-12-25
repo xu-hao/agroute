@@ -634,16 +634,15 @@ def test_different_agent_sets_do_not_deadlock(tmp_path: Path) -> None:
 def test_three_projects_with_hanging_probe_do_not_block_each_other(tmp_path: Path) -> None:
     bin_dir = tmp_path / "bin"
     calls = tmp_path / "calls.txt"
-    # Fake custom probe sleeps 5.0s and runs twice; if 3 different logins serialized they would take >= 30s.
+    # Fake custom probe sleeps 5.0s and runs twice; if 3 projects serialized they would take >= 30s.
     probe = tmp_path / "slow.py"
     probe.write_text(
         f"import sys, time\nopen({str(calls)!r}, 'a').write('1\\n')\ntime.sleep(5.0)\nsys.exit(1)\n",
         encoding="utf-8",
     )
     shared_spool = tmp_path / "spool"
-    base_env = _isolated_env(tmp_path, bin_dir, spool_dir=shared_spool)
+    env = _isolated_env(tmp_path, bin_dir, spool_dir=shared_spool)
     projects = []
-    envs = []
     for i in range(3):
         p = tmp_path / f"proj_{i}"
         _init_project(p)
@@ -653,10 +652,6 @@ def test_three_projects_with_hanging_probe_do_not_block_each_other(tmp_path: Pat
             "[agents.codex]\nenabled = false\n[agents.agy]\nenabled = false\n",
             encoding="utf-8",
         )
-        env = dict(base_env)
-        login_dir = tmp_path / f"claude_{i}"
-        login_dir.mkdir()
-        env["CLAUDE_CONFIG_DIR"] = str(login_dir)
         subprocess.run(
             [
                 sys.executable, "-c",
@@ -665,7 +660,6 @@ def test_three_projects_with_hanging_probe_do_not_block_each_other(tmp_path: Pat
             cwd=p, env=env, check=True,
         )
         projects.append(p)
-        envs.append(env)
 
     t0 = time.monotonic()
     procs = [
@@ -673,27 +667,13 @@ def test_three_projects_with_hanging_probe_do_not_block_each_other(tmp_path: Pat
             [_agr_bin(), "candidates", "--host", "claude", "--json"],
             cwd=p, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
-        for p, env in zip(projects, envs)
+        for p in projects
     ]
     for p in procs:
         p.communicate(timeout=60)
     elapsed = time.monotonic() - t0
-    assert _count_lines(calls) == 6, f"expected 3 logins x 2 attempts = 6 calls, got {_count_lines(calls)}"
-    assert elapsed < 25.0, f"different logins appeared to serialize: took {elapsed:.2f}s"
-
-    # Three projects with the same login share one failing check (2 attempts, not 6).
-    calls.unlink()
-    shared_procs = [
-        subprocess.Popen(
-            [_agr_bin(), "candidates", "--host", "claude", "--json"],
-            cwd=p, env=base_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
-        )
-        for p in projects
-    ]
-    for p in shared_procs:
-        p.communicate(timeout=60)
-        assert p.returncode == 1
-    assert _count_lines(calls) == 2, f"expected 1 shared holder x 2 attempts = 2 calls, got {_count_lines(calls)}"
+    assert _count_lines(calls) == 6, f"expected 3 projects x 2 attempts = 6 calls, got {_count_lines(calls)}"
+    assert elapsed < 25.0, f"projects appeared to serialize: took {elapsed:.2f}s"
 
 
 def test_candidates_then_plan_with_pre_plan_hook_shares_one_probe(tmp_path: Path) -> None:

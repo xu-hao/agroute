@@ -60,15 +60,19 @@ def git_path(root, option, *, environment=True):
         return None
 
 
+_LOGIN_USAGE_ENTRY = re.compile(r"^usage-(?:claude|codex)-[0-9a-f]{12}\.json$")
+
+
 def validate_store(path):
     if not path.exists():
         return
     if not path.is_dir():
         raise AgRouteError(f"state: expected a directory at {path}")
     names = {entry.name for entry in path.iterdir() if not TEMPORARY_NAME.fullmatch(entry.name)}
-    if names and not (names & KNOWN_STORE_ENTRIES):
+    login_usage = {name for name in names if _LOGIN_USAGE_ENTRY.fullmatch(name)}
+    if names and not ((names & KNOWN_STORE_ENTRIES) or login_usage):
         raise AgRouteError(f"state: refusing unrelated existing directory {path}")
-    unclaimed = sorted(names & {"usage.json", "prices.json", "credit_calibration.json", "reservations.json", "routes.sqlite3"}) if "store.json" not in names else []
+    unclaimed = sorted((names & {"usage.json", "prices.json", "credit_calibration.json", "reservations.json", "routes.sqlite3"}) | login_usage) if "store.json" not in names else []
     if unclaimed:
         raise AgRouteError(f"state: refusing unclaimed store {unclaimed} at {path}")
 
