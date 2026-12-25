@@ -1097,7 +1097,15 @@ def _record_usage_calibration_snapshot_unlocked(
         non_cancelled_decisions = {
             r["decision_id"]
             for r in routes
-            if r.get("decision_id") and r.get("close_status") != "cancelled"
+            if r["agent"] == agent_name
+            and r.get("decision_id")
+            and r.get("close_status") != "cancelled"
+            and pool_group in _model_pool_groups(agent_name, r["model"], agent_state, preset_credit)
+            and (
+                not r.get("linked_execution_id")
+                or obs_by_exec_id.get(r["linked_execution_id"]) is None
+                or obs_by_exec_id.get(r["linked_execution_id"]) is obs_by_decision.get(r["decision_id"])
+            )
         }
         hold_anchor = False
         contaminated = False

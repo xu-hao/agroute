@@ -105,6 +105,30 @@ def _append_obs(hh_dir: Path, **fields) -> None:
         fh.write(json.dumps(row) + "\n")
 
 
+def _raw_plan_rec(route_id: str, decision_id: str, *, agent: str = "claude",
+                  model: str = "claude-opus-4-6", at: str = "2026-12-01T00:01:00Z", repo: Path | None = None) -> dict:
+    rec = {
+        "format": "agroute-route-v1", "route_id": route_id, "created_at": at,
+        "host_agent": agent, "target_agent": agent, "execution_mode": "native",
+        "decision_id": decision_id, "cap_met": True, "needs_review": False,
+        "howhard_cell": {"model": f"{agent}/{model}", "effort": "high"},
+        "resolved_target": {"agent": agent, "model": model, "effort": "high", "surface": "native"},
+        "role": "Task Worker", "invocation": {"kind": "native_tool", "tool_name": "Agent", "parameters": {}},
+    }
+    if repo is not None:
+        rec.update({"repository": str(repo), "repository_id": repo.name})
+    return rec
+
+
+def _set_usage(router: Router, agent: str, sess: float, now: str, *, weekly: float = 15.0) -> None:
+    router.usage_set(agent, session_used_pct=sess, session_reset_at=RESET_5H,
+                     weekly_used_pct=weekly, weekly_reset_at=RESET_7D, now=now)
+
+
+def _cal_5h(router: Router, agent: str, now: str) -> dict:
+    return router.usage_show(agent=agent, now=now)["agents"][agent]["credit_calibration"]["shared"]["session_5h"]
+
+
 @pytest.mark.parametrize("outcome", ["clean", "loud", "silent"])
 def test_cancelled_route_with_graded_observation_exposes_contradiction_and_correction(tmp_path, capsys, outcome):
     repo, cfg, state_dir, hh_dir, router = _seed_repo(tmp_path)
@@ -327,7 +351,8 @@ def test_printed_correction_commands_from_other_repo_run_literally(tmp_path, cap
     ])
     assert rc == 1
     plan_err = capsys.readouterr().err
-    m_plan = re.search(r"update it with `([^`]+)`", plan_err)
+    assert plan_err.count("--status switched --superseded-by") >= 1
+    m_plan = re.search(r"if it actually ran, run `([^`]+)`", plan_err)
     assert m_plan is not None, plan_err
     plan_cmd = m_plan.group(1)
     assert "--state-dir" in plan_cmd
@@ -366,11 +391,87 @@ def test_printed_correction_commands_from_other_repo_run_literally(tmp_path, cap
         "plan", "--host", "claude", "--decision", str(dec2_file), "--prompt", "retry2",
         "--now", "2026-12-01T00:07:00Z", "--config", str(cfg_main), "--no-user-config",
     ]) == 1
-    m_plan2 = re.search(r"update it with `([^`]+)`", capsys.readouterr().err)
+    m_plan2 = re.search(r"if it actually ran, run `([^`]+)`", capsys.readouterr().err)
     assert m_plan2 is not None
     done2 = subprocess.run(["bash", "-c", m_plan2.group(1)], cwd=repo_main, env=env, capture_output=True, text=True)
     assert done2.returncode == 0, done2.stderr
     assert router_other.show_route(other_rid2, all_repos=False)["route_status"] == "done"
+
+
+def test_wal_mode_other_store_is_skipped_without_creating_sidecars(tmp_path):
+    _, _, state_wal, _, router_wal = _seed_repo(tmp_path, "repo wal", init_git=False)
+    r_wal = router_wal.plan("claude", _decision("a1" * 32), prompt="wal", now="2026-12-01T00:01:00Z")["route_id"]
+    router_wal.close_route(r_wal, status="cancelled", now="2026-12-01T00:02:00Z")
+    wal_db = state_wal / "routes.sqlite3"
+    with sqlite3.connect(wal_db) as db:
+        db.execute("PRAGMA journal_mode = WAL")
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    for suffix in ("-wal", "-shm"):
+        side = state_wal / f"routes.sqlite3{suffix}"
+        if side.exists():
+            side.unlink()
+    assert wal_db.read_bytes()[18:20] == b"\x02\x02"
+    before = {p.name: p.read_bytes() for p in sorted(state_wal.iterdir())}
+
+    _, _, _, _, router_main = _seed_repo(tmp_path, "repo main", init_git=False)
+    res = router_main.plan("claude", _decision("b1" * 32), prompt="main", now="2026-12-01T00:03:00Z")
+    assert res["route_id"].startswith("route-")
+    after = {p.name: p.read_bytes() for p in sorted(state_wal.iterdir())}
+    assert after == before
+
+
+def test_probe7_ten_index_anomaly_cases_match_indexed_store(tmp_path):
+    from agroute.routes import _cancelled_route_in_store, cancelled_route_in_other_stores, register_repository
+
+    def make_store(name: str, extra_records: list[dict], sql_tamper: str | None = None):
+        _, _, sr, _, rtr = _seed_repo(tmp_path, name, init_git=False)
+        register_repository(rtr.config)
+        append_route_records(sr, extra_records)
+        if sql_tamper:
+            with sqlite3.connect(sr / "routes.sqlite3") as db:
+                db.executescript(sql_tamper)
+                db.commit()
+        return sr
+
+    def close_rec(rid: str, status: str) -> dict:
+        return {"format": "agroute-route-close-v1", "route_id": rid, "closed_at": "2026-12-01T00:02:00Z", "close_status": status}
+
+    _, _, _, _, router_main = _seed_repo(tmp_path, "probe7-main", init_git=False)
+    bulk_recs = [_raw_plan_rec(f"route-b{i:05d}", "80" * 32) for i in range(1050)]
+    bulk_recs.append(close_rec("route-b00000", "cancelled"))
+
+    cases = [
+        ("c1_missing_close", "11" * 32, [_raw_plan_rec("route-c1", "11" * 32), close_rec("route-c1", "cancelled")],
+         "DELETE FROM route_index WHERE kind='close'", "route-c1"),
+        ("c2_missing_done", "22" * 32, [_raw_plan_rec("route-c2", "22" * 32), close_rec("route-c2", "cancelled"), close_rec("route-c2", "done")],
+         "DELETE FROM route_index WHERE sequence=(SELECT MAX(sequence) FROM route_index WHERE kind='close')", None),
+        ("c3_tampered_dec", "33" * 32, [_raw_plan_rec("route-c3", "39" * 32), close_rec("route-c3", "cancelled")],
+         f"UPDATE route_index SET decision_id='{'33'*32}' WHERE route_id='route-c3'", None),
+        ("c4_bad_meta_cols", "44" * 32, [_raw_plan_rec("route-c4", "44" * 32), close_rec("route-c4", "cancelled")],
+         "DROP TABLE route_index_meta; CREATE TABLE route_index_meta(version INT, top_sequence INT);", "route-c4"),
+        ("c5_top_gt_max", "55" * 32, [_raw_plan_rec("route-c5", "55" * 32), close_rec("route-c5", "cancelled")],
+         "UPDATE route_index_meta SET top_sequence = top_sequence + 50 WHERE singleton = 1", "route-c5"),
+        ("c6_tail_done", "66" * 32, [_raw_plan_rec("route-c6", "66" * 32), close_rec("route-c6", "cancelled")],
+         f"""DELETE FROM route_index WHERE sequence=(SELECT MAX(sequence) FROM route_index);
+             UPDATE route_index_meta SET top_sequence=1, event_count=1;
+             INSERT INTO route_events(payload) VALUES ('{json.dumps(close_rec("route-c6", "done"))}');""", None),
+        ("c7_tail_cancel", "77" * 32, [_raw_plan_rec("route-c7", "77" * 32)],
+         f"INSERT INTO route_events(payload) VALUES ('{json.dumps(close_rec('route-c7', 'cancelled'))}');", "route-c7"),
+        ("c8_bulk_ids", "80" * 32, bulk_recs, None, "route-b00000"),
+        ("c9_mismatched_rid", "99" * 32, [_raw_plan_rec("route-c9", "99" * 32), close_rec("route-c9", "cancelled")],
+         "UPDATE route_index SET route_id='route-other' WHERE route_id='route-c9'", "route-c9"),
+        ("c10_attach_dec", "aa" * 32, [
+            _raw_plan_rec("route-c10", "bb" * 32),
+            {"format": "agroute-route-attach-v1", "route_id": "route-c10", "decision_id": "aa" * 32, "attached_at": "2026-12-01T00:01:30Z"},
+            close_rec("route-c10", "cancelled"),
+        ], None, None),
+    ]
+    for label, did, recs, sql_tamper, expected in cases:
+        sr = make_store(f"p7-{label}", recs, sql_tamper)
+        assert _cancelled_route_in_store(sr, did, nonblocking=True) == expected, label
+        other_hit = cancelled_route_in_other_stores(router_main.config, did)
+        assert (other_hit[2] if other_hit is not None else None) == expected, label
+        assert _cancelled_route_in_store(sr, did) == expected, label
 
 
 def test_pre_plan_hook_refusal_allows_new_plan_with_same_decision(tmp_path):
@@ -464,6 +565,15 @@ async def test_tui_marks_detail_and_modal_at_80_columns_and_wide(tmp_path, size)
         assert "--state-dir" in modal_txt
         assert f"agr close {r_cg} --status done" in modal_txt
 
+        # Close modal and open `?` help screen; verify both `!` (`clean!`) and `?` (`clean?`) are explained.
+        await pilot.press("escape")
+        await pilot.pause()
+        await pilot.press("?")
+        await pilot.pause()
+        help_txt = str(app.screen.query_one("#show-body", Static).render())
+        assert "clean!" in help_txt and "did not run" in help_txt
+        assert "clean?" in help_txt and "contradiction" in help_txt
+
 
 def test_agr_close_cancelled_warns_when_graded_observation_or_launch_exists(tmp_path, capsys):
     repo, cfg, state_dir, hh_dir, router = _seed_repo(tmp_path)
@@ -490,7 +600,27 @@ def test_agr_close_cancelled_warns_when_graded_observation_or_launch_exists(tmp_
         "subagent_id": "agent-123",
     }])
     closed_launched = router.close_route(r_launched, status="cancelled", now="2026-12-01T00:03:00Z")
-    assert any("--replaces" in w for w in closed_launched.get("warnings", []))
+    launch_warns = closed_launched.get("warnings", [])
+    assert len(launch_warns) == 1
+    assert "--replaces" not in launch_warns[0]
+    assert "unlaunched" not in launch_warns[0]
+    assert "was launched" in launch_warns[0] and "new howhard decision" in launch_warns[0]
+    m_done = re.search(r"correct it with `([^`]+)`", launch_warns[0])
+    assert m_done is not None, launch_warns[0]
+    other_cwd = tmp_path / "elsewhere"
+    other_cwd.mkdir()
+    env = os.environ.copy()
+    env["PATH"] = str(Path(sys.executable).parent) + os.pathsep + env.get("PATH", "")
+    fix_run = subprocess.run(["bash", "-c", m_done.group(1)], cwd=other_cwd, env=env, capture_output=True, text=True)
+    assert fix_run.returncode == 0, fix_run.stderr
+    assert router.show_route(r_launched, all_repos=False)["route_status"] == "done"
+
+    # Cancelling a route that already linked a raw observation (`--obs`) must warn before dropping the link.
+    r_linked = router.plan("claude", _decision("c" * 63 + "1"), prompt="linked raw", now="2026-12-01T00:04:00Z")["route_id"]
+    _append_obs(hh_dir, id="obs-raw-linked", decision_id=None, outcome="clean")
+    router.close_route(r_linked, obs="obs-raw-linked", now="2026-12-01T00:04:30Z")
+    closed_linked = router.close_route(r_linked, status="cancelled", now="2026-12-01T00:05:00Z")
+    assert any("obs-raw-linked" in w and "clean" in w and "--status done" in w for w in closed_linked.get("warnings", []))
 
 
 def test_stop_hook_reminder_warns_against_cancelling_running_or_replanned_routes(tmp_path, monkeypatch, capsys):
@@ -512,33 +642,13 @@ def test_stop_hook_reminder_warns_against_cancelling_running_or_replanned_routes
 
 def test_calibration_counts_cancelled_and_graded_run_once_and_does_not_drop_measured_use(tmp_path):
     # Case A: single cancelled route whose execution actually ran and produced a clean observation.
-    repo, cfg, state_dir, hh_dir, router = _seed_repo(tmp_path)
+    repo, _, state_dir, hh_dir, router = _seed_repo(tmp_path)
     dec_a = "2" * 64
-    r_a = router.plan(
-        "codex",
-        _decision(dec_a, model="codex/gpt-5.4"),
-        prompt="mistakenly cancelled",
-        now="2026-12-01T00:05:00Z",
-    )["route_id"]
+    r_a = router.plan("codex", _decision(dec_a, model="codex/gpt-5.4"), prompt="mistakenly cancelled", now="2026-12-01T00:05:00Z")["route_id"]
     router.close_route(r_a, status="cancelled", now="2026-12-01T00:06:00Z")
-    _append_obs(
-        hh_dir,
-        id="obs-single-cancelled",
-        decision_id=dec_a,
-        model="codex/gpt-5.4",
-        outcome="clean",
-        needed_credit_usd=2.0,
-        observed_at="2026-12-01T00:20:00+00:00",
-    )
-    router.usage_set(
-        "codex",
-        session_used_pct=20.0,
-        session_reset_at=RESET_5H,
-        weekly_used_pct=15.0,
-        weekly_reset_at=RESET_7D,
-        now="2026-12-01T00:25:00Z",
-    )
-    cal_a = router.usage_show(agent="codex", now="2026-12-01T00:25:00Z")["agents"]["codex"]["credit_calibration"]["shared"]["session_5h"]
+    _append_obs(hh_dir, id="obs-single-cancelled", decision_id=dec_a, model="codex/gpt-5.4", outcome="clean", needed_credit_usd=2.0, observed_at="2026-12-01T00:20:00+00:00")
+    _set_usage(router, "codex", 20.0, "2026-12-01T00:25:00Z", weekly=15.0)
+    cal_a = _cal_5h(router, "codex", "2026-12-01T00:25:00Z")
     assert cal_a["matched_intervals"] == 1
     prior = cal_a["prior_credit_usd"]
     assert cal_a["calibrated_credit_usd"] == pytest.approx((0.20 * prior + 2.0) / (0.20 + 0.10))
@@ -546,68 +656,40 @@ def test_calibration_counts_cancelled_and_graded_run_once_and_does_not_drop_meas
     # Case B: a cancelled route created BEFORE t_prev sharing decision_id with a later non-cancelled route
     # created AFTER t_prev must not contaminate the later interval or drop its measured use.
     dec_b = "3" * 64
-    r_old = router.plan(
-        "codex",
-        _decision(dec_b, model="codex/gpt-5.4"),
-        prompt="old abandoned",
-        now="2026-12-01T00:26:00Z",
-    )["route_id"]
+    r_old = router.plan("codex", _decision(dec_b, model="codex/gpt-5.4"), prompt="old abandoned", now="2026-12-01T00:26:00Z")["route_id"]
     router.close_route(r_old, status="cancelled", now="2026-12-01T00:27:00Z")
+    _append_obs(hh_dir, id="obs-anchor-step", decision_id="4" * 64, model="codex/gpt-5.4", outcome="clean", needed_credit_usd=1.0, observed_at="2026-12-01T00:30:00+00:00")
+    _set_usage(router, "codex", 25.0, "2026-12-01T00:35:00Z", weekly=17.0)
+    assert _cal_5h(router, "codex", "2026-12-01T00:35:00Z")["matched_intervals"] == 2
 
-    _append_obs(
-        hh_dir,
-        id="obs-anchor-step",
-        decision_id="4" * 64,
-        model="codex/gpt-5.4",
-        outcome="clean",
-        needed_credit_usd=1.0,
-        observed_at="2026-12-01T00:30:00+00:00",
-    )
-    router.usage_set(
-        "codex",
-        session_used_pct=25.0,
-        session_reset_at=RESET_5H,
-        weekly_used_pct=17.0,
-        weekly_reset_at=RESET_7D,
-        now="2026-12-01T00:35:00Z",
-    )
-    assert router.usage_show(agent="codex", now="2026-12-01T00:35:00Z")["agents"]["codex"]["credit_calibration"]["shared"]["session_5h"]["matched_intervals"] == 2
+    append_route_records(state_dir, [_raw_plan_rec("route-legacy000002", dec_b, agent="codex", model="gpt-5.4", at="2026-12-01T00:40:00Z", repo=repo)])
+    _append_obs(hh_dir, id="obs-reused-decision", decision_id=dec_b, model="codex/gpt-5.4", outcome="clean", needed_credit_usd=2.0, observed_at="2026-12-01T00:45:00+00:00")
+    _set_usage(router, "codex", 35.0, "2026-12-01T00:50:00Z", weekly=20.0)
+    assert _cal_5h(router, "codex", "2026-12-01T00:50:00Z")["matched_intervals"] == 3
 
-    append_route_records(state_dir, [{
-        "format": "agroute-route-v1",
-        "route_id": "route-legacy000002",
-        "created_at": "2026-12-01T00:40:00Z",
-        "repository": str(repo),
-        "repository_id": repo.name,
-        "host_agent": "codex",
-        "target_agent": "codex",
-        "execution_mode": "native",
-        "decision_id": dec_b,
-        "cap_met": True,
-        "needs_review": False,
-        "howhard_cell": {"model": "codex/gpt-5.4", "effort": "high"},
-        "resolved_target": {"agent": "codex", "model": "gpt-5.4", "effort": "high", "surface": "native"},
-        "role": "Task Worker",
-        "invocation": {"kind": "native_tool", "tool_name": "spawn_agent", "parameters": {}},
-        "fallback": None,
-        "feedback": None,
-    }])
-    _append_obs(
-        hh_dir,
-        id="obs-reused-decision",
-        decision_id=dec_b,
-        model="codex/gpt-5.4",
-        outcome="clean",
-        needed_credit_usd=2.0,
-        observed_at="2026-12-01T00:45:00+00:00",
-    )
-    router.usage_set(
-        "codex",
-        session_used_pct=35.0,
-        session_reset_at=RESET_5H,
-        weekly_used_pct=20.0,
-        weekly_reset_at=RESET_7D,
-        now="2026-12-01T00:50:00Z",
-    )
-    cal_b = router.usage_show(agent="codex", now="2026-12-01T00:50:00Z")["agents"]["codex"]["credit_calibration"]["shared"]["session_5h"]
-    assert cal_b["matched_intervals"] == 3
+
+def test_calibration_non_cancelled_decisions_scoped_to_agent_pool_and_unlinked_routes(tmp_path):
+    _, _, _, hh_dir, router = _seed_repo(tmp_path)
+
+    # Probe6 Case 6: cancelled codex route spans t_prev (00:10); non-cancelled claude route shares dec_6.
+    dec_6 = "91" * 32
+    r_codex = router.plan("codex", _decision(dec_6, model="codex/gpt-5.4"), prompt="cx", now="2026-12-01T00:01:00Z")["route_id"]
+    router.close_route(r_codex, status="cancelled", now="2026-12-01T00:02:00Z")
+    _set_usage(router, "codex", 12.0, "2026-12-01T00:10:00Z", weekly=11.0)
+    _append_obs(hh_dir, id="obs-p6-cx", decision_id=dec_6, model="codex/gpt-5.4", outcome="clean", needed_credit_usd=2.0, observed_at="2026-12-01T00:20:00+00:00")
+    append_route_records(router.config.state_root, [_raw_plan_rec("route-p6c600000001", dec_6, agent="claude", model="claude-opus-4-6", at="2026-12-01T00:15:00Z")])
+    router.close_route("route-p6c600000001", status="done", now="2026-12-01T00:25:00Z")
+    _set_usage(router, "codex", 22.0, "2026-12-01T00:30:00Z", weekly=15.0)
+    assert _cal_5h(router, "codex", "2026-12-01T00:30:00Z")["matched_intervals"] == 0
+
+    # Probe6 Case 7: cancelled codex route (before t_prev=00:40) on dec_7 vs done codex route on dec_7 linking its own raw obs.
+    dec_7 = "92" * 32
+    r_c7 = router.plan("codex", _decision(dec_7, model="codex/gpt-5.4"), prompt="c7", now="2026-12-01T00:35:00Z")["route_id"]
+    router.close_route(r_c7, status="cancelled", now="2026-12-01T00:36:00Z")
+    _set_usage(router, "codex", 24.0, "2026-12-01T00:40:00Z", weekly=16.0)
+    _append_obs(hh_dir, id="obs-p6-dec7", decision_id=dec_7, model="codex/gpt-5.4", outcome="clean", needed_credit_usd=2.0, observed_at="2026-12-01T00:45:00+00:00")
+    _append_obs(hh_dir, id="obs-p6-raw7", decision_id=None, model="codex/gpt-5.4", outcome="clean", needed_credit_usd=1.0, observed_at="2026-12-01T00:46:00+00:00")
+    append_route_records(router.config.state_root, [_raw_plan_rec("route-p6d700000001", dec_7, agent="codex", model="gpt-5.4", at="2026-12-01T00:42:00Z")])
+    router.close_route("route-p6d700000001", status="done", obs="obs-p6-raw7", now="2026-12-01T00:47:00Z")
+    _set_usage(router, "codex", 39.0, "2026-12-01T00:50:00Z", weekly=20.0)
+    assert _cal_5h(router, "codex", "2026-12-01T00:50:00Z")["matched_intervals"] == 0

@@ -208,10 +208,11 @@ def _roll_back_killed_write(root: Path, exc: sqlite3.OperationalError) -> bool:
 
 
 @contextmanager
-def _connect(root: Path, *, writable: bool, repair: bool = True):
+def _connect(root: Path, *, writable: bool, repair: bool = True, wait: float = 30):
     """A checked connection. `repair=False` is for a store that waits for approval: it is never opened
     for writing, because its journal, like all its files, can come from someone else."""
     connection = None
+    timeout = allowed_wait(wait)
     for name in (DATABASE, *(f"{DATABASE}{suffix}" for suffix in ("-journal", "-wal", "-shm"))):
         # SQLite opens each of them, and a FIFO would make it wait for ever.
         if (root / name).exists() and not (root / name).is_file():
@@ -219,16 +220,16 @@ def _connect(root: Path, *, writable: bool, repair: bool = True):
     try:
         if writable:
             root.mkdir(parents=True, exist_ok=True)
-            connection = sqlite3.connect(root / DATABASE, timeout=allowed_wait(30), isolation_level=None)
+            connection = sqlite3.connect(root / DATABASE, timeout=timeout, isolation_level=None)
         elif (root / DATABASE).exists():
             connection = sqlite3.connect(
                 (root / DATABASE).resolve().as_uri() + "?mode=ro",
                 uri=True,
-                timeout=allowed_wait(30),
+                timeout=timeout,
                 isolation_level=None,
             )
         if connection is not None:
-            connection.execute(f"PRAGMA busy_timeout = {round(allowed_wait(30) * 1000)}")
+            connection.execute(f"PRAGMA busy_timeout = {round(timeout * 1000)}")
             if not writable:
                 try:
                     require_own_schema(connection, root)
@@ -540,19 +541,28 @@ def _ensure_valid_main_index(db: sqlite3.Connection, *, verify_crc: bool = False
 
 
 @contextmanager
-def indexed_store(root: Path):
+def indexed_store(root: Path, *, write: bool = True, wait: float = 30):
     """Yield a read-only connection with verified `indexed` and `indexed_summaries` views, or `None`."""
     db_path = root / DATABASE
     if db_path.is_symlink() or not db_path.is_file():
         _VERIFIED_STORES.pop(str(root), None)
         yield None
         return
+    if not write and wait == 0.0:
+        try:
+            # Reading a WAL database creates -shm/-wal files even with ?mode=ro; skip in zero-wait mode.
+            if 2 in read_regular(db_path, limit=20)[18:20]:
+                yield None
+                return
+        except OSError:
+            yield None
+            return
     store_key = str(root)
-    for may_write in (True, False):
+    for may_write in ((True, False) if write else (False,)):
         stamp = db_change_stamp(db_path)
         verified = _VERIFIED_STORES.get(store_key)
         need_crc = stamp is None or verified is None or verified[0] != stamp
-        with _connect(root, writable=False) as db:
+        with _connect(root, writable=False, repair=write, wait=wait) as db:
             if db is None:
                 yield None
                 return
@@ -663,127 +673,6 @@ def read_events(db: sqlite3.Connection, sequences) -> dict[int, dict]:
             if record is not None and index_row(sequence, record)[2] == indexed.get(sequence):
                 found[sequence] = record
     return found
-
-
-def cancelled_route_for_decision_ro(root: Path, decision_id: str) -> str | None:
-    """Look for a cancelled route matching `decision_id` in `root` without waiting or writing.
-
-    Missing, symlinked, busy, damaged, foreign, or unreadable stores are skipped at once.
-    """
-    db_path = root / DATABASE
-    try:
-        if db_path.is_symlink() or not db_path.is_file():
-            return None
-        for suffix in ("-journal", "-wal", "-shm"):
-            sidecar = root / f"{DATABASE}{suffix}"
-            if sidecar.exists() and not sidecar.is_file():
-                return None
-        db = sqlite3.connect(
-            db_path.resolve().as_uri() + "?mode=ro",
-            uri=True,
-            timeout=0.0,
-            isolation_level=None,
-        )
-    except (sqlite3.Error, OSError):
-        return None
-    try:
-        db.execute("PRAGMA busy_timeout = 0")
-        try:
-            require_own_schema(db, root)
-        except RouteStoreError:
-            return None
-        cols = _table_columns(db, "route_index")
-        has_meta = bool(_table_columns(db, "route_index_meta"))
-        if cols == _INDEX_COL_TUPLE and has_meta:
-            meta = db.execute("SELECT version, top_sequence FROM route_index_meta WHERE singleton = 1").fetchone()
-            max_row = db.execute("SELECT MAX(sequence) FROM route_events").fetchone()
-            max_seq = int(max_row[0]) if max_row and isinstance(max_row[0], int) else 0
-            if meta is not None and meta[0] == _INDEX_VERSION and isinstance(meta[1], int):
-                top_seq = int(meta[1])
-                rids = [
-                    r[0]
-                    for r in db.execute(
-                        "SELECT DISTINCT route_id FROM route_index WHERE kind='plan' AND decision_id=?",
-                        (decision_id,),
-                    ).fetchall()
-                    if isinstance(r[0], str) and r[0]
-                ]
-                tail_records: list[dict] = []
-                if max_seq > top_seq:
-                    for _, payload in db.execute(
-                        "SELECT sequence, payload FROM route_events WHERE sequence > ? ORDER BY sequence",
-                        (top_seq,),
-                    ):
-                        rec = _event_record(payload)
-                        if rec is None:
-                            continue
-                        tail_records.append(rec)
-                        if rec.get("format") not in (
-                            ROUTE_CLOSE_FORMAT, ROUTE_ATTACH_FORMAT, ROUTE_ENDED_FORMAT,
-                            ROUTE_STALE_FORMAT, AGENT_EVENT_FORMAT,
-                        ) and rec.get("decision_id") == decision_id:
-                            rid = rec.get("route_id")
-                            if isinstance(rid, str) and rid and rid not in rids:
-                                rids.append(rid)
-                if not rids:
-                    return None
-                marks = ", ".join("?" for _ in rids)
-                close_seqs = [
-                    r[0]
-                    for r in db.execute(
-                        f"SELECT sequence FROM route_index WHERE kind='close' AND route_id IN ({marks}) ORDER BY sequence",
-                        tuple(rids),
-                    ).fetchall()
-                ]
-                close_by_id: dict[str, str] = {}
-                if close_seqs:
-                    seq_marks = ", ".join("?" for _ in close_seqs)
-                    for _, payload in db.execute(
-                        f"SELECT sequence, payload FROM route_events WHERE sequence IN ({seq_marks}) ORDER BY sequence",
-                        tuple(close_seqs),
-                    ):
-                        rec = _event_record(payload)
-                        if rec is not None and rec.get("format") == ROUTE_CLOSE_FORMAT:
-                            rid = rec.get("route_id")
-                            c_status = rec.get("close_status")
-                            if isinstance(rid, str) and rid in rids and c_status in CLOSE_STATUSES:
-                                close_by_id[rid] = str(c_status)
-                for rec in tail_records:
-                    if rec.get("format") == ROUTE_CLOSE_FORMAT:
-                        rid = rec.get("route_id")
-                        c_status = rec.get("close_status")
-                        if isinstance(rid, str) and rid in rids and c_status in CLOSE_STATUSES:
-                            close_by_id[rid] = str(c_status)
-                for rid in rids:
-                    if close_by_id.get(rid) == "cancelled":
-                        return rid
-                return None
-
-        rids_scan: list[str] = []
-        close_by_id = {}
-        for _, payload in db.execute("SELECT sequence, payload FROM route_events ORDER BY sequence"):
-            rec = _event_record(payload)
-            if rec is None:
-                continue
-            fmt = rec.get("format")
-            if fmt == ROUTE_CLOSE_FORMAT:
-                rid = rec.get("route_id")
-                c_status = rec.get("close_status")
-                if isinstance(rid, str) and rid and c_status in CLOSE_STATUSES:
-                    close_by_id[rid] = str(c_status)
-            elif fmt not in (ROUTE_ATTACH_FORMAT, ROUTE_ENDED_FORMAT, ROUTE_STALE_FORMAT, AGENT_EVENT_FORMAT):
-                if rec.get("decision_id") == decision_id:
-                    rid = rec.get("route_id")
-                    if isinstance(rid, str) and rid and rid not in rids_scan:
-                        rids_scan.append(rid)
-        for rid in rids_scan:
-            if close_by_id.get(rid) == "cancelled":
-                return rid
-        return None
-    except (sqlite3.Error, OSError):
-        return None
-    finally:
-        db.close()
 
 
 def read_reservation_snapshot(root: Path) -> bytes | None:

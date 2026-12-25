@@ -25,7 +25,7 @@ _HELD_LOCKS: dict[tuple[int, int], int] = {}  # (device, inode) of each file loc
 _NO_WAIT_AFTER: ContextVar[float] = ContextVar("agroute_no_wait_after", default=math.inf)
 
 
-def read_regular(path) -> bytes:
+def read_regular(path, *, limit: int | None = None) -> bytes:
     """The content of a regular file. A FIFO or a device gives an `OSError`, and never a wait."""
     def require(mode):
         if not stat.S_ISREG(mode):
@@ -34,7 +34,7 @@ def read_regular(path) -> bytes:
     require(os.stat(path).st_mode)
     with open(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC), "rb") as handle:
         require(os.fstat(handle.fileno()).st_mode)
-        return handle.read()
+        return handle.read() if limit is None else handle.read(limit)
 
 
 def parse_json(data):

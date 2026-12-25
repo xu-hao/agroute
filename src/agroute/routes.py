@@ -47,7 +47,6 @@ from .route_store import (
     ROUTE_ENDED_FORMAT,
     ROUTE_STALE_FORMAT,
     append_route_records,
-    cancelled_route_for_decision_ro,
     decision_summary,
     decision_summary_ex,
     howhard_payload_decisions,
@@ -696,9 +695,12 @@ def format_close_command(
     state_root: Path | str | None = None,
     repository: Path | str | None = None,
     superseded_by: str | None = None,
+    obs: str | None = None,
 ) -> str:
     """Format a complete, shell-quoted `agr close` command (including `--state-dir` and `cd`)."""
     parts = ["agr", "close", shell_quote(str(route_id)), "--status", shell_quote(str(status))]
+    if obs is not None:
+        parts.extend(["--obs", shell_quote(str(obs))])
     if superseded_by is not None:
         val = str(superseded_by)
         parts.extend(["--superseded-by", val if (val.startswith("<") and val.endswith(">")) else shell_quote(val)])
@@ -710,29 +712,38 @@ def format_close_command(
     return cmd
 
 
-def _cancelled_route_in_store(state_root: Path, decision_id: str) -> str | None:
+def _cancelled_route_in_store(state_root: Path, decision_id: str, *, nonblocking: bool = False) -> str | None:
     """Return a cancelled route ID for `decision_id` in `state_root`, or `None`."""
-    with indexed_store(state_root) as db:
-        if db is None:
-            return None
-        plan_rows = db.execute(
-            "SELECT DISTINCT route_id FROM indexed WHERE kind='plan' AND decision_id=?",
-            (decision_id,),
-        ).fetchall()
-        route_ids = [r[0] for r in plan_rows if isinstance(r[0], str) and r[0]]
-        if not route_ids:
-            return None
-        placeholders = ", ".join("?" for _ in route_ids)
-        seqs = [
-            row[0]
-            for row in db.execute(
-                f"SELECT sequence FROM indexed WHERE kind='close' AND route_id IN ({placeholders}) ORDER BY sequence",
-                tuple(route_ids),
+    try:
+        with indexed_store(state_root, write=not nonblocking, wait=0.0 if nonblocking else 30) as db:
+            if db is None:
+                return None
+            plan_rows = db.execute(
+                "SELECT DISTINCT route_id FROM indexed WHERE kind='plan' AND decision_id=?",
+                (decision_id,),
             ).fetchall()
-        ]
-        if not seqs:
-            return None
-        events = read_events(db, seqs)
+            route_ids = [r[0] for r in plan_rows if isinstance(r[0], str) and r[0]]
+            if not route_ids:
+                return None
+            seqs: list[int] = []
+            for start in range(0, len(route_ids), 500):
+                batch = route_ids[start : start + 500]
+                placeholders = ", ".join("?" for _ in batch)
+                seqs.extend(
+                    row[0]
+                    for row in db.execute(
+                        f"SELECT sequence FROM indexed WHERE kind='close' AND route_id IN ({placeholders})",
+                        tuple(batch),
+                    ).fetchall()
+                )
+            if not seqs:
+                return None
+            seqs.sort()
+            events = read_events(db, seqs)
+    except (AgRouteError, sqlite3.Error, OSError):
+        if not nonblocking:
+            raise
+        return None
     close_by_id: dict[str, str] = {}
     for seq in seqs:
         rec = events.get(seq)
@@ -755,14 +766,14 @@ def cancelled_route_in_own_store(config, decision_id: str) -> str | None:
 
 def cancelled_route_in_other_stores(config, decision_id: str) -> tuple[Path, Path, str] | None:
     """Return `(capture_root, state_root, route_id)` if another registered store holds a cancelled route
-    for `decision_id`, skipping busy, damaged, missing, or unreadable stores without waiting or writing."""
+    for `decision_id`, skipping busy, damaged, WAL, missing, or unreadable stores without waiting or writing."""
     if getattr(config, "explicit_state", False):
         return None
     for repo in registered_repositories(config):
         sr = Path(repo["state_root"])
         if sr == config.state_root:
             continue
-        rid = cancelled_route_for_decision_ro(sr, decision_id)
+        rid = _cancelled_route_in_store(sr, decision_id, nonblocking=True)
         if rid is not None:
             return Path(repo["capture_root"]), sr, rid
     return None
@@ -1203,7 +1214,7 @@ def close_plan_route(
 
     now_dt = _now_utc(now)
     closed_iso = format_timestamp(now_dt)
-    target_rec, _, attach_owner, attach_sess, _ = _resolve_plan_route_events(
+    target_rec, existing_close, attach_owner, attach_sess, _ = _resolve_plan_route_events(
         config.state_root, needle, action="close"
     )
     resolved_route_id = target_rec["route_id"]
@@ -1368,18 +1379,32 @@ def close_plan_route(
         close_warnings.append(f"close: {price_warning}")
     if close_status == "cancelled":
         dec_id = target_rec.get("decision_id")
-        existing_obs: dict | None = None
-        if isinstance(dec_id, str) and dec_id:
+        linked_id = existing_close.get("linked_execution_id") if isinstance(existing_close, dict) else None
+        external_obs = existing_close.get("external_observation") if isinstance(existing_close, dict) else None
+        obs_by_dec: dict[str, dict] = {}
+        obs_by_id: dict[str, dict] = {}
+        if (isinstance(dec_id, str) and dec_id) or (isinstance(linked_id, str) and linked_id):
             cancel_hh_root = _observation_root(
                 config.capture_root, _resolve_howhard_root(config.capture_root, config.state_root)
             )
             if cancel_hh_root is not None:
                 cancel_store_db = config.state_root / DATABASE if (config.state_root / DATABASE).is_file() else None
-                _, obs_by_dec, _, _ = _load_howhard_observations(cancel_hh_root, cancel_store_db)
-                existing_obs = obs_by_dec.get(dec_id)
+                _, obs_by_dec, _, obs_by_id = _load_howhard_observations(cancel_hh_root, cancel_store_db)
+        linked_obs = (
+            external_obs
+            if isinstance(external_obs, dict)
+            else (obs_by_id.get(linked_id) if isinstance(linked_id, str) else None)
+        )
+        dec_obs = obs_by_dec.get(dec_id) if isinstance(dec_id, str) and dec_id else None
+        existing_obs = linked_obs if linked_obs is not None else dec_obs
         if isinstance(existing_obs, dict) and existing_obs.get("outcome") in GRADED_OBSERVATION_OUTCOMES:
+            local_linked = isinstance(linked_id, str) and linked_obs is not None and obs_by_id.get(linked_id) is not None
             done_cmd = format_close_command(
-                resolved_route_id, status="done", state_root=config.state_root, repository=config.capture_root
+                resolved_route_id,
+                status="done",
+                obs=linked_id if local_linked else None,
+                state_root=config.state_root,
+                repository=config.capture_root,
             )
             switched_cmd = format_close_command(
                 resolved_route_id,
@@ -1388,15 +1413,25 @@ def close_plan_route(
                 state_root=config.state_root,
                 repository=config.capture_root,
             )
-            close_warnings.append(
-                f"close: route '{resolved_route_id}' decision already has a '{existing_obs['outcome']}' "
-                f"observation ({existing_obs.get('id') or 'receipt'}); cancelling creates a contradiction until "
-                f"corrected with {done_cmd} or {switched_cmd}"
-            )
+            if linked_obs is not None and isinstance(linked_id, str):
+                close_warnings.append(
+                    f"close: route '{resolved_route_id}' previously linked observation '{linked_id}' "
+                    f"('{existing_obs['outcome']}'); cancelling drops that link and creates a contradiction until "
+                    f"corrected with `{done_cmd}` or `{switched_cmd}`"
+                )
+            else:
+                close_warnings.append(
+                    f"close: route '{resolved_route_id}' decision already has a '{existing_obs['outcome']}' "
+                    f"observation ({existing_obs.get('id') or 'receipt'}); cancelling creates a contradiction until "
+                    f"corrected with `{done_cmd}` or `{switched_cmd}`"
+                )
         elif _route_has_launch_evidence(config.state_root, resolved_route_id):
+            done_cmd = format_close_command(
+                resolved_route_id, status="done", state_root=config.state_root, repository=config.capture_root
+            )
             close_warnings.append(
-                f"close: route '{resolved_route_id}' has a linked or running launch; cancel only if it produced "
-                f"no work (use 'agr plan --replaces {resolved_route_id}' to replace an unlaunched plan)"
+                f"close: route '{resolved_route_id}' was launched; if it did work, correct it with "
+                f"`{done_cmd}` (a new plan needs a new howhard decision)"
             )
 
     effective_res_credit = cred_val if cred_val is not None else linked_obs_credit

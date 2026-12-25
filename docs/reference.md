@@ -2802,10 +2802,10 @@ Alternatively, link separately planned routes with `--from` and `--superseded-by
 with `agr plan --replaces ROUTE_ID`. Abandoned plans whose `decision_id` will not be reused use
 `--status cancelled`; `agr plan` (without `--replaces`) refuses to reuse a `decision_id` that
 already belongs to a `cancelled` route in the store or (checked before taking the usage lock via a
-non-blocking read-only probe that skips busy, damaged, missing, or unreadable stores without
-writing indexes) another registered store, and inside the usage lock checks only the own store.
-`agr close --status cancelled` warns when a graded observation already exists or a launch is
-linked.
+zero-wait, non-writing read-only probe that skips busy, WAL-mode, damaged, missing, or unreadable
+stores) another registered store, and inside the usage lock checks only the own store.
+`agr close --status cancelled` warns when a graded observation already exists (including a
+previously linked raw observation) or a launch is linked.
 Closed routes no longer hold calibration as in-flight work; measured close credit may
 contribute within cleanly bounded quota intervals. Cancellation releases its reservation.
 

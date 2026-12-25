@@ -368,6 +368,23 @@ def _superseded_versions(adapter, families, live_models):
     return superseded
 
 
+def _cancelled_decision_reuse_error(
+    decision_id: str, route_id: str, *, state_root: Path, repository: Path
+) -> AgRouteError:
+    done_cmd = format_close_command(
+        route_id, status="done", state_root=state_root, repository=repository
+    )
+    switched_cmd = format_close_command(
+        route_id, status="switched", superseded_by="<ROUTE_ID>", state_root=state_root, repository=repository
+    )
+    return AgRouteError(
+        f"plan: decision '{decision_id}' already belongs to cancelled route '{route_id}' "
+        f"in {state_root}; create a new howhard decision instead of reusing a cancelled "
+        f"route's decision (if it actually ran, run `{done_cmd}`; if another route replaced "
+        f"it on the same decision, run `{switched_cmd}`)"
+    )
+
+
 class Router:
     """Plan-only local agent router integrating native quota state with howhard."""
 
@@ -1272,30 +1289,14 @@ class Router:
         if replaced_route_id is None:
             own_conflict = cancelled_route_in_own_store(self.config, decision_id)
             if own_conflict is not None:
-                fix_cmd = format_close_command(
-                    own_conflict,
-                    status="done",
-                    state_root=self.config.state_root,
-                    repository=self.config.capture_root,
-                )
-                raise AgRouteError(
-                    f"plan: decision '{decision_id}' already belongs to cancelled route '{own_conflict}' "
-                    f"in {self.config.state_root}; create a new howhard decision instead of reusing a cancelled "
-                    f"route's decision (if '{own_conflict}' actually ran, update it with `{fix_cmd}`)"
+                raise _cancelled_decision_reuse_error(
+                    decision_id, own_conflict, state_root=self.config.state_root, repository=self.config.capture_root
                 )
             other_conflict = cancelled_route_in_other_stores(self.config, decision_id)
             if other_conflict is not None:
                 conflict_cr, conflict_sr, conflict_rid = other_conflict
-                fix_cmd = format_close_command(
-                    conflict_rid,
-                    status="done",
-                    state_root=conflict_sr,
-                    repository=conflict_cr,
-                )
-                raise AgRouteError(
-                    f"plan: decision '{decision_id}' already belongs to cancelled route '{conflict_rid}' "
-                    f"in {conflict_sr}; create a new howhard decision instead of reusing a cancelled "
-                    f"route's decision (if '{conflict_rid}' actually ran, update it with `{fix_cmd}`)"
+                raise _cancelled_decision_reuse_error(
+                    decision_id, conflict_rid, state_root=conflict_sr, repository=conflict_cr
                 )
         chosen = table(decision.get("chosen"), "decision.chosen")
         chosen_raw_model = text(chosen.get("model"), "decision.chosen.model", max_length=256)
@@ -1659,16 +1660,8 @@ class Router:
             else:
                 own_conflict = cancelled_route_in_own_store(self.config, decision_id)
                 if own_conflict is not None:
-                    fix_cmd = format_close_command(
-                        own_conflict,
-                        status="done",
-                        state_root=self.config.state_root,
-                        repository=self.config.capture_root,
-                    )
-                    raise AgRouteError(
-                        f"plan: decision '{decision_id}' already belongs to cancelled route '{own_conflict}' "
-                        f"in {self.config.state_root}; create a new howhard decision instead of reusing a cancelled "
-                        f"route's decision (if '{own_conflict}' actually ran, update it with `{fix_cmd}`)"
+                    raise _cancelled_decision_reuse_error(
+                        decision_id, own_conflict, state_root=self.config.state_root, repository=self.config.capture_root
                     )
             live_mq = None
             if needs_reservation or pending_refresh is not None:

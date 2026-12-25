@@ -2614,6 +2614,8 @@ def build_app(
                     + "\n  silent      observed execution had an escaped defect"
                     + "\n  interrupted observed execution stopped operationally (e.g. usage_limit)"
                     + "\n  unscored    route closed as done in agroute without scoring howhard"
+                    + "\n  ! (clean!)  outcome recorded with the plan's receipt for a model that did not run"
+                    + "\n  ? (clean?)  contradiction: cancelled route whose decision has a graded outcome"
                     + "\n\nQUOTA STATUS (#route-status / #quotas):"
                     + "\n  OK          within configured quota and credit reserves"
                     + "\n  BLOCKED     quota, rate-limit, or credit reserve exhausted"
