@@ -1615,8 +1615,8 @@ def test_agy_post_tool_and_tracker_user_visible_state(owned_repo, agy_state, mon
         "result": "Created the following subagent:\n" + json.dumps({"conversationId": hook_only}),
     })
 
-    # 4. Tracker has already seen FINISHED ended by itself (idle); late PostToolUse (18:00:03) stays ended.
-    agy_state.conversation(FINISHED, status=IDLE, parent=ROOT)
+    # 4. FINISHED ended by itself (idle) at 18:00:01; the late PostToolUse (18:00:03) leaves it ended.
+    agy_state.conversation(FINISHED, status=IDLE, parent=ROOT, modified="2026-12-09 18:00:01+00:00")
     agy_state.subagent(ROOT, FINISHED, state="SUBAGENT_STATE_ALIVE")
     _hook(monkeypatch, capsys, cfg, {
         **base,
