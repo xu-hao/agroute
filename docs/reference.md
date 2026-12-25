@@ -2140,10 +2140,30 @@ only the runtime scan, or a start recorded after the grade, does; a correction o
 the run that it can end, not for a later start of the same agent. An end record of the route that its
 own launch hook wrote for one agent does not end the other agents of the route.
 A graded route whose end was never recorded keeps its grade, `agr show` and the detail view say
-`end not recorded`, and the states screen counts it apart. An agent's end counts for a route only
-when a stored record (an agent event or an attach) names the route and that agent; a link that only
-the runtime scan shows does not count. A howhard receipt or raw observation that `agr` did not plan
-has no state.
+`end not recorded`, and the states screen counts it apart. When an agent's events name no route and
+**exactly one** route on the same host (`host_agent == host`) links that agent by its launch
+(`subagent_id` of an `agroute-route-attach-v1` record), the agent counts on that route: the route
+follows `working`, `waiting`, `finished`, `exited`, `failed`, or `killed`, the agent's end counts
+for it, and the agent leaves `unrouted_agents`, `waiting_unrouted_agents`, and `outside_agr`. A
+launch attach link does **not** move the agent (or its end) onto a route when any of these holds:
+
+- Two or more same-host routes link the same agent after excluding refused and pre-end links.
+- The attach link was recorded at or before the latest non-resumable end of an earlier run of that
+  agent (`attached_at <= earlier_end`; an attach without a usable `attached_at` counts as older than
+  any earlier end on the careful side, while still linking an initial run with no prior end).
+- The attach route's `host_agent` differs from the agent's `host`.
+- Any agent event names that route in `route_refused` (#385).
+
+When any of those rejects the link, the agent stays unrouted (in `unrouted_agents` /
+`waiting_unrouted_agents` and `outside_agr` if running or waiting, and its end does not settle the
+route or satisfy `end not recorded`), while each open route without agent events or a `route-ended`
+marker keeps what its own attach record shows (`unknown` with `run_state = "running"`,
+`run_evidence = "model"`, `run_source = "agr attach"`). A manual or hook-written `attach`
+(`subagent_id`) without any runtime agent events for that `(host, agent_id)` likewise stays
+model-reported (`unknown`, `running_reported_count`, not `running_verified_count`). An agent's end
+counts for a route only when a stored record (an agent event, or a single valid attach as above)
+names the route and that agent; a link that only the runtime scan shows does not count. A howhard
+receipt or raw observation that `agr` did not plan has no state.
 
 `agr list --json` also gives `state_counts`, the numbers of the states screen: `states` (every state,
 zeros too), `end_not_recorded` (graded routes by grade), `contradictions` (by kind) and
@@ -2171,11 +2191,12 @@ running state, and snapshots (`agr list --json`, `agr tui`) count running agents
   - `planned`: no launch linked.
   - `unknown`.
 - `run_evidence`: `deterministic` when the state comes from process identity or runtime-emitted
-  host instrumentation (`agroute-agent-event-v1` records linked by `route_id`, or adapter
-  tracker scans of runtime state); `model` when it rests only on model-performed steps (no launch
-  recorded, a recorded `subagent_id` or worker name, an `ended` marker, or `agr close`), and `null`
-  only when `run_state` is `unknown`. Linked agent events take precedence over `agr close`, and a
-  wrapped worker that still runs over `agr close` and over a recorded end of the route.
+  host instrumentation (`agroute-agent-event-v1` records or adapter tracker scans of runtime state
+  linked by `route_id` or a single valid launch `subagent_id` attach); `model` when it rests only
+  on model-performed steps (no launch recorded, a recorded `subagent_id` or worker name without
+  matching agent events, an `ended` marker, or `agr close`), and `null` only when `run_state` is
+  `unknown`. Linked agent events take precedence over `agr close`, and a wrapped worker that still
+  runs over `agr close` and over a recorded end of the route.
 - `run_source`: the source behind `run_state` (`process`, `hook:<event>[:<tool>]`,
   `state:<what was read>`, `agr close`, `agr attach`, or `hook`).
 - `running_verified_count`: live wrapped (`agr exec`) workers, also those of a closed, graded or
@@ -2675,10 +2696,11 @@ conversations hold presence locks. The database alone cannot show that the owner
 in a live probe, a child row kept `not_fully_idle` set for about 100 s after its owning
 process exited. `route_id` comes from an `agroute-route: route-<12 hex>` token in the
 child's launch prompt, or from a route ID embedded in the swarm roster name; otherwise it is
-`null`. When resolving events for an agent, a refusal (`route_refused`) stops only scan links
-(`route_source = "agy"`), never a route link recorded by a hook; when no hook decided (no hook
-event, or a multi-child call), a scan link is rejected only when the route's owner session is
-known and differs from the agent's session (an unknown owner stays allowed).
+`null`. When resolving events for an agent, a refusal (`route_refused`) stops scan links
+(`route_source = "agy"`) and launch `subagent_id` attach fallback links for that route, never a
+`route_id` link recorded directly by an agent event without `route_source = "agy"`; when no hook
+decided (no hook event, or a multi-child call), a scan link is rejected only when the route's owner
+session is known and differs from the agent's session (an unknown owner stays allowed).
 
 **Hook events.** `agr hook post-tool --host agy` appends the same records as they happen.
 The hook reads the documented `result` field, and `toolResult` or `tool_response` from older versions.

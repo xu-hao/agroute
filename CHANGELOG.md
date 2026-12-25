@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- **Count agents on their uniquely launch-linked route in `agr list`, `agr show`, `agr tui`, and hooks (#396):** when an agent's runtime or hook events carry no `route_id` but exactly one same-host route links that agent by `subagent_id` (excluding duplicate attaches, links at or before an earlier run end, cross-host ID collisions, and `route_refused` routes), count the agent on that route across `working`, `waiting`, and end states and remove it from `unrouted_agents` and `outside_agr`.
 - **Match each Antigravity worker to at most one right route in `agr list` and `agr tui` (#385).**
   Workers started without a token when one route fit appeared outside `agr` while the route stayed
   `planned`, and workers on another session's, cancelled, graded, or wrong-tool route or failed
