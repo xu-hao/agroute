@@ -484,6 +484,24 @@ async def test_swarm_kill_and_subagent_kill_all_drop_routed_count_immediately_wh
         prompt="Review beta",
         now="2026-12-01T00:02:00Z",
     )
+    _run_hook(
+        monkeypatch,
+        capsys,
+        ["post-tool", "--host", "agy", "--config", str(cfg), "--no-user-config", "--now", "2026-12-01T00:02:02Z"],
+        {
+            "conversationId": "conv-swarm-coord",
+            "workspacePaths": [str(repo)],
+            "cwd": str(repo),
+            "toolCall": {
+                "name": "swarm",
+                "args": {
+                    "action": "add",
+                    "name": r_beta["invocation"]["parameters"]["name"],
+                    "model": "gemini-4-carbon-medium",
+                },
+            },
+        },
+    )
 
     # Plan 3: `invoke_subagent` worker (`pro` tier).
     r_sub = router.plan(
@@ -494,6 +512,27 @@ async def test_swarm_kill_and_subagent_kill_all_drop_routed_count_immediately_wh
         now="2026-12-01T00:03:00Z",
     )
     assert r_sub["invocation"]["tool_name"] == "invoke_subagent"
+    _run_hook(
+        monkeypatch,
+        capsys,
+        ["post-tool", "--host", "agy", "--config", str(cfg), "--no-user-config", "--now", "2026-12-01T00:03:02Z"],
+        {
+            "conversationId": "conv-swarm-coord",
+            "workspacePaths": [str(repo)],
+            "cwd": str(repo),
+            "toolCall": {
+                "name": "invoke_subagent",
+                "args": {
+                    "TypeName": "self",
+                    "Model": "pro",
+                    "Prompt": f"Survey codebase\n\nagroute-route: {r_sub['route_id']}",
+                },
+            },
+            "result": "Created the following subagent:\n" + json.dumps({
+                "conversationId": "22222222-0000-4000-8000-000000000099",
+            }),
+        },
+    )
 
     assert router.snapshot(all_repos=False, now="2026-12-01T00:04:00Z")["routed_count"] == 3
 
@@ -524,7 +563,7 @@ async def test_swarm_kill_and_subagent_kill_all_drop_routed_count_immediately_wh
     app = build_app(lambda: snap_after_kill, refresh_interval=60.0)
     async with app.run_test(size=(130, 28)) as pilot:
         await settle(app, pilot)
-        assert "0 working · 0 waiting · 0 finished · 0 exited · 1 killed · 1 unknown" in str(
+        assert "1 working · 0 waiting · 0 finished · 0 exited · 1 killed · 1 unknown" in str(
             app.query_one("#route-subject", Static).render())
         table = app.query_one("#routes", DataTable)
         assert table.get_row(r_beta["route_id"])[0].plain == "killed*"
@@ -1042,27 +1081,68 @@ def test_cli_hook_does_not_bind_unrelated_live_worker_outside_owner_tree(tmp_pat
     assert router.snapshot(all_repos=False, now="2026-12-01T01:08:05Z")["routed_count"] == 0
 
 
-def test_a_plain_cli_command_does_not_end_the_route_of_a_running_worker(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("other_route", [False, True], ids=["only-route", "other-route"])
+@pytest.mark.parametrize("background", [False, True], ids=["foreground", "background"])
+def test_a_plain_cli_command_leaves_the_route_of_a_running_worker_alone(
+    tmp_path, monkeypatch, capsys, background, other_route
+):
     """The session of a wrapped worker runs a `claude -p` command of its own while that worker works (#353)."""
     from agroute.route_store import read_route_records
 
-    repo, _, _ = _seed_repo(tmp_path)
+    _clear_session_env(monkeypatch, tmp_path)
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "coordinator")
     monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(tmp_path / "spool"))
+    repo, _, _ = _seed_repo(tmp_path)
     monkeypatch.chdir(repo)
     flags = ["--config", str(repo / "agroute.toml"), "--no-user-config"]
     router = Router(repo / "agroute.toml", project=repo, include_user_config=False)
     _seed_usage(router)
-    rid = router.plan("agy", {
-        "decision_id": "7" * 64, "chosen": {"model": "claude/claude-opus-5-5", "effort": "high"},
-    }, prompt="worker task", now="2026-12-01T00:01:00Z")["route_id"]
-    with _sleeping_process(sys.executable, "-c", "import time; time.sleep(60)") as worker:
-        assert main(["attach", rid, "--worker-pid", str(worker.pid), *flags, "--json"]) == 0
-        capsys.readouterr()
+
+    def plan(digit: str) -> str:
+        return router.plan("agy", {
+            "decision_id": digit * 64, "chosen": {"model": "claude/claude-opus-5-5", "effort": "high"},
+        }, prompt="worker task", now=f"2026-12-01T00:0{digit}:00Z")["route_id"]
+
+    def agr(*argv: str) -> dict:
+        assert main([*argv, *flags, "--json"]) == 0
+        return json.loads(capsys.readouterr().out)
+
+    other = plan("1") if other_route else None
+    wrapped = plan("2")  # the newer route: without its worker, a plain command would go to it
+    claude = tmp_path / "claude"
+    claude.write_text(f"#!{sys.executable}\nimport time\ntime.sleep(60)\n", encoding="utf-8")
+    claude.chmod(0o755)
+    proc = tmp_path / "fake-proc"
+    proc.mkdir()
+    _use_fake_proc_root(monkeypatch, proc)
+    with _sleeping_process(sys.executable, "-c", "import time; time.sleep(60)") as worker, _sleeping_process(
+        str(claude), "-p", "Summarize the log"
+    ) as plain:
+        owner = ["--owner-pid", str(os.getpid())]  # an ancestor of the plain command, as discovery asks
+        agr("attach", wrapped, "--worker-pid", str(worker.pid), *owner)
+        if other:
+            agr("attach", other, *owner)
+        if background:
+            _clone_real_proc_entry(proc, plain)  # the hook finds its process
+        else:
+            plain.kill()  # a foreground command has ended when its hook runs
+            plain.wait(timeout=5)
         recorded = read_route_records(router.config.state_root)
-        assert _run_hook(monkeypatch, capsys, ["post-tool", "--host", "claude", *flags], {
-            "session_id": "coordinator", "cwd": str(repo), "tool_name": "Bash",
-            "tool_input": {"command": "claude -p 'Summarize the log'"},
-        }) == (0, {})
-        assert read_route_records(router.config.state_root) == recorded
-        assert main(["list", *flags, "--json"]) == 0
-        assert json.loads(capsys.readouterr().out)["running_verified_count"] == 1
+        rc, _ = _run_hook(monkeypatch, capsys, ["post-tool", "--host", "agy", *flags], {
+            "conversationId": "coordinator", "workspacePaths": [str(repo)], "cwd": str(repo),
+            "toolCall": {"name": "run_command", "args": {
+                "CommandLine": "claude -p 'Summarize the log'", "IsDaemon": background,
+            }},
+        })
+        assert rc == 0
+        written = read_route_records(router.config.state_root)[len(recorded):]
+        if other is None:
+            assert written == []
+        elif background:
+            assert [(r["route_id"], r["worker_process"]["pid"]) for r in written] == [(other, plain.pid)]
+        else:
+            assert [(r["route_id"], r["reason"]) for r in written] == [(other, "cli_exit")]
+        listed = agr("list")
+        assert listed["running_verified_count"] == (2 if other and background else 1)
+        shown = agr("show", wrapped)
+        assert (shown["state"], shown["worker_process"]["pid"]) == ("working", worker.pid)

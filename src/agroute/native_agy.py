@@ -101,6 +101,8 @@ def agent_event(
     at: str | None,
     reason: str | None = None,
     route_id: str | None = None,
+    route_source: str | None = None,
+    route_refused: Iterable[str] | None = None,
     model: str | None = None,
     resumable: bool = False,
 ) -> dict:
@@ -121,6 +123,10 @@ def agent_event(
         "route_id": route_id,
         "model": model,
     }
+    if route_source is not None:
+        record["route_source"] = route_source
+    if route_refused:
+        record["route_refused"] = list(route_refused)
     if resumable:
         record["resumable"] = True
     return record
@@ -656,6 +662,7 @@ class AgyNativeTracker:
                         source=source,
                         at=at,
                         route_id=route_id,
+                        route_source="agy" if route_id else None,
                         model=model,
                         resumable=resumable,
                     )

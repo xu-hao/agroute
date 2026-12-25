@@ -657,14 +657,16 @@ def _fold_observations(entries: list[dict]) -> tuple[list[dict], dict[str, dict]
     if not entries:
         return [], {}, [], {}
     by_id: dict[str, dict] = {}
+    root_of: dict[str, str] = {}  # each row's id -> the id of the first row of its amends chain
     ordered_ids: dict[str, None] = {}
-    for item in entries:
+    for item in observations.applied_order(entries):
         obs_id = item.get("id")
         if not isinstance(obs_id, str) or not obs_id:
             continue
         amends = item.get("amends")
-        if isinstance(amends, str) and amends in by_id:
-            prior = by_id[amends]
+        root = root_of.get(amends) if isinstance(amends, str) else None
+        if root is not None:
+            prior = by_id[root]
             merged = dict(prior)
             if prior.get("outcome") in OBSERVED_STATUSES:  # a correction does not grade the run again
                 merged["graded_at"] = prior.get("graded_at") or prior.get("observed_at")
@@ -681,10 +683,11 @@ def _fold_observations(entries: list[dict]) -> tuple[list[dict], dict[str, dict]
                         merged[field] = corr[field]
             if not merged.get("decision_id") and prior.get("decision_id"):
                 merged["decision_id"] = prior["decision_id"]
-            by_id[amends] = merged
-            by_id[obs_id] = merged
+            by_id[root] = merged
+            root_of[obs_id] = root
         else:
             by_id[obs_id] = item
+            root_of[obs_id] = obs_id
             ordered_ids[obs_id] = None
 
     folded = [by_id[key] for key in ordered_ids]
@@ -1650,9 +1653,9 @@ def _combine_timed_and_scan(timed_cand: dict | None, scan_cand: dict | None) -> 
 
 
 def _is_agy_launch_hook_source(source: str | None) -> bool:
-    """Return True when source is an Antigravity PostToolUse invoke_subagent hook."""
-    # Every invoke_subagent creates a new conversation; swarm add can bring one back.
-    return source == "hook:PostToolUse:invoke_subagent"
+    """Return True when source is an Antigravity PostToolUse launch hook."""
+    # Both invoke_subagent and swarm add create a new conversation; a late hook never revives one.
+    return source in ("hook:PostToolUse:invoke_subagent", "hook:PostToolUse:swarm")
 
 
 def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
@@ -1673,8 +1676,8 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
             bucket = {
                 "host": host,
                 "agent_id": agent_id,
-                "route_id": route_id,
-                "route_from_first_message": route_id is not None and rec.get("route_source") == "first_message",
+                "routes": [],
+                "refused": set(),
                 "owner_session_id": None,
                 "model": None,
                 "max_turn": 0,
@@ -1685,9 +1688,10 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
                 "hook_start": None,  # (time, host process) of the latest start a hook recorded
             }
             buckets[key] = bucket
-        if bucket["route_id"] is None and route_id is not None:
-            bucket["route_id"] = route_id
-            bucket["route_from_first_message"] = rec.get("route_source") == "first_message"
+        if route_id is not None:
+            bucket["routes"].append((route_id, rec.get("route_source")))
+        if isinstance(rec.get("route_refused"), list):
+            bucket["refused"].update(r for r in rec["route_refused"] if isinstance(r, str) and r)
         for field in ("owner_session_id", "model"):
             if bucket[field] is None and isinstance(rec.get(field), str):
                 bucket[field] = rec[field]
@@ -1752,10 +1756,14 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
         scan_winner = _pick_timed_vs_unseq(bucket["seq_scan"], bucket["unseq_scan"])
         winner = _combine_timed_and_scan(timed_winner, scan_winner)
         assert winner is not None
+        route_id, route_source = next(
+            ((r, s) for r, s in bucket["routes"] if s != "agy" or r not in bucket["refused"]),
+            (None, None),
+        )
         state_entry: dict = {
             "host": bucket["host"],
             "agent_id": bucket["agent_id"],
-            "route_id": bucket["route_id"],
+            "route_id": route_id,
             "state": winner["state"],
             "source": winner["source"],
             "at": winner["at"],
@@ -1763,8 +1771,8 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
         }
         if winner["resumable"]:
             state_entry["resumable"] = True
-        if bucket["route_from_first_message"]:
-            state_entry["route_from_first_message"] = True
+        if route_source:
+            state_entry["route_source"] = route_source
         if bucket["hook_start"] and isinstance(bucket["hook_start"][1], dict):
             state_entry["owner_process"] = bucket["hook_start"][1]
         for field in ("owner_session_id", "model"):
@@ -2125,6 +2133,7 @@ class _Records(NamedTuple):
     worker_by_route: dict[str, dict]
     worker_name_by_route: dict[str, str]
     subagent_by_route: dict[str, str]
+    subagents_by_route: dict[str, set[str]]
     ended_by_route: dict[str, dict]
     session_by_route: dict[str, dict]
     stale_by_route: dict[str, dict]
@@ -2163,6 +2172,7 @@ def _sort_route_records(raw_route_records: list[dict]) -> _Records:
     worker_by_route: dict[str, dict] = {}
     worker_name_by_route: dict[str, str] = {}
     subagent_by_route: dict[str, str] = {}
+    subagents_by_route: dict[str, set[str]] = {}
     ended_by_route: dict[str, dict] = {}
     session_by_route: dict[str, dict] = {}
     stale_by_route: dict[str, dict] = {}
@@ -2194,6 +2204,7 @@ def _sort_route_records(raw_route_records: list[dict]) -> _Records:
                 subagent_id = item.get("subagent_id")
                 if isinstance(subagent_id, str) and subagent_id:
                     subagent_by_route[rid] = subagent_id
+                    subagents_by_route.setdefault(rid, set()).add(subagent_id)
                     launched.add(rid)
                 if isinstance(wp, dict):
                     launched.add(rid)
@@ -2219,7 +2230,8 @@ def _sort_route_records(raw_route_records: list[dict]) -> _Records:
             plan_records.append(item)
     return _Records(
         raw_route_records, plan_records, close_by_route, attach_by_route, worker_by_route,
-        worker_name_by_route, subagent_by_route, ended_by_route, session_by_route, stale_by_route, launched,
+        worker_name_by_route, subagent_by_route, subagents_by_route, ended_by_route, session_by_route,
+        stale_by_route, launched,
     )
 
 
@@ -2466,7 +2478,7 @@ def _plan_routes(c: _Correlation, plans: list[dict]) -> list[dict]:
     journal, summaries, alive, detail = c.journal, c.summaries, c.alive, c.detail
     (
         _, _, close_by_route, attach_by_route, worker_by_route, worker_name_by_route,
-        subagent_by_route, ended_by_route, session_by_route, stale_by_route, launched,
+        subagent_by_route, subagents_by_route, ended_by_route, session_by_route, stale_by_route, launched,
     ) = c.records
     agents_by_route, obs_by_decision, observations_by_id = c.agents_by_route, c.obs_by_decision, c.observations_by_id
     covered_decisions, linked_raw_ids = c.covered_decisions, c.linked_raw_ids
@@ -2748,6 +2760,10 @@ def _plan_routes(c: _Correlation, plans: list[dict]) -> list[dict]:
             # Replaces the plan's feedback: the matched receipt describes a model that did not run.
             route_entry["feedback"] = launched_model_feedback(route_entry)
         if detail:
+            route_entry["agent_ids"] = sorted(
+                {a["agent_id"] for a in agents_by_route.get(route_id, []) if isinstance(a.get("agent_id"), str) and a["agent_id"]}
+                | subagents_by_route.get(route_id, set())
+            )
             route_entry["invocation"] = deepcopy(rec["invocation"]) if isinstance(rec.get("invocation"), dict) else None
             route_entry["forecasts"] = _extract_forecasts(dec_doc)
             route_entry["note"] = combined_note
@@ -3010,20 +3026,24 @@ def load_repository_routes(
 
 
 def _validate_agent_routes(agent_states: dict[tuple[str, str], dict], records: _Records) -> None:
-    """Apply strict linking rules only to first-message-only links; recorded links stay as-is."""
+    """Apply strict linking rules only to scan-derived links (`first_message`, `agy`); recorded links stay as-is."""
     plan_by_route = {
         rec["route_id"]: rec for rec in records.plans if isinstance(rec.get("route_id"), str)
     }
     for state in agent_states.values():
-        route_id = state.get("route_id")
-        if not route_id or not state.get("route_from_first_message"):
+        route_id, route_source = state.get("route_id"), state.get("route_source")
+        if not route_id or route_source not in ("first_message", "agy"):
             continue
         plan_rec = plan_by_route.get(route_id)
         if plan_rec is None:
             state["route_id"] = None
             continue
-        sessions = (plan_rec.get("owner_session"), records.session_by_route.get(route_id))
-        if not any(
+        if route_source == "agy":
+            owner = records.session_by_route.get(route_id, plan_rec.get("owner_session"))
+            sessions = (owner,) if isinstance(owner, dict) and owner.get("session_id") else ()
+        else:
+            sessions = (plan_rec.get("owner_session"), records.session_by_route.get(route_id))
+        if sessions and not any(
             isinstance(s, dict)
             and s.get("session_id") == state.get("owner_session_id")
             and (s.get("host") is None or s.get("host") == state.get("host"))
@@ -3726,6 +3746,7 @@ def _selected_routes(
     wrapped_live = _wrapped_live(routes)
     recorded = {a["route_id"] for a in agent_states if a["state"] == "running" and a.get("route_id") in owners}
     for route in routes:
+        route.pop("agent_ids", None)
         route["running_verified"] = route["route_id"] in wrapped_live or route["route_id"] in recorded
     return routes, agent_states
 
@@ -4349,6 +4370,13 @@ def load_hook_routes(
                 extra_seqs -= wanted_seqs
                 if extra_seqs:
                     agent_records.extend(store.load_summaries(extra_seqs))
+            else:
+                with indexed_store(state_root) as db:
+                    if db is not None:
+                        extra = {s for h, sl in tracked.items() for se in sl for (s,) in db.execute(
+                            "SELECT sequence FROM indexed WHERE kind='agent' AND host=? AND session=?", (h, se["session_id"])
+                        )} - wanted_seqs
+                        agent_records.extend(read_event_summaries(db, sorted(extra)).values())
             has_codex = "codex" in tracked
             scanned, _, _ = _bounded_tracker_events(
                 [(tracked, {}, capture_root if has_codex else None, has_codex)],
