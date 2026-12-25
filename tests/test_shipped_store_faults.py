@@ -1778,8 +1778,8 @@ def test_codex_close_agent_writes_nothing_when_other_wal_store_changes_mid_read(
     )
     assert out == {}
     assert Router(project=mine, include_user_config=False).show_route(r_mine, all_repos=False)["route_status"] == "routed"
-    assert not any(
-        rec.get("format") == "agroute-route-ended-v1"
-        for rec in route_store.read_route_records(mine / ".git" / "agroute")
-    )
+    for store in (mine / ".git" / "agroute", other_store):
+        assert not any(
+            rec.get("format") == "agroute-route-ended-v1" for rec in route_store.read_route_records(store)
+        )
 
