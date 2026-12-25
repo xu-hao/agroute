@@ -9,8 +9,8 @@
   `waiting_unrouted_agents`), `agr show`, `agr tui` and the state filters use it. The top line of
   `agr tui` shows `working · waiting · finished · exited`, plus `failed`, `killed`, `unknown` and
   `! check records` when needed, instead of `routed`, `reported`, `need outcome` and `observed`.
-  `S` opens a screen with every state and its count. The diagram of the states is in
-  [the reference](docs/reference.md).
+  `S` opens a screen with every state and its count. The reference (`docs/reference.md`,
+  "Agent states") has the diagram of the states.
   - The `STATE` column replaces `ROUTE` in `agr list` and `agr tui`, which shows `MODE` only in 88
     columns or more. Agents started outside agr are listed while they work or wait, and the
     **Working** filter replaces **Active agents**.
