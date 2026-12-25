@@ -2206,7 +2206,7 @@ verified and model-reported counts:
   - `post-tool` (`run_command|swarm|invoke_subagent|manage_subagents` in Antigravity,
     `Bash|Agent|spawn_agent|close_agent|TaskStop` in Claude Code / Codex) backfills `owner_session` strictly from new route IDs emitted in `agr plan` or
     `agr close --switched-to` outputs (never from `agr list`, `agr show`, or input arguments),
-    links a `swarm` `action = "add"` worker to its route by route-ID name or, failing that,
+    links a `swarm` `action = "add"` worker when its result says `status = "added"` (or when no result field is present) to its route by route-ID token or, failing that,
     by the one open matching route (never the newest; see {ref}`native-route-protocol`), links
     `spawn_agent` to a single token-matched or unique open Codex route via
     `ROUTE_ATTACH_FORMAT` (`subagent_id`), ends `close_agent` strictly by closed `agent_id`
@@ -2644,10 +2644,14 @@ The hook reads the documented `result` field, and `toolResult` or `tool_response
 The `source` is `hook:PostToolUse:<tool>` and `at` is the hook time:
 
 - `invoke_subagent` → `started` for each returned child `conversationId`. If the call
-  launched exactly one child, the record takes its `route_id` from the route token in the
-  tool input.
+  launched exactly one child, the record and the route link (`subagent_id`) share one launch
+  decision (`link_native_launch`: the open route of the same session and tool named by the token,
+  or the one open matching route, else `null`).
 - `swarm` `action = "add"` with result `status = "added"` → `started` for the result's
-  `conversation_id`, using the result's `model` and the route ID in the roster name.
+  `conversation_id` using the result's `model`, and both the record and the route link
+  (`worker_name`) take `route_id` from the same launch decision (`link_native_launch`). When a
+  present result does not say `status = "added"` (including an empty result), nothing is linked;
+  when no result field is present, the hook keeps attaching `worker_name` alone.
 - `swarm` `action = "kill"` → `ended` / `killed` for the named worker. The worker's
   conversation is resolved from the coordinator's `swarm/members.json`.
 - `manage_subagents` `Action = "kill"` → `ended` / `killed` for each listed ID. `"kill_all"`
@@ -2662,8 +2666,9 @@ The `source` is `hook:PostToolUse:<tool>` and `at` is the hook time:
   Absent rows, finished rows with `killed = 0`, and unrecognized statuses with no killed flag
   produce no hook event.
 
-Failed tool calls and malformed IDs record nothing. Records go to the stores that hold
-routes owned by the conversation, or to the configured store when there are none. Agent
+Failed tool calls and malformed IDs record nothing. Records go to the linked route's store when
+matched, else to the stores that hold routes owned by the conversation, or to the configured store
+when there are none. Agent
 events never become routes. Hooks fire inside child conversations with the child's own
 `conversationId`. The tracker does not depend on Stop hooks for children, because no Stop
 hook for a child was observed directly.
