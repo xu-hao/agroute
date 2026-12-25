@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Link Claude subagents from the first transcript message when no hook record exists (#351).**
+  `ClaudeNativeTracker` now reads the single `agroute-route: route-<12 hex>` line from the first
+  `user` record of `agent-<id>.jsonl` (bounded to the first line, once per refresh), and route
+  correlation enforces that the route is known, its owner session matches the session that started
+  the agent, and no other agent is already linked to it.
+
 ## 0.17.0 — 2026-12-25
 
 - **Keep the last known limit after a clock change until a probe has run (#345).**

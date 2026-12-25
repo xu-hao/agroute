@@ -2302,6 +2302,7 @@ def load_repository_routes(
     agent_states = _agent_events_by_agent(
         records.raw + _tracker_events(tracked_sessions, project_root=capture_root)
     )
+    _validate_agent_routes(agent_states, records)
     hh_root = _resolve_howhard_root(capture_root, state_root)
     journal = _observation_root(capture_root, hh_root)
     obs_by_decision: dict[str, dict] = {}
@@ -2324,6 +2325,38 @@ def load_repository_routes(
     routes = _plan_routes(c, records.plans) + _decision_routes(c, hh_events) + _observation_routes(c, raw_observations)
     _report_agents(agent_states, capture_root, state_root, repository_id, agents_out, agents_detail_out)
     return routes
+
+
+def _validate_agent_routes(agent_states: dict[tuple[str, str], dict], records: _RouteRecords) -> None:
+    """Drop `route_id` on any agent whose route is unknown, owned by another session, or already linked."""
+    plan_by_route = {
+        rec["route_id"]: rec for rec in records.plans if isinstance(rec.get("route_id"), str)
+    }
+    claimed_by_route: dict[str, tuple[str, str]] = {}
+    for key in sorted(agent_states):
+        state = agent_states[key]
+        route_id = state.get("route_id")
+        if not route_id:
+            continue
+        plan_rec = plan_by_route.get(route_id)
+        if plan_rec is None:
+            state["route_id"] = None
+            continue
+        owner_sess = records.session_by_route.get(route_id, plan_rec.get("owner_session"))
+        if not isinstance(owner_sess, dict) or (
+            owner_sess.get("session_id") != state.get("owner_session_id")
+            or (owner_sess.get("host") is not None and owner_sess.get("host") != state.get("host"))
+        ):
+            state["route_id"] = None
+            continue
+        attached = records.subagent_by_route.get(route_id)
+        if attached is not None and attached != state.get("agent_id"):
+            state["route_id"] = None
+            continue
+        if route_id in claimed_by_route and claimed_by_route[route_id] != key:
+            state["route_id"] = None
+            continue
+        claimed_by_route[route_id] = key
 
 
 def _report_agents(agent_states, capture_root, state_root, repository_id, agents_out, agents_detail_out) -> None:

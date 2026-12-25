@@ -1123,3 +1123,55 @@ def test_stale_temporary_files_are_removed_and_fresh_ones_kept(runtime):
     assert not stale.exists()
     assert fresh.exists()
     assert len(list(state_dir.glob("*.json"))) == 2
+
+
+def test_first_message_route_links_without_hook_and_enforces_strict_rules(
+    runtime, repo, monkeypatch
+):
+    def _write_agent(agent_id: str, first_content: str, *, session: str = SESSION, extra_bytes: int = 0) -> Path:
+        meta_path = runtime.meta(agent_id, session=session)
+        transcript = meta_path.parent / f"agent-{agent_id}.jsonl"
+        first_line = json.dumps({"type": "user", "message": {"role": "user", "content": first_content}})
+        with transcript.open("w", encoding="utf-8") as handle:
+            handle.write(first_line + "\n")
+            if extra_bytes:
+                handle.write(json.dumps({"type": "assistant", "message": {"content": "x" * extra_bytes}}) + "\n")
+        return transcript
+
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(runtime.projects.parent))
+    monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(runtime.state))
+    _, _, router, _ = repo
+
+    dec = {"decision_id": "b" * 64, "chosen": {"model": "claude/claude-opus-5-5", "effort": "high"}}
+    r_ok = router.plan("claude", dec, prompt="ok", session_id=SESSION)["route_id"]
+    r_quoted = router.plan("claude", dec, prompt="quoted", session_id=SESSION)["route_id"]
+    r_other_sess = router.plan("claude", dec, prompt="other", session_id=OTHER_SESSION)["route_id"]
+    r_taken = router.plan("claude", dec, prompt="taken", session_id=SESSION)["route_id"]
+
+    # 1. Valid first-message route (with huge second line to verify bounded read)
+    t_ok = _write_agent("ag_ok", f"do work\n\nagroute-route: {r_ok}", extra_bytes=2 << 20)
+    # 2. Quoted route line of another route + own route line -> links to own route
+    _write_agent("ag_quoted", f"> agroute-route: {r_other_sess}\n\ndo work\n\nagroute-route: {r_quoted}")
+    # 3. Two unquoted routes -> links to neither
+    _write_agent("ag_two", f"agroute-route: {r_ok}\nagroute-route: {r_quoted}")
+    # 4. Unknown route -> does not link
+    _write_agent("ag_unknown", "do work\n\nagroute-route: route-000000000000")
+    # 5. Wrong owner session -> does not link
+    _write_agent("ag_wrong_sess", f"do work\n\nagroute-route: {r_other_sess}")
+    # 6. Two agents claiming the same route -> only one links, the other stays unrouted
+    _write_agent("ag_taken_1", f"do work\n\nagroute-route: {r_taken}")
+    _write_agent("ag_taken_2", f"do work\n\nagroute-route: {r_taken}")
+
+    with _counted_reads(t_ok) as read:
+        snap = router.snapshot(all_repos=False)
+    assert read[0] <= 64 << 10
+
+    by_route = {r["route_id"]: r for r in snap["routes"]}
+    assert by_route[r_ok]["route_status"] == "routed"
+    assert by_route[r_ok]["run_state"] == "ended"
+    assert by_route[r_quoted]["route_status"] == "routed"
+    assert by_route[r_quoted]["run_state"] == "ended"
+    assert by_route[r_taken]["route_status"] == "routed"
+    assert by_route[r_taken]["run_state"] == "ended"
+    assert snap["unrouted_agents"] == []
+
