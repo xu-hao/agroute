@@ -895,7 +895,8 @@ def test_agy_repeated_kill_all_preserves_first_kill_until_child_restarts(
     repo, cfg, router, _ = owned_repo
     base = {"conversationId": ROOT, "workspacePaths": [str(repo)], "cwd": str(repo)}
     launch = {
-        **base, "toolCall": {"name": "invoke_subagent", "args": {}}, "toolResult": {"conversationId": KILLED},
+        **base, "toolCall": {"name": "swarm", "args": {"action": "add", "name": "worker"}},
+        "result": json.dumps({"status": "added", "conversation_id": KILLED}),
     }
     kill_all = {**base, "toolCall": {"name": "manage_subagents", "args": {"Action": "kill_all"}}}
     agy_state.conversation(ROOT, status=RUN)
@@ -948,7 +949,8 @@ def test_untimed_kill_scan_preserves_hook_time_until_restart(owned_repo, agy_sta
                             "args": {"Action": "kill", "ConversationIds": [KILLED, BACKGROUND]}},
     }, now=kill_time)
     _hook(monkeypatch, capsys, cfg, {
-        **base, "toolCall": {"name": "invoke_subagent", "args": {}}, "toolResult": {"conversationId": BACKGROUND},
+        **base, "toolCall": {"name": "swarm", "args": {"action": "add", "name": "worker"}},
+        "result": json.dumps({"status": "added", "conversation_id": BACKGROUND}),
     }, now="2026-12-09T18:02:00Z")
 
     history = _agent_events(router)
@@ -1613,9 +1615,9 @@ def test_agy_post_tool_and_tracker_user_visible_state(owned_repo, agy_state, mon
         "result": "Created the following subagent:\n" + json.dumps({"conversationId": hook_only}),
     })
 
-    # 4. Tracker has already seen FINISHED ended (18:00:01); late PostToolUse (18:00:03) stays ended.
+    # 4. Tracker has already seen FINISHED ended by itself (idle); late PostToolUse (18:00:03) stays ended.
     agy_state.conversation(FINISHED, status=IDLE, parent=ROOT)
-    agy_state.subagent(ROOT, FINISHED, state="SUBAGENT_STATE_KILLED")
+    agy_state.subagent(ROOT, FINISHED, state="SUBAGENT_STATE_ALIVE")
     _hook(monkeypatch, capsys, cfg, {
         **base,
         "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "self", "Prompt": "Late answer"}},

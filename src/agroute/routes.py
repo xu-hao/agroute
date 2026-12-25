@@ -1511,8 +1511,9 @@ def _combine_timed_and_scan(timed_cand: dict | None, scan_cand: dict | None) -> 
 
 
 def _is_agy_launch_hook_source(source: str) -> bool:
-    """Return True when source is an Antigravity PostToolUse launch hook."""
-    return source in ("hook:PostToolUse:invoke_subagent", "hook:PostToolUse:swarm")
+    """Return True when source is an Antigravity PostToolUse invoke_subagent hook."""
+    # Every invoke_subagent creates a new conversation; swarm add can bring one back.
+    return source == "hook:PostToolUse:invoke_subagent"
 
 
 def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
