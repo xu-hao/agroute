@@ -1,6 +1,7 @@
 """State directories after a killed command, with damaged or shipped parts, and with busy locks (#317)."""
 
 from contextlib import closing, contextmanager
+import errno
 import fcntl
 import importlib.util
 import json
@@ -12,6 +13,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
+import tempfile
 import threading
 import time
 
@@ -1108,6 +1110,122 @@ def test_a_fifo_stops_no_command_for_ever(tmp_path, name):
         assert done.returncode == 1 and b"not a regular file" in done.stderr
 
 
+@pytest.mark.parametrize("mode", ["read", "write", "review"])
+def test_a_journal_that_disappears_mid_check_is_not_refused(tmp_path, monkeypatch, mode):
+    repo = make_repo(tmp_path / "repo")
+    route = plan_route(repo)
+    store = repo / ".git" / "agroute"
+    journal = store / "routes.sqlite3-journal"
+    journal.write_bytes(b"")
+    real_stat = os.stat
+    removed = False
+
+    def stat_then_unlink(path, *args, **kwargs):
+        nonlocal removed
+        result = real_stat(path, *args, **kwargs)
+        if not removed and isinstance(path, (str, os.PathLike)) and Path(path) == journal:
+            removed = True
+            journal.unlink()
+        return result
+
+    monkeypatch.setattr(os, "stat", stat_then_unlink)
+    if mode == "read":
+        records = route_store.read_route_records(store)
+        assert removed and not journal.exists()
+        assert any(rec.get("route_id") == route for rec in records)
+    elif mode == "review":
+        route_store.review_route_records(store)
+        assert removed and not journal.exists()
+    else:
+        close_rec = {
+            "format": "agroute-route-close-v1",
+            "route_id": route,
+            "close_status": "done",
+            "closed_at": "2026-12-01T00:00:00Z",
+        }
+        append_route_records(store, [close_rec])
+        assert removed and not journal.exists()
+        assert any(
+            rec.get("format") == "agroute-route-close-v1" and rec.get("route_id") == route
+            for rec in route_store.read_route_records(store)
+        )
+
+
+@pytest.mark.parametrize("name", [
+    "routes.sqlite3", "routes.sqlite3-journal", "routes.sqlite3-wal", "routes.sqlite3-shm",
+])
+def test_a_fifo_in_place_of_any_sqlite_store_file_is_refused_at_once(tmp_path, name):
+    repo = make_repo(tmp_path / "repo")
+    plan_route(repo)
+    store = repo / ".git" / "agroute"
+    target = store / name
+    target.unlink(missing_ok=True)
+    os.mkfifo(target)
+    expected = f"{target} is not a regular file"
+    with time_limit(10):
+        with pytest.raises(route_store.RouteStoreError, match=expected):
+            with route_store.open_sqlite_readonly(store / "routes.sqlite3"):
+                pass
+        with pytest.raises(route_store.RouteStoreError, match=expected):
+            append_route_records(store, [{
+                "format": "agroute-route-close-v1",
+                "route_id": "route-x",
+                "close_status": "done",
+                "closed_at": "2026-12-01T00:00:00Z",
+            }])
+        if name != "routes.sqlite3":
+            with pytest.raises(route_store.RouteStoreError, match=expected):
+                route_store.read_route_records(store)
+
+
+def test_non_regular_journal_entries_refused_and_dangling_link_or_stat_error_preserved(tmp_path, monkeypatch):
+    repo = make_repo(tmp_path / "repo")
+    route = plan_route(repo)
+    store = repo / ".git" / "agroute"
+    journal = store / "routes.sqlite3-journal"
+    expected = f"{journal} is not a regular file"
+
+    journal.mkdir()
+    with pytest.raises(route_store.RouteStoreError, match=expected):
+        route_store.read_route_records(store)
+    journal.rmdir()
+
+    fifo = tmp_path / "fifo"
+    os.mkfifo(fifo)
+    journal.symlink_to(fifo)
+    with time_limit(10):
+        with pytest.raises(route_store.RouteStoreError, match=expected):
+            route_store.read_route_records(store)
+    journal.unlink()
+
+    with tempfile.TemporaryDirectory(prefix="agr-sock-", dir="/tmp") as sock_dir:
+        sock_path = Path(sock_dir) / "s"
+        with closing(socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)) as srv:
+            srv.bind(str(sock_path))
+            journal.symlink_to(sock_path)
+            with time_limit(10):
+                with pytest.raises(route_store.RouteStoreError, match=expected):
+                    with route_store.open_sqlite_readonly(store / "routes.sqlite3"):
+                        pass
+            journal.unlink()
+
+    journal.symlink_to(tmp_path / "does-not-exist")
+    records = route_store.read_route_records(store)
+    assert any(rec.get("route_id") == route for rec in records)
+    journal.unlink()
+
+    real_stat = os.stat
+
+    def deny_journal(path, *args, **kwargs):
+        if isinstance(path, (str, os.PathLike)) and Path(path) == journal:
+            raise PermissionError(errno.EACCES, "Permission denied", str(journal))
+        return real_stat(path, *args, **kwargs)
+
+    monkeypatch.setattr(os, "stat", deny_journal)
+    with pytest.raises(PermissionError):
+        route_store.read_route_records(store)
+
+
 # Busy locks
 
 
@@ -1202,3 +1320,584 @@ def test_a_hook_never_waits_as_long_as_the_host_allows(tmp_path, busy, event):
         for handle in held:
             handle.close()
     assert json.loads(out) == {} and time.monotonic() - started < 9
+
+
+# WAL-mode stores in other repositories and the own repository (#368)
+
+
+def folder_listing(directory: Path) -> list[tuple[str, int, int]]:
+    """Names, byte sizes, and modification times (ns) of all entries in `directory`."""
+    return [
+        (entry.name, entry.lstat().st_size, entry.lstat().st_mtime_ns)
+        for entry in sorted(directory.iterdir(), key=lambda p: p.name)
+    ]
+
+
+def _plan_distinct_route(project: Path, tag: str, now: str) -> str:
+    receipt = {
+        "decision_id": (tag * 64)[:64],
+        "chosen": {"model": "codex/gpt-5.4", "effort": "high"},
+        "selection": {"cap_met": True, "needs_review": False},
+    }
+    router = Router(project=project, include_user_config=False)
+    return router.plan("agy", receipt, include_agents=["codex"], pid=os.getpid(), now=now)["route_id"]
+
+
+def _make_clean_wal_store(store: Path) -> None:
+    with closing(database(store)) as db:
+        assert db.execute("PRAGMA journal_mode = WAL").fetchone() == ("wal",)
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    for suffix in ("-wal", "-shm"):
+        (store / f"routes.sqlite3{suffix}").unlink(missing_ok=True)
+    assert (store / "routes.sqlite3").read_bytes()[18:20] == b"\x02\x02"
+    assert not (store / "routes.sqlite3-wal").exists()
+    assert not (store / "routes.sqlite3-shm").exists()
+
+
+def _start_live_wal_writer(db_path: Path, uncheckpointed_route: str):
+    """Open `db_path` in WAL mode in a separate process and commit a route only to `-wal`."""
+    script_src = """
+import json, sqlite3, sys
+db_path, route_id = sys.argv[1], sys.argv[2]
+con = sqlite3.connect(db_path)
+con.execute("PRAGMA journal_mode = WAL")
+con.execute("PRAGMA wal_autocheckpoint = 0")
+row = con.execute("SELECT payload FROM route_events ORDER BY sequence LIMIT 1").fetchone()
+rec = json.loads(row[0].decode("utf-8"))
+rec["route_id"] = route_id
+rec["decision_id"] = None
+con.execute("INSERT INTO route_events(payload) VALUES (?)", (json.dumps(rec).encode("utf-8"),))
+con.commit()
+print("READY", flush=True)
+sys.stdin.read()
+"""
+    proc = subprocess.Popen(
+        [sys.executable, "-c", script_src, str(db_path), uncheckpointed_route],
+        stdin=subprocess.PIPE,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    assert proc.stdout is not None
+    assert proc.stdout.readline().strip() == "READY"
+    return proc
+
+
+@pytest.mark.parametrize("readonly_dir", [False, True], ids=["writable-dir", "readonly-dir"])
+def test_wal_other_store_without_sidecars_is_read_without_adding_or_changing_files(
+    tmp_path, monkeypatch, capsys, readonly_dir,
+):
+    from agroute import cli
+
+    other = make_repo(tmp_path / "other")
+    other_route = _plan_distinct_route(other, "1", "2026-12-01T00:01:00Z")
+    other_store = other / ".git" / "agroute"
+    # Drop the index in one variant to verify readers build TEMP views in memory without writing.
+    with closing(database(other_store)) as db:
+        db.execute("DROP TABLE route_index")
+        db.commit()
+    _make_clean_wal_store(other_store)
+
+    mine = make_repo(tmp_path / "mine")
+    my_route = _plan_distinct_route(mine, "2", "2026-12-01T00:02:00Z")
+
+    if readonly_dir:
+        if os.geteuid() == 0:
+            pytest.skip("root can write in 0o555 directories")
+        (other_store / "routes.sqlite3").chmod(0o444)
+        other_store.chmod(0o555)
+    try:
+        before = folder_listing(other_store)
+        listed = json.loads(agr_ok(mine, "list", "--json"))
+        assert {row["route_id"] for row in listed["routes"]} == {my_route, other_route}
+        assert folder_listing(other_store) == before
+
+        shown = json.loads(agr_ok(mine, "show", other_route, "--json"))
+        assert shown["route_id"] == other_route
+        assert folder_listing(other_store) == before
+
+        agr_ok(mine, "usage", "show", "--json")
+        assert folder_listing(other_store) == before
+
+        hook_out = agr_ok(
+            mine, "hook", "stop", "--host", "claude",
+            input=json.dumps({"session_id": "s", "cwd": str(mine)}).encode(),
+        )
+        assert json.loads(hook_out) == {}
+        assert folder_listing(other_store) == before
+
+        def fake_tui_run(snapshot_factory, *, history_factory=None, detail_loader=None, **_kwargs):
+            snap = snapshot_factory()
+            assert {r["route_id"] for r in snap["routes"]} == {my_route, other_route}
+            if history_factory is not None:
+                hist = history_factory()
+                assert {r["route_id"] for r in hist["routes"]} == {my_route, other_route}
+            if detail_loader is not None:
+                target = next(r for r in snap["routes"] if r["route_id"] == other_route)
+                assert detail_loader(target)["route_id"] == other_route
+            return 0
+
+        monkeypatch.chdir(mine)
+        monkeypatch.setattr(cli.tui, "run", fake_tui_run)
+        capsys.readouterr()
+        assert main(["tui", "--no-probe", "--no-user-config"]) == 0
+        assert capsys.readouterr().err == ""
+        assert folder_listing(other_store) == before
+    finally:
+        if readonly_dir:
+            other_store.chmod(0o755)
+            (other_store / "routes.sqlite3").chmod(0o644)
+
+
+def test_wal_store_with_live_writer_reads_newest_data_without_adding_files(tmp_path, monkeypatch, capsys):
+    from agroute import cli
+
+    other = make_repo(tmp_path / "other")
+    old_route = _plan_distinct_route(other, "3", "2026-12-01T00:03:00Z")
+    other_store = other / ".git" / "agroute"
+    other_db = other_store / "routes.sqlite3"
+    uncheckpointed = "route-deadbeef0001"
+
+    mine = make_repo(tmp_path / "mine")
+    my_route = _plan_distinct_route(mine, "4", "2026-12-01T00:04:00Z")
+
+    proc = _start_live_wal_writer(other_db, uncheckpointed)
+    try:
+        before = folder_listing(other_store)
+        before_names = [name for name, _, _ in before]
+        before_db_and_wal = [entry for entry in before if entry[0] in ("routes.sqlite3", "routes.sqlite3-wal")]
+
+        listed = json.loads(agr_ok(mine, "list", "--json"))
+        assert {row["route_id"] for row in listed["routes"]} == {my_route, old_route, uncheckpointed}
+        after = folder_listing(other_store)
+        assert [name for name, _, _ in after] == before_names
+        assert [entry for entry in after if entry[0] in ("routes.sqlite3", "routes.sqlite3-wal")] == before_db_and_wal
+
+        shown = json.loads(agr_ok(mine, "show", uncheckpointed, "--json"))
+        assert shown["route_id"] == uncheckpointed
+        assert [name for name, _, _ in folder_listing(other_store)] == before_names
+
+        agr_ok(mine, "usage", "show", "--json")
+        assert [name for name, _, _ in folder_listing(other_store)] == before_names
+
+        hook_out = agr_ok(
+            mine, "hook", "stop", "--host", "claude",
+            input=json.dumps({"session_id": "s", "cwd": str(mine)}).encode(),
+        )
+        assert json.loads(hook_out) == {}
+        assert [name for name, _, _ in folder_listing(other_store)] == before_names
+
+        def fake_tui_run(snapshot_factory, *, history_factory=None, **_kwargs):
+            snap_ids = {r["route_id"] for r in snapshot_factory()["routes"]}
+            assert {my_route, old_route, uncheckpointed} <= snap_ids
+            if history_factory is not None:
+                hist_ids = {r["route_id"] for r in history_factory()["routes"]}
+                assert {my_route, old_route, uncheckpointed} <= hist_ids
+            return 0
+
+        monkeypatch.chdir(mine)
+        monkeypatch.setattr(cli.tui, "run", fake_tui_run)
+        capsys.readouterr()
+        assert main(["tui", "--no-probe", "--no-user-config"]) == 0
+        assert capsys.readouterr().err == ""
+        assert [name for name, _, _ in folder_listing(other_store)] == before_names
+    finally:
+        if proc.stdin is not None:
+            proc.stdin.close()
+        proc.wait(timeout=5)
+
+
+@pytest.mark.parametrize("missing_sidecar", ["-shm", "-wal"])
+def test_wal_store_with_single_sidecar_is_named_unreadable_without_modifying_files(
+    tmp_path, monkeypatch, capsys, missing_sidecar,
+):
+    from agroute import cli
+
+    other = make_repo(tmp_path / "other")
+    old_route = _plan_distinct_route(other, "9", "2026-12-01T00:09:00Z")
+    other_store = other / ".git" / "agroute"
+    other_db = other_store / "routes.sqlite3"
+    uncheckpointed = "route-deadbeef0002"
+
+    mine = make_repo(tmp_path / "mine")
+    my_route = _plan_distinct_route(mine, "a", "2026-12-01T00:10:00Z")
+
+    proc = _start_live_wal_writer(other_db, uncheckpointed)
+    try:
+        copied_db = other_db.read_bytes()
+        copied_wal = (other_store / "routes.sqlite3-wal").read_bytes()
+        copied_shm = (other_store / "routes.sqlite3-shm").read_bytes()
+    finally:
+        if proc.stdin is not None:
+            proc.stdin.close()
+        proc.wait(timeout=5)
+
+    other_db.write_bytes(copied_db)
+    if missing_sidecar == "-shm":
+        (other_store / "routes.sqlite3-wal").write_bytes(copied_wal)
+        (other_store / "routes.sqlite3-shm").unlink(missing_ok=True)
+    else:
+        (other_store / "routes.sqlite3-shm").write_bytes(copied_shm)
+        (other_store / "routes.sqlite3-wal").unlink(missing_ok=True)
+
+    before = folder_listing(other_store)
+
+    done_list = agr(mine, "list", "--json")
+    assert done_list.returncode == 0, done_list.stderr
+    listed_ids = {row["route_id"] for row in json.loads(done_list.stdout)["routes"]}
+    assert my_route in listed_ids
+    assert old_route not in listed_ids and uncheckpointed not in listed_ids
+    assert str(other_store).encode() in done_list.stderr
+    assert folder_listing(other_store) == before
+
+    done_show = agr(mine, "show", my_route, "--json")
+    assert done_show.returncode == 0, done_show.stderr
+    assert str(other_store).encode() in done_show.stderr
+    assert folder_listing(other_store) == before
+
+    done_show_other = agr(mine, "show", old_route)
+    assert done_show_other.returncode == 1
+    assert str(other_store).encode() in done_show_other.stderr
+    assert folder_listing(other_store) == before
+
+    agr_ok(mine, "usage", "show", "--json")
+    assert folder_listing(other_store) == before
+
+    t0 = time.monotonic()
+    hook_out = agr_ok(
+        mine, "hook", "stop", "--host", "claude",
+        input=json.dumps({"session_id": "s", "cwd": str(mine)}).encode(),
+    )
+    assert json.loads(hook_out) == {}
+    assert time.monotonic() - t0 < 5.0
+    assert folder_listing(other_store) == before
+
+    def fake_tui_run(snapshot_factory, *, history_factory=None, **_kwargs):
+        snap_ids = {r["route_id"] for r in snapshot_factory()["routes"]}
+        assert my_route in snap_ids and old_route not in snap_ids
+        if history_factory is not None:
+            hist_ids = {r["route_id"] for r in history_factory()["routes"]}
+            assert my_route in hist_ids and old_route not in hist_ids
+        return 0
+
+    monkeypatch.chdir(mine)
+    monkeypatch.setattr(cli.tui, "run", fake_tui_run)
+    capsys.readouterr()
+    assert main(["tui", "--no-probe", "--no-user-config"]) == 0
+    assert str(other_store) in capsys.readouterr().err
+    assert folder_listing(other_store) == before
+
+
+def test_wal_other_store_changing_during_immutable_read_is_rejected(tmp_path, monkeypatch):
+    other = make_repo(tmp_path / "other")
+    other_route = _plan_distinct_route(other, "5", "2026-12-01T00:05:00Z")
+    other_store = other / ".git" / "agroute"
+    _make_clean_wal_store(other_store)
+
+    mine = make_repo(tmp_path / "mine")
+    my_route = _plan_distinct_route(mine, "6", "2026-12-01T00:06:00Z")
+
+    other_db = (other_store / "routes.sqlite3").resolve()
+    real_read_index_rows = routes.read_index_rows
+
+    def read_index_rows_and_mutate(db, after):
+        rows = real_read_index_rows(db, after)
+        if Path(db.execute("PRAGMA database_list").fetchone()[2]).resolve() == other_db:
+            with closing(sqlite3.connect(other_db)) as wdb:
+                wdb.execute("PRAGMA journal_mode = WAL")
+                wdb.execute("INSERT INTO route_events(payload) VALUES (?)", (b"x" * 8192,))
+                wdb.commit()
+        return rows
+
+    monkeypatch.setattr(routes, "read_index_rows", read_index_rows_and_mutate)
+    router = Router(project=mine, include_user_config=False)
+    snap = router.list_routes()
+    assert {r["route_id"] for r in snap["routes"]} == {my_route}
+    assert other_route not in {r["route_id"] for r in snap["routes"]}
+    assert str(other_store) in router.unreadable_stores
+
+
+def test_wal_immutable_read_rejects_appearing_shm_and_missing_db_in_connect(tmp_path, monkeypatch):
+    repo = make_repo(tmp_path / "repo")
+    plan_route(repo)
+    store = repo / ".git" / "agroute"
+    db_path = store / "routes.sqlite3"
+    _make_clean_wal_store(store)
+
+    # 1. Appearing `-shm` alone during an immutable read must raise RouteStoreError.
+    with pytest.raises(route_store.RouteStoreError, match="changed while reading"):
+        with route_store.open_sqlite_readonly(db_path) as db:
+            assert db.execute("SELECT COUNT(*) FROM route_events").fetchone()[0] == 1
+            (store / "routes.sqlite3-shm").write_bytes(b"\x00" * 32)
+    (store / "routes.sqlite3-shm").unlink(missing_ok=True)
+
+    # 2. If `uses_wal` in `_connect`'s except clause hits OSError (file removed), raise RouteStoreError.
+    def fail_then_unlink(_db, _root):
+        db_path.unlink(missing_ok=True)
+        raise sqlite3.OperationalError("attempt to write a readonly database")
+
+    monkeypatch.setattr(route_store, "require_own_schema", fail_then_unlink)
+    with pytest.raises(route_store.RouteStoreError):
+        with route_store._connect(store, writable=False):
+            pass
+
+
+def test_other_wal_store_never_receives_opportunistic_index_or_cache_writes(tmp_path):
+    other = make_repo(tmp_path / "other")
+    other_route = _plan_distinct_route(other, "7", "2026-12-01T00:07:00Z")
+    other_store = other / ".git" / "agroute"
+    hh_dir = other / ".git" / "howhard"
+    hh_dir.mkdir(parents=True, exist_ok=True)
+    (hh_dir / "outcomes.jsonl").write_text(
+        json.dumps({
+            "id": "obs-other-1",
+            "decision_id": "7" * 64,
+            "outcome": "clean",
+            "observed_at": "2026-12-01T00:08:00Z",
+            "task_text": "Other repo task",
+            "model": "codex/gpt-5.4",
+            "effort": "high",
+        }) + "\n",
+        encoding="utf-8",
+    )
+    with closing(database(other_store)) as db:
+        for table in ("route_index", "route_summaries", "route_index_meta", "decision_index",
+                      "observation_files", "observation_rows"):
+            db.execute(f"DROP TABLE IF EXISTS {table}")
+        db.commit()
+    _make_clean_wal_store(other_store)
+
+    mine = make_repo(tmp_path / "mine")
+    my_route = _plan_distinct_route(mine, "8", "2026-12-01T00:09:00Z")
+
+    before = folder_listing(other_store)
+    listed = json.loads(agr_ok(mine, "list", "--json"))
+    assert {r["route_id"] for r in listed["routes"]} == {my_route, other_route}
+    assert folder_listing(other_store) == before
+    shown = json.loads(agr_ok(mine, "show", other_route, "--json"))
+    assert shown["route_id"] == other_route and shown["outcome"] == "clean"
+    assert folder_listing(other_store) == before
+    agr_ok(mine, "usage", "show", "--json")
+    assert folder_listing(other_store) == before
+    assert json.loads(agr_ok(
+        mine, "hook", "stop", "--host", "claude",
+        input=json.dumps({"session_id": "s", "cwd": str(mine)}).encode(),
+    )) == {}
+    assert folder_listing(other_store) == before
+
+
+def test_wal_payload_db_changing_during_read_is_discarded_without_crashing(tmp_path, monkeypatch):
+    from conftest import write_howhard_payload_decision
+
+    repo = make_repo(tmp_path / "repo")
+    dec_id = "b" * 64
+    hh_dir = repo / ".git" / "howhard"
+    write_howhard_payload_decision(
+        hh_dir,
+        dec_id,
+        {
+            "decision_id": dec_id,
+            "task_type": "code",
+            "risk_class": "low",
+            "chosen": {"model": "codex/gpt-5.4", "effort": "high"},
+            "selection": {"cap_met": True, "needs_review": False},
+            "context": {"task_text": "TAINTED_PAYLOAD_TEXT"},
+            "forecasts": [{"model": "codex/gpt-5.4", "effort": "high", "credit_p80_usd": 0.1}],
+        },
+    )
+    payloads_db = hh_dir / "payloads.sqlite3"
+    with closing(sqlite3.connect(payloads_db)) as db:
+        db.execute("PRAGMA journal_mode = WAL")
+        db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    for suffix in ("-wal", "-shm"):
+        (hh_dir / f"payloads.sqlite3{suffix}").unlink(missing_ok=True)
+
+    router = Router(project=repo, include_user_config=False)
+    route_id = router.plan(
+        "agy",
+        {"decision_id": dec_id, "chosen": {"model": "codex/gpt-5.4", "effort": "high"}},
+        include_agents=["codex"],
+        pid=os.getpid(),
+        now="2026-12-01T00:11:00Z",
+    )["route_id"]
+
+    # Drop cached summaries so list and show both read payloads.sqlite3.
+    with closing(database(repo / ".git" / "agroute")) as db:
+        db.execute("DELETE FROM decision_summaries")
+        db.execute("DELETE FROM decision_index")
+        db.commit()
+
+    payloads_db = (hh_dir / "payloads.sqlite3").resolve()
+    real_open = route_store.open_sqlite_readonly
+
+    @contextmanager
+    def mutate_payload_during_read(path, *, timeout=30):
+        with real_open(path, timeout=timeout) as db:
+            yield db
+            if Path(path).resolve() == payloads_db:
+                with closing(sqlite3.connect(payloads_db)) as wdb:
+                    wdb.execute("PRAGMA journal_mode = WAL")
+                    wdb.execute(
+                        "INSERT OR REPLACE INTO requests(request_id, payload) VALUES (?, ?)",
+                        ("req-" + os.urandom(8).hex(), b"x" * 8192),
+                    )
+                    wdb.commit()
+
+    monkeypatch.setattr(route_store, "open_sqlite_readonly", mutate_payload_during_read)
+
+    listed = router.list_routes()
+    row = next(r for r in listed["routes"] if r["route_id"] == route_id)
+    assert "TAINTED_PAYLOAD_TEXT" not in row["label"]
+
+    routes._SUMMARIES.clear()
+    shown = router.show_route(route_id)
+    assert shown["route_id"] == route_id
+    assert shown["forecasts"] == []
+    assert shown.get("task_text") != "TAINTED_PAYLOAD_TEXT"
+
+
+@pytest.mark.parametrize("command", ["list", "show"])
+def test_wal_store_rows_from_changed_read_are_not_kept_in_memory(tmp_path, monkeypatch, command):
+    routes._STORES.clear()
+    routes._SUMMARIES.clear()
+
+    other = make_repo(tmp_path / "other")
+    other_store = other / ".git" / "agroute"
+    other_db = (other_store / "routes.sqlite3").resolve()
+    other_route = _plan_distinct_route(other, "e", "2026-12-01T00:12:00Z")
+
+    with closing(database(other_store)) as db:
+        seq, raw = db.execute("SELECT sequence, payload FROM route_events ORDER BY sequence LIMIT 1").fetchone()
+        rec = json.loads(raw.decode("utf-8"))
+        rec["profile"] = "INITIAL_PROFILE"
+        updated = json.dumps(rec).encode("utf-8")
+        db.execute("UPDATE route_events SET payload = ? WHERE sequence = ?", (updated, seq))
+        db.execute("DELETE FROM route_index_meta")
+        db.commit()
+    _make_clean_wal_store(other_store)
+
+    mine = make_repo(tmp_path / "mine")
+    _plan_distinct_route(mine, "f", "2026-12-01T00:13:00Z")
+
+    mutated = False
+
+    def rewrite_during_read(db):
+        nonlocal mutated
+        if mutated or Path(db.execute("PRAGMA database_list").fetchone()[2]).resolve() != other_db:
+            return
+        mutated = True
+        with closing(sqlite3.connect(other_db)) as wdb:
+            wdb.execute("PRAGMA journal_mode = WAL")
+            w_seq, w_raw = wdb.execute("SELECT sequence, payload FROM route_events ORDER BY sequence LIMIT 1").fetchone()
+            w_rec = json.loads(w_raw.decode("utf-8"))
+            w_rec["profile"] = "UPDATED_PROFILE"
+            wdb.execute(
+                "UPDATE route_events SET payload = ? WHERE sequence = ?",
+                (json.dumps(w_rec).encode("utf-8"), w_seq),
+            )
+            wdb.execute("DELETE FROM route_index_meta")
+            wdb.commit()
+
+    real_summaries = routes.read_event_summaries
+    real_events = routes.read_events
+
+    def wrapped_summaries(db, sequences):
+        res = real_summaries(db, sequences)
+        rewrite_during_read(db)
+        return res
+
+    def wrapped_events(db, sequences):
+        res = real_events(db, sequences)
+        rewrite_during_read(db)
+        return res
+
+    monkeypatch.setattr(routes, "read_event_summaries", wrapped_summaries)
+    monkeypatch.setattr(routes, "read_events", wrapped_events)
+
+    router = Router(project=mine, include_user_config=False)
+    if command == "list":
+        first = router.list_routes()
+        assert other_route not in {r["route_id"] for r in first["routes"]}
+        second = router.list_routes()
+        row = next(r for r in second["routes"] if r["route_id"] == other_route)
+        assert row["profile"] == "UPDATED_PROFILE"
+    else:
+        with pytest.raises(AgRouteError):
+            router.show_route(other_route)
+        shown = router.show_route(other_route)
+        assert shown["profile"] == "UPDATED_PROFILE"
+
+
+def test_codex_close_agent_writes_nothing_when_other_wal_store_changes_mid_read(tmp_path, monkeypatch):
+    from agroute import hooks
+
+    other = make_repo(tmp_path / "other")
+    other_store = other / ".git" / "agroute"
+    other_db = (other_store / "routes.sqlite3").resolve()
+    r_other = Router(project=other, include_user_config=False).plan(
+        "codex",
+        {"decision_id": "c" * 64, "chosen": {"model": "codex/gpt-5.4", "effort": "high"}},
+        prompt="other codex worker",
+        session_id="thread-wal-1",
+        now="2026-12-01T00:12:00Z",
+    )["route_id"]
+    hooks.run_hook(
+        Router(project=other, include_user_config=False).config,
+        "post-tool",
+        json.dumps({
+            "session_id": "thread-wal-1",
+            "cwd": str(other),
+            "tool_name": "spawn_agent",
+            "tool_input": {"prompt": f"Inspect other\n\nagroute-route: {r_other}", "model": "gpt-5.4"},
+            "tool_response": {"agent_id": "agent-other-1"},
+        }),
+        host="claude",
+    )
+    assert Router(project=other, include_user_config=False).show_route(r_other, all_repos=False)["subagent_id"] == "agent-other-1"
+    _make_clean_wal_store(other_store)
+    routes._STORES.clear()
+    routes._SUMMARIES.clear()
+
+    mine = make_repo(tmp_path / "mine")
+    r_mine = Router(project=mine, include_user_config=False).plan(
+        "codex",
+        {"decision_id": "d" * 64, "chosen": {"model": "codex/gpt-5.4", "effort": "high"}},
+        prompt="mine unlinked worker",
+        session_id="thread-wal-1",
+        now="2026-12-01T00:13:00Z",
+    )["route_id"]
+
+    real_events = routes.read_events
+    mutated = False
+
+    def read_events_and_mutate(db, sequences):
+        nonlocal mutated
+        res = real_events(db, sequences)
+        if not mutated and Path(db.execute("PRAGMA database_list").fetchone()[2]).resolve() == other_db:
+            mutated = True
+            with closing(sqlite3.connect(other_db)) as wdb:
+                wdb.execute("PRAGMA journal_mode = WAL")
+                wdb.execute("INSERT INTO route_events(payload) VALUES (?)", (b"x" * 8192,))
+                wdb.commit()
+        return res
+
+    monkeypatch.setattr(routes, "read_events", read_events_and_mutate)
+    out = hooks.run_hook(
+        Router(project=mine, include_user_config=False).config,
+        "post-tool",
+        json.dumps({
+            "session_id": "thread-wal-1",
+            "cwd": str(mine),
+            "tool_name": "close_agent",
+            "tool_input": {"id": "agent-other-1"},
+            "tool_response": {"status": "completed"},
+        }),
+        host="claude",
+    )
+    assert out == {}
+    assert Router(project=mine, include_user_config=False).show_route(r_mine, all_repos=False)["route_status"] == "routed"
+    for store in (mine / ".git" / "agroute", other_store):
+        assert not any(
+            rec.get("format") == "agroute-route-ended-v1" for rec in route_store.read_route_records(store)
+        )
+

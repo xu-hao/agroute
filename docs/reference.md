@@ -40,9 +40,13 @@ from the locally installed agents at runtime:
   readable catalog with `runtime`, `agr candidates --json`, `agr inventory`, `agr plan`, and
   `agr prices pending` add one entry to `warnings` explaining how to refresh the catalog or
   configure explicit candidates (plain `agr candidates` emits only the candidate array).
-- **Antigravity (`agy`)**: queries `agy models` (cached in
-  `${AGROUTE_SPOOL_DIR:-~/.local/share/agroute}/agy_models_cache.json`, refreshable via
-  `agr models --refresh`) for both surfaces, retaining every listed model. Each listed slug
+- **Antigravity (`agy`)**: queries `agy models` (bounded to 15 seconds, ending its process
+  tree on timeout or interruption like a usage command; successful answers are cached in
+  `${AGROUTE_SPOOL_DIR:-~/.local/share/agroute}/agy_models_cache.json` for 1 hour, while a
+  failed, empty, or timed-out answer is remembered only in memory for 60 seconds so one
+  `agr` command waits at most once while the next command and later `agr tui` refreshes try
+  again; refreshable once per call via `agr models --refresh`) for both surfaces, retaining
+  every listed model. Each listed slug
   names one `(model, effort)` cell, for example `gemini-4-carbon-high` at effort `high`. The
   native `swarm` tool runs any listed slug, so `native_candidates` and `cli_candidates` hold
   the same discovered cells. Antigravity's `invoke_subagent` tool accepts only the abstract
@@ -820,6 +824,32 @@ Codex RPC, or Antigravity `/usage` probe; the built-in Claude `/usage` probe and
 one-turn quota probe described below are each bounded to 60 seconds. See
 {ref}`One-turn quota probe for Claude subscriptions <claude-one-turn-quota-probe>` for when a
 Claude `/usage` timeout falls back instead of retrying.
+
+A usage or `agy models` command runs in the process group and session of agr and keeps agr's stdin and terminal, so a signal that
+the terminal or a caller sends to the group reaches it as it reaches any other program agr starts.
+
+When a command runs past its time limit, fails, or agr is interrupted while it runs, agr ends the command and every
+process below it that it can find through `/proc`, at once and without a grace period. "Fails" means that agr gets
+an error while it reads the answer; a nonzero exit code does not end anything. Each process is stopped (all its
+threads, for up to half a second) before its children are read, so none can start a process that is not seen, and
+then all of them are killed. The command itself is killed in any case. A process that the command started in its
+own session or group is found as well, as long as its parent is alive. Output written before the end is kept; a
+pipe that a process outside that tree still holds is given up after half a second.
+
+A Ctrl-C that arrives while the end runs, or while a Codex or Antigravity answer is being stopped, is not lost: the
+end completes first, and then the interrupt takes effect, once. A Ctrl-C typed in the terminal reaches the command
+directly, as it reaches its group. So if the command ends by itself first, a child that ignores Ctrl-C can stay, as
+before. If the calling program set its own SIGINT handler, agr calls that handler after the end, so the handler
+decides what the Ctrl-C does; if it returns without raising, the interrupted operation still stops with
+`KeyboardInterrupt`. An ignored SIGINT stays ignored, for agr and for the command it runs, and a handler that was
+not set from Python is left alone. Off the main thread agr does not change SIGINT.
+
+When a Codex quota answer or an Antigravity plan answer has arrived, only the direct process of that command is
+stopped, as before, and anything it started keeps running. A command that ends within its limit is not touched, and
+a child it leaves behind keeps running. If such a command has ended but a child still holds its output pipe, the
+check waits until the limit as before and then reports the timeout; that child is no longer below a running process,
+so it is not ended and keeps the pipe.
+
 Bucket-scoped failures do not disable an entire multi-pool provider: when at least one quota
 group on the agent has valid, fresh evidence (and no agent-wide failure is active), a sibling
 tier or bucket that failed to parse (`status = "invalid"`), remained stale, or reported an
@@ -1934,8 +1964,10 @@ and target directory) that correct it (`--status done` if the route actually ran
     contradiction with its count, then the agents started outside agr. Every route that `agr`
     planned is counted exactly once there. `Enter` on a line shows the agents that it counts.
     The `s` filter offers the same names, `Cancelled and graded` and `Started outside agr`. A route
-    with several running agents is one row. The agents started outside agr are listed while they
-    work or wait, marked `outside agr` in the `OUTCOME` column.
+    with several running agents is one row and counts once in its state. `running_verified_count`
+    counts agents, so it can differ from the `working` numbers only for such a route, and for a
+    route whose records contradict each other, which is marked. The agents started outside agr are
+    listed while they work or wait, marked `outside agr` in the `OUTCOME` column.
     When the terminal is narrow, `#routes` shortens `MODEL` (dropping a leading `claude-`,
     `gemini-`, or `gpt-` prefix first so sibling models stay distinct) and `LABEL`, uses
     one-unit `AGE` below 88 columns, and omits optional columns as a whole (`MODE` below 88
@@ -2142,28 +2174,31 @@ running state, and snapshots (`agr list --json`, `agr tui`) count running agents
     which no runtime reports. Only an open route (`routed` or `review`) is `waiting`, and only when
     runtime state shows that its native worker finished its turn and can still be messaged. Today that
     is Antigravity ({ref}`antigravity-native-agent-tracking`).
-  - `ended`: cannot continue: killed, its owning process gone, or the route settled or stale. A Codex or
-    Claude Code worker that finished its turn is also `ended`, because their runtime state does not show
-    that it can be resumed ({ref}`why <codex-claude-not-waiting>`).
+  - `ended`: cannot continue: killed, its owning process gone, or the route settled or stale with
+    no wrapped worker of it still running. A Codex or Claude Code worker that finished its turn is
+    also `ended`, because their runtime state does not show that it can be resumed
+    ({ref}`why <codex-claude-not-waiting>`).
   - `planned`: no launch linked.
   - `unknown`.
 - `run_evidence`: `deterministic` when the state comes from process identity or runtime-emitted
   host instrumentation (`agroute-agent-event-v1` records linked by `route_id`, or adapter
   tracker scans of runtime state); `model` when it rests only on model-performed steps (no launch
   recorded, a recorded `subagent_id` or worker name, an `ended` marker, or `agr close`), and `null`
-  only when `run_state` is `unknown`. Linked agent events take precedence over `agr close`.
+  only when `run_state` is `unknown`. Linked agent events, and a wrapped worker that still runs,
+  take precedence over `agr close`.
 - `run_source`: the source behind `run_state` (`process`, `hook:<event>[:<tool>]`,
   `state:<what was read>`, `agr close`, `agr attach`, or `hook`).
-- `running_verified_count`: live wrapped (`agr exec`) workers plus native agents whose latest
-  event (by `at`, `ended` winning a tie) is `started`, including agents that no route links, while
-  their session can still be alive ({ref}`agent-states`). A `started` later than an `ended` means
-  the agent resumed and counts again.
+- `running_verified_count`: live wrapped (`agr exec`) workers, also those of a closed, graded or
+  stale route, plus native agents whose latest event (by `at`, `ended` winning a tie) is
+  `started`, including agents that no route links, while their session can still be alive
+  ({ref}`agent-states`). A `started` later than an `ended` means the agent resumed and counts
+  again. When a hook recorded the end of a route and no end of its agent, an agent that started
+  before that end does not count either.
 - `running_reported_count`: open routes whose running state is model-reported only.
 - `waiting_count`: routes whose `run_state` is `waiting`. A waiting worker is never in a running count,
   and one that no route links is not in `waiting_count`.
 - `running_verified`: on every route row, `true` when `running_verified_count` rests on that route:
-  a live wrapped worker on a `routed` or `review` route, or a running native agent linked to it,
-  whatever the route's status.
+  a live wrapped worker or a running native agent linked to it, whatever the route's status.
 - `unrouted_agents`: the running native agents no route links (`host`, `agent_id`, `source`, `at`,
   `state`); `waiting_unrouted_agents` holds those that wait.
 
@@ -2804,6 +2839,12 @@ piping or updated runtime hooks; `hooks/hooks.json` registers `Bash|Agent|spawn_
 serialize concurrent writers safely; the rollback journal permits read-only readers
 without writable WAL sidecars. The database and its `-wal`, `-shm`, and `-journal` sidecars
 are recognized store entries; an unclaimed database is refused by identity validation.
+If a database was switched to WAL mode without sidecars, readers open it with `?mode=ro&immutable=1`
+and verify its change stamp before and after without writing caches or sidecars; if both `-wal` and
+`-shm` already exist (for instance while another program holds it open), readers open it with
+`?mode=ro` to see current `-wal` data without adding files (SQLite may update read marks inside
+`-shm`). A WAL database with only one sidecar or concurrent writes during an immutable read cannot
+be read safely without writing and is named as unreadable.
 
 Pre-0.6 stores migrate `plans.jsonl` and `routes.jsonl` offline via standalone
 `scripts/migrate-routes.py` (included in the source repository and `.tar.gz` source
@@ -2920,7 +2961,7 @@ Alternatively, link separately planned routes with `--from` and `--superseded-by
 with `agr plan --replaces ROUTE_ID`. Abandoned plans whose `decision_id` will not be reused use
 `--status cancelled`; `agr plan` (without `--replaces`) refuses to reuse a `decision_id` that
 already belongs to a `cancelled` route in the store or (checked before taking the usage lock via a
-zero-wait, non-writing read-only probe that skips busy, WAL-mode, damaged, missing, or unreadable
+zero-wait, non-writing read-only probe that skips busy, damaged, missing, or unreadable
 stores) another registered store, and inside the usage lock checks only the own store.
 `agr close --status cancelled` warns when a graded observation already exists (including a
 previously linked raw observation) or a launch is linked.
