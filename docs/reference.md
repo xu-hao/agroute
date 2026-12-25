@@ -2398,7 +2398,7 @@ Failure modes and how they show (`agr list`, `agr tui`, snapshots):
 | Failure | What it looks like | What to do |
 | --- | --- | --- |
 | The model plans but never launches | `run_state = planned`, `run_evidence = model`; the Stop reminder says `no linked launch` | `agr close ROUTE_ID --status cancelled` |
-| The agent runs in the background (`run_in_background` or `async_launched`) | The hook records `started` (never `ended`); the route stays open until the Claude Code tracker sees it finish and an outcome is recorded | `howhard observe` or `agr close` when it finishes |
+| The agent runs in the background (`run_in_background` or `async_launched`) | The hook records `started` and never `ended`; the route stays open until an outcome is recorded. Without a hook record the route stays `planned`. | `howhard observe` or `agr close` when it finishes |
 | The token was copied from another open route | The launch links to that other route, not the planned one | Launch once per route, with that route's own call |
 | The launch call was retyped, so the token is gone, and several routes match | The route stays unlinked (`planned`); the launch is not counted against any route | Launch once per route with the plan's call unchanged; close the stray route |
 | The launch used a different model than planned | No match by model; the route stays `planned` | Re-plan (`agr plan --replaces ROUTE_ID`) or close the route with `--status cancelled` |

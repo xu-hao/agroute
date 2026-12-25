@@ -1302,7 +1302,7 @@ def test_reopened_route_with_wrong_completed_stays_open_across_limits(repo):
             "owner_session": {"host": "claude", "session_id": SESSION},
         },
         {"format": ROUTE_ENDED_FORMAT, "route_id": rid, "ended_at": t0, "reason": "cli_exit"},
-        {"format": ROUTE_ATTACH_FORMAT, "route_id": rid, "owner_process": {"pid": 999999}, "attached_at": t1},
+        {"format": ROUTE_ATTACH_FORMAT, "route_id": rid, "owner_process": {"pid": os.getpid()}, "attached_at": t1},
         {
             "format": "agroute-agent-event-v1",
             "host": "claude",
@@ -1315,7 +1315,35 @@ def test_reopened_route_with_wrong_completed_stays_open_across_limits(repo):
             "route_id": rid,
         },
         {"format": ROUTE_ENDED_FORMAT, "route_id": rid, "ended_at": t2, "reason": "completed"},
+        {
+            "format": "agroute-agent-event-v1",
+            "host": "claude",
+            "agent_id": "a-reopen",
+            "owner_session_id": SESSION,
+            "event": "ended",
+            "reason": "completed",
+            "source": "hook:SubagentStop",
+            "at": "2026-12-24T10:02:30Z",
+            "route_id": rid,
+        },
     ]
+    for i in range(1, 4):
+        other = f"route-0000000000e{i}"
+        ti = f"2026-12-24T10:0{2 + i}:00Z"
+        records.extend([
+            {
+                "format": "agroute-route-plan-v1",
+                "route_id": other,
+                "created_at": ti,
+                "host_agent": "claude",
+                "target_agent": "claude",
+                "execution_mode": "native",
+                "invocation": {"kind": "native_tool", "tool_name": "Agent"},
+                "resolved_target": {"agent": "claude", "model": "claude-opus-5-5"},
+                "owner_session": {"host": "claude", "session_id": SESSION},
+            },
+            {"format": ROUTE_ENDED_FORMAT, "route_id": other, "ended_at": ti, "reason": "cli_exit"},
+        ])
     append_route_records(state_root, records)
 
     shown = show_route(router, rid)
