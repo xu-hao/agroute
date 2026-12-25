@@ -2816,14 +2816,16 @@ piping or updated runtime hooks; `hooks/hooks.json` registers `Bash|Agent|spawn_
   against routes carrying a matching `subagent_id`, `agent_id`, stored Codex agent event, stored
   `spawn_agent` attach record, or `agent_path` route suffix (scanning runtime state only when no
   stored link matches), and writes `agroute-route-ended-v1` (`reason = "agent_close"`) on the
-  matching open route. When the closed ID is a UUID (a Codex thread ID), the hook also records that
-  agent's `agroute-agent-event-v1` `ended` event so the route stays open and its other agents
-  (whether stored, attach-only, or seen only by the runtime scan) keep their state. When the
-  closed ID is an agent path or task name, only the route end is written; with two agents on the
-  route, that ends the route as before. If the closed ID already matches an ended or closed route,
-  `close_agent` changes nothing. Only when neither stored links nor the runtime scan match that ID
-  does `close_agent` fall back to ending an unlinked open Codex `spawn_agent` route, and only when
-  **exactly one** candidate matches, never picking the newest ambiguous route.
+  matching open route. If the closed ID matches a route of another session, nothing is written and
+  there is no fallback. When the closed ID is a UUID (a Codex thread ID), the hook also records
+  that agent's `agroute-agent-event-v1` `ended` event so the route stays open while another agent
+  of it runs or waits. A route whose other agent is only attached ends when the closed agent ends.
+  When the closed ID is an agent path or task name, only the route end is written; with two agents
+  on the route, that ends the route as before. If the closed ID already matches an ended or closed
+  route, `close_agent` changes nothing. Only when neither stored links nor the runtime scan match
+  that ID does `close_agent` fall back to ending an unlinked open Codex `spawn_agent` route of the
+  session, and only when **exactly one** candidate matches, never picking the newest ambiguous
+  route.
 - **Outcome recording:** coordinators still record the task outcome and measured usage via
   `howhard observe` or `agr close` (enforced once on `Stop` when `stop_hook_active` is false).
 

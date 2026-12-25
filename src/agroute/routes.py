@@ -3677,6 +3677,7 @@ def _selected_routes(
     wrapped_live = _wrapped_live(routes)
     recorded = {a["route_id"] for a in agent_states if a["state"] == "running" and a.get("route_id") in owners}
     for route in routes:
+        route.pop("agent_ids", None)
         route["running_verified"] = route["route_id"] in wrapped_live or route["route_id"] in recorded
     return routes, agent_states
 
@@ -3853,7 +3854,6 @@ def show_route(router, identifier: str, *, all_repos: bool = True, now=None) -> 
         )
         if not routes:
             raise AgRouteError(f"show: the stored record of route '{needle}' cannot be read")
-        routes[0].pop("agent_ids", None)
         return routes[0]
 
     with _SNAPSHOT_LOCK:

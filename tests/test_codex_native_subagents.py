@@ -1554,6 +1554,205 @@ def test_codex_close_earlier_of_two_stored_events_and_closed_route_protects_r_un
     assert router.show_route(r_un, all_repos=False)["route_status"] == "routed"
 
 
+@pytest.mark.parametrize("link_kind", ["attach", "rollout"])
+def test_codex_close_agent_of_other_session_leaves_both_routes_unchanged(
+    tmp_path, monkeypatch, capsys, link_kind
+):
+    """Session s1 closing an agent belonging to s2's route changes nothing and keeps running_verified_count."""
+    import fcntl
+    from agroute.hooks import run_hook
+    from agroute.liveness import discover_owner_process
+    from agroute.native_codex import agent_event
+    from agroute.routes import load_route_detail
+
+    codex_home = _isolate_homes(monkeypatch, tmp_path)
+    repo, _, _ = _seed_repo(tmp_path)
+    cfg = repo / "agroute.toml"
+    monkeypatch.chdir(repo)
+    router = Router(cfg, project=repo, include_user_config=False)
+    _seed_usage(router)
+
+    s1 = "00000000-0000-4000-8000-000000001001"
+    s2 = "00000000-0000-4000-8000-000000001002"
+    u_s2 = "00000000-0000-4000-8000-000000001003"
+    r_s2 = router.plan(
+        "codex",
+        {"decision_id": ("1" if link_kind == "attach" else "2") * 64, "chosen": {"model": "codex/gpt-6.2-sol", "effort": "high"}},
+        prompt="s2 route",
+        session_id=s2,
+        now="2026-12-01T00:01:00Z",
+    )["route_id"]
+    r_s1 = router.plan(
+        "codex",
+        {"decision_id": ("3" if link_kind == "attach" else "4") * 64, "chosen": {"model": "codex/gpt-6.2-sol", "effort": "high"}},
+        prompt="s1 unlinked open route",
+        session_id=s1,
+        now="2026-12-01T00:01:05Z",
+    )["route_id"]
+
+    held = []
+    try:
+        if link_kind == "attach":
+            assert _run_hook(
+                monkeypatch,
+                capsys,
+                ["post-tool", "--host", "codex", "--config", str(cfg), "--no-user-config"],
+                {
+                    "thread_id": s2,
+                    "cwd": str(repo),
+                    "tool_name": "spawn_agent",
+                    "tool_input": {"message": f"work\n\nagroute-route: {r_s2}"},
+                    "tool_response": {"agent_id": u_s2},
+                },
+            ) == (0, {})
+            owner_proc = discover_owner_process()
+            append_route_records(
+                router.config.state_root,
+                [
+                    {
+                        **agent_event(
+                            agent_id=u_s2,
+                            owner_session_id=s2,
+                            event="started",
+                            source="hook:PostToolUse:spawn_agent",
+                            at="2026-12-01T00:01:10Z",
+                            route_id=r_s2,
+                        ),
+                        **({"owner_process": owner_proc} if owner_proc else {}),
+                    }
+                ],
+            )
+        else:
+            rollouts = codex_home / "sessions" / "2026" / "12" / "01"
+            rollouts.mkdir(parents=True)
+            locks = codex_home / "thread-writer-locks"
+            locks.mkdir(parents=True)
+            prp = rollouts / f"rollout-{s2}.jsonl"
+            prp.write_text(json.dumps({"type": "session_meta", "payload": {"id": s2}}) + "\n", encoding="utf-8")
+            crp = rollouts / f"rollout-{u_s2}.jsonl"
+            crp.write_text(
+                json.dumps({"type": "session_meta", "payload": {"id": u_s2}}) + "\n"
+                + json.dumps({"type": "event_msg", "payload": {"type": "task_started", "turn_id": "t1", "timestamp": "2026-12-01T00:01:10Z"}}) + "\n"
+                + json.dumps({"type": "response_item", "payload": {"type": "message", "role": "user", "content": f"agroute-route: {r_s2}"}}) + "\n",
+                encoding="utf-8",
+            )
+            con = sqlite3.connect(codex_home / "state_5.sqlite")
+            con.executescript(
+                "CREATE TABLE threads (id TEXT PRIMARY KEY, rollout_path TEXT NOT NULL, created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, source TEXT NOT NULL, model TEXT, reasoning_effort TEXT, archived INTEGER NOT NULL DEFAULT 0);"
+                "CREATE TABLE thread_spawn_edges (parent_thread_id TEXT NOT NULL, child_thread_id TEXT NOT NULL, status TEXT NOT NULL, PRIMARY KEY (parent_thread_id, child_thread_id));"
+            )
+            src = json.dumps({"subagent": {"thread_spawn": {"parent_thread_id": s2, "depth": 1}}})
+            con.executemany("INSERT INTO threads VALUES (?, ?, ?, ?, ?, ?, ?, ?)", [
+                (s2, str(prp), 1796083270, 1796083270, "cli", "gpt-6.2-sol", "high", 0),
+                (u_s2, str(crp), 1796083271, 1796083271, src, "gpt-6.2-sol", "high", 0),
+            ])
+            con.execute("INSERT INTO thread_spawn_edges VALUES (?, ?, ?)", (s2, u_s2, "open"))
+            con.commit()
+            con.close()
+            for tid in (s2, u_s2):
+                fh = open(locks / f"{tid}.lock", "w", encoding="utf-8")
+                fcntl.flock(fh.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
+                held.append(fh)
+
+        before = len(read_route_records(router.config.state_root))
+        assert run_hook(
+            router.config,
+            "post-tool",
+            json.dumps({
+                "thread_id": s1,
+                "cwd": str(repo),
+                "tool_name": "close_agent",
+                "tool_input": {"id": u_s2},
+            }),
+            host="codex",
+            now="2026-12-01T00:05:00Z",
+        ) == {}
+        assert len(read_route_records(router.config.state_root)) == before
+        assert main(["list", "--json", "--all", "--config", str(cfg), "--no-user-config"]) == 0
+        snap = json.loads(capsys.readouterr().out)
+        by_id = {r["route_id"]: r for r in snap["routes"]}
+        assert (by_id[r_s2]["route_status"], by_id[r_s2]["state"], by_id[r_s2]["run_state"]) == (
+            "routed", "working", "running",
+        )
+        assert (by_id[r_s1]["route_status"], by_id[r_s1]["state"]) == ("routed", "planned")
+        assert snap["running_verified_count"] == 1
+        assert "agent_ids" not in load_route_detail(by_id[r_s2])
+    finally:
+        for fh in held:
+            fh.close()
+
+
+def test_codex_close_stored_hit_skips_scan_and_scan_uses_present_status(tmp_path, monkeypatch, capsys):
+    """A stored-link hit skips the scan pass; a scan pass uses the refreshed open_routes status."""
+    import agroute.hooks as hooks_mod
+    from agroute.native_codex import agent_event
+
+    _isolate_homes(monkeypatch, tmp_path)
+    repo, _, _ = _seed_repo(tmp_path)
+    cfg = repo / "agroute.toml"
+    monkeypatch.chdir(repo)
+    router = Router(cfg, project=repo, include_user_config=False)
+    _seed_usage(router)
+
+    sid = "00000000-0000-4000-8000-000000001100"
+    u_stored = "00000000-0000-4000-8000-000000001101"
+    u_scan = "00000000-0000-4000-8000-000000001102"
+    r1 = router.plan(
+        "codex",
+        {"decision_id": "5" * 64, "chosen": {"model": "codex/gpt-6.2-sol", "effort": "high"}},
+        prompt="stored hit route",
+        session_id=sid,
+        now="2026-12-01T00:01:00Z",
+    )["route_id"]
+    append_route_records(
+        router.config.state_root,
+        [agent_event(agent_id=u_stored, owner_session_id=sid, event="started",
+                     source="hook:PostToolUse:spawn_agent", at="2026-12-01T00:01:10Z", route_id=r1)],
+    )
+
+    seen_skip: list[bool] = []
+    real_open = hooks_mod._codex_open_spawn_routes
+
+    def spy_open(config, payload, *, open_only=True, skip_trackers_unless_ended=True):
+        seen_skip.append(skip_trackers_unless_ended)
+        return real_open(config, payload, open_only=open_only, skip_trackers_unless_ended=skip_trackers_unless_ended)
+
+    monkeypatch.setattr(hooks_mod, "_codex_open_spawn_routes", spy_open)
+    assert hooks_mod.run_hook(
+        router.config, "post-tool",
+        json.dumps({"thread_id": sid, "cwd": str(repo), "tool_name": "close_agent", "tool_input": {"id": u_stored}}),
+        host="codex", now="2026-12-01T00:02:00Z",
+    ) == {}
+    assert seen_skip == [True]
+
+    # When a route is open on the first pass and closed by the scan pass, the scan pass must not end it.
+    r2 = router.plan(
+        "codex",
+        {"decision_id": "6" * 64, "chosen": {"model": "codex/gpt-6.2-sol", "effort": "high"}},
+        prompt="scan status route",
+        session_id=sid,
+        now="2026-12-01T00:03:00Z",
+    )["route_id"]
+    seen_skip.clear()
+
+    def flip_open(config, payload, *, open_only=True, skip_trackers_unless_ended=True):
+        seen_skip.append(skip_trackers_unless_ended)
+        items = real_open(config, payload, open_only=open_only, skip_trackers_unless_ended=skip_trackers_unless_ended)
+        if not skip_trackers_unless_ended:
+            return [(cr, sr, {**r, "route_status": "done"} if r["route_id"] == r2 else r) for cr, sr, r in items]
+        return items
+
+    monkeypatch.setattr(hooks_mod, "_codex_open_spawn_routes", flip_open)
+    before = len(read_route_records(router.config.state_root))
+    assert hooks_mod.run_hook(
+        router.config, "post-tool",
+        json.dumps({"thread_id": sid, "cwd": str(repo), "tool_name": "close_agent", "tool_input": {"id": u_scan}}),
+        host="codex", now="2026-12-01T00:04:00Z",
+    ) == {}
+    assert seen_skip == [True, False]
+    assert len(read_route_records(router.config.state_root)) == before
+
+
 def test_codex_hooks_manifest_covers_spawn_and_close_agent():
     hooks_json = json.loads(
         (Path(__file__).resolve().parents[1] / "hooks" / "hooks.json").read_text(encoding="utf-8")

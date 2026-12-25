@@ -870,16 +870,19 @@ def _handle_codex_spawn_agent(config, payload: dict, tool_args: dict, sid: str, 
 def _handle_codex_close_agent(config, payload: dict, tool_args: dict, sid: str, now_iso: str) -> None:
     """End only the Codex route linked to `closed_id`, or a single unlinked route when `closed_id` has no link."""
     def load_routes(*, scan: bool) -> list[tuple[Path, Path, dict]]:
+        return _codex_open_spawn_routes(
+            config, payload, open_only=False, skip_trackers_unless_ended=not scan
+        )
+
+    def session_open(routes: list[tuple[Path, Path, dict]]) -> list[tuple[Path, Path, dict]]:
         return [
             item
-            for item in _codex_open_spawn_routes(
-                config, payload, open_only=False, skip_trackers_unless_ended=not scan
-            )
-            if _session_matches_or_unowned(item[2], sid)
+            for item in routes
+            if item[2].get("route_status") in ("routed", "review") and _session_matches_or_unowned(item[2], sid)
         ]
 
     all_routes = load_routes(scan=False)
-    open_routes = [item for item in all_routes if item[2].get("route_status") in ("routed", "review")]
+    open_routes = session_open(all_routes)
     if not open_routes:
         return
     closed_id = _first_nonempty_str(tool_args, ("id", "agent_id", "agentId", "target", "subagent_id"))
@@ -908,10 +911,14 @@ def _handle_codex_close_agent(config, payload: dict, tool_args: dict, sid: str, 
         linked_any = find_linked(all_routes)
         if not linked_any and closed_id is not None:
             all_routes = load_routes(scan=True)
-            open_routes = [item for item in all_routes if item[2].get("route_status") in ("routed", "review")]
+            open_routes = session_open(all_routes)
             linked_any = find_linked(all_routes)
         if linked_any:
-            targets = [item for item in linked_any if item[2].get("route_status") in ("routed", "review")]
+            targets = [
+                item
+                for item in linked_any
+                if item[2].get("route_status") in ("routed", "review") and _session_matches_or_unowned(item[2], sid)
+            ]
         else:
             single = _codex_select_single_route(
                 open_routes, sid=sid, tokens=set(), require_owner=False, unlinked_only=True
