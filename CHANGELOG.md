@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Do not refuse a route store whose journal disappears while agr checks it (#386).**
+  A command could stop with "routes.sqlite3-journal is not a regular file" when another agr command
+  finished a write at the same moment. agr now looks at each file of the store once.
 - **End the programs that a timed-out `agy models` command started (#376).**
   When `agy models` runs past its 15 seconds or agr is interrupted, agr ends it together with every
   program that it started, as it does for usage checks.
