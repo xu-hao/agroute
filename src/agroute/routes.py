@@ -4026,6 +4026,7 @@ def load_hook_routes(
         return []
 
     agent_records = [r for r in records.raw if r.get("format") == AGENT_EVENT_FORMAT]
+    scanned_events: list[dict] = []  # what the runtime scan shows now
     if run_trackers and (not skip_trackers_unless_ended or _needs_hook_tracker(records, plans, alive)):
         tracked = _hook_tracked_sessions(records, plans)
         if tracked:
@@ -4044,12 +4045,15 @@ def load_hook_routes(
                 reads,
                 scan_all_named=False,
             )
-            agent_records.extend(scanned[0])
+            scanned_events = scanned[0]
+            agent_records.extend(scanned_events)
 
     agent_states = _agent_events_by_agent(agent_records)
     _validate_agent_routes(agent_states, records)
     c = _Correlation(
         capture_root, state_root, repository_id, records, agent_states, hh_root, journal,
         obs_by_decision, observations_by_id, _NullSummaries(), alive=alive, detail=detail,
+        # as a list read, so that a hook does not decide differently than agr list
+        seen=_running_agents(scanned_events), agent_ends=_agent_ends(records.raw),
     )
     return _plan_routes(c, plans)

@@ -17,7 +17,7 @@ from agroute import Router, adapters
 from agroute.cli import main
 from agroute.liveness import capture_process_identity
 from agroute.route_store import ROUTE_ENDED_FORMAT, append_route_records
-from agroute.routes import ROUTE_ATTACH_FORMAT
+from agroute.routes import ROUTE_ATTACH_FORMAT, load_hook_routes, load_repository_routes
 from tui_helpers import settle
 
 textual = pytest.importorskip("textual", reason="the TUI dependency is not installed")
@@ -129,11 +129,13 @@ class World:
     def close(self, route_id, status) -> None:
         self.router.close_route(route_id, status=status, now=CLOSE_AT)
 
-    def session_end(self, session: str) -> None:
-        payload = {"session_id": session, "cwd": str(self.repo), "reason": "exit"}
-        self.monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
-        assert main(["hook", "session-end", "--host", "claude", "--config", str(self.cfg), "--no-user-config"]) == 0
+    def hook(self, event: str, payload: dict) -> None:
+        self.monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({"cwd": str(self.repo), **payload})))
+        assert main(["hook", event, "--host", "claude", "--config", str(self.cfg), "--no-user-config"]) == 0
         self.capsys.readouterr()
+
+    def session_end(self, session: str) -> None:
+        self.hook("session-end", {"session_id": session, "reason": "exit"})
 
     def process(self) -> dict:
         process = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
@@ -197,6 +199,13 @@ def graded_then_works_again(w):
     _started_and_ended(w, route, "again-1")
     w.grade(route, "clean")
     w.see(w.event(route, "again-1", "started", at=AFTER_GRADE, source="state:subagent-meta"))
+    return route
+
+
+def graded_while_the_runtime_still_sees_it_work(w):
+    route = w.plan(session="s1")
+    w.grade(route, "silent")
+    w.see(w.event(route, "still-1", "started", source="state:subagent-meta"))
     return route
 
 
@@ -421,6 +430,7 @@ CASES = [
     (working_wrapped_worker, "working", False),
     (graded_then_works_again, "working", False),
     (graded_then_restarted_by_a_hook, "working", False),
+    (graded_while_the_runtime_still_sees_it_work, "working", False),
     (closed_while_still_running, "working", False),
     (one_of_two_agents_still_works, "working", False),
     (waiting, "waiting", False),
@@ -500,6 +510,22 @@ def test_every_planned_route_is_counted_exactly_once(world):
         assert total == len(CASES)
     rows = world.snapshot()["routes"]
     assert {r["route_id"]: r["state"] for r in rows if r["route_id"] in routes} == routes
+
+
+@pytest.mark.parametrize("arrange", [arrange for arrange, _, _ in CASES], ids=CASE_IDS)
+def test_a_hook_reads_a_route_as_agr_list_does(world, arrange):
+    route = arrange(world)
+    config = world.router.config
+    read = (config.capture_root, config.state_root, config.project_identity or config.capture_root.name)
+
+    def decides(routes) -> tuple:
+        row = next(row for row in routes if row["route_id"] == route)
+        return tuple(row.get(key) for key in ("route_status", "run_state", "state", "outcome", "running_verified"))
+
+    listed = decides(load_repository_routes(*read))
+    # A hook reads a session's routes from the index, or the routes that a launch names.
+    for wanted in ({}, {"route_ids": [route]}):
+        assert decides(load_hook_routes(*read, open_only=False, **wanted)) == listed
 
 
 def test_the_route_index_keeps_the_released_format(world):
