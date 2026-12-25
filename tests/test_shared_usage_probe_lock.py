@@ -272,3 +272,93 @@ def test_hanging_holder_wait_timeout_takes_over_without_recording_lock_failure(t
     finally:
         holder.terminate()
         holder.wait(timeout=5)
+
+
+def test_sigint_while_waiting_ends_immediately(tmp_path: Path) -> None:
+    project_dir = tmp_path / "project"
+    _init_project(project_dir)
+    bin_dir = tmp_path / "bin"
+    count_file = tmp_path / "claude_calls.txt"
+    marker_file = tmp_path / "started.txt"
+    _write_fake_claude(bin_dir, count_file, sleep_seconds=10.0, marker_file=marker_file)
+
+    env = _isolated_env(tmp_path, bin_dir, state_dir=tmp_path / "state")
+    agr_bin = str(Path(sys.executable).parent / "agr")
+
+    holder = subprocess.Popen(
+        [agr_bin, "candidates", "--json"],
+        cwd=project_dir,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        deadline = time.monotonic() + 15.0
+        while not marker_file.exists():
+            assert time.monotonic() < deadline
+            time.sleep(0.05)
+
+        waiter = subprocess.Popen(
+            [agr_bin, "candidates", "--json"],
+            cwd=project_dir,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        time.sleep(0.2)
+        t0 = time.monotonic()
+        os.kill(waiter.pid, signal.SIGINT)
+        waiter.wait(timeout=5)
+        elapsed = time.monotonic() - t0
+        assert elapsed < 3.0, f"expected SIGINT to end waiter at once, took {elapsed:.2f}s"
+        assert waiter.returncode != 0
+    finally:
+        os.kill(holder.pid, signal.SIGKILL)
+        holder.wait(timeout=5)
+
+
+def test_tui_probe_manual_false_rechecks_after_lock(tmp_path: Path, monkeypatch) -> None:
+    import threading
+    from agroute import usage as usage_mod
+    from agroute.config import load_config
+    from agroute.router import Router
+
+    project_dir = tmp_path / "project"
+    _init_project(project_dir)
+    bin_dir = tmp_path / "bin"
+    count_file = tmp_path / "claude_calls.txt"
+    _write_fake_claude(bin_dir, count_file, sleep_seconds=0.1)
+
+    env = _isolated_env(tmp_path, bin_dir, state_dir=tmp_path / "state")
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+
+    cfg = load_config(project=project_dir)
+    probe_calls = []
+
+    def fake_probe(config, agent=None, *, now=None, pending_refresh=None, contained=False, host=None, _probe_locked=False):
+        probe_calls.append(agent)
+        time.sleep(0.3)
+        now_iso = usage_mod.format_timestamp(usage_mod._now_utc(now))
+        with usage_mod._usage_update(config, usage_mod._now_utc(now), pending_refresh, probed=agent) as store:
+            ag = store["agents"][agent]
+            ag["session_5h"] = {"used_pct": 10.0, "reset_at": "2099-01-01T00:00:00Z", "observed_at": now_iso}
+            ag["weekly_7d"] = {"used_pct": 20.0, "reset_at": "2099-01-02T00:00:00Z", "observed_at": now_iso}
+            ag["updated_at"] = now_iso
+            ag["source"] = "probe"
+            usage_mod.write_store(config, store)
+        return {agent: ag}
+
+    monkeypatch.setattr("agroute.router.probe_usage", fake_probe)
+
+    t1 = threading.Thread(target=lambda: Router(project=project_dir).tui_probe(manual=False))
+    t2 = threading.Thread(target=lambda: Router(project=project_dir).tui_probe(manual=False))
+    t1.start()
+    time.sleep(0.05)
+    t2.start()
+    t1.join(timeout=10)
+    t2.join(timeout=10)
+
+    assert len(probe_calls) == 1, f"expected second tui_probe(manual=False) to skip after first succeeded, got {probe_calls}"

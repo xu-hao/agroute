@@ -17,6 +17,10 @@ import time
 
 from .validation import AgRouteError
 
+
+class LockTimeoutError(AgRouteError):
+    """Raised when waiting for an exclusive file lock exceeds its time limit."""
+
 # The name `atomic_write` gives its temporary file. A killed process can leave one; nothing reads it.
 TEMPORARY_NAME = re.compile(r"tmp[a-z0-9_]{8}")
 JSON_DEPTH = 100  # far more than agroute writes, and far less than Python can read
@@ -90,7 +94,7 @@ def locked(handle, path, seconds=None):
             break
         except BlockingIOError:
             if time.monotonic() > give_up:
-                raise AgRouteError(f"another process holds {path}; try again when it has ended") from None
+                raise LockTimeoutError(f"another process holds {path}; try again when it has ended") from None
             time.sleep(pause)
             pause = min(pause * 2, 0.05)
     _HELD_LOCKS[key] = thread
@@ -101,6 +105,10 @@ def locked(handle, path, seconds=None):
         fcntl.flock(handle, fcntl.LOCK_UN)
 
 from .validation import AgRouteError
+
+
+class LockTimeoutError(AgRouteError):
+    """Raised when waiting for an exclusive file lock exceeds its time limit."""
 
 
 def expand_path(path, setting: str, *, base=None) -> Path:

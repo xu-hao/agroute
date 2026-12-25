@@ -691,7 +691,7 @@ class Router:
 
     def tui_probe(self, manual=False, *, now=None):
         """Probe enabled providers, restricting automatic attempts to stale data."""
-        from .usage import _now_utc, _refresh_trigger, read_store
+        from .usage import _now_utc, _refresh_trigger, _usage_probe_locked, read_store
 
         store = read_store(self.config, _now_utc(now))
         for name, cfg in self.config.agents.items():
@@ -702,6 +702,16 @@ class Router:
                 reason, scoped_only = _refresh_trigger(name, store["agents"][name], cfg, _now_utc(now))
                 if reason is None:
                     continue
+                with _usage_probe_locked(self.config, name):
+                    store = read_store(self.config, _now_utc(now))
+                    reason, scoped_only = _refresh_trigger(name, store["agents"][name], cfg, _now_utc(now))
+                    if reason is None:
+                        continue
+                    try:
+                        probe_usage(self.config, name, now=now, contained=scoped_only, _probe_locked=True)
+                    except (AgRouteError, OSError):
+                        continue
+                continue
             try:
                 probe_usage(self.config, name, now=now, contained=scoped_only)
             except (AgRouteError, OSError):

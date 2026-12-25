@@ -817,9 +817,9 @@ or across all agents) also removes the cleared agent entries from the shared liv
 usage for the same agent and login serialize on a per-agent `flock` lock alongside the shared live
 usage cache (or in `state_root` when the shared cache is disabled); waiting callers reuse the
 resulting fresh evidence or failure reason, while explicit `agr usage probe` always runs a new
-check after any in-flight probe finishes. When a `pre_plan` hook is configured, `agr plan` keeps
-probe effects local until the hook admits the route, so concurrent `agr plan` calls with a
-`pre_plan` hook cannot share in-flight probe results before commit.
+check after any in-flight probe finishes. If a holding process hangs past the wait limit, waiting
+callers time out and take over (which can run more than one check if multiple waiters wake at
+once).
 
 A refresh has at most two attempts, each bounded to 15 seconds for a custom `usage_probe_cmd`,
 Codex RPC, or Antigravity `/usage` probe; the built-in Claude `/usage` probe and the Claude
