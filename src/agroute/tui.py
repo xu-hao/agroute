@@ -103,52 +103,80 @@ _MISSING = (
 )
 
 _COMPACT_TABLE_WIDTH = 80
-_MODE_TABLE_WIDTH = 88  # from here on the table also has room for MODE
-_COMPACT_MODEL_WIDTH = 10
-_COMPACT_LABEL_WIDTH = 4
+_MODE_TABLE_WIDTH = 88  # from here on the table also has room for MODE and 2-unit AGE
+_COMPACT_MODEL_WIDTH = 5
+_COMPACT_LABEL_WIDTH = 5
 _WIDE_MODEL_WIDTH = 24
 # The longest state is `interrupted*`, the longest outcome with both marks `interrupted!?`.
 _STATE_WIDTH = 12
 _OUTCOME_WIDTH = 13
+_ROUTE_DROP = ("MODE", "REPO", "AGENT", "EFFORT", "LABEL", "OUTCOME")
+_QUOTA_COLS = (
+    ("POOL", "pool_label"), ("PLAN", "plan_label"), ("ROLE", "role"), ("STATUS", "status_label"),
+    ("WIN", "win_short"), ("%USED", "pct_used"), ("%RSV(nom)", "pct_rsv_nom"), ("%RSV(eff)", "pct_rsv_eff"),
+    ("%LEFT", "pct_left"), ("$CAP", "credit_cap"), ("$USED", "credit_used"), ("$RSV(nom)", "credit_rsv_nom"),
+    ("$LIVE", "credit_live"), ("$RSV(eff)", "credit_rsv_eff"), ("$LEFT", "credit_left"), ("RESETS", "resets"),
+)
+_QUOTA_DROP = ("$RSV(nom)", "%RSV(nom)", "$RSV(eff)", "%RSV(eff)", "$LIVE", "$USED", "$CAP", "PLAN", "RESETS", "$LEFT")
 
 
-def _flexible_widths(viewport_width: int) -> tuple[int, int]:
-    """Grow MODEL to a useful cap, then give LABEL the remaining width."""
-    base = _MODE_TABLE_WIDTH if viewport_width >= _MODE_TABLE_WIDTH else _COMPACT_TABLE_WIDTH
-    extra = max(0, viewport_width - base)
+def _table_width(table: DataTable, row_count: int, fallback: DataTable | None = None) -> int:
+    ref = table if table.size.width > 0 else (fallback or table)
+    width = ref.size.width or _COMPACT_TABLE_WIDTH
+    if row_count + (table.header_height if table.show_header else 0) > ref.size.height > 0:
+        width -= table.scrollbar_size_vertical
+    return max(1, width)
+
+
+def _route_columns(avail: int) -> list[tuple[str, int]]:
+    """Route columns and widths fitting `avail` with whole headers and short values."""
+    wide = avail >= _MODE_TABLE_WIDTH
+    cols = {
+        "STATE": _STATE_WIDTH, "OUTCOME": _OUTCOME_WIDTH, "MODE": 6, "REPO": 7, "AGENT": 8,
+        "MODEL": _COMPACT_MODEL_WIDTH, "EFFORT": 6, "LABEL": _COMPACT_LABEL_WIDTH, "AGE": 7 if wide else 5,
+    }
+    order = [c for c in ("STATE", "OUTCOME", "MODE", "REPO", "AGENT", "MODEL", "EFFORT", "LABEL", "AGE")
+             if wide or c != "MODE"]
+    for drop in _ROUTE_DROP:
+        if sum(cols[c] + 2 for c in order) <= avail:
+            break
+        if drop in order:
+            order.remove(drop)
+    extra = max(0, avail - sum(cols[c] + 2 for c in order))
     model_extra = min(extra, _WIDE_MODEL_WIDTH - _COMPACT_MODEL_WIDTH)
-    return (
-        _COMPACT_MODEL_WIDTH + model_extra,
-        _COMPACT_LABEL_WIDTH + extra - model_extra,
-    )
+    cols["MODEL"] += model_extra
+    if "LABEL" in order:
+        cols["LABEL"] += extra - model_extra
+    return [(c, cols[c]) for c in order]
 
 
-def _route_columns(viewport_width: int) -> list[tuple[str, int]]:
-    """The route table's columns and widths; the compact ones fit 80 cells with no state or outcome cut."""
-    model_width, label_width = _flexible_widths(viewport_width)
-    columns = [
-        ("STATE", _STATE_WIDTH), ("OUTCOME", _OUTCOME_WIDTH), ("MODE", 6), ("REPO", 7), ("AGENT", 8),
-        ("MODEL", model_width), ("EFFORT", 5), ("LABEL", label_width), ("AGE", 5),
-    ]
-    return [c for c in columns if c[0] != "MODE" or viewport_width >= _MODE_TABLE_WIDTH]
+def _quota_columns(rows: list[dict], avail: int) -> list[tuple[int, str, int | None]]:
+    """Quota columns in display order; below 110 columns drop optional ones so headers and cells stay whole."""
+    if avail >= 110:
+        return [(i, lbl, None) for i, (lbl, _) in enumerate(_QUOTA_COLS)]
+    widths = {lbl: max(len(lbl), *(len(displayable(str(r[f]))) for r in rows)) if rows else len(lbl)
+              for lbl, f in _QUOTA_COLS}
+    kept = {lbl for lbl, _ in _QUOTA_COLS}
+    for drop in _QUOTA_DROP:
+        if sum(widths[lbl] + 2 for lbl, _ in _QUOTA_COLS if lbl in kept) <= avail:
+            break
+        kept.discard(drop)
+    rest = sum(widths[lbl] + 2 for lbl, _ in _QUOTA_COLS if lbl in kept and lbl != "POOL")
+    if widths["POOL"] + 2 + rest > avail:
+        widths["POOL"] = max(4, avail - rest - 2)
+    return [(i, lbl, widths[lbl]) for i, (lbl, _) in enumerate(_QUOTA_COLS) if lbl in kept]
 
 
-def _fitted_label_width(table: DataTable, row_count: int) -> int:
-    """Fit LABEL around a required vertical scrollbar at supported widths."""
-    _, preferred = _flexible_widths(table.size.width)
-    header_height = table.header_height if table.show_header else 0
-    needs_vertical_scrollbar = row_count + header_height > table.size.height
-    if table.size.width < _COMPACT_TABLE_WIDTH or not needs_vertical_scrollbar:
-        return preferred
-
-    columns = table.ordered_columns
-    fixed_render_width = sum(
-        column.width
-        for column in columns
-        if str(column.label) != "LABEL"
-    ) + 2 * table.cell_padding * len(columns)
-    available_width = table.size.width - table.scrollbar_size_vertical
-    return max(1, min(preferred, available_width - fixed_render_width))
+def _sync_columns(table: DataTable, wanted: list[tuple[str, int | None]]) -> None:
+    current = [(str(c.label), None if c.auto_width else c.width) for c in table.ordered_columns]
+    if current != wanted:
+        table.clear(columns=True)
+        for lbl, width in wanted:
+            table.add_column(lbl, width=width)
+    if all(width is not None for _, width in wanted):
+        table.virtual_size = table.virtual_size.with_width(
+            sum(c.get_render_width(table) for c in table.ordered_columns)
+        )
 
 
 async def _off_loop(operation: Callable[[], object]) -> object:
@@ -194,7 +222,7 @@ def _moment(value: str | None) -> datetime | None:
         return None
 
 
-def _elapsed(start: datetime | None, end: datetime | None) -> str:
+def _elapsed(start: datetime | None, end: datetime | None, *, compact: bool = False) -> str:
     if start is None or end is None:
         return "—"
     seconds = max(0, round((end - start).total_seconds()))
@@ -202,17 +230,17 @@ def _elapsed(start: datetime | None, end: datetime | None) -> str:
         return f"{seconds}s"
     minutes, seconds = divmod(seconds, 60)
     if minutes < 60:
-        return f"{minutes}m{seconds:02d}s"
+        return f"{minutes}m" if compact else f"{minutes}m{seconds:02d}s"
     hours, minutes = divmod(minutes, 60)
     if hours < 48:
-        return f"{hours}h{minutes:02d}m"
+        return f"{hours}h" if compact else f"{hours}h{minutes:02d}m"
     days, hours = divmod(hours, 24)
-    return f"{days}d{hours:02d}h"
+    return f"{days}d" if compact else f"{days}d{hours:02d}h"
 
 
-def _age(row: dict, now: datetime | None = None) -> str:
+def _age(row: dict, now: datetime | None = None, *, compact: bool = False) -> str:
     now = now or datetime.now(timezone.utc)
-    return _elapsed(_moment(row.get("created_at")), now)
+    return _elapsed(_moment(row.get("created_at")), now, compact=compact)
 
 
 # Black on white, no tints: the word says the state; weight and one strong hue only draw the eye.
@@ -1923,7 +1951,7 @@ def build_app(
                 return
             table.resize_callback = self._render_resized_table
             table.cell_padding = 1
-            for label, width in _route_columns(table.size.width):
+            for label, width in _route_columns(_table_width(table, 0)):
                 table.add_column(label, width=width)
             quotas.display = False
             quotas.cell_padding = 1
@@ -2165,17 +2193,9 @@ def build_app(
             self._visible_route_count = len(ordered)
             self._total_route_count = snapshot.get("route_count", len(all_rows)) + len(outside)
             self._rows = {row["route_id"]: row for row in ordered}
-            wanted = _route_columns(table.size.width)
-            if [str(c.label) for c in table.ordered_columns] != [label for label, _ in wanted]:
-                table.clear(columns=True)  # MODE comes or goes with the width
-                for label, width in wanted:
-                    table.add_column(label, width=width)
-            columns_by_label = {str(c.label): c for c in table.ordered_columns}
-            columns_by_label["MODEL"].width = _flexible_widths(table.size.width)[0]
-            columns_by_label["LABEL"].width = _fitted_label_width(table, len(ordered))
-            table.virtual_size = table.virtual_size.with_width(
-                sum(column.get_render_width(table) for column in table.ordered_columns)
-            )
+            r_width = _table_width(table, len(ordered))
+            wanted = _route_columns(r_width)
+            _sync_columns(table, wanted)
             now = _moment(snapshot.get("captured_at")) or datetime.now(timezone.utc)
             rendered = {}
             for row in ordered:
@@ -2192,7 +2212,7 @@ def build_app(
                     "MODEL": _compact_cell(row["model"]),
                     "EFFORT": _compact_cell(_effort_label(row["effort"])),
                     "LABEL": _compact_cell(row["label"]),
-                    "AGE": _compact_cell(_age(row, now)),
+                    "AGE": _compact_cell(_age(row, now, compact=r_width < _MODE_TABLE_WIDTH)),
                 }
                 rendered[row["route_id"]] = tuple(cells[label] for label, _ in wanted)
 
@@ -2245,10 +2265,13 @@ def build_app(
             q_viewport = (quotas_table.scroll_x, quotas_table.scroll_y)
             q_ordered = _build_quota_rows(snapshot, role_filter=self._role_filter, now=now)
             self._quota_rows = {qrow["key"]: qrow for qrow in q_ordered}
+            q_width = _table_width(quotas_table, len(q_ordered), table)
+            q_wanted = _quota_columns(q_ordered, q_width)
+            _sync_columns(quotas_table, [(lbl, width) for _, lbl, width in q_wanted])
             q_rendered = {}
             for qrow in q_ordered:
                 st_lbl = qrow["status_label"]
-                q_rendered[qrow["key"]] = (
+                full_q = (
                     _compact_cell(qrow["pool_label"], route_id=qrow["key"]),
                     _compact_cell(qrow["plan_label"]),
                     _compact_cell(qrow["role"]),
@@ -2266,6 +2289,7 @@ def build_app(
                     _compact_cell(qrow["credit_left"]),
                     _compact_cell(qrow["resets"]),
                 )
+                q_rendered[qrow["key"]] = tuple(full_q[i] for i, _, _ in q_wanted)
 
             q_existing = [str(row.key.value) for row in quotas_table.ordered_rows]
             q_existing_set = set(q_existing)
@@ -2284,7 +2308,7 @@ def build_app(
                 current = quotas_table.get_row(qkey)
                 for column, old, new in zip(q_columns, current, q_rendered[qkey]):
                     if not _cell_equal(old, new):
-                        quotas_table.update_cell(qkey, column.key, new, update_width=True)
+                        quotas_table.update_cell(qkey, column.key, new, update_width=q_width >= 110)
 
             q_current_order = [str(row.key.value) for row in quotas_table.ordered_rows]
             if q_current_order != q_desired:
@@ -2468,6 +2492,7 @@ def build_app(
 
         def on_resize(self, _event: Resize) -> None:
             self._update_detail()
+            self.call_after_refresh(self._render_resized_table)
 
         def on_data_table_row_highlighted(
             self, event: DataTable.RowHighlighted

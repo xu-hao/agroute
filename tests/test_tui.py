@@ -31,7 +31,7 @@ from test_decision_trace import (  # noqa: E402
 )
 from textual.containers import VerticalScroll  # noqa: E402
 from textual.events import Resize  # noqa: E402
-from textual.geometry import Size  # noqa: E402
+from textual.geometry import Region, Size  # noqa: E402
 from textual.widgets import DataTable, Input, Label, OptionList, Static  # noqa: E402
 from tui_helpers import settle  # noqa: E402
 
@@ -1637,3 +1637,223 @@ async def test_teardown_and_unmounted_main_screen_stop_detail_timer_and_skip_cal
     app_after._render_resized_table()
     await app_after._read_history()
     assert loaded == []
+
+
+def _drawn_lines(widget) -> list[str]:
+    strips = widget.render_lines(Region(0, 0, widget.outer_size.width, widget.outer_size.height))
+    return ["".join(segment.text for segment in strip) for strip in strips]
+
+
+def _row_slices(table: DataTable, line: str) -> dict[str, str]:
+    pos = 0
+    cells: dict[str, str] = {}
+    for col in table.ordered_columns:
+        width = col.get_render_width(table)
+        cells[str(col.label)] = line[pos : pos + width].strip()
+        pos += width
+    return cells
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "size,extra_rows",
+    [
+        ((80, 24), 0),
+        ((80, 16), 8),
+        ((100, 24), 0),
+        ((200, 24), 0),
+        ((55, 24), 0),
+    ],
+)
+async def test_route_table_keeps_headers_and_short_columns_whole(size, extra_rows):
+    snap = _make_snapshot()
+    snap["captured_at"] = "2026-11-08T21:00:00Z"
+    snap["routes"][0].update(
+        state="interrupted",
+        needs_review=True,
+        outcome="interrupted",
+        outcome_source="mismatched_receipt",
+        execution_mode="cli",
+        repository="/repos/very-long-repository-name",
+        host_agent="claude",
+        target_agent="codex",
+        model="claude-opus-5-5",
+        effort="medium",
+        label="Long task label that only fits on wide screens",
+        created_at="2026-11-08T20:00:01Z",
+    )
+    snap["routes"][1].update(
+        state="called_off",
+        cap_met=True,
+        needs_review=False,
+        outcome="cancelled",
+        execution_mode="native",
+        repository="agroute",
+        host_agent="codex",
+        target_agent="codex",
+        model="gemini-4-argon-high",
+        effort="xhigh",
+        label="Review example API contract",
+        created_at="2026-11-07T21:01:00Z",
+    )
+    snap["routes"][2].update(
+        state="cancelled",
+        cap_met=True,
+        needs_review=False,
+        outcome="cancelled",
+        outcome_source="matched_receipt",
+        contradictions=[],
+        execution_mode="cli",
+        repository="repo-x",
+        host_agent="agy",
+        target_agent="claude",
+        model="gpt-6.1-terra",
+        effort="standard",
+        label="#11 Document TUI keybindings",
+        created_at="2025-11-09T21:00:00Z",
+    )
+    conflict_row = deepcopy(snap["routes"][2])
+    conflict_row.update(
+        route_id="route-conflict-001",
+        state=None,
+        outcome="interrupted",
+        outcome_source="mismatched_receipt",
+        contradictions=["cancelled_and_graded"],
+        effort="high",
+        created_at="2026-11-08T20:59:01Z",
+    )
+    snap["routes"].append(conflict_row)
+    for idx in range(extra_rows):
+        row = deepcopy(snap["routes"][0])
+        row["route_id"] = f"route-extra-{idx:04d}"
+        row["created_at"] = "2026-11-08T20:59:01Z"
+        snap["routes"].append(row)
+
+    compact_age = size[0] < 88
+    expected_rows = [
+        ("interrupted*", "interrupted!", "medium", "59m" if compact_age else "59m59s"),
+        ("called off", "cancelled", "xhigh", "23h" if compact_age else "23h59m"),
+        ("cancelled", "cancelled", "std", "364d" if compact_age else "364d00h"),
+        ("conflict", "interrupted!?", "high", "59s"),
+        *[("interrupted*", "interrupted!", "medium", "59s")] * extra_rows,
+    ]
+
+    app = build_app(lambda: deepcopy(snap), refresh_interval=60.0)
+    async with app.run_test(size=size) as pilot:
+        await settle(app, pilot)
+        table = app.query_one("#routes", DataTable)
+        assert table.virtual_size.width <= table.size.width
+
+        col_labels = [str(col.label) for col in table.ordered_columns]
+        assert {"STATE", "MODEL", "AGE"} <= set(col_labels)
+        if size[0] >= 80:
+            assert {"STATE", "OUTCOME", "REPO", "AGENT", "MODEL", "EFFORT", "LABEL", "AGE"} <= set(col_labels)
+        if size[0] >= 100:
+            assert "MODE" in col_labels
+        else:
+            assert "MODE" not in col_labels
+
+        lines = _drawn_lines(table)
+        assert lines[0].split() == col_labels
+
+        visible_count = min(len(expected_rows), len(lines) - 1)
+        assert visible_count >= 3
+        for idx in range(visible_count):
+            cells = _row_slices(table, lines[idx + 1])
+            exp_state, exp_outcome, exp_effort, exp_age = expected_rows[idx]
+            assert cells["STATE"] == exp_state and "…" not in cells["STATE"]
+            assert cells["AGE"] == exp_age and "…" not in cells["AGE"]
+            if "OUTCOME" in cells:
+                assert cells["OUTCOME"] == exp_outcome and "…" not in cells["OUTCOME"]
+            if "EFFORT" in cells:
+                assert cells["EFFORT"] == exp_effort and "…" not in cells["EFFORT"]
+            for col_name, text in cells.items():
+                if col_name not in ("REPO", "AGENT", "MODEL", "LABEL"):
+                    assert "…" not in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("size", [(80, 20), (80, 32), (100, 20), (200, 20)])
+async def test_quota_table_keeps_headers_and_cells_whole_at_80_and_100_columns(size):
+    snap = _make_snapshot()
+    snap["agents"]["codex"].update(
+        effective_plan="plus-20",
+        session_5h={"used_pct": 42.0, "reset_at": "2026-11-09T01:00:00Z"},
+        weekly_7d={"used_pct": 18.0, "reset_at": "2026-11-15T00:00:00Z"},
+        credit_calibration={
+            "shared": {
+                "plan": "plus-20",
+                "available_credit_usd": 1.6,
+                "session_5h": {
+                    "pool_group": "shared",
+                    "calibrated_credit_usd": 20.0,
+                    "used_pct": 42.0,
+                    "remaining_credit_usd": 1.6,
+                    "reserve_credit_usd": 10.0,
+                },
+                "weekly_7d": {
+                    "pool_group": "shared",
+                    "calibrated_credit_usd": 50.0,
+                    "used_pct": 18.0,
+                    "remaining_credit_usd": 31.0,
+                    "reserve_credit_usd": 10.0,
+                },
+            }
+        },
+    )
+    snap["agents"]["claude"].update(
+        effective_plan="max-20x",
+        quota_limits={"exclude_quota_groups": ["fable"]},
+        credit_calibration={
+            "shared": {
+                "plan": "max-20x",
+                "available_credit_usd": 620.0,
+                "session_5h": {"pool_group": "shared", "calibrated_credit_usd": 360.0, "used_pct": 15.0},
+                "weekly_7d": {"pool_group": "shared", "calibrated_credit_usd": 900.0, "used_pct": 30.0},
+            },
+            "fable": {
+                "plan": "max-20x",
+                "available_credit_usd": 200.0,
+                "weekly_7d": {"pool_group": "fable", "calibrated_credit_usd": 300.0, "used_pct": 30.0},
+            },
+        },
+    )
+    snap["agents"]["agy"].update(
+        effective_plan="ultra-200",
+        session_5h={"used_pct": 5.44, "reset_at": "2026-11-09T20:59:00Z"},
+        weekly_7d={"used_pct": 16.73, "reset_at": "2026-11-15T00:00:00Z"},
+        credit_calibration={
+            "gemini": {
+                "plan": "ultra-200",
+                "available_credit_usd": 292.59,
+                "session_5h": {"pool_group": "gemini", "calibrated_credit_usd": 320.0, "used_pct": 5.44},
+                "weekly_7d": {"pool_group": "gemini", "calibrated_credit_usd": 1350.0, "used_pct": 16.73},
+            }
+        },
+    )
+
+    app = build_app(lambda: deepcopy(snap), refresh_interval=60.0)
+    async with app.run_test(size=size) as pilot:
+        await settle(app, pilot)
+        await pilot.press("u")
+        await pilot.pause()
+
+        quotas = app.query_one("#quotas", DataTable)
+        assert quotas.virtual_size.width <= quotas.size.width
+
+        col_labels = [str(col.label) for col in quotas.ordered_columns]
+        assert {"POOL", "ROLE", "STATUS", "WIN", "%USED", "%LEFT"} <= set(col_labels)
+        if size[0] == 200:
+            assert len(col_labels) == 16
+
+        lines = _drawn_lines(quotas)
+        assert lines[0].split() == col_labels
+
+        visible_rows = min(quotas.row_count, len(lines) - 1)
+        assert visible_rows >= 4
+        for idx, row_key in enumerate(r.key for r in quotas.ordered_rows[:visible_rows]):
+            cells = _row_slices(quotas, lines[idx + 1])
+            expected_cells = [c.plain for c in quotas.get_row(row_key)]
+            assert len(cells) == len(expected_cells)
+            for label, expected_val in zip(col_labels, expected_cells):
+                assert cells[label] == expected_val and "…" not in cells[label]
