@@ -15,17 +15,79 @@ such a command left behind keeps running.
 from __future__ import annotations
 
 from collections import namedtuple
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
+import contextvars
 import os
 import signal
 import subprocess
 import threading
 import time
 
+from .validation import AgRouteError
+
 READ_AFTER_KILL_SECONDS = 0.5  # the output of a pipe that a process outside the tree still holds
 STOP_WAIT_SECONDS = 0.5  # the time for every thread of a process to show as stopped after SIGSTOP
 _PIDFD = hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")
 _Stat = namedtuple("_Stat", "ppid state start")
+_LOCK = threading.RLock()  # guards _LIVE and the closed flags; reentrant, as a signal handler can run inside it
+_LIVE: set = set()  # every command that runs now, for SIGTERM and SIGHUP (a settled one has left)
+_SCREEN: contextvars.ContextVar = contextvars.ContextVar("usage_screen", default=None)
+_STARTING = 0  # commands between their registration and the return of their start; changed under _LOCK
+_PENDING: list = []  # the signals that came during a start: passed on once it has returned
+
+
+class Screen:
+    """The screen of agr tui: close() ends the commands its checks started and lets none of them start another."""
+
+    closed = False
+
+    def run(self, call):
+        """Call on this thread: the commands it starts belong to this screen."""
+        token = _SCREEN.set(self)
+        try:
+            return call()
+        finally:
+            _SCREEN.reset(token)
+
+    def close(self) -> None:
+        with _LOCK:
+            self.closed = True
+            running = [cmd for cmd in _LIVE if cmd._screen is self]
+        for cmd in running:
+            cmd.end()
+
+
+def screen_closed() -> bool:
+    screen = _SCREEN.get()
+    return screen is not None and screen.closed
+
+
+@contextmanager
+def terminate_guard():
+    """On the main thread, while a command runs: SIGTERM and SIGHUP end every command, then exit by the signal."""
+    installed = []
+    if threading.current_thread() is threading.main_thread():
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            if signal.getsignal(signum) == signal.SIG_DFL:
+                signal.signal(signum, _on_terminate)
+                installed.append(signum)
+    try:
+        yield
+    finally:
+        for signum in installed:
+            signal.signal(signum, signal.SIG_DFL)
+
+
+def _on_terminate(signum, frame) -> None:
+    with _LOCK:
+        if _STARTING:  # a start on this thread is under way: the signal is passed on when it has returned
+            _PENDING.append(signum)
+            return
+        running = list(_LIVE)
+    for cmd in running:
+        cmd.end()
+    signal.signal(signum, signal.SIG_DFL)
+    os.kill(os.getpid(), signum)
 
 
 class _Guard:
@@ -34,6 +96,7 @@ class _Guard:
 
     def __init__(self) -> None:
         self.ending = False
+        self.starting = False  # the start is under way: a Ctrl-C is remembered, and takes effect when it has returned
         self.interrupt = None  # (signum, frame) of the Ctrl-C to pass on
 
 
@@ -49,6 +112,8 @@ def _interrupt_guard():
         if guard.interrupt is not None:
             return
         guard.interrupt = (signum, frame)
+        if guard.starting:  # during the start: __enter__ raises it once Popen has returned, or passes it on
+            return
         if not guard.ending:  # a Ctrl-C while the command runs: unwind to its end, which runs next
             guard.ending = True
             raise KeyboardInterrupt
@@ -89,22 +154,45 @@ class Command:
         self.popen_kwargs = popen_kwargs
         self.proc: subprocess.Popen | None = None
         self._settled_wait: float | None = None
-        self._guard_cm = None
+        self._stack = ExitStack()
         self._guard = None
+        self._screen = _SCREEN.get()
 
     def __enter__(self) -> Command:
-        self._guard_cm = _interrupt_guard()
-        self._guard = self._guard_cm.__enter__()
+        global _STARTING
         try:
-            self.proc = subprocess.Popen(self.argv, **self.popen_kwargs)
+            self._guard = self._stack.enter_context(_interrupt_guard())
+            self._stack.enter_context(terminate_guard())
+            with _LOCK:  # the check and the start are one step, so that a close cannot miss the command
+                if self._screen is not None and self._screen.closed:
+                    raise AgRouteError("usage probe: agr tui was closed, so the check does not start")
+                _STARTING += 1
+                self._guard.starting = True
+                _LIVE.add(self)  # before the start: a signal during it finds the command
+                try:
+                    self.proc = subprocess.Popen(self.argv, **self.popen_kwargs)
+                except BaseException:
+                    _LIVE.discard(self)
+                    raise
+                finally:
+                    self._guard.starting = False
+                    _STARTING -= 1
+                    if _PENDING and not _STARTING:  # a signal came during the start: it ends this command too
+                        os.kill(os.getpid(), _PENDING.pop(0))
+            if self._guard.interrupt is not None:  # a Ctrl-C came during the start: it takes effect now, once
+                raise KeyboardInterrupt
         except BaseException:
-            self._guard_cm.__exit__(None, None, None)
+            if self.proc is not None:  # __exit__ does not run when __enter__ raises: the tree is ended here
+                self.end()
+                with _LOCK: _LIVE.discard(self)
+            self._stack.close()  # passes on a remembered Ctrl-C to the caller's handler, which raises it
             raise
         return self
 
     def settle(self, wait: float = 2.0) -> None:
         """The command answered: on exit only its direct process is ended, as it was before."""
         self._settled_wait = wait
+        with _LOCK: _LIVE.discard(self)
 
     def end(self) -> None:
         """End the command and its descendants now, at a time limit."""
@@ -131,7 +219,8 @@ class Command:
                         with suppress(OSError):
                             handle.close()
         finally:
-            self._guard_cm.__exit__(exc_type, exc, tb)
+            with _LOCK: _LIVE.discard(self)
+            self._stack.__exit__(exc_type, exc, tb)
         return False
 
 

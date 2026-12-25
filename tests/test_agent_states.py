@@ -689,18 +689,51 @@ def test_an_amended_grade_does_not_hide_an_agent_that_works_again(world, amendme
     assert world.state_of(route) == amendment["outcome"]
 
 
-@pytest.mark.parametrize("status, after", [("switched", "switched"), ("cancelled", "called_off"), ("done", "ungraded")])
+@pytest.mark.parametrize("status, after", [
+    ("switched", "switched"), ("cancelled", "called_off"), ("done", "ungraded"), ("stale", "abandoned"),
+])
 def test_a_close_does_not_hide_a_wrapped_worker_that_still_runs(world, status, after):
     route = world.plan()
     worker = world.process()
     world.attach(route, worker_process=worker)
-    world.close(route, status)
-    for limit in (None, 0):  # a bounded read loads the closed route of a live worker too
-        doc = world.snapshot(limit=limit)
-        assert doc["state_counts"]["states"]["working"] == 1, limit
-        assert [row["state"] for row in doc["routes"] if row["route_id"] == route] == ["working"], limit
+    if status == "stale":  # nor does the end of the session that planned it
+        world.record({"format": ROUTE_STALE_FORMAT, "route_id": route, "stale_at": CLOSE_AT, "reason": "exit"})
+    else:
+        world.close(route, status)
+    # A bounded read loads the closed route of a live worker too.
+    for doc in (json.loads(world.cli("list", "--json")), world.snapshot(limit=0)):
+        assert (doc["state_counts"]["states"]["working"], doc["running_verified_count"]) == (1, 1)
+        assert [(row["state"], row["run_state"], row["running_verified"]) for row in doc["routes"]
+                if row["route_id"] == route] == [("working", "running", True)]
     world.kill(worker["pid"])
     assert world.state_of(route) == after
+    assert world.snapshot()["running_verified_count"] == 0
+
+
+def test_a_worker_whose_process_runs_is_working_though_its_end_is_recorded(world):
+    route = world.plan()
+    worker = world.process()
+    world.attach(route, worker_process=worker)
+    world.ended(route, "cli_exit")  # as the hook of a plain `claude -p` command of the session once wrote
+
+    def told() -> list[tuple]:
+        docs = [json.loads(world.cli("list", "--json")), world.snapshot(limit=0)]  # and a bounded read
+        return [(doc["state_counts"]["states"]["working"], doc["running_verified_count"]) for doc in docs]
+
+    assert told() == [(1, 1), (1, 1)]
+    [row] = json.loads(world.cli("list", "--json", "--all"))["routes"]
+    assert (row["state"], row["run_state"], row["running_verified"]) == ("working", "running", True)
+    assert (row["route_status"], row["status"]) == ("done", "done")  # as the record left them
+    world.kill(worker["pid"])
+    assert (world.state_of(route), told()) == ("exited", [(0, 0), (0, 0)])
+
+
+def test_an_end_counts_against_a_worker_record_that_cannot_tell_its_process_apart(world):
+    route = world.plan()
+    # `agr exec` records no start token when the worker had already exited: its pid can be another process now.
+    world.attach(route, worker_process={"pid": world.process()["pid"], "start_token": None, "boot_id": None})
+    world.ended(route, "cli_exit", exit_code=1)
+    assert (world.state_of(route), world.snapshot()["running_verified_count"]) == ("failed", 0)
 
 
 @pytest.mark.parametrize("host, reason", [("claude", "completed"), ("agy", "subagent_kill")])
