@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Whole columns in `agr tui` on narrow screens (#382).** At 80 columns `agr tui` cut column names,
+  effort names and ages, and the quotas view lost its right side. Every column that is shown is now
+  whole: model names and labels get shorter, ages use one unit (`10m`, `23h`, `364d`), and less
+  important columns are left out. The detail pane and `Enter` still show everything.
 - **Closing one Codex agent ends only that agent (#374).** When Codex closed one of several agents of a
   route, `agr` could stop counting the others as working, or end a different route. Now the route
   stays open while another of its agents works, and an agent of another session is left alone.

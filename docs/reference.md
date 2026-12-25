@@ -1994,6 +1994,15 @@ and target directory) that correct it (`--status done` if the route actually ran
     counts agents, so it can differ from the `working` numbers, usually for such a route and for a
     route whose records contradict each other, which is marked. The agents started outside agr are
     listed while they work or wait, marked `outside agr` in the `OUTCOME` column.
+    When the terminal is narrow, `#routes` shortens `MODEL` (dropping a leading `claude-`,
+    `gemini-`, or `gpt-` prefix first and then cutting the middle, so that the end of a name in
+    plain ASCII letters stays visible) and `LABEL` (cut at the end), uses one-unit `AGE` when the
+    table width without its vertical scroll bar is below 92 columns (at every width, only days from
+    1000 days on, and only whole years of 365 days from 10000 days on, such as `27y` for 10000
+    days), and omits optional columns as a whole (`MODE` below 92 usable columns, then `REPO`,
+    `AGENT`, `EFFORT`, `LABEL`, `OUTCOME` as needed, always keeping `STATE`, `MODEL`, and `AGE`) so
+    every shown header and `STATE`, `OUTCOME`, `EFFORT`, and `AGE` value stays whole; the detail
+    pane and `Enter` modal always show the whole model name and label.
     Repository, agent, and model filters apply to both kinds of row, including repositories and
     models represented only by unlinked workers. The same unlinked worker seen in multiple
     repository stores appears once and remains visible when either repository is selected.
@@ -2057,8 +2066,13 @@ and target directory) that correct it (`--status done` if the route actually ran
       `note`, and `task_text` are omitted from the rows of `agr list --json` and loaded on demand
       when inspecting a single route.
   - **`QUOTAS` view (`u` / `Tab`)**: full-height, cursor-navigable `#quotas` Textual `DataTable`
-    with 16 columns (`POOL`, `PLAN`, `ROLE`, `STATUS`, `WIN`, `%USED`, `%RSV(nom)`, `%RSV(eff)`,
-    `%LEFT`, `$CAP`, `$USED`, `$RSV(nom)`, `$LIVE`, `$RSV(eff)`, `$LEFT`, and `RESETS`) across multi-pool
+    with up to 16 columns (`POOL`, `PLAN`, `ROLE`, `STATUS`, `WIN`, `%USED`, `%RSV(nom)`, `%RSV(eff)`,
+    `%LEFT`, `$CAP`, `$USED`, `$RSV(nom)`, `$LIVE`, `$RSV(eff)`, `$LEFT`, and `RESETS`; at any width
+    where all 16 columns do not fit, optional columns—starting with reserve, `$LIVE`, `$USED`,
+    `$CAP`, `PLAN`, `RESETS`, and `$LEFT`—are omitted so every shown header and cell stays whole
+    while keeping `POOL`, `ROLE`, `STATUS`, `WIN`, `%USED`, and `%LEFT`, and the selected row's
+    `#route-detail` pane shows every omitted value including `plan`, reserves, credit cap/used/left,
+    and reset timestamp/countdown) across multi-pool
     quotas (`codex`, `claude/shared`, `claude/fable`, `agy/gemini`, `agy/3p`), where `STATUS`
     distinguishes `OK`, `BLOCKED` (quota, rate-limit, or credit reserve exhausted), `LOGIN` (CLI
     authentication expired or logged out), `FREE` (free plan without a subscription), `EXCLUDED`, and `OFF`. Rows are ordered
