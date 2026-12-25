@@ -12,6 +12,7 @@ import shutil
 import subprocess
 from typing import Any
 
+from . import usage_process
 from .route_token import append_route_token, quote_route_tokens, route_token_line
 from .validation import AgRouteAuthError, AgRouteError, AgRouteNoQuotaWindowsError, AgRouteProbeTimeoutError
 
@@ -653,48 +654,47 @@ class AgyAdapter(AgentAdapter):
                 )
                 master_fd: int | None = None
                 slave_fd: int | None = None
-                proc: subprocess.Popen[bytes] | None = None
                 try:
                     master_fd, slave_fd = pty.openpty()
-                    proc = subprocess.Popen(
+                    with usage_process.Command(
                         ["agy", "--settings", settings],
                         cwd=cwd,
                         stdin=slave_fd,
                         stdout=slave_fd,
                         stderr=slave_fd,
                         close_fds=True,
-                    )
-                    os.close(slave_fd)
-                    slave_fd = None
+                    ) as cmd:
+                        os.close(slave_fd)
+                        slave_fd = None
 
-                    deadline = time.monotonic() + 6.0
-                    pty_buf = b""
-                    with selectors.DefaultSelector() as sel:
-                        sel.register(master_fd, selectors.EVENT_READ)
-                        while time.monotonic() < deadline:
-                            if sel.select(0.1):
-                                try:
-                                    chunk = os.read(master_fd, 4096)
-                                except OSError:
+                        deadline = time.monotonic() + 6.0
+                        pty_buf = b""
+                        with selectors.DefaultSelector() as sel:
+                            sel.register(master_fd, selectors.EVENT_READ)
+                            while time.monotonic() < deadline:
+                                if sel.select(0.1):
+                                    try:
+                                        chunk = os.read(master_fd, 4096)
+                                    except OSError:
+                                        break
+                                    if not chunk:
+                                        break
+                                    pty_buf += chunk
+                                    found = _extract_plan(pty_buf.decode("utf-8", errors="replace").splitlines())
+                                    if found is not None:
+                                        cmd.settle(wait=1.5)
+                                        return found
+                                if out_file.is_file():
+                                    try:
+                                        lines = out_file.read_text(encoding="utf-8", errors="replace").splitlines()
+                                    except OSError:
+                                        lines = []
+                                    found = _extract_plan(lines)
+                                    if found is not None:
+                                        cmd.settle(wait=1.5)
+                                        return found
+                                if cmd.proc.poll() is not None and not out_file.is_file():
                                     break
-                                if not chunk:
-                                    break
-                                pty_buf += chunk
-                                found = _extract_plan(
-                                    pty_buf.decode("utf-8", errors="replace").splitlines()
-                                )
-                                if found is not None:
-                                    return found
-                            if out_file.is_file():
-                                try:
-                                    lines = out_file.read_text(encoding="utf-8", errors="replace").splitlines()
-                                except OSError:
-                                    lines = []
-                                found = _extract_plan(lines)
-                                if found is not None:
-                                    return found
-                            if proc.poll() is not None and not out_file.is_file():
-                                break
                 finally:
                     if master_fd is not None:
                         try:
@@ -710,16 +710,6 @@ class AgyAdapter(AgentAdapter):
                             os.close(slave_fd)
                         except OSError:
                             pass
-                    if proc is not None:
-                        try:
-                            proc.terminate()
-                            proc.wait(timeout=1.5)
-                        except (OSError, subprocess.TimeoutExpired):
-                            try:
-                                proc.kill()
-                                proc.wait(timeout=1.5)
-                            except (OSError, subprocess.TimeoutExpired):
-                                pass
         except Exception:
             return None
         return None
@@ -727,13 +717,10 @@ class AgyAdapter(AgentAdapter):
     def probe_usage(self, cwd: Path) -> dict | None:
         if shutil.which("agy"):
             try:
-                proc = subprocess.run(
-                    ["agy", "--output-format", "json", "-p", "/usage"],
-                    cwd=cwd,
-                    capture_output=True,
-                    text=True, encoding="utf-8", errors="replace",
-                    timeout=15,
-                    check=False,
+                from .usage import PROBE_TIMEOUT_SECONDS
+
+                proc = usage_process.run(
+                    ["agy", "--output-format", "json", "-p", "/usage"], cwd=cwd, timeout=PROBE_TIMEOUT_SECONDS,
                 )
                 combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
                 if combined:
@@ -1080,14 +1067,7 @@ class ClaudeAdapter(AgentAdapter):
         if not shutil.which("claude"):
             return None
         try:
-            proc = subprocess.run(
-                ["claude", "auth", "status"],
-                cwd=cwd,
-                capture_output=True,
-                text=True, encoding="utf-8", errors="replace",
-                timeout=5,
-                check=False,
-            )
+            proc = usage_process.run(["claude", "auth", "status"], cwd=cwd, timeout=5)
         except (OSError, subprocess.TimeoutExpired):
             return None
         combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
@@ -1114,14 +1094,7 @@ class ClaudeAdapter(AgentAdapter):
         if not shutil.which("claude"):
             return None
         try:
-            proc = subprocess.run(
-                ["claude", "auth", "status"],
-                cwd=cwd,
-                capture_output=True,
-                text=True, encoding="utf-8", errors="replace",
-                timeout=5,
-                check=False,
-            )
+            proc = usage_process.run(["claude", "auth", "status"], cwd=cwd, timeout=5)
         except (OSError, subprocess.TimeoutExpired):
             return None
         combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
@@ -1154,14 +1127,7 @@ class ClaudeAdapter(AgentAdapter):
             error = auth_patch["error"]
             if status == "logged_out":
                 try:
-                    text_proc = subprocess.run(
-                        ["claude", "auth", "status", "--text"],
-                        cwd=cwd,
-                        capture_output=True,
-                        text=True, encoding="utf-8", errors="replace",
-                        timeout=5,
-                        check=False,
-                    )
+                    text_proc = usage_process.run(["claude", "auth", "status", "--text"], cwd=cwd, timeout=5)
                     text_out = "\n".join(
                         part for part in (text_proc.stdout, text_proc.stderr) if part
                     ).lower()
@@ -1248,9 +1214,7 @@ class ClaudeAdapter(AgentAdapter):
         from .usage import _patch_windows, _window_has_evidence, parse_native_usage
 
         try:
-            proc = subprocess.run(
-                argv, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False, stdin=subprocess.DEVNULL,
-            )
+            proc = usage_process.run(argv, cwd=cwd, timeout=timeout, stdin=subprocess.DEVNULL)
         except subprocess.TimeoutExpired as exc:
             stdout = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
             stderr = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")

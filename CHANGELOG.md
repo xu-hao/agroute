@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- **End the programs that a timed-out usage check started (#359).** A usage command (the built-in
+  codex, Antigravity and Claude probes, the Claude login checks, and a custom `usage_probe_cmd`) runs in
+  agr's own process group and session with agr's stdin and terminal, as before. When it runs past its time
+  limit, fails (agr gets an error while it reads the answer; a nonzero exit code does not count), or agr is
+  interrupted while it runs, agr ends the command and every process below it that it finds through `/proc`,
+  at once and without a grace period. The command itself is always ended. A Ctrl-C during the end is kept and
+  takes effect once the end is complete. A Ctrl-C typed in the terminal reaches the command directly, so if the
+  command ends first, a child that ignores Ctrl-C can stay, as before. A command that answered is stopped with
+  its direct process only, and a command that ends in time is not touched.
 - **Read WAL-mode route stores without creating sidecar files (#368).**
   Read-only commands now read cleanly closed WAL-mode route stores and live WAL stores that have
   both `-wal` and `-shm` without adding sidecars or writing cached indexes. WAL stores with only

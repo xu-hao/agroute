@@ -9,6 +9,7 @@ import pytest
 
 from conftest import trusted_router
 
+from agroute import usage_process
 from agroute import AgRouteError, Router, usage
 from test_free_plan import (  # noqa: F401
     DECISION, at, claude, codex, counted, offered, second_router, session_line, shown, store_file,
@@ -474,7 +475,7 @@ def test_a_future_claude_rejection_without_limit_type_clears_after_full_probe(tm
 
     monkeypatch.setattr(get_adapter("claude"), "probe_usage", ClaudeAdapter.probe_usage.__get__(get_adapter("claude")))
     monkeypatch.setattr("agroute.adapters.shutil.which", lambda name: name)
-    real_run = usage.subprocess.run
+    real_run = usage_process.run
     quota = {
         "type": "rate_limit_event",
         "rate_limit_info": {
@@ -493,7 +494,7 @@ def test_a_future_claude_rejection_without_limit_type_clears_after_full_probe(tm
         out = {"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "pro"} if argv[1:3] == ["auth", "status"] else quota
         return usage.subprocess.CompletedProcess(argv, 0, json.dumps(out), "")
 
-    monkeypatch.setattr("agroute.adapters.subprocess.run", run)
+    monkeypatch.setattr("agroute.usage_process.run", run)
     router = Router(project=tmp_path)
     transcripts("late", json.dumps({
         "timestamp": at(60), "type": "rate_limit_event",

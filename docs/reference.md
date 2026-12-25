@@ -820,6 +820,32 @@ Codex RPC, or Antigravity `/usage` probe; the built-in Claude `/usage` probe and
 one-turn quota probe described below are each bounded to 60 seconds. See
 {ref}`One-turn quota probe for Claude subscriptions <claude-one-turn-quota-probe>` for when a
 Claude `/usage` timeout falls back instead of retrying.
+
+A usage command runs in the process group and session of agr and keeps agr's stdin and terminal, so a signal that
+the terminal or a caller sends to the group reaches it as it reaches any other program agr starts.
+
+When a command runs past its time limit, fails, or agr is interrupted while it runs, agr ends the command and every
+process below it that it can find through `/proc`, at once and without a grace period. "Fails" means that agr gets
+an error while it reads the answer; a nonzero exit code does not end anything. Each process is stopped (all its
+threads, for up to half a second) before its children are read, so none can start a process that is not seen, and
+then all of them are killed. The command itself is killed in any case. A process that the command started in its
+own session or group is found as well, as long as its parent is alive. Output written before the end is kept; a
+pipe that a process outside that tree still holds is given up after half a second.
+
+A Ctrl-C that arrives while the end runs, or while a Codex or Antigravity answer is being stopped, is not lost: the
+end completes first, and then the interrupt takes effect, once. A Ctrl-C typed in the terminal reaches the command
+directly, as it reaches its group. So if the command ends by itself first, a child that ignores Ctrl-C can stay, as
+before. If the calling program set its own SIGINT handler, agr calls that handler after the end, so the handler
+decides what the Ctrl-C does; if it returns without raising, the interrupted operation still stops with
+`KeyboardInterrupt`. An ignored SIGINT stays ignored, for agr and for the command it runs, and a handler that was
+not set from Python is left alone. Off the main thread agr does not change SIGINT.
+
+When a Codex quota answer or an Antigravity plan answer has arrived, only the direct process of that command is
+stopped, as before, and anything it started keeps running. A command that ends within its limit is not touched, and
+a child it leaves behind keeps running. If such a command has ended but a child still holds its output pipe, the
+check waits until the limit as before and then reports the timeout; that child is no longer below a running process,
+so it is not ended and keeps the pipe.
+
 Bucket-scoped failures do not disable an entire multi-pool provider: when at least one quota
 group on the agent has valid, fresh evidence (and no agent-wide failure is active), a sibling
 tier or bucket that failed to parse (`status = "invalid"`), remained stale, or reported an
