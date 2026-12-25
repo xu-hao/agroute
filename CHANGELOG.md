@@ -11,6 +11,22 @@
   takes effect once the end is complete. A Ctrl-C typed in the terminal reaches the command directly, so if the
   command ends first, a child that ignores Ctrl-C can stay, as before. A command that answered is stopped with
   its direct process only, and a command that ends in time is not touched.
+- **Read WAL-mode route stores without creating sidecar files (#368).**
+  Read-only commands now read cleanly closed WAL-mode route stores and live WAL stores that have
+  both `-wal` and `-shm` without adding sidecars or writing cached indexes. WAL stores with only
+  one sidecar or concurrent writes during a sidecar-free read are reported as unreadable rather than
+  creating files or showing stale data.
+- **Read Antigravity `PostToolUse` tool output from `result` (#379).**
+  `agr hook post-tool` now reads the documented `result` field (as well as legacy `toolResult` and
+  `tool_response`) through one shared helper across `invoke_subagent` and `swarm`, extracting
+  launched conversation IDs only from structured JSON objects rather than arbitrary text.
+- **Keep `agr hook` within the 10-second host hook timeout (#356).**
+  `agr hook` now loads configuration without importing the TUI or planning/routing modules, checks
+  the repository registry before taking `repositories.lock`, opens only the hook's own repositories
+  when a Claude `Agent` token matches locally or on `SubagentStart`, checks `SubagentStop`/
+  `TaskStop` launch state and Stop-reminder link status via `route_index` instead of reading all
+  stored events, reads only matching open or token-named routes without decision-summary writes in
+  `link_native_launch`, `_launch_model_warning`, and `stop`, and returns early on `stop_hook_active`.
 - **Name a stale subscription refusal together with the failed refresh (#360).**
   When a stored subscription refusal becomes stale and the next refresh fails with a time-out or
   bad exit, `agr candidates`, `agr candidates --json`, `agr usage show`, `agr plan`, and `agr tui`

@@ -865,6 +865,46 @@ def resolve_user_config_path() -> Path:
     return resolve_path(config_home() / "agroute" / "config.toml", "user config")
 
 
+def resolve_config_selection(
+    config_path=None,
+    *,
+    project=None,
+    include_user_config: bool = True,
+) -> dict:
+    """Resolve absolute project, config, and user-config paths for CLI commands and `Router`."""
+    if config_path is not None and not expand_path(config_path, "config").is_absolute():
+        resolve_path(".", "config", denied_ok=True)
+    selection = {
+        "path": None if config_path is None else expand_path(config_path, "config").absolute(),
+        "project": (
+            None
+            if project is None and config_path is not None
+            else resolve_path(project or ".", "project", denied_ok=True)
+        ),
+    }
+    try:
+        selection["user_config_file"] = resolve_user_config_path()
+    except AgRouteError:
+        if include_user_config:
+            raise
+    return selection
+
+
+def load_cli_config(
+    config_path=None,
+    *,
+    project=None,
+    state_directory=None,
+    include_user_config: bool = True,
+):
+    """Load configuration with the same path resolution as `Router`, without importing `router`."""
+    return load_config(
+        **resolve_config_selection(config_path, project=project, include_user_config=include_user_config),
+        state_directory=state_directory,
+        include_user_config=include_user_config,
+    )
+
+
 def _require_ascii_names(*paths) -> None:
     """Stop where Python would store and compare a path under another name than in a UTF-8 locale."""
     for path in paths:
