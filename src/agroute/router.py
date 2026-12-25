@@ -1865,15 +1865,21 @@ class Router:
             )
             nat_cfg = cfg["native_candidates"]
             cli_cfg = cfg["cli_candidates"]
+            nat_cands = deepcopy(nat_cfg) if nat_cfg else discover_agent_candidates(name, "native", refresh=refresh)
+            cli_cands = (
+                deepcopy(cli_cfg)
+                if cli_cfg
+                else discover_agent_candidates(name, "cli", refresh=refresh and bool(nat_cfg))
+            )
             out[name] = {
                 "enabled": cfg["enabled"],
                 "plan": cfg["plan"],
                 "detected_plan": eff.get("detected_plan"),
                 "effective_plan": effective_plan,
                 "native_source": "configured" if nat_cfg else "discovered",
-                "native_candidates": deepcopy(nat_cfg) if nat_cfg else discover_agent_candidates(name, "native", refresh=refresh),
+                "native_candidates": nat_cands,
                 "cli_source": "configured" if cli_cfg else "discovered",
-                "cli_candidates": deepcopy(cli_cfg) if cli_cfg else discover_agent_candidates(name, "cli", refresh=refresh),
+                "cli_candidates": cli_cands,
                 "models": self._agent_model_quotas(
                     name,
                     cfg,

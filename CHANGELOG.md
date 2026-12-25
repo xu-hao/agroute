@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Start a hanging or failing `agy models` once per command, not up to four times (#388).**
+  `agr models --refresh` waited 60 seconds for a hanging `agy models`, and `agr candidates`,
+  `agr plan` and `agr inventory` 30 seconds; now each waits 15 seconds at most. A failed answer is
+  remembered for 60 seconds in memory only, so the next command tries again.
 - **Do not refuse a route store whose journal disappears while agr checks it (#386).**
   A command could stop with "routes.sqlite3-journal is not a regular file" when another agr command
   finished a write at the same moment. agr now looks at each file of the store once.

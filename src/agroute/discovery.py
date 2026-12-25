@@ -20,6 +20,7 @@ _PAREN_EFFORT = re.compile(r"\(([A-Za-z0-9_-]+)\)\s*$")
 _EFFORT_SUFFIXES = ("low", "medium", "high", "xhigh", "max", "ultra", "standard")
 
 _AGY_CACHE_TTL_SECONDS = 3600.0
+_AGY_FAILURE_TTL_SECONDS = 60.0
 AGY_MODELS_TIMEOUT_SECONDS = 15.0
 _MEM_CACHE: dict[str, tuple[float, list[dict]]] = {}
 
@@ -381,8 +382,11 @@ def discover_agy_cli_candidates(*, refresh: bool = False, timeout: float | None 
     mem_key = str(cache_file or "agy_cli")
     if not refresh and mem_key in _MEM_CACHE:
         ts, cached_list = _MEM_CACHE[mem_key]
-        if now - ts < _AGY_CACHE_TTL_SECONDS and cached_list:
-            return deepcopy(cached_list)
+        if cached_list:
+            if now - ts < _AGY_CACHE_TTL_SECONDS:
+                return deepcopy(cached_list)
+        elif 0 <= now - ts < _AGY_FAILURE_TTL_SECONDS:
+            return []
 
     if not refresh and cache_file is not None and os.path.isfile(cache_file):
         try:
@@ -410,8 +414,10 @@ def discover_agy_cli_candidates(*, refresh: bool = False, timeout: float | None 
             timeout=effective_timeout,
         )
     except (OSError, subprocess.TimeoutExpired):
+        _MEM_CACHE[mem_key] = (time.time(), [])
         return []
     if proc.returncode != 0:
+        _MEM_CACHE[mem_key] = (time.time(), [])
         return []
     candidates = parse_agy_models_output((proc.stdout or "") + "\n" + (proc.stderr or ""))
     if candidates:
@@ -433,6 +439,8 @@ def discover_agy_cli_candidates(*, refresh: bool = False, timeout: float | None 
                 )
             except OSError:
                 pass
+    else:
+        _MEM_CACHE[mem_key] = (time.time(), [])
     return candidates
 
 
