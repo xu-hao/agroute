@@ -39,7 +39,9 @@ from typing import BinaryIO, TypeVar
 from .files import expand_path
 from .proc_locks import ProcLocksSnapshot, lock_held, read_proc_locks
 from .routes import AGENT_EVENT_FORMAT, ScanTime
-from .source_reads import KEPT, SourceReads, _KEPT_LOCK, db_change_stamp, file_stamp, kept, listing
+from .source_reads import (
+    KEPT, SourceReads, _KEPT_LOCK, db_change_stamp, file_stamp, kept, listing, read_kept_file,
+)
 from .validation import format_timestamp
 
 T = TypeVar("T")
@@ -229,28 +231,12 @@ def _highest_numbered_sqlite(directory: Path, pattern: re.Pattern[str]) -> Path 
 
 
 def _file_version_stamp(path: Path, *, head_bytes: int, tail_bytes: int = 0) -> tuple[object, ...] | None:
-    """Capture `(dev, ino, size, mtime_ns, head, tail)` of a regular non-symlink file."""
-    if path.is_symlink() or not path.is_file():
-        return None
-    fd = -1
+    """Capture `(dev, ino, size, mtime_ns, head, tail)` of a regular non-symlink file via a kept descriptor."""
     try:
-        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
-        fd = os.open(path, flags)
-        st = os.fstat(fd)
-        head = os.read(fd, head_bytes) if head_bytes > 0 else b""
-        tail = b""
-        if tail_bytes > 0 and st.st_size > 0:
-            os.lseek(fd, max(0, st.st_size - tail_bytes), os.SEEK_SET)
-            tail = os.read(fd, tail_bytes)
-        return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, head, tail)
+        st, head, tail = read_kept_file(path, head=head_bytes, tail=tail_bytes, follow_symlinks=False)
     except OSError:
         return None
-    finally:
-        if fd >= 0:
-            try:
-                os.close(fd)
-            except OSError:
-                pass
+    return (st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, head, tail)
 
 
 def _sqlite_state_fingerprint(

@@ -22,10 +22,9 @@ import sqlite3
 import stat
 import zlib
 
-# Separate binding so tests monkeypatching route_store.read_regular(path) do not receive limit=.
-from .files import allowed_wait, parse_json, read_regular, read_regular as _read_regular_header
+from .files import allowed_wait, parse_json
 from .observations import label_hint
-from .source_reads import KEPT, db_change_stamp, kept
+from .source_reads import KEPT, db_change_stamp, hold_db_inodes, kept, read_kept_file
 from .validation import AgRouteError, format_timestamp
 
 DATABASE = "routes.sqlite3"
@@ -127,9 +126,19 @@ def writable_store(root: Path) -> bool:
     return not db.exists() or os.access(db, os.W_OK)
 
 
+def _read_db_header(path: Path) -> bytes:
+    """Read the 20-byte SQLite header through a kept descriptor so POSIX locks are not dropped."""
+    return read_kept_file(path, head=20, follow_symlinks=True)[1]
+
+
+# Kept under the historical name so tests monkeypatching `route_store.read_regular(path)` still hook
+# `review_route_records`'s header check without opening and closing the database file.
+read_regular = _read_db_header
+
+
 def uses_wal(path: Path, *, full: bool = False) -> bool:
     """Whether `path`'s SQLite header (bytes 18-19) names write-ahead logging (version 2)."""
-    header = read_regular(path) if full else _read_regular_header(path, limit=20)
+    header = read_regular(path) if full else _read_db_header(path)
     return len(header) >= 20 and 2 in header[18:20]
 
 
@@ -211,40 +220,41 @@ def open_sqlite_readonly(path: Path, *, timeout: float = 30):
             raise RouteStoreError(path.parent, f"{candidate} is not a regular file")
     wal, shm = path.with_name(path.name + "-wal"), path.with_name(path.name + "-shm")
     pre_stamp, uri = None, path.resolve().as_uri() + "?mode=ro"
-    try:
-        if uses_wal(path):
-            has_wal, has_shm = wal.is_symlink() or wal.exists(), shm.is_symlink() or shm.exists()
-            if has_wal != has_shm:
-                raise RouteStoreError(path.parent, f"{path} has only one write-ahead sidecar and cannot be read without writing")
-            if not has_wal:
-                pre_stamp = db_change_stamp(path)
-                if pre_stamp is None:
-                    raise RouteStoreError(path.parent, f"{path} uses write-ahead logging and cannot be read without writing")
-                uri += "&immutable=1"
-        connection = sqlite3.connect(uri, uri=True, timeout=timeout, isolation_level=None)
-    except (sqlite3.Error, OSError) as exc:
-        raise RouteStoreError(path.parent, exc) from exc
-    completed = False
-    try:
-        connection.execute(f"PRAGMA busy_timeout = {round(timeout * 1000)}")
-        yield connection
-        completed = True
-    except sqlite3.Error as exc:
-        raise RouteStoreError(path.parent, exc) from exc
-    finally:
-        connection.close()
-        if (
-            completed
-            and pre_stamp is not None
-            and (
-                db_change_stamp(path) != pre_stamp
-                or wal.is_symlink()
-                or wal.exists()
-                or shm.is_symlink()
-                or shm.exists()
-            )
-        ):
-            raise RouteStoreError(path.parent, f"{path} changed while reading in write-ahead logging mode")
+    with hold_db_inodes(path):
+        try:
+            if uses_wal(path):
+                has_wal, has_shm = wal.is_symlink() or wal.exists(), shm.is_symlink() or shm.exists()
+                if has_wal != has_shm:
+                    raise RouteStoreError(path.parent, f"{path} has only one write-ahead sidecar and cannot be read without writing")
+                if not has_wal:
+                    pre_stamp = db_change_stamp(path)
+                    if pre_stamp is None:
+                        raise RouteStoreError(path.parent, f"{path} uses write-ahead logging and cannot be read without writing")
+                    uri += "&immutable=1"
+            connection = sqlite3.connect(uri, uri=True, timeout=timeout, isolation_level=None)
+        except (sqlite3.Error, OSError) as exc:
+            raise RouteStoreError(path.parent, exc) from exc
+        completed = False
+        try:
+            connection.execute(f"PRAGMA busy_timeout = {round(timeout * 1000)}")
+            yield connection
+            completed = True
+        except sqlite3.Error as exc:
+            raise RouteStoreError(path.parent, exc) from exc
+        finally:
+            connection.close()
+            if (
+                completed
+                and pre_stamp is not None
+                and (
+                    db_change_stamp(path) != pre_stamp
+                    or wal.is_symlink()
+                    or wal.exists()
+                    or shm.is_symlink()
+                    or shm.exists()
+                )
+            ):
+                raise RouteStoreError(path.parent, f"{path} changed while reading in write-ahead logging mode")
 
 
 def review_route_records(root: Path) -> tuple[list[dict], int]:
@@ -282,8 +292,9 @@ def _roll_back_killed_write(root: Path, exc: sqlite3.OperationalError) -> bool:
         raise RouteStoreError(root, (
             f"a killed command left an unfinished change, and agr needs to write in {root} to undo it"
         )) from exc
-    uri = (root / DATABASE).resolve().as_uri() + "?mode=rw"
-    with closing(sqlite3.connect(uri, uri=True, timeout=allowed_wait(30))) as db:
+    db_path = root / DATABASE
+    uri = db_path.resolve().as_uri() + "?mode=rw"
+    with hold_db_inodes(db_path), closing(sqlite3.connect(uri, uri=True, timeout=allowed_wait(30))) as db:
         db.execute("SELECT count(*) FROM sqlite_master").fetchone()
     return True
 
@@ -352,17 +363,19 @@ def _connect(root: Path, *, writable: bool, repair: bool = True, wait: float = 3
         if _is_non_regular_file(candidate):
             raise RouteStoreError(root, f"{candidate} is not a regular file")
     root.mkdir(parents=True, exist_ok=True)
-    try:
-        connection = sqlite3.connect(root / DATABASE, timeout=timeout, isolation_level=None)
-    except sqlite3.Error as exc:
-        raise RouteStoreError(root, exc) from exc
-    try:
-        connection.execute(f"PRAGMA busy_timeout = {round(timeout * 1000)}")
-        yield connection
-    except sqlite3.Error as exc:
-        raise RouteStoreError(root, exc) from exc
-    finally:
-        connection.close()
+    db_path = root / DATABASE
+    with hold_db_inodes(db_path):
+        try:
+            connection = sqlite3.connect(db_path, timeout=timeout, isolation_level=None)
+        except sqlite3.Error as exc:
+            raise RouteStoreError(root, exc) from exc
+        try:
+            connection.execute(f"PRAGMA busy_timeout = {round(timeout * 1000)}")
+            yield connection
+        except sqlite3.Error as exc:
+            raise RouteStoreError(root, exc) from exc
+        finally:
+            connection.close()
 
 
 def _decode(payload):
