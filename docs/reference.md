@@ -815,15 +815,17 @@ partial or failed report keeps existing valid tiers. `agr usage clear` (with `--
 or across all agents) also removes the cleared agent entries from the shared live usage cache
 (`$XDG_DATA_HOME/agroute/live_usage_cache.json`).
 
-Concurrent `agr` commands for the same agent, login, and project share one usage check using a
-`flock` lock file next to `live_usage_cache.json`; without a shared cache or when the lock file
-cannot be opened or is not a regular file, each command checks without locking. Waiting callers
-reuse fresh evidence or a final failure recorded by the holder when it finishes, and print one
-short notice on stderr after waiting longer than two seconds (never on stdout, and not from hooks
-or `agr tui`). If the holder is killed, fails before finishing, or hangs past the wait limit (the
-sum of the needed agents' probe bounds plus 10 seconds), waiters make their own check. Explicit
-`agr usage probe` always runs a new check after any in-flight one finishes, and separate projects
-do not wait for each other.
+Concurrent `agr` commands for the same agent, login, and project share one usage check using
+mode `0600` `flock` lock files next to `live_usage_cache.json`. Waiters poll without holding
+any lock and reuse fresh evidence or a final failure record as soon as a holder finishes, printing
+one short notice on stderr after waiting longer than two seconds (never on stdout, and not from
+hooks or `agr tui`). A failure caused by the settings of the other command is shared too. If the
+holder is killed, fails before finishing, or hangs past the wait limit (the sum of the needed
+agents' probe bounds plus 10 seconds), waiters make their own check. Without a shared cache or
+when a lock file cannot be opened for writing or is not a regular file, each command checks
+without locking. Explicit `agr usage probe` waits for any in-flight check and always runs a new
+one afterward, and separate projects do not wait for each other. The small lock files stay after
+commands finish.
 
 A refresh has at most two attempts, each bounded to 15 seconds for a custom `usage_probe_cmd`,
 Codex RPC, or Antigravity `/usage` probe; the built-in Claude `/usage` probe and the Claude

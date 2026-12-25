@@ -17,10 +17,6 @@ import time
 
 from .validation import AgRouteError
 
-
-class LockTimeoutError(AgRouteError):
-    """Raised when waiting for an exclusive file lock exceeds its time limit."""
-
 # The name `atomic_write` gives its temporary file. A killed process can leave one; nothing reads it.
 TEMPORARY_NAME = re.compile(r"tmp[a-z0-9_]{8}")
 JSON_DEPTH = 100  # far more than agroute writes, and far less than Python can read
@@ -79,28 +75,22 @@ def allowed_wait(seconds) -> float:
 
 
 @contextmanager
-def locked(handle, path, seconds=None, *, on_wait=None, notify_after=None):
+def locked(handle, path, seconds=None):
     """Hold the exclusive lock of an open lock file. The wait for another holder ends with an error."""
     info = os.fstat(handle.fileno())
     key, thread = (info.st_dev, info.st_ino), threading.get_ident()
     if _HELD_LOCKS.get(key) == thread:
         # Waiting would never end: this very command holds the lock under another name.
         raise AgRouteError(f"{path} is the same file as another lock file that this command holds; delete it and try again")
-    start = time.monotonic()
-    give_up = start + allowed_wait(LOCK_SECONDS if seconds is None else seconds)
+    give_up = time.monotonic() + allowed_wait(LOCK_SECONDS if seconds is None else seconds)
     pause = 0.002
-    notified = False
     while True:
         try:
             fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
             break
         except BlockingIOError:
-            now = time.monotonic()
-            if on_wait is not None and notify_after is not None and not notified and now - start >= notify_after:
-                notified = True
-                on_wait()
-            if now > give_up:
-                raise LockTimeoutError(f"another process holds {path}; try again when it has ended") from None
+            if time.monotonic() > give_up:
+                raise AgRouteError(f"another process holds {path}; try again when it has ended") from None
             time.sleep(pause)
             pause = min(pause * 2, 0.05)
     _HELD_LOCKS[key] = thread
@@ -109,6 +99,8 @@ def locked(handle, path, seconds=None, *, on_wait=None, notify_after=None):
     finally:
         _HELD_LOCKS.pop(key, None)
         fcntl.flock(handle, fcntl.LOCK_UN)
+
+from .validation import AgRouteError
 
 
 def expand_path(path, setting: str, *, base=None) -> Path:

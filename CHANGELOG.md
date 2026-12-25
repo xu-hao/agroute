@@ -5,11 +5,11 @@
 - **Share one usage check across concurrent `agr` processes (#361).**
   Concurrent `agr` commands for the same agent, login, and project now share one usage check and
   reuse its final result or failure reason.
-  After waiting longer than two seconds, `agr` prints one short line on stderr (not on stdout,
+  After waiting longer than two seconds, `agr` prints one short line on stderr (never on stdout,
   and not from hooks or `agr tui`).
-  If the other command is killed, hangs past the wait limit, or no shared cache lock can be used,
-  the waiter checks for itself.
-  Explicit `agr usage probe` always runs a new check after any in-flight one finishes.
+  If the other command is killed, hangs past the wait limit, or no lock file can be used, the
+  waiter checks for itself, and explicit `agr usage probe` always runs a new check after any
+  in-flight one finishes.
 - **Name a stale subscription refusal together with the failed refresh (#360).**
   When a stored subscription refusal becomes stale and the next refresh fails with a time-out or
   bad exit, `agr candidates`, `agr candidates --json`, `agr usage show`, `agr plan`, and `agr tui`

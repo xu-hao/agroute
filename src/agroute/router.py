@@ -715,11 +715,13 @@ class Router:
                 reason, scoped_only = _refresh_trigger(name, store["agents"][name], cfg, _now_utc(now))
                 if reason is None:
                     continue
-                with _acquire_usage_probe_locks(self.config, [name], notify_wait=False) as locks:
+                with _acquire_usage_probe_locks(
+                    self.config, [name], notify_wait=False, final_only=False, now=now
+                ) as locks:
                     now_dt = _now_utc(now)
                     store = read_store(self.config, now_dt)
                     reason, scoped_only = _refresh_trigger(name, store["agents"][name], cfg, now_dt)
-                    if reason is None or locks.reused_failure(name, final_only=False) is not None:
+                    if reason is None or locks.reused_failure(name) is not None:
                         continue
                     try:
                         probe_usage(self.config, name, now=now, contained=scoped_only, _probe_locked=True)

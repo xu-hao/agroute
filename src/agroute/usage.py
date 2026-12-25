@@ -4,6 +4,7 @@ from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+import fcntl
 import hashlib
 import inspect
 import json
@@ -20,7 +21,7 @@ import uuid
 
 from .adapters import get_adapter
 from .discovery import _claude_home, _codex_home
-from .files import LockTimeoutError, atomic_write, locked, parse_json, read_regular, spool_root, waiting_at_most
+from .files import atomic_write, locked, parse_json, read_regular, spool_root
 from .source_reads import file_stamp, kept
 from .route_store import append_route_records, read_reservation_snapshot
 from .state import StoreWriteError, _is_writable_dir, check, claim, identity_locked, store_write_error
@@ -673,30 +674,25 @@ def _probe_wait_seconds(config, agent_name: str) -> float:
 
 
 def _open_usage_probe_lock(lock_path: Path | None):
-    """Open a regular lock file without blocking on FIFOs/devices or following symlinks."""
+    """Open a writable regular lock file (mode 0600) without blocking or following symlinks."""
     if lock_path is None:
-        return None, False
+        return None
     with suppress(OSError):
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-    base_flags = os.O_NONBLOCK | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
-    writable = True
+    flags = os.O_CREAT | os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
     try:
-        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | base_flags, 0o666)
+        fd = os.open(lock_path, flags, 0o600)
     except OSError:
-        writable = False
-        try:
-            fd = os.open(lock_path, os.O_RDONLY | base_flags)
-        except OSError:
-            return None, False
+        return None
     try:
         if not stat.S_ISREG(os.fstat(fd).st_mode):
             os.close(fd)
-            return None, False
-        return os.fdopen(fd, "rb"), writable
+            return None
+        return os.fdopen(fd, "rb")
     except OSError:
         with suppress(OSError):
             os.close(fd)
-        return None, False
+        return None
 
 
 def _read_lock_record(handle) -> dict:
@@ -704,7 +700,7 @@ def _read_lock_record(handle) -> dict:
         fd = handle.fileno()
         os.lseek(fd, 0, os.SEEK_SET)
         data = os.read(fd, 65536)
-        obj = json.loads(data.decode("utf-8"))
+        obj = parse_json(data.decode("utf-8"))
         return obj if isinstance(obj, dict) else {}
     except (OSError, ValueError):
         return {}
@@ -731,77 +727,139 @@ def _emit_wait_notice(agent_name: str) -> None:
 
 
 class _UsageProbeLocks:
-    def __init__(self, entries: dict[str, tuple]):
-        self._entries = entries
+    def __init__(self, handles: dict[str, object], shared_failures: dict[str, str]):
+        self._handles = handles
+        self.shared_failures = shared_failures
 
-    def reused_failure(self, name: str, *, final_only: bool) -> str | None:
-        entry = self._entries.get(name)
-        if entry is None:
-            return None
-        _handle, _writable, before_id, after = entry
-        after_id = after.get("id")
-        failure = after.get("failure")
-        if not isinstance(after_id, str) or not after_id or after_id == before_id:
-            return None
-        if not isinstance(failure, str) or not failure:
-            return None
-        if final_only and after.get("final") is not True:
-            return None
-        return failure
+    def is_locked(self, name: str) -> bool:
+        return name in self._handles
+
+    def reused_failure(self, name: str) -> str | None:
+        return self.shared_failures.get(name)
 
     def write_result(self, name: str, failure: str | None, *, final: bool) -> None:
-        entry = self._entries.get(name)
-        if entry is None:
-            return
-        handle, writable, _before_id, _after = entry
-        if writable:
+        handle = self._handles.get(name)
+        if handle is not None:
             _write_lock_record(handle, failure, final=final)
 
 
+def _unlock_and_remove(handles: dict[str, object], locked_names: list[str], name: str) -> None:
+    if name in locked_names:
+        with suppress(OSError):
+            fcntl.flock(handles[name], fcntl.LOCK_UN)
+        locked_names.remove(name)
+
+
 @contextmanager
-def _acquire_usage_probe_locks(config, agents, *, notify_wait: bool = True):
+def _acquire_usage_probe_locks(
+    config,
+    agents,
+    *,
+    notify_wait: bool = True,
+    accept_results: bool = True,
+    final_only: bool = True,
+    host=None,
+    now=None,
+    pending_refresh=None,
+):
     ordered = sorted(set(agents))
     total_wait = sum(_probe_wait_seconds(config, name) for name in ordered) + PROBE_WAIT_BUFFER_SECONDS
+    start = time.monotonic()
+    give_up = start + total_wait
     should_notify = notify_wait and os.environ.get("AGROUTE_IN_PRE_PLAN") != "1"
-    notified = [False]
-    entries: dict[str, tuple] = {}
-    cms = []
-    handles = []
+    notified = False
+
+    # 1. Open every due agent's lock file and read its record id before any lock attempt.
+    handles: dict[str, object] = {}
+    before_ids: dict[str, str | None] = {}
+    for name in ordered:
+        handle = _open_usage_probe_lock(_usage_probe_lock_path(config, name))
+        if handle is not None:
+            handles[name] = handle
+            before_ids[name] = _read_lock_record(handle).get("id")
+
+    remaining = list(handles.keys())
+    locked_names: list[str] = []
+    shared_failures: dict[str, str] = {}
     try:
-        with waiting_at_most(total_wait):
-            for name in ordered:
-                lock_path = _usage_probe_lock_path(config, name)
-                handle, writable = _open_usage_probe_lock(lock_path)
-                if handle is None:
-                    continue
-                before_id = _read_lock_record(handle).get("id")
-
-                def _notify(agent_name=name):
-                    if not notified[0]:
-                        notified[0] = True
-                        _emit_wait_notice(agent_name)
-
-                cm = locked(
-                    handle,
-                    lock_path,
-                    seconds=total_wait,
-                    on_wait=_notify if should_notify else None,
-                    notify_after=PROBE_WAIT_NOTICE_SECONDS if should_notify else None,
-                )
+        # 2. Poll without holding locks while waiting, inspecting every remaining record each round.
+        while remaining:
+            taken: list[str] = []
+            busy = False
+            for name in list(remaining):
                 try:
-                    cm.__enter__()
-                except (LockTimeoutError, OSError):
-                    handle.close()
+                    fcntl.flock(handles[name], fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    busy = True
+                    break
+                except OSError:
+                    remaining.remove(name)
+                    with suppress(OSError):
+                        handles.pop(name).close()
                     continue
-                cms.append(cm)
-                handles.append(handle)
-                entries[name] = (handle, writable, before_id, _read_lock_record(handle))
-        yield _UsageProbeLocks(entries)
+                taken.append(name)
+            if busy:
+                for name in reversed(taken):
+                    with suppress(OSError):
+                        fcntl.flock(handles[name], fcntl.LOCK_UN)
+            else:
+                locked_names = taken
+
+            if accept_results:
+                check_store = False
+                for name in list(remaining):
+                    rec = _read_lock_record(handles[name])
+                    rec_id = rec.get("id")
+                    if not isinstance(rec_id, str) or not rec_id or rec_id == before_ids[name]:
+                        continue
+                    failure = rec.get("failure")
+                    is_final = rec.get("final") is True
+                    if isinstance(failure, str) and failure:
+                        if not final_only or is_final:
+                            shared_failures[name] = failure
+                            _unlock_and_remove(handles, locked_names, name)
+                            remaining.remove(name)
+                        continue
+                    if failure is None and is_final:
+                        before_ids[name] = rec_id
+                        check_store = True
+                if check_store:
+                    now_dt = _now_utc(now)
+                    if pending_refresh is not None:
+                        pending_refresh.reload_if_unmodified(config, now_dt)
+                    store = read_store(config, now_dt) if pending_refresh is None else pending_refresh.store
+                    for name in list(remaining):
+                        cfg, state = config.agents[name], store["agents"][name]
+                        still_due = (
+                            cfg["enabled"]
+                            and not _fresh_global_block(state, cfg, now_dt, agent_name=name)
+                            and _refresh_trigger(name, state, cfg, now_dt, is_host=(name == host))[0] is not None
+                        )
+                        if not still_due:
+                            _unlock_and_remove(handles, locked_names, name)
+                            remaining.remove(name)
+
+            if not remaining or (not busy and all(name in locked_names for name in remaining)):
+                break
+            now_mono = time.monotonic()
+            if should_notify and not notified and now_mono - start >= PROBE_WAIT_NOTICE_SECONDS:
+                notified = True
+                _emit_wait_notice(remaining[0])
+            if now_mono > give_up:
+                for name in reversed(locked_names):
+                    with suppress(OSError):
+                        fcntl.flock(handles[name], fcntl.LOCK_UN)
+                locked_names = []
+                break
+            time.sleep(0.05)
+
+        held = {name: handles[name] for name in locked_names}
+        yield _UsageProbeLocks(held, shared_failures)
     finally:
-        for cm in reversed(cms):
+        for name in reversed(locked_names):
             with suppress(OSError):
-                cm.__exit__(None, None, None)
-        for handle in reversed(handles):
+                fcntl.flock(handles[name], fcntl.LOCK_UN)
+        for handle in handles.values():
             with suppress(OSError):
                 handle.close()
 
@@ -2034,14 +2092,16 @@ def ensure_fresh_usage(config, targets, *, host=None, now=None, pending_refresh=
             config, names, host=host, now=now, pending_refresh=pending_refresh,
             attempts=dict.fromkeys(names, 0), failures={},
         )
-    with _acquire_usage_probe_locks(config, due) as locks:
+    with _acquire_usage_probe_locks(
+        config, due, final_only=True, host=host, now=now, pending_refresh=pending_refresh
+    ) as locks:
         if pending_refresh is not None:
             pending_refresh.reload_if_unmodified(config, _now_utc(now))
         attempts = dict.fromkeys(names, 0)
         failures = {}
         reused = set()
         for name in due:
-            shared = locks.reused_failure(name, final_only=True)
+            shared = locks.reused_failure(name)
             if shared is not None:
                 attempts[name] = REFRESH_ATTEMPTS
                 failures[name] = shared
@@ -2055,7 +2115,7 @@ def ensure_fresh_usage(config, targets, *, host=None, now=None, pending_refresh=
         finally:
             _IN_REFRESH_LOOP.reset(token)
         for name in due:
-            if name not in reused:
+            if name not in reused and locks.is_locked(name):
                 locks.write_result(name, failures.get(name), final=True)
         return final_store, failures
 
@@ -4225,14 +4285,15 @@ def probe_usage(
                 contained=contained, host=host, single_agent=(agent is not None),
             )
             continue
-        with _acquire_usage_probe_locks(config, [name]) as locks:
+        with _acquire_usage_probe_locks(config, [name], accept_results=False) as locks:
             try:
                 _probe_one_agent(
                     config, name, results, now=now, pending_refresh=pending_refresh,
                     contained=contained, host=host, single_agent=(agent is not None),
                 )
             finally:
-                locks.write_result(name, None, final=True)
+                if locks.is_locked(name):
+                    locks.write_result(name, None, final=True)
     return results
 
 

@@ -118,11 +118,16 @@ def _write_fake_claude(
         else ""
     )
     if mode == "auth_expired":
+        auth_marker = f"    {marker}" if marker else ""
         action = (
             "if argv[:2] == ['auth', 'status']:\n"
+            f"    with open({str(count_file)!r}, 'a', encoding='utf-8') as f:\n"
+            "        f.write(f'{time.monotonic():.6f}\\n')\n"
+            f"{auth_marker}"
             "    if '--text' in argv:\n"
             "        print('Login expired')\n"
             "    else:\n"
+            f"        time.sleep({sleep_seconds})\n"
             "        print(json.dumps({'loggedIn': False, 'authMethod': 'claude.ai'}))\n"
             "    sys.exit(0)\n"
         )
@@ -257,6 +262,7 @@ def test_four_concurrent_candidates_match_single_command(tmp_path: Path, mode: s
 
     expected_calls = _count_lines(single_calls)
     actual_calls = _count_lines(quad_calls)
+    assert expected_calls > 0, f"{mode}: single command did not record any calls"
     assert actual_calls == expected_calls, f"{mode}: expected {expected_calls} call(s), got {actual_calls}"
     for (out, err), rc in results:
         assert rc == solo.returncode, f"{mode}: rc {rc} != {solo.returncode}, err={err}"
@@ -863,15 +869,38 @@ def test_explicit_usage_probe_runs_after_in_flight_and_writes_no_failure(tmp_pat
     proj = tmp_path / "proj"
     _init_project(proj)
     calls = tmp_path / "calls.txt"
+    finished = tmp_path / "finished.txt"
     marker = tmp_path / "started.txt"
-    _write_fake_claude(tmp_path / "bin", calls, mode="fail", sleep_seconds=1.0, marker_file=marker)
+    script_body = (
+        "import json, sys, time\n"
+        "from pathlib import Path\n"
+        "argv = sys.argv[1:]\n"
+        "if argv[:2] == ['auth', 'status']:\n"
+        "    print(json.dumps({'loggedIn': True, 'authMethod': 'claude.ai', 'subscriptionType': 'pro'}))\n"
+        "    sys.exit(0)\n"
+        f"cf = Path({str(calls)!r})\n"
+        f"ff = Path({str(finished)!r})\n"
+        "with cf.open('a', encoding='utf-8') as f:\n"
+        "    f.write(f'{time.monotonic():.6f}\\n')\n"
+        "n = len(cf.read_text(encoding='utf-8').splitlines())\n"
+        f"Path({str(marker)!r}).write_text('1\\n', encoding='utf-8')\n"
+        "time.sleep(1.0)\n"
+        "if n <= 2:\n"
+        "    if n == 2:\n"
+        "        ff.write_text(f'{time.monotonic():.6f}\\n', encoding='utf-8')\n"
+        "    sys.stderr.write('simulated failure\\n')\n"
+        "    sys.exit(1)\n"
+        "sys.stderr.write('explicit failure\\n')\n"
+        "sys.exit(1)\n"
+    )
+    _write_fake_claude(tmp_path / "bin", calls, script_body=script_body)
     env = _isolated_env(tmp_path, tmp_path / "bin")
 
     p1 = subprocess.Popen(
         [_agr_bin(), "candidates", "--host", "claude", "--json"],
         cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
-    dl = time.monotonic() + 10.0
+    dl = time.monotonic() + 15.0
     while not marker.exists():
         assert time.monotonic() < dl
         time.sleep(0.05)
@@ -881,11 +910,12 @@ def test_explicit_usage_probe_runs_after_in_flight_and_writes_no_failure(tmp_pat
         [_agr_bin(), "usage", "probe", "--agent", "claude"],
         cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
-    p1.communicate(timeout=20)
-    explicit.communicate(timeout=20)
+    p1.communicate(timeout=30)
+    explicit.communicate(timeout=30)
     stamps = [float(x) for x in calls.read_text(encoding="utf-8").splitlines()]
     assert len(stamps) == 3, f"expected candidates (2 calls) + explicit probe (1 call) = 3, got {stamps}"
     assert stamps[2] >= called_at
+    assert stamps[2] >= float(finished.read_text(encoding="utf-8").strip()), "explicit probe started before holder finished"
 
 
 def test_different_claude_logins_do_not_share_lock_or_values(tmp_path: Path) -> None:
@@ -917,6 +947,36 @@ def test_different_claude_logins_do_not_share_lock_or_values(tmp_path: Path) -> 
     cl = json.loads(shown.stdout)["agents"]["claude"]
     assert cl["session_5h"]["used_pct"] == 88.0
     assert cl["weekly_7d"]["used_pct"] == 88.0
+
+    # Concurrent Claude logins on the same project/spool do not share a check.
+    conc_claude = tmp_path / "conc_claude"
+    _init_project(conc_claude)
+    cc_calls = tmp_path / "cc_calls.txt"
+    cc_spool = tmp_path / "cc_spool"
+    _write_fake_claude(tmp_path / "cc_bin", cc_calls, sleep_seconds=1.5)
+    cc_env1 = _isolated_env(tmp_path / "cc1", tmp_path / "cc_bin", state_dir=tmp_path / "cc_state", spool_dir=cc_spool)
+    cc_env2 = _isolated_env(tmp_path / "cc2", tmp_path / "cc_bin", state_dir=tmp_path / "cc_state", spool_dir=cc_spool)
+    cc_env2["XDG_DATA_HOME"] = cc_env1["XDG_DATA_HOME"]
+    p1 = subprocess.Popen([_agr_bin(), "candidates", "--host", "claude", "--json"], cwd=conc_claude, env=cc_env1, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    p2 = subprocess.Popen([_agr_bin(), "candidates", "--host", "claude", "--json"], cwd=conc_claude, env=cc_env2, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    p1.communicate(timeout=30)
+    p2.communicate(timeout=30)
+    assert _count_lines(cc_calls) == 2, f"expected 2 concurrent claude checks for different logins, got {_count_lines(cc_calls)}"
+
+    # Concurrent CODEX_HOME folders on the same project/spool do not share a check.
+    conc_codex = tmp_path / "conc_codex"
+    _init_project(conc_codex, claude_candidates=False, enable_codex=True)
+    cx_calls = tmp_path / "cx_calls.txt"
+    cx_spool = tmp_path / "cx_spool"
+    _write_fake_codex(tmp_path / "cx_bin", cx_calls, sleep_seconds=1.5)
+    cx_env1 = _isolated_env(tmp_path / "cx1", tmp_path / "cx_bin", state_dir=tmp_path / "cx_state", spool_dir=cx_spool)
+    cx_env2 = _isolated_env(tmp_path / "cx2", tmp_path / "cx_bin", state_dir=tmp_path / "cx_state", spool_dir=cx_spool)
+    cx_env2["XDG_DATA_HOME"] = cx_env1["XDG_DATA_HOME"]
+    p1 = subprocess.Popen([_agr_bin(), "candidates", "--host", "codex", "--json"], cwd=conc_codex, env=cx_env1, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    p2 = subprocess.Popen([_agr_bin(), "candidates", "--host", "codex", "--json"], cwd=conc_codex, env=cx_env2, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+    p1.communicate(timeout=30)
+    p2.communicate(timeout=30)
+    assert _count_lines(cx_calls) == 2, f"expected 2 concurrent codex checks for different CODEX_HOME, got {_count_lines(cx_calls)}"
 
 
 def test_sigint_while_waiting_ends_immediately_and_wait_notice_on_stderr(tmp_path: Path) -> None:
@@ -972,3 +1032,200 @@ def test_sigint_while_waiting_ends_immediately_and_wait_notice_on_stderr(tmp_pat
     finally:
         os.kill(holder2.pid, signal.SIGKILL)
         holder2.wait(timeout=5)
+
+
+def test_two_due_agents_share_second_agent_failure(tmp_path: Path) -> None:
+    proj = tmp_path / "proj"
+    _init_project(proj, enable_codex=True)
+    claude_calls = tmp_path / "claude_calls.txt"
+    codex_calls = tmp_path / "codex_calls.txt"
+    _write_fake_claude(tmp_path / "bin", claude_calls, sleep_seconds=1.5)
+    # Fake codex always fails after a short delay (2 attempts per holder).
+    codex_script = tmp_path / "bin" / "codex"
+    codex_script.write_text(
+        f"#!{sys.executable}\n"
+        "import sys, time\n"
+        f"open({str(codex_calls)!r}, 'a', encoding='utf-8').write(f'{{time.monotonic():.6f}}\\n')\n"
+        "time.sleep(1.5)\n"
+        "sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    codex_script.chmod(0o755)
+    env = _isolated_env(tmp_path, tmp_path / "bin")
+
+    t0 = time.monotonic()
+    procs = [
+        subprocess.Popen(
+            [_agr_bin(), "candidates", "--host", "claude", "--json"],
+            cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        for _ in range(4)
+    ]
+    results = [(p.communicate(timeout=45), p.returncode) for p in procs]
+    elapsed = time.monotonic() - t0
+
+    assert _count_lines(claude_calls) == 1, f"expected 1 claude call, got {_count_lines(claude_calls)}"
+    assert _count_lines(codex_calls) == 2, f"expected 2 codex calls (1 holder x 2 attempts), got {_count_lines(codex_calls)}"
+    assert elapsed < 10.0, f"waiters did not share second agent's failure: elapsed={elapsed:.2f}s"
+    for (out, err), rc in results:
+        assert rc == 0, err
+        payload = json.loads(out)
+        assert [c["agent"] for c in payload["candidates"]] == ["claude"]
+        assert any(e["agent"] == "codex" for e in payload["excluded"])
+
+
+def test_waiter_takes_first_tui_timeout_even_when_tui_reacquires_lock(tmp_path: Path, monkeypatch) -> None:
+    from agroute import usage as usage_mod
+    from agroute.adapters import get_adapter
+    from agroute.router import Router
+    from agroute.validation import AgRouteProbeTimeoutError
+
+    proj = tmp_path / "proj"
+    _init_project(proj)
+    env = _isolated_env(tmp_path, tmp_path / "bin")
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+
+    stop_tui = threading.Event()
+    tui_checks = []
+    tui_started = threading.Event()
+    first_done = threading.Event()
+
+    def slow_timeout_probe(cwd, now=None):
+        n = len(tui_checks) + 1
+        tui_checks.append(n)
+        tui_started.set()
+        time.sleep(0.5 if n == 1 else 2.0)
+        if n == 1:
+            first_done.set()
+        raise AgRouteProbeTimeoutError(f"usage probe: claude /usage timed out (call {n})")
+
+    monkeypatch.setattr(get_adapter("claude"), "probe_usage", slow_timeout_probe)
+
+    def tui_loop():
+        while not stop_tui.is_set() and len(tui_checks) < 4:
+            Router(project=proj).tui_probe(manual=False)
+
+    t_tui = threading.Thread(target=tui_loop, daemon=True)
+    t_tui.start()
+    assert tui_started.wait(timeout=5)
+
+    # Hold the command inside a real Router.candidates call while tui loops and immediately re-acquires the lock.
+    t0 = time.monotonic()
+    res_err = []
+    try:
+        Router(project=proj).candidates(host="claude")
+    except Exception as exc:
+        res_err.append(str(exc))
+    elapsed = time.monotonic() - t0
+    stop_tui.set()
+    t_tui.join(timeout=5)
+
+    assert res_err, "expected candidates to fail with the first TUI timeout"
+    assert "call 1" in res_err[0], f"waiter did not take the first TUI result: {res_err[0]}"
+    assert elapsed < 3.0, f"waiter waited past the first TUI result: {elapsed:.2f}s (tui_checks={len(tui_checks)})"
+
+
+def test_old_failure_in_lock_record_is_not_reused_by_later_command(tmp_path: Path) -> None:
+    proj = tmp_path / "proj"
+    _init_project(proj)
+    calls = tmp_path / "calls.txt"
+    _write_fake_claude(tmp_path / "bin", calls, mode="fail", sleep_seconds=0.05)
+    env = _isolated_env(tmp_path, tmp_path / "bin")
+
+    r1 = subprocess.run(
+        [_agr_bin(), "candidates", "--host", "claude", "--json"],
+        cwd=proj, env=env, capture_output=True, text=True, timeout=20,
+    )
+    assert r1.returncode == 1
+    assert _count_lines(calls) == 2
+
+    # A second command started after the first ended must NOT reuse the old lock failure.
+    r2 = subprocess.run(
+        [_agr_bin(), "candidates", "--host", "claude", "--json"],
+        cwd=proj, env=env, capture_output=True, text=True, timeout=20,
+    )
+    assert r2.returncode == 1
+    assert _count_lines(calls) == 4, f"expected later command to run its own check, got {_count_lines(calls)}"
+
+
+def test_no_wait_notice_from_hook_or_tui(tmp_path: Path, monkeypatch, capsys) -> None:
+    import fcntl
+    from agroute import usage as usage_mod
+    from agroute.config import load_config
+    from agroute.router import Router
+
+    proj = tmp_path / "proj"
+    _init_project(proj)
+    env = _isolated_env(tmp_path, tmp_path / "bin")
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    cfg = load_config(project=proj)
+    lock_path = usage_mod._usage_probe_lock_path(cfg, "claude")
+    assert lock_path is not None
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+
+    holder = subprocess.Popen(
+        [
+            sys.executable, "-c",
+            f"import fcntl, time; f=open({str(lock_path)!r}, 'a+b'); fcntl.flock(f, fcntl.LOCK_EX); time.sleep(2.6)",
+        ]
+    )
+    try:
+        time.sleep(0.2)
+        monkeypatch.setenv("AGROUTE_IN_PRE_PLAN", "1")
+        with usage_mod._acquire_usage_probe_locks(cfg, ["claude"]):
+            pass
+        assert capsys.readouterr().err == ""
+    finally:
+        holder.terminate()
+        holder.wait(timeout=5)
+
+    holder2 = subprocess.Popen(
+        [
+            sys.executable, "-c",
+            f"import fcntl, time; f=open({str(lock_path)!r}, 'a+b'); fcntl.flock(f, fcntl.LOCK_EX); time.sleep(2.6)",
+        ]
+    )
+    try:
+        time.sleep(0.2)
+        monkeypatch.delenv("AGROUTE_IN_PRE_PLAN", raising=False)
+        Router(project=proj).tui_probe(manual=False)
+        assert capsys.readouterr().err == ""
+    finally:
+        holder2.terminate()
+        holder2.wait(timeout=5)
+
+
+def test_lock_file_mode_0600_readonly_skipped_and_deep_json_ignored(tmp_path: Path, monkeypatch) -> None:
+    import stat
+    from agroute import usage as usage_mod
+    from agroute.config import load_config
+
+    proj = tmp_path / "proj"
+    _init_project(proj)
+    env = _isolated_env(tmp_path, tmp_path / "bin")
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    cfg = load_config(project=proj)
+    lock_path = usage_mod._usage_probe_lock_path(cfg, "claude")
+    assert lock_path is not None
+
+    with usage_mod._acquire_usage_probe_locks(cfg, ["claude"]) as locks:
+        assert locks.is_locked("claude")
+    mode = stat.S_IMODE(lock_path.stat().st_mode)
+    assert mode == 0o600, f"expected 0600 lock file mode, got {oct(mode)}"
+
+    # Deeply nested JSON counts as unreadable.
+    deep = "[" * 150 + "]" * 150
+    lock_path.write_text(deep, encoding="utf-8")
+    with lock_path.open("rb") as fh:
+        assert usage_mod._read_lock_record(fh) == {}
+
+    # Read-only lock file cannot be opened for writing -> do not lock at all.
+    lock_path.chmod(0o444)
+    try:
+        with usage_mod._acquire_usage_probe_locks(cfg, ["claude"]) as locks:
+            assert not locks.is_locked("claude")
+    finally:
+        lock_path.chmod(0o600)
