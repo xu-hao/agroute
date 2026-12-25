@@ -1534,8 +1534,6 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
         if bucket["route_id"] is None and route_id is not None:
             bucket["route_id"] = route_id
             bucket["route_from_first_message"] = rec.get("route_source") == "first_message"
-        elif route_id is not None and route_id == bucket["route_id"] and rec.get("route_source") != "first_message":
-            bucket["route_from_first_message"] = False
         for field in ("owner_session_id", "model"):
             if bucket[field] is None and isinstance(rec.get(field), str):
                 bucket[field] = rec[field]
@@ -2567,10 +2565,12 @@ def _validate_agent_routes(agent_states: dict[tuple[str, str], dict], records: _
         if plan_rec is None:
             state["route_id"] = None
             continue
-        owner_sess = records.session_by_route.get(route_id, plan_rec.get("owner_session"))
-        if not isinstance(owner_sess, dict) or (
-            owner_sess.get("session_id") != state.get("owner_session_id")
-            or (owner_sess.get("host") is not None and owner_sess.get("host") != state.get("host"))
+        sessions = (plan_rec.get("owner_session"), records.session_by_route.get(route_id))
+        if not any(
+            isinstance(s, dict)
+            and s.get("session_id") == state.get("owner_session_id")
+            and (s.get("host") is None or s.get("host") == state.get("host"))
+            for s in sessions
         ):
             state["route_id"] = None
 
