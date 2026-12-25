@@ -747,8 +747,10 @@ def test_waiter_does_not_claim_two_attempts_after_single_timeout_attempt(tmp_pat
         assert "timed out after 0.2 seconds" in msg, f"caller {idx} missed timeout detail: {msg}"
 
 
-def test_cross_repo_stale_claude_store_reuses_shared_cache(tmp_path: Path) -> None:
+# Protects rule: local Claude numbers for one login are never replaced by another login's check via live_usage_cache.json (#378).
+def test_shared_cache_does_not_overwrite_other_claude_login_local_store(tmp_path: Path) -> None:
     import json
+    from datetime import datetime, timedelta, timezone
 
     repo1 = tmp_path / "repo1"
     repo2 = tmp_path / "repo2"
@@ -756,40 +758,55 @@ def test_cross_repo_stale_claude_store_reuses_shared_cache(tmp_path: Path) -> No
     _init_project(repo2, claude_candidates=True)
     bin_dir = tmp_path / "bin"
     count_file = tmp_path / "claude_calls.txt"
-    _write_success_fake_claude(bin_dir, count_file, sleep_seconds=1.0)
+    _write_success_fake_claude(bin_dir, count_file, sleep_seconds=0.0, session_pct=0.11, weekly_pct=0.11)
 
     shared_spool = tmp_path / "spool"
-    state1 = tmp_path / "state1"
-    state2 = tmp_path / "state2"
-    env1 = _isolated_env(tmp_path, bin_dir, state_dir=state1, spool_dir=shared_spool)
-    env2 = _isolated_env(tmp_path, bin_dir, state_dir=state2, spool_dir=shared_spool)
+    env1 = _isolated_env(tmp_path / "u1", bin_dir, state_dir=tmp_path / "state1", spool_dir=shared_spool)
+    env2 = _isolated_env(tmp_path / "u2", bin_dir, state_dir=tmp_path / "state2", spool_dir=shared_spool)
+    env2["XDG_DATA_HOME"] = env1["XDG_DATA_HOME"]
     agr_bin = str(Path(sys.executable).parent / "agr")
 
-    stale_ts = "2020-01-01T00:00:00Z"
-    for repo, env in ((repo1, env1), (repo2, env2)):
-        seeded = subprocess.run(
-            [
-                agr_bin, "usage", "set", "--agent", "claude",
-                "--session-used-pct", "10", "--weekly-used-pct", "20",
-                "--now", stale_ts,
-            ],
-            cwd=repo,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=10,
-        )
-        assert seeded.returncode == 0, f"failed to seed stale store: {seeded.stderr}"
+    earlier = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat().replace("+00:00", "Z")
+    seeded = subprocess.run(
+        [
+            agr_bin, "usage", "set", "--agent", "claude",
+            "--session-used-pct", "88", "--weekly-used-pct", "88",
+            "--now", earlier,
+        ],
+        cwd=repo2,
+        env=env2,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert seeded.returncode == 0, f"failed to seed login 2 store: {seeded.stderr}"
 
-    p1 = subprocess.Popen([agr_bin, "candidates", "--host", "claude", "--json"], cwd=repo1, env=env1, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    p2 = subprocess.Popen([agr_bin, "candidates", "--host", "claude", "--json"], cwd=repo2, env=env2, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    _o1, e1 = p1.communicate(timeout=30)
-    _o2, e2 = p2.communicate(timeout=30)
+    probed = subprocess.run(
+        [agr_bin, "usage", "probe", "--agent", "claude", "--json"],
+        cwd=repo1,
+        env=env1,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert probed.returncode == 0, f"login 1 probe failed: {probed.stderr}"
 
-    assert p1.returncode == 0, f"repo1 failed: {e1}"
-    assert p2.returncode == 0, f"repo2 failed: {e2}"
-    calls = count_file.read_text(encoding="utf-8").splitlines()
-    assert len(calls) == 1, f"expected repo2 with stale claude store to reuse live_usage_cache.json, got {len(calls)} calls"
+    shown = subprocess.run(
+        [agr_bin, "usage", "show", "--agent", "claude", "--json"],
+        cwd=repo2,
+        env=env2,
+        capture_output=True,
+        text=True,
+        timeout=10,
+    )
+    assert shown.returncode == 0, f"login 2 usage show failed: {shown.stderr}"
+    claude_state = json.loads(shown.stdout)["agents"]["claude"]
+    assert claude_state["session_5h"]["used_pct"] == 88.0, (
+        f"login 2 saw login 1's shared cache value: {claude_state['session_5h']}"
+    )
+    assert claude_state["weekly_7d"]["used_pct"] == 88.0, (
+        f"login 2 saw login 1's shared cache value: {claude_state['weekly_7d']}"
+    )
 
 
 def test_probe_wait_seconds_matches_real_agent_limits(tmp_path: Path, monkeypatch) -> None:

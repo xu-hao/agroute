@@ -3,15 +3,14 @@
 ## Unreleased
 
 - **Share one usage check across concurrent `agr` processes (#361).**
-  Concurrent `agr` commands that need fresh quota for the same agent and login now wait on a
-  per-(agent, login) `flock` lock and reuse the holder's fresh evidence (including newer shared
-  cache entries across repositories) or failure reason (including any stored subscription refusal,
-  without inventing an attempt count). If the lock path is not a regular file, cannot be opened,
-  or `flock` is unsupported, `agr` checks without locking; waiting longer than two seconds prints
-  one short line on stderr (not on stdout, and not from hooks or `agr tui`). Wait limits match
-  each agent's real probe timeouts times the attempt budget. `agr plan` with `hooks.pre_plan`
-  adopts stored results when it waits before probing, and explicit `agr usage probe` always runs
-  a new check after any in-flight one finishes.
+  Concurrent `agr` commands for the same agent and login now share one usage check and reuse its
+  result or failure reason (including any stored subscription refusal).
+  After waiting longer than two seconds, `agr` prints one short line on stderr (not on stdout,
+  and not from hooks or `agr tui`).
+  If the lock file cannot be used or the check hangs past its limit, `agr` continues without
+  blocking, and explicit `agr usage probe` always runs a new check after any in-flight one.
+  `agr plan` with `hooks.pre_plan` reuses what another command stored when it waits before
+  checking.
 - **Name a stale subscription refusal together with the failed refresh (#360).**
   When a stored subscription refusal becomes stale and the next refresh fails with a time-out or
   bad exit, `agr candidates`, `agr candidates --json`, `agr usage show`, `agr plan`, and `agr tui`

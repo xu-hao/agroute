@@ -1077,31 +1077,6 @@ def _read_reconciled_store(config, raw_store=None, *, now_dt=None):
                         )
                     ):
                         ag["auth"] = cached_auth
-            elif cached:
-                cached_clean = _without_replaced(ag, cached, cfg, now_dt)
-                local_auth = ag.get("auth") or {}
-                local_avail = ag.get("availability") or {}
-                local_block_time = _order_time(
-                    ag,
-                    _latest(
-                        local_auth.get("observed_at") if local_auth.get("status") else None,
-                        local_avail.get("observed_at") if local_avail.get("status") == "rejected" else None,
-                    ),
-                )
-                for key, win in _patch_windows(cached_clean):
-                    validated = _validate_window(win, f"cached.claude.{key}")
-                    previous = _get_window(ag, key)
-                    prev_obs = previous.get("observed_at")
-                    new_obs = validated.get("observed_at")
-                    if not new_obs:
-                        continue
-                    if prev_obs and parse_timestamp(new_obs) <= parse_timestamp(prev_obs):
-                        continue
-                    if local_block_time and parse_timestamp(new_obs) <= parse_timestamp(local_block_time):
-                        continue
-                    if key == "availability" and local_avail.get("status") == "rejected" and validated.get("status") != "rejected":
-                        continue
-                    _put_window(ag, key, _merge_window(previous, validated))
             for key, win in _patch_windows(patch):
                 _put_window(ag, key, _merge_window(_get_window(ag, key), win))
             _reconcile_claude_access(ag)
