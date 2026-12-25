@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Keep other Codex agents of a route working when `close_agent` closes one (#374).**
+  The Codex `PostToolUse` hook for `close_agent` now also writes an `agroute-agent-event-v1` `ended`
+  record naming the closed `agent_id` (with `reason = "agent_close"` and matching `at`) and checks
+  stored Codex agent events when matching a closed ID, so another working agent of the same route
+  stays `working` and `running_verified_count` reflects only the agents still running.
+
 - **One state for every agent, and a states screen (#353).** Every route that `agr` planned now has one
   of 19 states, such as `working`, `finished`, `clean`, `abandoned` or `expired`, derived in one place
   from the stored records and a live check; records that contradict each other read `conflict` and are

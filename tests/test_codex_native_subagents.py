@@ -592,6 +592,138 @@ def test_codex_close_agent_does_not_fallback_when_closed_id_linked_to_ended_rout
     assert router.show_route(r_unrelated, all_repos=False)["route_status"] == "done"
 
 
+def test_codex_close_one_agent_keeps_second_agent_working(tmp_path, monkeypatch, capsys):
+    """Closing one Codex agent of a route records that agent's end and leaves siblings working (#374)."""
+    from agroute.hooks import run_hook
+    from agroute.liveness import discover_owner_process
+    from agroute.native_codex import agent_event
+
+    _isolate_homes(monkeypatch, tmp_path)
+    repo, _, _ = _seed_repo(tmp_path)
+    cfg = repo / "agroute.toml"
+    monkeypatch.chdir(repo)
+    router = Router(cfg, project=repo, include_user_config=False)
+    _seed_usage(router)
+
+    r1 = router.plan(
+        "codex",
+        {"decision_id": "d" * 64, "chosen": {"model": "codex/gpt-6.2-sol", "effort": "high"}},
+        prompt="two codex agents",
+        session_id="thread-two",
+        now="2026-12-01T00:01:00Z",
+    )["route_id"]
+
+    hook_args = ["post-tool", "--host", "codex", "--config", str(cfg), "--no-user-config"]
+    for aid in ("agent-two-1", "agent-two-2"):
+        assert _run_hook(
+            monkeypatch,
+            capsys,
+            hook_args,
+            {
+                "thread_id": "thread-two",
+                "cwd": str(repo),
+                "tool_name": "spawn_agent",
+                "tool_input": {"message": f"work {aid}\n\nagroute-route: {r1}", "model": "gpt-6.2-sol"},
+                "tool_response": {"agent_id": aid},
+            },
+        ) == (0, {})
+
+    owner_proc = discover_owner_process()
+    append_route_records(
+        router.config.state_root,
+        [
+            {
+                **agent_event(
+                    agent_id=aid,
+                    owner_session_id="thread-two",
+                    event="started",
+                    source="hook:PostToolUse:spawn_agent",
+                    at=at,
+                    route_id=r1,
+                ),
+                **({"owner_process": owner_proc} if owner_proc else {}),
+            }
+            for aid, at in (("agent-two-1", "2026-12-01T00:01:10Z"), ("agent-two-2", "2026-12-01T00:01:11Z"))
+        ],
+    )
+
+    def snapshot(extra: list[str] | None = None) -> tuple[dict, dict]:
+        assert main(["list", "--json", *(extra or []), "--config", str(cfg), "--no-user-config"]) == 0
+        snap = json.loads(capsys.readouterr().out)
+        row = next(r for r in snap["routes"] if r["route_id"] == r1)
+        return snap, row
+
+    def close_at(aid: str, when: str) -> None:
+        assert run_hook(
+            router.config,
+            "post-tool",
+            json.dumps({
+                "thread_id": "thread-two",
+                "cwd": str(repo),
+                "tool_name": "close_agent",
+                "tool_input": {"id": aid},
+            }),
+            host="codex",
+            now=when,
+        ) == {}
+
+    # Close the latest attached agent (agent-two-2); agent-two-1 must keep working.
+    close_at("agent-two-2", "2026-12-01T00:02:00Z")
+    for extra in ([], ["--all"]):
+        snap, row = snapshot(extra)
+        assert row["route_status"] == "routed"
+        assert row["state"] == "working"
+        assert row["run_state"] == "running"
+        assert row["running_verified"] is True
+        assert snap["running_verified_count"] == 1
+        assert snap["unrouted_agents"] == []
+        assert snap["state_counts"]["states"]["working"] == 1
+        assert snap["state_counts"]["states"]["exited"] == 0
+
+    # Close the remaining agent (agent-two-1); the route must now end.
+    close_at("agent-two-1", "2026-12-01T00:03:00Z")
+    for extra in ([], ["--all"]):
+        snap, row = snapshot(extra)
+        assert row["route_status"] == "done"
+        assert row["state"] == "exited"
+        assert row["run_state"] == "ended"
+        assert row["running_verified"] is False
+        assert snap["running_verified_count"] == 0
+        assert snap["unrouted_agents"] == []
+        assert snap["state_counts"]["states"]["working"] == 0
+        assert snap["state_counts"]["states"]["exited"] == 1
+
+    # Resuming agent-two-1 after close makes the route work again, and closing it ends it again.
+    append_route_records(
+        router.config.state_root,
+        [
+            {
+                **agent_event(
+                    agent_id="agent-two-1",
+                    owner_session_id="thread-two",
+                    event="started",
+                    source="hook:PostToolUse:send_input",
+                    at="2026-12-01T00:04:00Z",
+                    route_id=r1,
+                ),
+                **({"owner_process": owner_proc} if owner_proc else {}),
+            }
+        ],
+    )
+    snap, row = snapshot()
+    assert row["route_status"] == "routed"
+    assert row["state"] == "working"
+    assert row["run_state"] == "running"
+    assert snap["running_verified_count"] == 1
+
+    close_at("agent-two-1", "2026-12-01T00:05:00Z")
+    snap, row = snapshot()
+    assert row["route_status"] == "done"
+    assert row["state"] == "exited"
+    assert row["run_state"] == "ended"
+    assert snap["running_verified_count"] == 0
+
+
 def test_codex_hooks_manifest_covers_spawn_and_close_agent():
     hooks_json = json.loads(
         (Path(__file__).resolve().parents[1] / "hooks" / "hooks.json").read_text(encoding="utf-8")

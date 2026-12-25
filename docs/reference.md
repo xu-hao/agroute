@@ -2778,11 +2778,14 @@ piping or updated runtime hooks; `hooks/hooks.json` registers `Bash|Agent|spawn_
   `agroute-route-attach-v1` only when a single `agroute-route: route-<12 hex>` token in
   `tool_input` (`prompt` or `message`) or a unique unlinked open Codex route matches.
 - **`close_agent` (`agr hook post-tool`)**: matches `id` (`agent_id` / `target` / `subagent_id`)
-  against routes carrying a matching `subagent_id`, `agent_id`, or `agent_path` route suffix and
-  ends only the matching open route (`reason = "agent_close"`). If the closed ID already matches an
-  ended or closed route, `close_agent` changes nothing. Only when no route (open or ended) matches
-  that ID does `close_agent` fall back to ending an unlinked open Codex `spawn_agent` route, and
-  only when **exactly one** candidate matches, never picking the newest ambiguous route.
+  against routes carrying a matching `subagent_id`, `agent_id`, stored Codex agent event, or
+  `agent_path` route suffix, records that agent's `agroute-agent-event-v1` `ended` event when an
+  agent ID is present, and writes `agroute-route-ended-v1` (`reason = "agent_close"`) on the
+  matching open route so other working agents of the same route keep working. If the closed ID
+  already matches an ended or closed route, `close_agent` changes nothing. Only when no route (open
+  or ended) matches that ID does `close_agent` fall back to ending an unlinked open Codex
+  `spawn_agent` route, and only when **exactly one** candidate matches, never picking the newest
+  ambiguous route.
 - **Outcome recording:** coordinators still record the task outcome and measured usage via
   `howhard observe` or `agr close` (enforced once on `Stop` when `stop_hook_active` is false).
 
