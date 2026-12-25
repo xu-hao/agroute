@@ -2203,10 +2203,14 @@ gives the grade, tokens, seconds and cost. A recorded end counts only for the ru
 for a later start of the same agent. An end record of the route that its own launch hook wrote for one
 agent does not end the other agents of the route.
 A graded route whose end was never recorded keeps its grade, `agr show` and the detail view say
-`end not recorded`, and the states screen counts it apart. An agent's end counts for a route only
-when a stored record (an agent event or an attach) names the route and that agent; a link that only
-the runtime scan shows does not count. A howhard receipt or raw observation that `agr` did not plan
-has no state.
+`end not recorded`, and the states screen counts it apart. When an agent's events name no route, it
+belongs to the route whose attach record names it (`subagent_id`), as long as only one route does:
+that route follows the agent's `working`, `waiting`, and ended state, and the agent is not listed
+outside agr. If two or more routes attach the same agent, neither takes its running or waiting state:
+the agent stays in `unrouted_agents` while it works or waits, and an open route without agent events
+keeps what its own records show. An agent's end counts for a route only when a stored record (an
+agent event or an attach) names the route and that agent; a link that only the runtime scan shows
+does not count. A howhard receipt or raw observation that `agr` did not plan has no state.
 
 `agr list --json` also gives `state_counts`, the numbers of the states screen: `states` (every state,
 zeros too), `end_not_recorded` (graded routes by grade), `contradictions` (by kind) and
@@ -2234,11 +2238,12 @@ running state, and snapshots (`agr list --json`, `agr tui`) count running agents
   - `planned`: no launch linked.
   - `unknown`.
 - `run_evidence`: `deterministic` when the state comes from process identity or runtime-emitted
-  host instrumentation (`agroute-agent-event-v1` records linked by `route_id`, or adapter
-  tracker scans of runtime state); `model` when it rests only on model-performed steps (no launch
-  recorded, a recorded `subagent_id` or worker name, an `ended` marker, or `agr close`), and `null`
-  only when `run_state` is `unknown`. Linked agent events take precedence over `agr close`, and a
-  wrapped worker that still runs over `agr close` and over a recorded end of the route.
+  host instrumentation (`agroute-agent-event-v1` records or adapter tracker scans of runtime state
+  linked by `route_id` or by a single route's `subagent_id` attach); `model` when it rests only on
+  model-performed steps (no launch recorded, a recorded `subagent_id` or worker name without agent
+  events, an `ended` marker, or `agr close`), and `null` only when `run_state` is `unknown`. Linked
+  agent events take precedence over `agr close`, and a wrapped worker that still runs over
+  `agr close` and over a recorded end of the route.
 - `run_source`: the source behind `run_state` (`process`, `hook:<event>[:<tool>]`,
   `state:<what was read>`, `agr close`, `agr attach`, or `hook`).
 - `running_verified_count`: live wrapped (`agr exec`) workers, also those of a closed, graded or
@@ -2763,22 +2768,29 @@ The `source` is `hook:PostToolUse:<tool>` and `at` is the hook time:
   field is present, the hook keeps attaching `worker_name` alone.
 - `swarm` `action = "kill"` → `ended` / `killed` for the named worker without a `route_id` on the
   agent event (a recorded `started` event already carries any route link). The worker's
-  conversation is resolved from the coordinator's `swarm/members.json`.
+  conversation is resolved from the coordinator's `swarm/members.json`. Only a launched route
+  (one with an attached `worker_name` or linked worker agent, never a planned route whose name
+  was only in the plan) gets an `agroute-route-ended-v1` record.
 - `manage_subagents` `Action = "kill"` → `ended` / `killed` for each listed ID. `"kill_all"`
   does the same for each child in the conversation's `subagents/` directory whose
   `conversation_summaries.db` row belongs to that conversation and shows it is still working
   (`killed = 0` and either `RUNNING`, `IDLE` with `not_fully_idle = 1`, or `IDLE` with an
   uncompleted runtime background task). For rows with
   `killed = 1`, the hook records a kill at hook time unless the latest recorded event in that
-  store already ended the child as `killed`. A later `started` event makes the child eligible
-  again. A swarm member already marked `killed` / `phase = KILLED` is excluded because the
+  store already ended the child as `killed`. A later runtime `started` event makes the child
+  eligible again. A swarm member already marked `killed` / `phase = KILLED` is excluded because the
   roster already records its end. The DB must be readable and have the expected schema.
   Absent rows, finished rows with `killed = 0`, and unrecognized statuses with no killed flag
-  produce no hook event.
+  produce no hook event. Both `kill` and `kill_all` end launched `invoke_subagent` routes linked
+  to the killing session's agents (including routes with no `owner_session`, never another
+  session's route or a planned unlaunched route).
 
-Failed tool calls and malformed IDs record nothing. Records go to the linked route's store when
-matched, else to the stores that hold routes owned by the conversation, or to the configured store
-when there are none. Agent
+Both `invoke_subagent` and `swarm` `add` launch hooks report the initial start of a new
+conversation and never revive an agent whose end was already recorded or seen by a runtime scan
+(a real new launch or a runtime wake-up still counts as work). Failed tool calls and malformed IDs
+record nothing. Records go to the linked route's store when matched (for kills as well as starts),
+else to the stores that hold routes owned by the conversation, or to the configured store when
+there are none. Agent
 events never become routes. Hooks fire inside child conversations with the child's own
 `conversationId`. The tracker does not depend on Stop hooks for children, because no Stop
 hook for a child was observed directly.

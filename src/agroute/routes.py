@@ -1653,13 +1653,16 @@ def _combine_timed_and_scan(timed_cand: dict | None, scan_cand: dict | None) -> 
 
 
 def _is_agy_launch_hook_source(source: str | None) -> bool:
-    """Return True when source is an Antigravity PostToolUse invoke_subagent hook."""
-    # Every invoke_subagent creates a new conversation; swarm add can bring one back.
-    return source == "hook:PostToolUse:invoke_subagent"
+    """Return True when source is an Antigravity PostToolUse launch hook."""
+    # Both invoke_subagent and swarm add create a new conversation; a late hook never revives one.
+    return source in ("hook:PostToolUse:invoke_subagent", "hook:PostToolUse:swarm")
 
 
-def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
+def _agent_events_by_agent(
+    records: list[dict], *, attached_routes: dict[str, set[str]] | None = None
+) -> dict[tuple[str, str], dict]:
     """Collapse agent events to one state per (host, agent_id)."""
+    attached_to = _attached_routes(records, attached_routes)
     buckets: dict[tuple[str, str], dict] = {}
     for rec in records:
         if rec.get("format") != AGENT_EVENT_FORMAT:
@@ -1760,6 +1763,8 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
             ((r, s) for r, s in bucket["routes"] if s != "agy" or r not in bucket["refused"]),
             (None, None),
         )
+        if route_id is None:
+            route_id = _attached_route(bucket["agent_id"], attached_to)
         state_entry: dict = {
             "host": bucket["host"],
             "agent_id": bucket["agent_id"],
@@ -2076,6 +2081,23 @@ def _agent_ends(records) -> tuple[dict, dict, dict]:
     for route_id, agent_id in _attached_agents(records):
         linked.setdefault(route_id, set()).update(by_id.get(agent_id, ()))
     return ends, starts, linked
+
+
+def _attached_route(agent_id: str, attached_to: dict[str, set[str]]) -> str | None:
+    """The one route whose attach record names `agent_id`, or `None` when zero or several do."""
+    routes = attached_to.get(agent_id)
+    return next(iter(routes)) if routes and len(routes) == 1 else None
+
+
+def _attached_routes(records, base: dict[str, set[str]] | None = None) -> dict[str, set[str]]:
+    """`{agent_id: {route_id, ...}}` from attach records in `records`, merged over `base` when needed."""
+    pairs = _attached_agents(records)
+    if not pairs:
+        return base or {}
+    by_agent = {ag: set(rids) for ag, rids in (base or {}).items()}
+    for route_id, agent_id in pairs:
+        by_agent.setdefault(agent_id, set()).add(route_id)
+    return by_agent
 
 
 def _attached_agents(records) -> list[tuple[str, str]]:
@@ -3093,6 +3115,7 @@ class _Store:
         self.running_agents: set[tuple[str, str]] = set()
         self.route_agents: dict[str, set[tuple[str, str]]] = {}
         self.agents_by_id: dict[str, set[tuple[str, str]]] = {}
+        self.attached_routes: dict[str, set[str]] = {}
         self.session_agents: dict[tuple[str, str], set[tuple[str, str]]] = {}
         self.sessions: set[tuple[str, str]] = set()
         self.attached: list[tuple[str, str]] = []
@@ -3229,6 +3252,7 @@ class _Store:
                     known["attach_owner"] = fact["owner"]
                 if "subagent" in fact:
                     known.setdefault("subagents", set()).add(fact["subagent"])
+                    self.attached_routes.setdefault(fact["subagent"], set()).add(route_id)
                 known["launch"] = known.get("launch") or fact.get("launch", False)
             elif kind == "ended":
                 known = self.facts.setdefault(route_id, {})
@@ -3450,7 +3474,7 @@ class _Repository:
             if isinstance(session, dict) and isinstance(session.get("session_id"), str) and session["session_id"]:
                 full_keys.add((host, session["session_id"]))
             if not scan_all_named:
-                for ag_key in store.route_agents.get(route_id, ()):
+                for ag_key in store.linked_agents(route_id):
                     for ag_seq in store.agents.get(ag_key, ()):
                         for ag_rec in store.load_summaries([ag_seq]):
                             osid = ag_rec.get("owner_session_id")
@@ -3478,12 +3502,12 @@ class _Repository:
         if include_stored_running:
             agents.update(store.running_agents)
         for sequence in self.selected:
-            agents.update(store.route_agents.get(store.plans[sequence][0], ()))
+            agents.update(store.linked_agents(store.plans[sequence][0]))
         for session in scanned:
             agents.update(store.session_agents.get(session, ()))
         agents.update(agent for agent in store.agents if agent[0] not in bounded)
         stored = store.load_summaries(sequence for agent in agents for sequence in store.agents.get(agent, ()))
-        states = _agent_events_by_agent(stored + events)
+        states = _agent_events_by_agent(stored + events, attached_routes=store.attached_routes)
         # Before `_selected_routes` looks for running agents, so that it loads the route of each.
         self.agent_states = _resume_seen_agents(states, _agent_events_by_agent(events))
         self.seen, self.stored_agent_records, self.runtime = _running_agents(events), stored, events
@@ -4180,7 +4204,7 @@ def _select_hook_records_by_ids(
             and isinstance(rec.get("agent_id"), str)
         }
         attached = sorted({agent_id for _, agent_id in _attached_agents(loaded_map.values())})
-        if attached:  # one scan for all of them: the index has none for agents
+        if attached:  # Bounded hook reads load only the requested routes, so another route's attach is not seen.
             marks = ",".join("?" for _ in attached)
             agent_ids.update(db.execute(
                 f"SELECT host, agent FROM indexed WHERE kind='agent' AND agent IN ({marks})", attached))
@@ -4356,7 +4380,7 @@ def load_hook_routes(
     if not plans:
         return []
 
-    agent_records = [r for r in records.raw if r.get("format") == AGENT_EVENT_FORMAT]
+    agent_records = [r for r in records.raw if r.get("format") in (AGENT_EVENT_FORMAT, ROUTE_ATTACH_FORMAT)]
     scanned_events: list[dict] = []  # what the runtime scan shows now
     if run_trackers and (not skip_trackers_unless_ended or _needs_hook_tracker(records, plans, alive)):
         tracked = _hook_tracked_sessions(records, plans)
