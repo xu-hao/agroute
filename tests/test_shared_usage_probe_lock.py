@@ -612,15 +612,15 @@ def test_different_agent_sets_do_not_deadlock(tmp_path: Path) -> None:
     env = _isolated_env(tmp_path, tmp_path / "bin")
 
     p1 = subprocess.Popen(
-        [_agr_bin(), "candidates", "--host", "claude", "--include-agent", "claude", "--include-agent", "codex", "--json"],
+        [_agr_bin(), "candidates", "--host", "claude", "--include-agents", "claude,codex", "--json"],
         cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     p2 = subprocess.Popen(
-        [_agr_bin(), "candidates", "--host", "codex", "--include-agent", "codex", "--include-agent", "agy", "--json"],
+        [_agr_bin(), "candidates", "--host", "codex", "--include-agents", "codex,agy", "--json"],
         cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     p3 = subprocess.Popen(
-        [_agr_bin(), "candidates", "--host", "agy", "--include-agent", "agy", "--include-agent", "claude", "--json"],
+        [_agr_bin(), "candidates", "--host", "agy", "--include-agents", "agy,claude", "--json"],
         cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     for p in (p1, p2, p3):
@@ -1309,13 +1309,13 @@ def test_claude_only_command_does_not_wait_on_busy_codex(tmp_path: Path) -> None
             assert time.monotonic() < dl
             time.sleep(0.05)
         dual = subprocess.Popen(
-            [_agr_bin(), "candidates", "--host", "claude", "--include-agent", "claude", "--include-agent", "codex", "--json"],
+            [_agr_bin(), "candidates", "--host", "claude", "--include-agents", "claude,codex", "--json"],
             cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         time.sleep(0.5)
         t0 = time.monotonic()
         solo_claude = subprocess.run(
-            [_agr_bin(), "candidates", "--host", "claude", "--include-agent", "claude", "--json"],
+            [_agr_bin(), "candidates", "--host", "claude", "--include-agents", "claude", "--json"],
             cwd=proj, env=env, capture_output=True, text=True, timeout=60,
         )
         elapsed = time.monotonic() - t0
@@ -1363,7 +1363,7 @@ def test_waiter_drops_fresh_agent_while_other_agent_is_busy(tmp_path: Path) -> N
         time.sleep(0.05)
 
     waiter = subprocess.Popen(
-        [_agr_bin(), "candidates", "--host", "claude", "--include-agent", "claude", "--include-agent", "codex", "--json"],
+        [_agr_bin(), "candidates", "--host", "claude", "--include-agents", "claude,codex", "--json"],
         cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     # Wait for h_claude to finish, then immediately hold claude's lock for 15s (without writing a new record).

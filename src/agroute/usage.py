@@ -648,7 +648,7 @@ def _agent_login_key(config, agent_name: str) -> str:
     else:
         login = agent_name
     raw = f"{login}\0{config.state_root.resolve()}"
-    return hashlib.sha256(raw.encode("utf-8")).hexdigest()[:12]
+    return hashlib.sha256(os.fsencode(raw)).hexdigest()[:12]
 
 
 def _usage_probe_lock_path(config, agent_name: str) -> Path | None:
@@ -657,7 +657,7 @@ def _usage_probe_lock_path(config, agent_name: str) -> Path | None:
         if cache_path is None:
             return None
         return cache_path.parent / f"usage_probe_{agent_name}_{_agent_login_key(config, agent_name)}.lock"
-    except OSError:
+    except (OSError, RuntimeError, ValueError, AgRouteError):  # an unusable folder: check without the lock
         return None
 
 
