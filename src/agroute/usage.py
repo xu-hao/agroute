@@ -1377,20 +1377,15 @@ def write_store(config, store):
     validated = _validate_store_payload(store)
     claim(config)
     common_path = config.state_root / "usage.json"
-    empty = _empty_agent_state()
     default_names = []
     for name, state in validated["agents"].items():
         login_path, _ = _agent_usage_paths(config, name)
-        if login_path is None or login_path == common_path:
+        if login_path == common_path:
             default_names.append(name)
-        elif state != empty or login_path.exists() or login_path.is_symlink():
+        else:
             payload = {"format": USAGE_STORE_FORMAT, "agents": {name: _serialize_agent_state(state)}}
             atomic_write(login_path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
-    if default_names and (
-        len(default_names) == len(validated["agents"])
-        or common_path.exists()
-        or any(validated["agents"][n] != empty for n in default_names)
-    ):
+    if default_names:
         common_store = _read_usage_file(common_path) if len(default_names) < len(validated["agents"]) and common_path.exists() else _empty_store()
         for name in default_names:
             common_store["agents"][name] = validated["agents"][name]
