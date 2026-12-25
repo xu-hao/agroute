@@ -1735,12 +1735,16 @@ def ensure_fresh_usage(config, targets, *, host=None, now=None, pending_refresh=
                 attempts[name] = REFRESH_ATTEMPTS
                 failures[name] = f"{name} authentication unavailable: {exc.auth_reason}"
             except AgRouteProbeTimeoutError as exc:
-                if contained and not probed:
-                    failures.pop(name, None)
-                    continue
-                _record_probe_failure(config, name, exc, now, pending_refresh=pending_refresh)
                 attempt_count = attempts[name]
                 attempts[name] = REFRESH_ATTEMPTS
+                if contained and not probed:
+                    reason = routing_freshness_reason(
+                        current_store()["agents"][name], cfg, _now_utc(now), agent_name=name, is_host=(name == host)
+                    )
+                    if reason is None:
+                        failures.pop(name, None)
+                        continue
+                _record_probe_failure(config, name, exc, now, pending_refresh=pending_refresh)
                 label = "attempt" if attempt_count == 1 else "attempts"
                 failures[name] = (f"{name} quota refresh infrastructure incident after {attempt_count} {label}: "
                                   f"{exc}; retry with agr usage probe --agent {name}")
@@ -3970,7 +3974,15 @@ def probe_usage(config, agent=None, *, now=None, pending_refresh=None, contained
                         superseded_auth.append(obs_auth["event_id"])
                     if superseded_auth:
                         patch["_superseded_auth_events"] = list(dict.fromkeys(superseded_auth))
+            timeout_fallback = patch.pop("_usage_timeout_fallback", None) if isinstance(patch, dict) else None
             results[name] = apply_usage_patch(config, name, patch, source="probe", now=now, pending_refresh=pending_refresh)
+            if timeout_fallback:
+                reason = routing_freshness_reason(
+                    results[name], config.agents[name], _now_utc(now), agent_name=name,
+                    is_host=(name == config.default_host),
+                )
+                if reason is not None:
+                    raise AgRouteProbeTimeoutError(f"{timeout_fallback}; {reason} after partial report")
         except (AgRouteError, OSError, subprocess.TimeoutExpired) as exc:
             if not isinstance(exc, AgRouteError):
                 exc = AgRouteError(f"usage probe: provider '{name}' failed: {exc}")

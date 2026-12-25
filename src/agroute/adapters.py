@@ -1225,6 +1225,8 @@ class ClaudeAdapter(AgentAdapter):
                 patch = self._run_quota_command(
                     CLAUDE_ONE_TURN_ARGV, cwd, CLAUDE_PROBE_TIMEOUT_SECONDS, now, auth_info
                 )
+                if isinstance(fallback, AgRouteProbeTimeoutError) and isinstance(patch, dict):
+                    patch["_usage_timeout_fallback"] = str(fallback)
             except AgRouteAuthError:
                 raise
             except AgRouteError as one_turn:
@@ -1250,6 +1252,30 @@ class ClaudeAdapter(AgentAdapter):
                 argv, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False, stdin=subprocess.DEVNULL,
             )
         except subprocess.TimeoutExpired as exc:
+            stdout = exc.stdout.decode("utf-8", errors="replace") if isinstance(exc.stdout, bytes) else (exc.stdout or "")
+            stderr = exc.stderr.decode("utf-8", errors="replace") if isinstance(exc.stderr, bytes) else (exc.stderr or "")
+            combined = "\n".join(part for part in (stdout, stderr) if part).strip()
+            if combined:
+                logged_in = auth_info is not None and auth_info.get("logged_in") is True
+                try:
+                    patch = parse_native_usage("claude", combined, now=now, claude_logged_in=logged_in)
+                except AgRouteError:
+                    pass
+                else:
+                    if isinstance(patch.get("auth"), dict) and patch["auth"].get("status"):
+                        auth = patch["auth"]
+                        raise AgRouteAuthError(
+                            f"usage probe: {auth['error']}",
+                            auth_status=auth["status"],
+                            auth_reason=auth["error"],
+                        ) from exc
+                    if (
+                        patch.get("rate_limited") is True
+                        or any(win.get("status") == "rejected" for _, win in _patch_windows(patch))
+                        or patch.get("cooldown_until")
+                        or any(win.get("status") != "invalid" and _window_has_evidence(win) for _, win in _patch_windows(patch))
+                    ):
+                        return patch
             raise AgRouteProbeTimeoutError(f"usage probe: Claude command failed: {exc}") from exc
         except OSError as exc:
             raise AgRouteError(f"usage probe: Claude command failed: {exc}") from exc
