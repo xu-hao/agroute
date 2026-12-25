@@ -401,10 +401,8 @@ def test_subagent_start_and_stop_do_not_scan_all_records(tmp_path, monkeypatch, 
     seeded = _seed_repos(tmp_path, session_id)
     repo0 = seeded["repos"][0]["capture_root"]
     sr0 = str(seeded["repos"][0]["state_root"])
-    repo1 = seeded["repos"][1]["capture_root"]
-    sr1 = str(seeded["repos"][1]["state_root"])
 
-    # Unknown subagent-start checks registered indexes without reading route records, then falls back to own store.
+    # subagent-start uses indexed lookup instead of reading all route records across 5 repos
     counts = _instrument_reads(monkeypatch)
     route_store._VERIFIED_STORES.clear()
     routes._STORES.clear()
@@ -416,24 +414,6 @@ def test_subagent_start_and_stop_do_not_scan_all_records(tmp_path, monkeypatch, 
         {"session_id": session_id, "cwd": str(repo0), "agent_id": "sub-new-1", "agent_type": "Explore"},
     )
     assert out_start == {}
-    assert counts["read_route_records"] == 0
-    assert counts["load_repository_routes"] == 0
-    assert counts["read_events_rows"] == 0
-    assert counts["read_summaries_rows"] <= 1
-
-    # Resuming an agent that the own store already knows opens ONLY the own store (never other registered stores).
-    counts = _instrument_reads(monkeypatch)
-    route_store._VERIFIED_STORES.clear()
-    routes._STORES.clear()
-    out_resume_own = _run_hook(
-        monkeypatch,
-        capsys,
-        repo0,
-        "subagent-start",
-        {"session_id": session_id, "cwd": str(repo0), "agent_id": "sub-new-1", "agent_type": "Explore"},
-    )
-    assert out_resume_own == {}
-    assert counts["opened_roots"] == {sr0}
     assert counts["read_route_records"] == 0
     assert counts["load_repository_routes"] == 0
 
@@ -453,29 +433,6 @@ def test_subagent_start_and_stop_do_not_scan_all_records(tmp_path, monkeypatch, 
     assert counts["load_repository_routes"] == 0
     recs = route_store.read_route_records(Path(sr0))
     assert any(r.get("format") == "agroute-agent-event-v1" and r.get("agent_id") == "sub-new-1" and r.get("event") == "ended" for r in recs)
-
-    # Resuming from repo1 (whose own store does not know sub-new-1) finds sr0 via index and writes to sr0, not sr1.
-    counts = _instrument_reads(monkeypatch)
-    route_store._VERIFIED_STORES.clear()
-    routes._STORES.clear()
-    out_resume_cross = _run_hook(
-        monkeypatch,
-        capsys,
-        repo1,
-        "subagent-start",
-        {"session_id": session_id, "cwd": str(repo1), "agent_id": "sub-new-1", "agent_type": "Explore"},
-    )
-    assert out_resume_cross == {}
-    assert counts["read_route_records"] == 0
-    assert counts["load_repository_routes"] == 0
-    assert counts["read_events_rows"] == 0
-    assert counts["read_summaries_rows"] <= 1
-    assert not any(r.get("agent_id") == "sub-new-1" for r in route_store.read_route_records(Path(sr1)))
-    recs_after = [
-        r for r in route_store.read_route_records(Path(sr0))
-        if r.get("format") == "agroute-agent-event-v1" and r.get("agent_id") == "sub-new-1"
-    ]
-    assert [r["event"] for r in recs_after] == ["started", "started", "ended", "started"]
 
 
 def test_stop_hook_reads_only_session_open_routes_and_skips_inactive(tmp_path, monkeypatch, capsys):

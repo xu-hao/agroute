@@ -2399,13 +2399,13 @@ session state. The only model-written text they read is the route line in the fi
 subagent (see the table below). Every signal becomes an `agroute-agent-event-v1` record
 (`host = "claude"`, `agent_id`, `owner_session_id`, `event` = `started` or `ended`, `reason`
 = `completed`, `killed`, `failed` or `owner_gone`, `source`, `at`, `route_id`, `model`) in
-the owning repository's `<state_root>/routes.sqlite3` (the store holding the `route_id` route
-or that already recorded `agent_id` for the same session, else—for a new `started` with no
-matched route—the hook's configured or `cwd` repository; an agent recorded for another session
-never receives an event). On a start, the hook checks the configured and `cwd` repositories
-first and opens other registered repositories via `route_index` only when `route_id` is absent
-there or the own store does not yet know `agent_id` (an `ended` event checks every candidate
-store so all copies recorded for that session end); it and the launch-model warning check run
+the owning repository's `<state_root>/routes.sqlite3`. An event with `route_id` goes to the
+repository holding that route (checking the configured and `cwd` repositories first and opening
+other registered repositories only when `route_id` is absent there); an event without
+`route_id` goes to every registered store that already recorded `started` for `agent_id`, and a
+`started` event for an agent that no store knows goes to the hook's configured or `cwd`
+repository. Both lookups use `route_index` only (stored plan records, continuations included,
+and indexed agent starts); they and the launch-model warning check run
 no tracker scan, transcript read or howhard join, so the lookup fits within the hook timeout.
 Events are idempotent and carry the time the host state changed in `at`. Agent event records
 are never loaded as planned routes. The `Agent` hook no longer ends the newest
@@ -2417,8 +2417,8 @@ counting never requires).
 | --- | --- | --- |
 | `PostToolUse` `Agent`: `tool_response.status` `async_launched` or `completed`, `agentId`, `resolvedModel` | Yes | `started` (`hook:PostToolUse:Agent`), plus `ended`/`completed` for `completed`. `model` is `resolvedModel`. |
 | `SubagentStart`: `agent_id`, `agent_type` | Yes | `started` (`hook:SubagentStart`) |
-| `SubagentStop`: `agent_id`, `agent_type` | Yes | `ended`/`completed` (`hook:SubagentStop`) for an agent seen launched in that session. |
-| `PostToolUse` `TaskStop`: `tool_input.task_id` | Yes (hook); that the task id equals the subagent `agentId` is observed, not documented | `ended`/`killed` (`hook:PostToolUse:TaskStop`) for an agent seen launched in that session. |
+| `SubagentStop`: `agent_id`, `agent_type` | Yes | `ended`/`completed` (`hook:SubagentStop`) for an agent seen launched. |
+| `PostToolUse` `TaskStop`: `tool_input.task_id` | Yes (hook); that the task id equals the subagent `agentId` is observed, not documented | `ended`/`killed` (`hook:PostToolUse:TaskStop`) for an agent seen launched. |
 | `SubagentStop` for internal side agents (empty `agent_type`) | Yes | Ignored. |
 | `SubagentStop` after `TaskStop` | Not documented | Not relied on; `TaskStop` ends the agent. |
 | `<projects>/<project>/<session>/subagents/agent-<id>.meta.json` with `toolUseId`, `model`, `finished` | No (measured on Claude Code 2.1.340) | Read by `scan`: `finished: true` is `ended`/`completed` (`state:subagent-meta`, stamped with the file's modified time). |
@@ -2775,11 +2775,9 @@ The `source` is `hook:PostToolUse:<tool>` and `at` is the hook time:
 Both `invoke_subagent` and `swarm` `add` launch hooks report the initial start of a new
 conversation and never revive an agent whose end was already recorded or seen by a runtime scan
 (a real new launch or a runtime wake-up still counts as work). Failed tool calls and malformed IDs
-record nothing. Records go to the linked route's store when matched, else to the store that
-already recorded the agent for that conversation, else to the stores that hold routes owned by
-the conversation, or to the configured store when there are none; an agent recorded for another
-conversation never receives an event, and `swarm` `action = "kill"` never ends an unowned route
-whose worker belongs to another conversation. Agent
+record nothing. Records go to the linked route's store when matched (for kills as well as starts),
+else to the stores that hold routes owned by the conversation, or to the configured store when
+there are none. Agent
 events never become routes. Hooks fire inside child conversations with the child's own
 `conversationId`. The tracker does not depend on Stop hooks for children, because no Stop
 hook for a child was observed directly.
@@ -2897,8 +2895,7 @@ piping or updated runtime hooks; `hooks/hooks.json` registers `Bash|Agent|spawn_
   against routes carrying a matching `subagent_id`, `agent_id`, stored Codex agent event, stored
   `spawn_agent` attach record, or `agent_path` route suffix (scanning runtime state only when no
   stored link matches), and writes `agroute-route-ended-v1` (`reason = "agent_close"`) on the
-  matching open route. If the closed ID matches a route of another session (including an unowned
-  route whose recorded agent belongs to another session), nothing is written and
+  matching open route. If the closed ID matches a route of another session, nothing is written and
   there is no fallback. When the closed ID is a UUID (a Codex thread ID), the hook also records
   that agent's `agroute-agent-event-v1` `ended` event so the route stays open while another agent
   of it runs or waits. A route whose other agent is only attached ends when the closed agent ends.

@@ -2,10 +2,9 @@
 
 ## Unreleased
 
-- **Resumed agents read `working` after switching repositories (#401).** Resuming a
-  Claude Code subagent from another repository left its route showing `finished`.
-  Hook updates now follow the agent to the repository that started it, and never
-  touch another session's agent with the same ID or name.
+- **Resumed Claude Code agents read `working` across repositories (#401).** An agent of Claude
+  Code that got more work while its session was in another repository read `finished`; its
+  route now reads `working`.
 - **Antigravity agents keep their right state after an end or a kill (#399).** A finished agent could read
   `working` again when the report of its start came late, a kill ended routes whose agent had never
   started, and the route of a killed agent could stay open when it named no session. All three now
