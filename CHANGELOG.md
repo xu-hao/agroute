@@ -2,13 +2,10 @@
 
 ## Unreleased
 
-- **Start a hanging or failing `agy models` at most once per `agr` command (#388).**
-  `discover_agy_cli_candidates()` now remembers a timed-out, failing, or empty `agy models`
-  answer in memory for 60 seconds without writing `agy_models_cache.json`, and
-  `agr models --refresh` refreshes once per agent instead of once per surface. One `agr`
-  command (`agr models --refresh`, `agr candidates`, `agr plan`, `agr inventory`) now waits
-  on a broken `agy models` at most once, while the next command and later `agr tui` refreshes
-  try again.
+- **Start a hanging or failing `agy models` once per command, not up to four times (#388).**
+  `agr models --refresh` waited 60 seconds for a hanging `agy models`, and `agr candidates`,
+  `agr plan` and `agr inventory` 30 seconds; now each waits 15 seconds at most. A failed answer is
+  remembered for 60 seconds in memory only, so the next command tries again.
 - **End the programs that a timed-out `agy models` command started (#376).**
   When `agy models` runs past its 15 seconds or agr is interrupted, agr ends it together with every
   program that it started, as it does for usage checks.
