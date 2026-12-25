@@ -31,6 +31,7 @@ from test_usage_command_children import (
     _restore_builtin,
     _router,
     _wait_children,
+    _wait_dead,
 )
 from conftest import trusted_router
 
@@ -286,14 +287,33 @@ def test_a_check_that_has_answered_is_not_ended_by_the_close(request, in_process
 
 
 def test_a_command_outside_every_screen_is_not_ended_by_a_close(request, in_process):
+    """A command that runs on no screen (not started by a check of one) is live when the close comes, and stays."""
     screen = usage_process.Screen()
     with usage_process.Command(["sh", "-c", "sleep 300 & echo $!; wait"], stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as cmd:
         child = int(cmd.proc.stdout.readline())
         request.addfinalizer(lambda: _kill_quietly(child))
-        cmd.settle()
+        assert cmd in usage_process._LIVE
         screen.close()
+        assert cmd.proc.poll() is None
         assert _alive(child)
+
+
+def test_a_command_of_another_open_screen_is_not_ended_by_this_close(request, in_process):
+    """The close of one screen ends its own commands only: a command of another screen that is still open lives on."""
+    closed = usage_process.Screen()
+    other = usage_process.Screen()
+    cmd = _enter(other, ["sh", "-c", "sleep 300 & echo $!; wait"])
+    request.addfinalizer(lambda: cmd.proc.poll() is None and cmd.proc.kill())
+    child = int(cmd.proc.stdout.readline())
+    request.addfinalizer(lambda: _kill_quietly(child))
+    assert cmd in usage_process._LIVE
+    closed.close()
+    assert cmd.proc.poll() is None
+    assert _alive(child)
+    other.close()  # the close of the other screen does end its command
+    assert _wait_dead([child, cmd.proc.pid])
+    cmd.__exit__(None, None, None)
 
 
 def _kill_quietly(pid):
@@ -369,3 +389,48 @@ def test_a_second_screen_in_the_same_process_checks_normally(request, tmp_path, 
     assert "failed_at" in probe
 
 
+# The signal inside the start of a command (#375 review): the handler runs in a child interpreter, because a
+# signal that exits by SIGTERM would end the test process itself. The check is started with a signal that arrives
+# inside Popen (before the program is spawned) or right after it (once the program has its child).
+START_WINDOW = r"""
+import os, signal, subprocess, sys, time
+from agroute import usage_process
+mode, pidfile = sys.argv[1], sys.argv[2]
+real = subprocess.Popen
+class Patched(real):
+    def __init__(self, *args, **kwargs):
+        if mode == "inside":
+            os.kill(os.getpid(), signal.SIGTERM)
+        super().__init__(*args, **kwargs)
+        with open(pidfile, "w") as fh:
+            fh.write(str(self.pid))
+        if mode == "after":
+            deadline = time.monotonic() + 20
+            while not os.path.exists(pidfile + ".child") and time.monotonic() < deadline:
+                time.sleep(0.01)
+            os.kill(os.getpid(), signal.SIGTERM)
+subprocess.Popen = Patched
+program = "sleep 31337 & echo $! > " + pidfile + ".tmp; mv " + pidfile + ".tmp " + pidfile + ".child; wait"
+with usage_process.Command(["sh", "-c", program], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL):
+    time.sleep(30)
+    print("the command was not ended", flush=True)
+"""
+
+
+@pytest.mark.parametrize("mode", ["inside", "after"], ids=["inside-popen", "right-after-popen"])
+def test_signal_during_the_start_ends_the_command_and_its_child_and_exits_by_it(request, tmp_path, mode):
+    pidfile = tmp_path / "program.pid"
+    result = subprocess.run([sys.executable, "-c", START_WINDOW, mode, str(pidfile)], env=_isolated_env(tmp_path),
+                            cwd=tmp_path, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=120)
+    assert result.returncode == -signal.SIGTERM, (result.returncode, result.stdout, result.stderr)
+    assert "not ended" not in result.stdout
+    assert pidfile.exists(), "the program was not started"
+    program = int(pidfile.read_text())
+    pids = [program]
+    child_file = pidfile.with_name(pidfile.name + ".child")
+    if child_file.exists():
+        pids.append(int(child_file.read_text()))
+        request.addfinalizer(lambda: _kill_quietly(pids[-1]))
+    request.addfinalizer(lambda: _kill_quietly(program))
+    assert _wait_dead(pids), f"left running: {[pid for pid in pids if _alive(pid)]}"

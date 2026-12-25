@@ -834,8 +834,9 @@ once and without a grace period. "Fails" means that agr gets
 an error while it reads the answer; a nonzero exit code does not end anything. Each process is stopped (all its
 threads, for up to half a second) before its children are read, so none can start a process that is not seen, and
 then all of them are killed. The command itself is killed in any case. A process that the command started in its
-own session or group is found as well, as long as its parent is alive. Output written before the end is kept; a
-pipe that a process outside that tree still holds is given up after half a second.
+own session or group is found as well, as long as its parent is alive. A process whose parent has already ended, such
+as one that double-forked and was left without a parent, is not found and is not ended; it keeps running. Output
+written before the end is kept; a pipe that a process outside that tree still holds is given up after half a second.
 
 A Ctrl-C that arrives while the end runs, or while a Codex or Antigravity answer is being stopped, is not lost: the
 end completes first, and then the interrupt takes effect, once. A Ctrl-C typed in the terminal reaches the command
@@ -845,10 +846,13 @@ decides what the Ctrl-C does; if it returns without raising, the interrupted ope
 `KeyboardInterrupt`. An ignored SIGINT stays ignored, for agr and for the command it runs, and a handler that was
 not set from Python is left alone. Off the main thread agr does not change SIGINT.
 
-SIGTERM and SIGHUP end the commands the same way (a check that `agr tui` runs in its own thread too), and then agr
-takes the signal's default action, so its exit status is the same as before. The handler is installed only while a
-command runs and only where the present handler is the default one. SIGKILL cannot be handled, so after SIGKILL to agr
-the command and its children keep running.
+SIGTERM and SIGHUP end the commands the same way, and then agr takes the signal's default action, so its exit status is
+the same as before. The SIGTERM and SIGHUP guard needs a command on the main thread of the program: it is installed
+there only, while the command runs, and only where the present handler is the default one. In `agr tui` the check
+runs on the main thread, so the guard covers it. A command that starts only on other threads gets no guard, so a
+SIGTERM or SIGHUP to agr takes the default action and that command keeps running. A signal that arrives while a command
+is being started is passed on once the start has returned, so the command is ended and agr then exits by the signal.
+SIGKILL cannot be handled, so after SIGKILL to agr the command and its children keep running.
 
 When a Codex quota answer or an Antigravity plan answer has arrived, only the direct process of that command is
 stopped, as before, and anything it started keeps running. A command that ends within its limit is not touched, and

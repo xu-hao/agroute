@@ -32,6 +32,8 @@ _Stat = namedtuple("_Stat", "ppid state start")
 _LOCK = threading.RLock()  # guards _LIVE and the closed flags; reentrant, as a signal handler can run inside it
 _LIVE: set = set()  # every command that runs now, for SIGTERM and SIGHUP (a settled one has left)
 _SCREEN: contextvars.ContextVar = contextvars.ContextVar("usage_screen", default=None)
+_STARTING = 0  # commands on this thread between their registration and the return of their start
+_PENDING: list = []  # the signals that came during a start: passed on once it has returned
 
 
 class Screen:
@@ -78,6 +80,9 @@ def terminate_guard():
 
 def _on_terminate(signum, frame) -> None:
     with _LOCK:
+        if _STARTING:  # a start on this thread is under way: the signal is passed on when it has returned
+            _PENDING.append(signum)
+            return
         running = list(_LIVE)
     for cmd in running:
         cmd.end()
@@ -151,14 +156,24 @@ class Command:
         self._screen = _SCREEN.get()
 
     def __enter__(self) -> Command:
+        global _STARTING
         try:
             self._guard = self._stack.enter_context(_interrupt_guard())
             self._stack.enter_context(terminate_guard())
             with _LOCK:  # the check and the start are one step, so that a close cannot miss the command
                 if self._screen is not None and self._screen.closed:
                     raise AgRouteError("usage probe: agr tui was closed, so the check does not start")
-                self.proc = subprocess.Popen(self.argv, **self.popen_kwargs)
-                _LIVE.add(self)
+                _STARTING += 1
+                _LIVE.add(self)  # before the start: a signal during it finds the command
+                try:
+                    self.proc = subprocess.Popen(self.argv, **self.popen_kwargs)
+                except BaseException:
+                    _LIVE.discard(self)
+                    raise
+                finally:
+                    _STARTING -= 1
+                    if _PENDING and not _STARTING:  # a signal came during the start: it ends this command too
+                        os.kill(os.getpid(), _PENDING.pop(0))
         except BaseException:
             self._stack.close()
             raise
