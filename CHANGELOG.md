@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Each Antigravity agent counts on the right route (#385).** An agent started without a route token was
+  listed as started outside agr while its route stayed `planned`, and an agent could end up on a cancelled
+  or graded route or on one of another session. A launch now belongs to one route or, when none fits, is
+  listed as started outside agr, and a launch that failed is not counted.
 - **Whole columns in `agr tui` on narrow screens (#382).** At 80 columns `agr tui` cut column names,
   effort names and ages, and the quotas view lost its right side. Every column that is shown is now
   whole: model names and labels get shorter, ages use one unit (`10m`, `23h`, `364d`), and less

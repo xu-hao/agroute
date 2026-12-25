@@ -297,6 +297,64 @@ def test_token_agent_launch_opens_only_owning_repo_and_skips_full_reads(tmp_path
     assert any(r.get("format") == "agroute-route-ended-v1" and r.get("route_id") == tok_fg for r in recs)
 
 
+def test_agy_token_launch_opens_only_owning_repo_and_skips_unrelated_repos(tmp_path, monkeypatch, capsys):
+    session_id = "sess-agy-tok-1"
+    seeded = _seed_repos(tmp_path, session_id)
+    repo0 = seeded["repos"][0]["capture_root"]
+    sr0 = str(seeded["repos"][0]["state_root"])
+    tok_sub = "route-009900000001"
+    tok_swarm = "route-009900000002"
+    route_store.append_route_records(Path(sr0), [
+        {
+            "format": "agroute-route-v1", "route_id": tok_sub, "created_at": "2026-12-25T08:00:00Z",
+            "host_agent": "agy", "target_agent": "agy", "execution_mode": "native",
+            "resolved_target": {"agent": "agy", "model": "flash", "effort": "standard"},
+            "model": "flash", "qualified_model": "agy/flash", "effort": "standard",
+            "decision_id": "a" * 64, "owner_session": {"host": "agy", "session_id": session_id},
+            "invocation": {"kind": "native_tool", "tool_name": "invoke_subagent",
+                           "parameters": {"Model": "flash", "Prompt": f"p\n\nagroute-route: {tok_sub}"}},
+        },
+        {
+            "format": "agroute-route-v1", "route_id": tok_swarm, "created_at": "2026-12-25T08:01:00Z",
+            "host_agent": "agy", "target_agent": "agy", "execution_mode": "native",
+            "resolved_target": {"agent": "agy", "model": "gemini-4-carbon-medium", "effort": "medium"},
+            "model": "gemini-4-carbon-medium", "qualified_model": "agy/gemini-4-carbon-medium", "effort": "medium",
+            "decision_id": "b" * 64, "owner_session": {"host": "agy", "session_id": session_id},
+            "invocation": {"kind": "native_tool", "tool_name": "swarm",
+                           "parameters": {"action": "add", "name": tok_swarm, "model": "gemini-4-carbon-medium"}},
+        },
+    ])
+
+    for tool, args, result in (
+        (
+            "invoke_subagent",
+            {"TypeName": "self", "Model": "flash", "Prompt": f"go\n\nagroute-route: {tok_sub}"},
+            "Created the following subagent:\n" + json.dumps({"conversationId": "11111111-1111-1111-1111-111111111111"}),
+        ),
+        (
+            "swarm",
+            {"action": "add", "name": tok_swarm, "model": "gemini-4-carbon-medium"},
+            json.dumps({"status": "added", "name": tok_swarm, "conversation_id": "22222222-2222-2222-2222-222222222222"}),
+        ),
+    ):
+        counts = _instrument_reads(monkeypatch)
+        route_store._VERIFIED_STORES.clear()
+        routes._STORES.clear()
+        monkeypatch.chdir(repo0)
+        monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps({
+            "hookEventName": "PostToolUse", "conversationId": session_id,
+            "workspacePaths": [str(repo0)], "cwd": str(repo0), "error": "",
+            "toolCall": {"name": tool, "args": args}, "result": result,
+        })))
+        assert main(["hook", "post-tool", "--host", "agy"]) == 0
+        assert capsys.readouterr().out.strip() in ("", "{}")
+        assert counts["opened_roots"] == {sr0}
+        assert counts["load_repository_routes"] == 0
+        assert counts["read_route_records"] == 0
+        assert counts["decision_summary_ex"] == 0
+        assert counts["read_events_rows"] + counts["read_summaries_rows"] <= 4
+
+
 def test_untokenized_agent_launch_skips_closed_and_unrelated_repos(tmp_path, monkeypatch, capsys):
     session_id = "sess-hook-notok-1"
     seeded = _seed_repos(tmp_path, session_id)
