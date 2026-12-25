@@ -249,3 +249,47 @@ async def test_p_checks_at_once_during_a_wait(tmp_path, monkeypatch):
         await pilot.press("P")
         await settle(app, pilot)
         assert _starts(count) == 2
+
+
+def _usage_text(reset: int) -> str:
+    """Claude output that reports a five-hour window which resets `reset` seconds after T0."""
+    return json.dumps({"type": "rate_limit_event", "rate_limit_info": {
+        "status": "allowed", "rateLimitType": "five_hour", "utilization": 0.11, "resetsAt": _iso(reset),
+    }}) + "\n"
+
+
+def test_a_success_by_ingest_ends_the_wait_and_a_later_failure_waits_sixty_seconds(tmp_path, monkeypatch):
+    from agroute.router import Router
+
+    proj, count = _project(tmp_path, monkeypatch)
+    router = Router(project=proj)
+    for second in (0, 60, 180):  # three failures in a row: the next automatic check waits until 420 seconds
+        _tick(proj, second)
+    assert _starts(count) == 3
+    assert router.usage_show("claude", now=_iso(200))["agents"]["claude"]["automatic_check_due"] == _iso(420)
+    # A success by ingest; its five-hour window resets at 300 seconds, so the stored data goes stale then.
+    router.usage_ingest("claude", _usage_text(300), now=_iso(200))
+    assert "automatic_check_due" not in router.usage_show("claude", now=_iso(200))["agents"]["claude"]
+    _tick(proj, 300)  # the stale data is checked at once, not after the old wait
+    assert _starts(count) == 4
+    assert router.usage_show("claude", now=_iso(310))["agents"]["claude"]["automatic_check_due"] == _iso(360)
+    _tick(proj, 359)
+    assert _starts(count) == 4
+    _tick(proj, 360)  # a failure after the success waits 60 seconds again
+    assert _starts(count) == 5
+
+
+def test_the_wait_starts_when_the_failed_check_ends(tmp_path, monkeypatch):
+    import agroute.usage as usage
+
+    # A check that starts at 0 seconds and takes 61 seconds to fail.
+    monkeypatch.setattr(usage, "_check_ended_at", lambda now: usage._now_utc(now) + timedelta(seconds=61))
+    proj, count = _project(tmp_path, monkeypatch)
+    _tick(proj, 0)
+    assert _starts(count) == 1
+    _tick(proj, 61)  # the check has ended: a wait from its start would be over at 60 seconds
+    assert _starts(count) == 1
+    _tick(proj, 120)
+    assert _starts(count) == 1
+    _tick(proj, 121)  # 60 seconds after the end of the failed check
+    assert _starts(count) == 2

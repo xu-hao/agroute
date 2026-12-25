@@ -705,7 +705,9 @@ When a budget is active, candidates without a rate card or `usd_per_mtok` are ex
 `howhard` can evaluate candidate costs uniformly.
 
 `agr usage show` and `agr models` expose agent-level `monthly_cost_usd` and
-`weekly_cost_usd`, plus per-model `cost_per_credit`, `credit_budget`, and `credit_calibration`. While a failed automatic usage check makes the next one wait, the agent's entry also has `automatic_check_due` (UTC time).
+`weekly_cost_usd`, plus per-model `cost_per_credit`, `credit_budget`, and `credit_calibration`.
+While a failed automatic usage check makes the next one wait, the agent's entry also has
+`automatic_check_due` (UTC time).
 `agr usage show` also exposes per-agent `quota_limits` (configured percentage cutoffs,
 `host_reserve_pct`, `min_remaining_credit_usd`, `host_reserve_credit_usd`, and
 `exclude_quota_groups`), `host_credit_calibration` (`is_host=True` pool summaries alongside
@@ -2066,7 +2068,9 @@ and target directory) that correct it (`--status done` if the route actually ran
   automatically, with a 60-second cooldown counted from the end of the last check and one
   probe in flight. After a failed automatic check, the next one waits 60 seconds, then twice as long for each
   further failed check in a row, at most 30 minutes. The wait is kept in the usage check lock record of that
-  agent and login (`usage_probe_AGENT_LOGIN.lock`), not in `usage.json`. A successful check writes a record
+  agent and login (`usage_probe_AGENT_LOGIN.lock`), not in `usage.json`. It is dated when the failed check ends, and it
+counts only while the store still shows that failure, so a later success (a check, `agr usage ingest` or `agr usage set`)
+ends it at once. A successful check writes a record
   without a wait; a change of login (`CLAUDE_CONFIG_DIR`, `CODEX_HOME` or the home directory) uses another lock
   and so starts at once; an auth failure never waits. Any other failed check (`agr usage probe`, `P`,
   `agr candidates`, `agr plan`) counts as one failure, so the next automatic check waits 60 seconds. If no lock

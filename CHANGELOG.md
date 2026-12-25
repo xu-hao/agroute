@@ -7,7 +7,6 @@
   up to 30 minutes, instead of retrying every minute. A success, a change of login and `P` check at once;
   `agr candidates`, `agr plan` and `agr usage probe` are never held back.
   The quotas view (`u`) shows when the next automatic check is due.
-
 - **Share one usage check across concurrent `agr` processes (#361).**
   Concurrent `agr` commands for the same agent, login, and project now share one usage check and
   reuse its final result or failure reason.

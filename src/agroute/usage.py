@@ -734,9 +734,13 @@ def _emit_wait_notice(agent_name: str) -> None:
             sys.stderr.flush()
 
 
+def _check_ended_at(now):
+    return _now_utc(now)
+
+
 def failed_check_wait(now, count: int) -> dict:
-    """The lock-record fields of a failed check: the automatic check waits after it (#362)."""
-    return {"failed_at": format_timestamp(_now_utc(now)), "failures": count}
+    """The lock-record fields of a failed check, dated when the check ends (#362)."""
+    return {"failed_at": format_timestamp(_check_ended_at(now)), "failures": count}
 
 
 def recorded_wait(record, now_dt):
@@ -756,6 +760,13 @@ def recorded_wait(record, now_dt):
     wait = min(AUTOMATIC_CHECK_MAX_SECONDS, AUTOMATIC_CHECK_SECONDS * 2 ** min(failures - 1, 5))
     due = failed_at + timedelta(seconds=wait)
     return (due if due > now_dt else None), failures
+
+
+def automatic_wait(config, name: str, state, now_dt):
+    """`(due, failures)` of the wait of `name`, which counts only while the store still shows its failure (#362)."""
+    if _probe_failure_reason(state) is None:
+        return None, 0
+    return recorded_wait(read_usage_probe_record(config, name), now_dt)
 
 
 def read_usage_probe_record(config, name: str) -> dict:
@@ -2161,7 +2172,9 @@ def ensure_fresh_usage(config, targets, *, host=None, now=None, pending_refresh=
         for name in due:
             if name not in reused and locks.is_locked(name):
                 failure = failures.get(name)
-                wait = failed_check_wait(now, 1) if failure and "authentication unavailable:" not in failure else None
+                # The auth state that the failed check stored tells an auth failure apart from the others.
+                auth = _auth_failure_reason(name, final_store["agents"][name]) is not None
+                wait = failed_check_wait(now, 1) if failure and not auth else None
                 locks.write_result(name, failure, final=True, wait=wait)
         return final_store, failures
 
