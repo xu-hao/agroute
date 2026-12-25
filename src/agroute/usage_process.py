@@ -1,86 +1,234 @@
-"""The one place that runs a usage command (#359).
+"""Usage commands, and the end of what they started (#359).
 
-A usage command runs in a new session, so it is not in the terminal's foreground group and Ctrl-C
-does not reach it. agr ends the command, and what it started, when the command runs past its
-time limit or when agr itself is interrupted: first SIGTERM to the process group, then SIGKILL
-after END_GRACE_SECONDS. A command that ends in time is not ended here.
+A usage command runs in the process group and session of agr and inherits its stdin and terminal,
+as it did before, so every signal that a terminal or a caller sends to the group reaches it.
+
+When a command runs past its time limit, fails, or is interrupted while it runs, end_tree() ends it
+with every descendant that can be found through /proc. Each process is stopped before its children
+are read, so none can start a process unseen, and then all of them are killed; there is no grace
+period. A process whose parent has already ended is not a descendant and is left alone.
+
+A command that answered and ended is not touched beyond its direct process (stop_leader), and what
+such a command left behind keeps running.
 """
 
 from __future__ import annotations
 
-from contextlib import suppress
+from collections import namedtuple
+from contextlib import contextmanager, suppress
 import os
+import selectors
 import signal
 import subprocess
-import time
+import threading
 
-END_GRACE_SECONDS = 1.5
-
-
-def start(argv, **kwargs) -> subprocess.Popen:
-    """Start `argv` as the leader of a new session, so that its process group id is its pid."""
-    return subprocess.Popen(argv, start_new_session=True, **kwargs)
+READ_AFTER_KILL_SECONDS = 0.5  # the output of a pipe that a process outside the tree still holds
+_PIDFD = hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")
+_Stat = namedtuple("_Stat", "ppid state start")
 
 
-def _signal_group(pgid: int, sig: int) -> None:
-    with suppress(OSError):  # the group has no member left
-        os.killpg(pgid, sig)
+class _Guard:
+    """Interrupt state of one command: the first Ctrl-C raises; later ones are ignored while it ends."""
+
+    def __init__(self) -> None:
+        self.ending = False
 
 
-def _group_alive(pgid: int) -> bool:
-    try:
-        os.killpg(pgid, 0)
-    except OSError:
-        return False
-    return True
+@contextmanager
+def _interrupt_guard():
+    guard = _Guard()
+    if threading.current_thread() is not threading.main_thread():
+        yield guard
+        return
+    previous = signal.getsignal(signal.SIGINT)
 
-
-def end(proc: subprocess.Popen, grace: float = END_GRACE_SECONDS) -> None:
-    """End the group of `proc`: SIGTERM, then SIGKILL after `grace` seconds. Returns with `proc` reaped."""
-    pgid = proc.pid
-    _signal_group(pgid, signal.SIGTERM)
-    deadline = time.monotonic() + grace
-    while time.monotonic() < deadline:
-        proc.poll()  # reaps the leader, so that only group members still alive keep the group
-        if proc.returncode is not None and not _group_alive(pgid):
+    def on_sigint(signum, frame):
+        if guard.ending:
             return
-        time.sleep(0.02)
-    _signal_group(pgid, signal.SIGKILL)
+        guard.ending = True
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGINT, on_sigint)
+    try:
+        yield guard
+    finally:
+        signal.signal(signal.SIGINT, previous if previous is not None else signal.SIG_DFL)
+
+
+class Command:
+    """One usage command as a context manager: leaving the block ends it unless it settled (see module doc)."""
+
+    def __init__(self, argv, **popen_kwargs) -> None:
+        self.argv = argv
+        self.popen_kwargs = popen_kwargs
+        self.proc: subprocess.Popen | None = None
+        self._settled_wait: float | None = None
+        self._guard_cm = None
+        self._guard = None
+
+    def __enter__(self) -> Command:
+        self._guard_cm = _interrupt_guard()
+        self._guard = self._guard_cm.__enter__()
+        try:
+            self.proc = subprocess.Popen(self.argv, **self.popen_kwargs)
+        except BaseException:
+            self._guard_cm.__exit__(None, None, None)
+            raise
+        return self
+
+    def settle(self, wait: float = 2.0) -> None:
+        """The command answered: on exit only its direct process is ended, as it was before."""
+        self._settled_wait = wait
+
+    def end(self) -> None:
+        """End the command and its descendants now, at a time limit."""
+        self._guard.ending = True
+        end_tree(self.proc)
+
+    def read_after_end(self):
+        """The output written so far, once the tree has been ended; a pipe still held is given up after a short wait."""
+        try:
+            return self.proc.communicate(timeout=READ_AFTER_KILL_SECONDS)
+        except subprocess.TimeoutExpired as exc:
+            return exc.stdout, exc.stderr
+
+    def __exit__(self, exc_type, exc, tb) -> bool:
+        try:
+            self._guard.ending = True
+            if self.proc is not None:
+                if self._settled_wait is not None:
+                    stop_leader(self.proc, self._settled_wait)
+                else:
+                    end_tree(self.proc)
+                for handle in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
+                    if handle is not None:
+                        with suppress(OSError):
+                            handle.close()
+        finally:
+            self._guard_cm.__exit__(None, None, None)
+        return False
+
+
+def run(argv, *, cwd, timeout: float, stdin=None) -> subprocess.CompletedProcess:
+    """`subprocess.run` for a usage command with text output. Past `timeout` the command and its
+    descendants are ended, and TimeoutExpired carries the output that was written."""
+    with Command(argv, cwd=cwd, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                 text=True, encoding="utf-8", errors="replace") as cmd:
+        try:
+            stdout, stderr = cmd.proc.communicate(timeout=timeout)
+        except subprocess.TimeoutExpired:
+            cmd.end()
+            stdout, stderr = cmd.read_after_end()
+            raise subprocess.TimeoutExpired(argv, timeout, output=stdout, stderr=stderr) from None
+        cmd.settle()
+        return subprocess.CompletedProcess(argv, cmd.proc.returncode, stdout, stderr)
+
+
+def stop_leader(proc: subprocess.Popen, wait: float = 2.0) -> None:
+    """The direct process only: SIGTERM, then SIGKILL after `wait` seconds."""
+    try:
+        proc.terminate()
+        proc.wait(timeout=wait)
+    except (OSError, subprocess.TimeoutExpired):
+        try:
+            proc.kill()
+            proc.wait(timeout=wait)
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+
+
+def end_tree(proc: subprocess.Popen) -> None:
+    """SIGKILL proc and its descendants. Returns with proc reaped."""
+    if proc.returncode is None:  # a reaped pid may already belong to another process
+        members = _freeze_tree(proc.pid)
+        for member in members.values():
+            info = _stat(member["pid"])
+            if info is not None and info.start == member["start"] and info.state != "Z":
+                _send(member["pid"], member["fd"], signal.SIGKILL)
+            _close(member["fd"])
     with suppress(subprocess.TimeoutExpired):
-        proc.wait(timeout=grace)
+        proc.wait(timeout=2)
 
 
-def _collect_after_end(proc: subprocess.Popen):
-    """The output the command wrote, read once its group has ended; (None, None) if a pipe stays open."""
+def _freeze_tree(root: int) -> dict[int, dict]:
+    """Stop root and every descendant, reading each one's children only after it is stopped."""
+    members: dict[int, dict] = {}
+    attempted: set[int] = set()
+    pending = [(root, os.getpid())]
+    while pending:
+        for pid, parent in pending:
+            if pid in attempted:
+                continue
+            attempted.add(pid)
+            member = _freeze(pid, parent)
+            if member is not None:
+                members[pid] = member
+        pending = [(kid, pid) for pid in members for kid in _children(pid) if kid not in attempted]
+    return members
+
+
+def _freeze(pid: int, parent: int) -> dict | None:
+    fd = None
+    if _PIDFD:  # the descriptor pins the process, so the pid cannot be reused under it
+        try:
+            fd = os.pidfd_open(pid)
+        except OSError:
+            return None
+    info = _stat(pid)
+    if info is None or info.ppid != parent or info.state == "Z":
+        _close(fd)
+        return None
+    _send(pid, fd, signal.SIGSTOP)
+    return {"pid": pid, "fd": fd, "start": info.start}
+
+
+def _send(pid: int, fd: int | None, sig: int) -> None:
+    with suppress(OSError):
+        if fd is not None:
+            signal.pidfd_send_signal(fd, sig)
+        else:
+            os.kill(pid, sig)
+
+
+def _close(fd: int | None) -> None:
+    if fd is not None:
+        with suppress(OSError):
+            os.close(fd)
+
+
+def _stat(pid: int) -> _Stat | None:
     try:
-        return proc.communicate(timeout=END_GRACE_SECONDS)
-    except subprocess.TimeoutExpired:
-        for handle in (proc.stdout, proc.stderr):
-            if handle is not None:
-                handle.close()
-        return None, None
+        with open(f"/proc/{pid}/stat", "rb") as handle:
+            text = handle.read().decode("ascii", "replace")
+        fields = text.rsplit(")", 1)[1].split()
+        return _Stat(int(fields[1]), fields[0], int(fields[19]))
+    except (OSError, IndexError, ValueError):
+        return None
 
 
-def run(argv, *, cwd, timeout: float) -> subprocess.CompletedProcess:
-    """`subprocess.run` for a usage command with text output and no stdin.
-
-    Past `timeout` the group is ended and TimeoutExpired carries the output written so far. An
-    interrupt of agr ends the group before it propagates.
-    """
-    proc = start(
-        argv, cwd=cwd, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
-        text=True, encoding="utf-8", errors="replace",
-    )
+def _children(pid: int) -> list[int]:
+    """Direct children from /proc/PID/task/TID/children, or from every ppid where the kernel lacks that file."""
     try:
-        stdout, stderr = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        end(proc)
-        stdout, stderr = _collect_after_end(proc)
-        raise subprocess.TimeoutExpired(argv, timeout, output=stdout, stderr=stderr) from None
-    except BaseException:
-        end(proc)
-        for handle in (proc.stdout, proc.stderr):
-            if handle is not None:
-                handle.close()
-        raise
-    return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+        tids = os.listdir(f"/proc/{pid}/task")
+    except OSError:
+        return []
+    kids: list[int] = []
+    for tid in tids:
+        try:
+            with open(f"/proc/{pid}/task/{tid}/children") as handle:
+                kids.extend(int(text) for text in handle.read().split())
+        except FileNotFoundError:
+            return _scan_children(pid)
+        except OSError:
+            continue
+    return kids
+
+
+def _scan_children(pid: int) -> list[int]:
+    found = []
+    for entry in os.listdir("/proc"):
+        if entry.isdigit():
+            info = _stat(int(entry))
+            if info is not None and info.ppid == pid:
+                found.append(int(entry))
+    return found

@@ -3,12 +3,13 @@
 ## Unreleased
 
 - **End the programs that a timed-out usage check started (#359).** A usage command (the built-in
-  codex, Antigravity and Claude probes, the Claude login check, and a custom `usage_probe_cmd`) now runs
-  in a process group of its own. When it runs past its time limit, agr sends SIGTERM to the group, then
-  SIGKILL after 1.5 seconds, and reads the output it wrote; a child that the command started no longer
-  outlives the check. Interrupting agr with Ctrl-C ends the command the same way. A command that ends in
-  time is not ended, so a process it leaves behind keeps running.
-
+  codex, Antigravity and Claude probes, the Claude login checks, and a custom `usage_probe_cmd`) runs in
+  agr's own process group and session with agr's stdin and terminal, as before. When it runs past its time
+  limit, fails, or agr is interrupted while it runs, agr ends the command and every process below it that it
+  finds through `/proc`, at once and without a grace period: each process is stopped before its children
+  are read, so none can start a process unseen, and then all are killed. Output written so far is kept.
+  A command that answered is stopped as before, with its direct process only, and a command that ends in time
+  is not touched.
 - **Link Claude subagents from the first transcript message when no hook record exists (#351).**
   `ClaudeNativeTracker` now reads the first `user` record of `agent-<id>.jsonl` (up to 1 MB, cached
   by file identity) and links the agent when it names one unquoted route token for a known route

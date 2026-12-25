@@ -9,7 +9,6 @@ import pytest
 from conftest import trusted_router
 
 from agroute import usage_process
-from agroute import usage_process
 from agroute import AgRouteError, Router, usage
 from agroute.adapters import get_adapter
 

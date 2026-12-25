@@ -820,10 +820,20 @@ Codex RPC, or Antigravity `/usage` probe; the built-in Claude `/usage` probe and
 one-turn quota probe described below are each bounded to 60 seconds. See
 {ref}`One-turn quota probe for Claude subscriptions <claude-one-turn-quota-probe>` for when a
 Claude `/usage` timeout falls back instead of retrying.
-A usage command runs in a process group of its own. Past its limit agr sends SIGTERM to that group,
-then SIGKILL after 1.5 seconds, so a timed-out probe leaves none of the programs it started running.
-Interrupting agr with Ctrl-C ends the command the same way. A command that ends within its limit is not
-ended, and a process it leaves behind keeps running.
+A usage command runs in the process group and session of agr and keeps agr's stdin and terminal, so a
+signal that the terminal or a caller sends to the group reaches it as it reaches any other program agr starts.
+When a command runs past its time limit, fails, or agr is interrupted while it runs, agr ends the command and
+every process below it that it can find through `/proc`, at once and without a grace period. Each process is
+stopped before its children are read, so none can start a process that is not seen, and then all of them are
+killed. A process that the command started in its own session or group is found as well, as long as its parent
+is alive. Output written before the end is kept; a pipe that a process outside that tree still holds is given
+up after half a second.
+
+When a Codex quota answer or an Antigravity plan answer has arrived, only the direct process of that command is
+stopped, as before, and anything it started keeps running. A command that ends within its limit is not touched,
+and a child it leaves behind keeps running. If such a command has ended but a child still holds its output pipe,
+the check waits until the limit as before and then reports the timeout; that child is no longer below a running
+process, so it is not ended and keeps the pipe.
 Bucket-scoped failures do not disable an entire multi-pool provider: when at least one quota
 group on the agent has valid, fresh evidence (and no agent-wide failure is active), a sibling
 tier or bucket that failed to parse (`status = "invalid"`), remained stale, or reported an
