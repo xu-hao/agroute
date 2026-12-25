@@ -150,10 +150,8 @@ def _route_columns(avail: int) -> list[tuple[str, int]]:
     return [(c, cols[c]) for c in order]
 
 
-def _quota_columns(rows: list[dict], avail: int) -> list[tuple[int, str, int | None]]:
-    """Quota columns in display order; below 110 columns drop optional ones so headers and cells stay whole."""
-    if avail >= 110:
-        return [(i, lbl, None) for i, (lbl, _) in enumerate(_QUOTA_COLS)]
+def _quota_columns(rows: list[dict], avail: int) -> list[tuple[int, str, int]]:
+    """Quota columns in display order; drop optional ones so headers and cells stay whole."""
     widths = {lbl: max(len(lbl), *(len(displayable(str(r[f]))) for r in rows)) if rows else len(lbl)
               for lbl, f in _QUOTA_COLS}
     kept = {lbl for lbl, _ in _QUOTA_COLS}
@@ -167,16 +165,26 @@ def _quota_columns(rows: list[dict], avail: int) -> list[tuple[int, str, int | N
     return [(i, lbl, widths[lbl]) for i, (lbl, _) in enumerate(_QUOTA_COLS) if lbl in kept]
 
 
-def _sync_columns(table: DataTable, wanted: list[tuple[str, int | None]]) -> None:
+def _sync_columns(table: DataTable, wanted: list[tuple[str, int]]) -> None:
     current = [(str(c.label), None if c.auto_width else c.width) for c in table.ordered_columns]
     if current != wanted:
         table.clear(columns=True)
         for lbl, width in wanted:
             table.add_column(lbl, width=width)
-    if all(width is not None for _, width in wanted):
-        table.virtual_size = table.virtual_size.with_width(
-            sum(c.get_render_width(table) for c in table.ordered_columns)
-        )
+    table.virtual_size = table.virtual_size.with_width(
+        sum(c.get_render_width(table) for c in table.ordered_columns)
+    )
+
+
+def _short_model(model: object, width: int) -> str:
+    """Drop the maker's prefix when `model` does not fit `width`, so sibling models stay distinct."""
+    name = displayable(str(model or "—"))
+    if len(name) <= width:
+        return name
+    for prefix in ("claude-", "gemini-", "gpt-"):
+        if name.startswith(prefix):
+            return name[len(prefix):]
+    return name
 
 
 async def _off_loop(operation: Callable[[], object]) -> object:
@@ -1287,14 +1295,23 @@ def _quota_detail_text(qrow: dict) -> str:
         elig_count = sum(1 for _, m in pool_models if m.get("native_eligible", False))
     else:
         elig_count = sum(1 for _, m in pool_models if m.get("eligible", True))
+    s5_reset = (
+        f"{s5_state.get('reset_at') or '—'}"
+        + (f" ({qrow['resets']})" if qrow["win_short"] == "5h" and qrow["resets"] != "—" else "")
+    )
+    w7_reset = (
+        f"{w7_state.get('reset_at') or '—'}"
+        + (f" ({qrow['resets']})" if qrow["win_short"] == "7d" and qrow["resets"] != "—" else "")
+    )
     return (
         f"{qrow['pool_label']} [{pool_name} · {role}] · plan: {qrow['plan_label']} · subscription: {monthly_str} · "
         f"cost_per_credit: {cpc_str} · status: {qrow['status_label']}\n"
         f"target_eligible: {t_elig} ({t_reason}) · host_native_eligible: {h_elig} ({h_reason})\n"
         f"{reserve_line}\n"
-        f"5h session: {s5_pct_str}{s5_cred} · reset: {s5_state.get('reset_at') or '—'}\n"
-        f"7d weekly:  {w7_pct_str}{w7_cred} · reset: {w7_state.get('reset_at') or '—'}\n"
-        f"models ({pool_name}): {elig_count}/{len(pool_models)} eligible · (Enter for full breakdown)"
+        f"5h session: {s5_pct_str}{s5_cred} · reset: {s5_reset}\n"
+        f"7d weekly:  {w7_pct_str}{w7_cred} · reset: {w7_reset}\n"
+        f"models ({pool_name}): {elig_count}/{len(pool_models)} eligible · "
+        f"left ({qrow['win_short']}): {qrow['pct_left']} / {qrow['credit_left']} · (Enter for full breakdown)"
     )
 
 
@@ -2196,6 +2213,7 @@ def build_app(
             r_width = _table_width(table, len(ordered))
             wanted = _route_columns(r_width)
             _sync_columns(table, wanted)
+            model_width = dict(wanted)["MODEL"]
             now = _moment(snapshot.get("captured_at")) or datetime.now(timezone.utc)
             rendered = {}
             for row in ordered:
@@ -2209,7 +2227,7 @@ def build_app(
                     "MODE": _compact_cell(row["execution_mode"]),
                     "REPO": _compact_cell(shown_path(_repository_label(row["repository"]))),
                     "AGENT": _compact_cell(_agent_label(row)),
-                    "MODEL": _compact_cell(row["model"]),
+                    "MODEL": _compact_cell(_short_model(row["model"], model_width)),
                     "EFFORT": _compact_cell(_effort_label(row["effort"])),
                     "LABEL": _compact_cell(row["label"]),
                     "AGE": _compact_cell(_age(row, now, compact=r_width < _MODE_TABLE_WIDTH)),
@@ -2308,7 +2326,7 @@ def build_app(
                 current = quotas_table.get_row(qkey)
                 for column, old, new in zip(q_columns, current, q_rendered[qkey]):
                     if not _cell_equal(old, new):
-                        quotas_table.update_cell(qkey, column.key, new, update_width=q_width >= 110)
+                        quotas_table.update_cell(qkey, column.key, new, update_width=False)
 
             q_current_order = [str(row.key.value) for row in quotas_table.ordered_rows]
             if q_current_order != q_desired:

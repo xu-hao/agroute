@@ -1936,7 +1936,12 @@ and target directory) that correct it (`--status done` if the route actually ran
     The `s` filter offers the same names, `Cancelled and graded` and `Started outside agr`. A route
     with several running agents is one row. The agents started outside agr are listed while they
     work or wait, marked `outside agr` in the `OUTCOME` column.
-    When the terminal is narrow, `#routes` shortens `MODEL` and `LABEL`, uses one-unit `AGE` below 88 columns, and omits optional columns as a whole (`MODE` below 88 columns, then `REPO`, `AGENT`, `EFFORT`, `LABEL`, `OUTCOME` as needed, always keeping `STATE`, `MODEL`, and `AGE`) so every shown header and `STATE`, `OUTCOME`, `EFFORT`, and `AGE` value stays whole.
+    When the terminal is narrow, `#routes` shortens `MODEL` (dropping a leading `claude-`,
+    `gemini-`, or `gpt-` prefix first so sibling models stay distinct) and `LABEL`, uses
+    one-unit `AGE` below 88 columns, and omits optional columns as a whole (`MODE` below 88
+    columns, then `REPO`, `AGENT`, `EFFORT`, `LABEL`, `OUTCOME` as needed, always keeping `STATE`,
+    `MODEL`, and `AGE`) so every shown header and `STATE`, `OUTCOME`, `EFFORT`, and `AGE` value
+    stays whole; the detail pane and `Enter` modal always show the full model name and label.
     Repository, agent, and model filters apply to both kinds of row, including repositories and
     models represented only by unlinked workers. The same unlinked worker seen in multiple
     repository stores appears once and remains visible when either repository is selected.
@@ -2001,10 +2006,12 @@ and target directory) that correct it (`--status done` if the route actually ran
       when inspecting a single route.
   - **`QUOTAS` view (`u` / `Tab`)**: full-height, cursor-navigable `#quotas` Textual `DataTable`
     with up to 16 columns (`POOL`, `PLAN`, `ROLE`, `STATUS`, `WIN`, `%USED`, `%RSV(nom)`, `%RSV(eff)`,
-    `%LEFT`, `$CAP`, `$USED`, `$RSV(nom)`, `$LIVE`, `$RSV(eff)`, `$LEFT`, and `RESETS`; below 110
-    columns optional columns—starting with reserve, `$LIVE`, `$USED`, `$CAP`, `PLAN`, `RESETS`, and
-    `$LEFT`—are omitted so every shown header and cell stays whole while keeping `POOL`, `ROLE`,
-    `STATUS`, `WIN`, `%USED`, and `%LEFT`) across multi-pool
+    `%LEFT`, `$CAP`, `$USED`, `$RSV(nom)`, `$LIVE`, `$RSV(eff)`, `$LEFT`, and `RESETS`; at any width
+    where all 16 columns do not fit, optional columns—starting with reserve, `$LIVE`, `$USED`,
+    `$CAP`, `PLAN`, `RESETS`, and `$LEFT`—are omitted so every shown header and cell stays whole
+    while keeping `POOL`, `ROLE`, `STATUS`, `WIN`, `%USED`, and `%LEFT`, and the selected row's
+    `#route-detail` pane shows every omitted value including `plan`, reserves, credit cap/used/left,
+    and reset timestamp/countdown) across multi-pool
     quotas (`codex`, `claude/shared`, `claude/fable`, `agy/gemini`, `agy/3p`), where `STATUS`
     distinguishes `OK`, `BLOCKED` (quota, rate-limit, or credit reserve exhausted), `LOGIN` (CLI
     authentication expired or logged out), `FREE` (free plan without a subscription), `EXCLUDED`, and `OFF`. Rows are ordered

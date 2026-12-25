@@ -425,7 +425,7 @@ async def test_tui_renders_routes_modals_and_filters():
     snap = _make_snapshot()
     app = build_app(lambda: deepcopy(snap), refresh_interval=60.0)
 
-    async with app.run_test(size=(110, 28)) as pilot:
+    async with app.run_test(size=(150, 28)) as pilot:
         await settle(app, pilot)
 
         subject = app.query_one("#route-subject", Static)
@@ -954,7 +954,7 @@ async def test_tui_shows_estimated_credit_alongside_percentages():
     }
 
     app = build_app(lambda: deepcopy(snap), refresh_interval=60.0)
-    async with app.run_test(size=(140, 32)) as pilot:
+    async with app.run_test(size=(160, 32)) as pilot:
         await settle(app, pilot)
 
         routes_table = app.query_one("#routes", DataTable)
@@ -1229,7 +1229,7 @@ async def test_tui_manual_probe_updates_codex_plus_to_pro_100(tmp_path):
         probe_factory=lambda manual: router.tui_probe(manual, now=now),
         refresh_interval=60.0,
     )
-    async with app.run_test(size=(130, 30)) as pilot:
+    async with app.run_test(size=(150, 30)) as pilot:
         await app.workers.wait_for_complete()
         await pilot.press("u")
         quotas = app.query_one("#quotas", DataTable)
@@ -1273,7 +1273,7 @@ effort = "high"
     )
 
     app = build_app(lambda: router.snapshot(all_repos=False, now="2026-11-20T12:00:00Z"), refresh_interval=60.0)
-    async with app.run_test(size=(130, 30)) as pilot:
+    async with app.run_test(size=(150, 30)) as pilot:
         await settle(app, pilot)
         await pilot.press("u")
         await pilot.pause()
@@ -1773,7 +1773,7 @@ async def test_route_table_keeps_headers_and_short_columns_whole(size, extra_row
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("size", [(80, 20), (80, 32), (100, 20), (200, 20)])
+@pytest.mark.parametrize("size", [(80, 20), (80, 32), (100, 20), (110, 20), (125, 20), (140, 20), (200, 20)])
 async def test_quota_table_keeps_headers_and_cells_whole_at_80_and_100_columns(size):
     snap = _make_snapshot()
     snap["agents"]["codex"].update(
@@ -1826,7 +1826,7 @@ async def test_quota_table_keeps_headers_and_cells_whole_at_80_and_100_columns(s
             "gemini": {
                 "plan": "ultra-200",
                 "available_credit_usd": 292.59,
-                "session_5h": {"pool_group": "gemini", "calibrated_credit_usd": 320.0, "used_pct": 5.44},
+                "session_5h": {"pool_group": "gemini", "calibrated_credit_usd": 320.0, "used_pct": 5.44, "reserved_credit_usd": 3.0},
                 "weekly_7d": {"pool_group": "gemini", "calibrated_credit_usd": 1350.0, "used_pct": 16.73},
             }
         },
@@ -1857,3 +1857,156 @@ async def test_quota_table_keeps_headers_and_cells_whole_at_80_and_100_columns(s
             assert len(cells) == len(expected_cells)
             for label, expected_val in zip(col_labels, expected_cells):
                 assert cells[label] == expected_val and "…" not in cells[label]
+
+        # Every omitted value for the selected row stays reachable in #route-detail.
+        quotas.move_cursor(row=0)
+        await pilot.pause()
+        detail = str(app.query_one("#route-detail", Static).render())
+        assert "plan: plus-20" in detail
+        assert "nominal 10% / $10.00 -> effective 50% / $10.00" in detail
+        assert "~$8.40/$20.00 credit, ~$1.60 left" in detail
+        assert "reset: 2026-11-09T01:00:00Z (4h 00m)" in detail
+        assert "left (5h): 8% / $1.60" in detail
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra_rows", [0, 8])
+async def test_route_table_strips_maker_prefix_so_models_stay_distinct_at_80_columns(extra_rows):
+    snap = _make_snapshot()
+    snap["routes"] = []
+    models = [
+        ("r-opus", "claude", "claude-opus-5-6"),
+        ("r-fable", "claude", "claude-fable-4-5"),
+        ("r-haiku", "claude", "claude-haiku-5-5"),
+        ("r-sonnet", "claude", "claude-sonnet-4-6"),
+        ("r-gem", "agy", "gemini-4-hydrogen-high"),
+        ("r-gpt", "codex", "gpt-6.1-terra"),
+    ]
+    base = deepcopy(_make_snapshot()["routes"][0])
+    for rid, agent, model in models:
+        row = deepcopy(base)
+        row.update(
+            route_id=rid,
+            host_agent=agent,
+            target_agent=agent,
+            model=model,
+            qualified_model=f"{agent}/{model}",
+            label=f"Task for {model}",
+        )
+        snap["routes"].append(row)
+    for idx in range(extra_rows):
+        row = deepcopy(base)
+        row.update(route_id=f"r-extra-{idx:02d}", model="claude-opus-5-6", qualified_model="claude/claude-opus-5-6")
+        snap["routes"].append(row)
+
+    app = build_app(lambda: deepcopy(snap), refresh_interval=60.0)
+    async with app.run_test(size=(80, 22 if extra_rows else 24)) as pilot:
+        await settle(app, pilot)
+        table = app.query_one("#routes", DataTable)
+        if extra_rows:
+            assert table.row_count + table.header_height > table.size.height
+        lines = _drawn_lines(table)
+        shown_models = [_row_slices(table, lines[i + 1])["MODEL"] for i in range(len(models))]
+        claude_models = shown_models[:4]
+        assert len(set(claude_models)) == 4
+        assert claude_models[0].startswith("opus")
+        assert claude_models[1].startswith("fable")
+        assert claude_models[2].startswith("haiku")
+        assert claude_models[3].startswith("sonn")
+        assert shown_models[4].startswith("4-hyd")
+        assert shown_models[5].startswith("6.1-t")
+        assert "claude/claude-opus-5-6" in str(app.query_one("#route-detail", Static).render())
+
+
+@pytest.mark.asyncio
+async def test_column_rebuild_keeps_selection_and_scroll_position_in_both_tables():
+    base_snap = _make_snapshot()
+    template = deepcopy(base_snap["routes"][0])
+    snap = deepcopy(base_snap)
+    snap["routes"] = [
+        {**deepcopy(template), "route_id": f"route-scroll-{i:02d}", "label": f"Task {i}"}
+        for i in range(5)
+    ]
+
+    app = build_app(lambda: deepcopy(snap), refresh_interval=60.0)
+    async with app.run_test(size=(80, 20)) as pilot:
+        await settle(app, pilot)
+        table = app.query_one("#routes", DataTable)
+        assert table.row_count + table.header_height <= table.size.height
+        table.move_cursor(row=3)
+        await pilot.pause()
+        assert app._selected_id() == "route-scroll-03"
+
+        # Adding rows forces a vertical scrollbar and rebuilds columns from 80 to 78 available width.
+        snap["routes"].extend(
+            {**deepcopy(template), "route_id": f"route-scroll-{i:02d}", "label": f"Task {i}"}
+            for i in range(5, 16)
+        )
+        app.action_refresh()
+        await settle(app, pilot)
+        assert table.row_count + table.header_height > table.size.height
+        assert app._selected_id() == "route-scroll-03"
+
+        # Scroll down and select a row further down, then resize so columns rebuild in both directions.
+        table.move_cursor(row=11, scroll=True)
+        await pilot.pause()
+        assert app._selected_id() == "route-scroll-11"
+        saved_scroll_y = table.scroll_y
+        assert saved_scroll_y > 0
+
+        await pilot.resize_terminal(100, 20)
+        await settle(app, pilot)
+        assert "MODE" in [str(c.label) for c in table.ordered_columns]
+        assert app._selected_id() == "route-scroll-11"
+        assert table.scroll_y == saved_scroll_y
+
+        await pilot.resize_terminal(80, 20)
+        await settle(app, pilot)
+        assert "MODE" not in [str(c.label) for c in table.ordered_columns]
+        assert app._selected_id() == "route-scroll-11"
+        assert table.scroll_y == saved_scroll_y
+
+        # Now test #quotas: start at 150x25 with 12 rows (no scrollbar), then add calibration pools -> 18 rows.
+        snap_q = deepcopy(base_snap)
+        q_holder = [snap_q]
+        app_q = build_app(lambda: deepcopy(q_holder[0]), refresh_interval=60.0)
+        async with app_q.run_test(size=(150, 25)) as pilot_q:
+            await settle(app_q, pilot_q)
+            await pilot_q.press("u")
+            await pilot_q.pause()
+            quotas = app_q.query_one("#quotas", DataTable)
+            assert quotas.row_count + quotas.header_height <= quotas.size.height
+            quotas.move_cursor(row=4)
+            await pilot_q.pause()
+            assert app_q._selected_quota_id() == "claude:shared:5h:target"
+
+            updated_q = deepcopy(base_snap)
+            updated_q["agents"]["claude"]["credit_calibration"] = {
+                "shared": {"plan": "max-20x", "session_5h": {"used_pct": 15.0}, "weekly_7d": {"used_pct": 30.0}},
+                "fable": {"plan": "max-20x", "weekly_7d": {"used_pct": 30.0}},
+            }
+            updated_q["agents"]["agy"]["credit_calibration"] = {
+                "gemini": {"plan": "ultra-200", "session_5h": {"used_pct": 5.0}, "weekly_7d": {"used_pct": 16.0}},
+                "3p": {"plan": "ultra-200", "session_5h": {"used_pct": 0.0}, "weekly_7d": {"used_pct": 6.0}},
+            }
+            q_holder[0] = updated_q
+            app_q.action_refresh()
+            await settle(app_q, pilot_q)
+            assert quotas.row_count + quotas.header_height > quotas.size.height
+            assert app_q._selected_quota_id() == "claude:shared:5h:target"
+
+            quotas.move_cursor(row=15, scroll=True)
+            await pilot_q.pause()
+            selected_q = app_q._selected_quota_id()
+            saved_qy = quotas.scroll_y
+            assert saved_qy > 0
+
+            await pilot_q.resize_terminal(100, 25)
+            await settle(app_q, pilot_q)
+            assert app_q._selected_quota_id() == selected_q
+            assert quotas.scroll_y == saved_qy
+
+            await pilot_q.resize_terminal(80, 25)
+            await settle(app_q, pilot_q)
+            assert app_q._selected_quota_id() == selected_q
+            assert quotas.scroll_y == saved_qy

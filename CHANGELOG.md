@@ -2,13 +2,14 @@
 
 ## Unreleased
 
-- **Keep column names, efforts, and ages whole in `agr tui` at 80 columns (#382).** The `#routes`
-  table now gives `EFFORT` 6 cells (`medium`) and `LABEL` at least 5, formats `AGE` as one unit
-  (`10m`, `23h`, `364d`) below 88 columns and two units (`59m59s`, `23h59m`, `364d00h`) in 7 cells
-  from 88 columns up, shortens `MODEL` and `LABEL` around any vertical scrollbar, and omits
-  optional columns as a whole when narrower while keeping `STATE`, `MODEL`, and `AGE`. The
-  `#quotas` table (`u`) also drops optional columns below 110 columns so every shown header and
-  cell stays whole.
+- **Keep column names, efforts, and ages whole in `agr tui` at 80 columns (#382).** At 80 columns,
+  `agr tui` cut the column names `EFFORT` and `LABEL`, cut effort names and ages in the middle,
+  and cut off columns on the right of the quotas view. Now it shortens model names (dropping
+  `claude-`, `gemini-`, or `gpt-` first) and labels, uses one-unit ages (`10m`, `23h`, `364d`)
+  when narrow, and omits less essential columns as a whole when space is tight so every shown
+  header, state, outcome, effort, and age stays whole. Highlight any row to read its full model
+  name, label, or omitted quota columns in the detail pane, or press `Enter` for the full
+  breakdown.
 - **One state for every agent, and a states screen (#353).** Every route that `agr` planned now has one
   of 19 states, such as `working`, `finished`, `clean`, `abandoned` or `expired`, derived in one place
   from the stored records and a live check; records that contradict each other read `conflict` and are
