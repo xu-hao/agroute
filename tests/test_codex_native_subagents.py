@@ -897,3 +897,52 @@ def test_codex_hooks_manifest_covers_spawn_and_close_agent():
         assert any(re.fullmatch(matcher, tool) for matcher in post_matchers), (
             f"hooks/hooks.json PostToolUse must match {tool}"
         )
+
+
+def test_a_close_that_names_only_the_path_leaves_no_agent_counted_as_running(tmp_path, monkeypatch, capsys):
+    """`close_agent` by agent path ends the route and names no agent. The agent's earlier start, with a live
+    owner process, must not keep the ended route proven to run (#353).
+    """
+    import subprocess
+    import sys
+
+    from agroute.liveness import capture_process_identity
+    from agroute.native_codex import agent_event
+
+    _isolate_homes(monkeypatch, tmp_path)
+    repo, _, _ = _seed_repo(tmp_path)
+    cfg = repo / "agroute.toml"
+    monkeypatch.chdir(repo)
+    router = Router(cfg, project=repo, include_user_config=False)
+    _seed_usage(router)
+    route = router.plan(
+        "codex",
+        {"decision_id": "a" * 64, "chosen": {"model": "codex/gpt-6.2-sol", "effort": "high"}},
+        prompt="codex worker", session_id="thread-parent", now="2026-12-01T00:01:00Z",
+    )["route_id"]
+    owner = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(600)"])
+    try:
+        append_route_records(router.config.state_root, [{
+            **agent_event(agent_id="thread-child", owner_session_id="thread-parent", event="started",
+                          source="hook:PostToolUse:spawn_agent", at="2026-12-01T00:01:10Z", route_id=route),
+            "owner_process": capture_process_identity(owner.pid),
+        }])
+        assert _run_hook(
+            monkeypatch, capsys, ["post-tool", "--host", "codex", "--config", str(cfg), "--no-user-config"],
+            {"session_id": "thread-parent", "cwd": str(repo), "tool_name": "close_agent",
+             "tool_input": {"target": f"/root/worker_{route.removeprefix('route-')}"}},
+        ) == (0, {})
+
+        def listed(*args: str) -> dict:
+            assert main(["list", "--json", *args, "--current-repo", "--config", str(cfg), "--no-user-config"]) == 0
+            return json.loads(capsys.readouterr().out)
+
+        for doc in (listed(), router.snapshot(all_repos=False, limit=0)):  # and a bounded read
+            assert (doc["state_counts"]["states"]["working"], doc["running_verified_count"]) == (0, 0)
+        [row] = listed("--all")["routes"]
+        assert (row["route_status"], row["state"], row["run_state"], row["running_verified"]) == (
+            "done", "exited", "ended", False,
+        )
+    finally:
+        owner.kill()
+        owner.wait()
