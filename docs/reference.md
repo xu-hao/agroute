@@ -2773,9 +2773,9 @@ The `source` is `hook:PostToolUse:<tool>` and `at` is the hook time:
 Both `invoke_subagent` and `swarm` `add` launch hooks report the initial start of a new
 conversation and never revive an agent whose end was already recorded or seen by a runtime scan
 (a real new launch or a runtime wake-up still counts as work). Failed tool calls and malformed IDs
-record nothing. Records go to the linked route's store when matched (for kills as well as starts,
-opening only the stores needed), else to the stores that hold routes owned by the conversation, or
-to the configured store when there are none. Agent
+record nothing. Records go to the linked route's store when matched (for kills as well as starts),
+else to the stores that hold routes owned by the conversation, or to the configured store when
+there are none. Agent
 events never become routes. Hooks fire inside child conversations with the child's own
 `conversationId`. The tracker does not depend on Stop hooks for children, because no Stop
 hook for a child was observed directly.

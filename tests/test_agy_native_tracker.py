@@ -2905,3 +2905,115 @@ def test_agy_swarm_kill_ends_unowned_linked_route_in_route_store(tmp_path, agy_s
     listed = _list_json(cfg_other, capsys, now="2026-12-09T18:00:15Z")
     row = next(r for r in listed["routes"] if r["route_id"] == r_target["route_id"])
     assert (row["state"], row["route_status"]) == ("killed", "done")
+
+
+@pytest.mark.parametrize("tool", ["invoke_subagent", "swarm"])
+def test_agy_kill_ends_attached_route_in_other_repo_when_start_is_in_current_repo(
+    tmp_path, agy_state, monkeypatch, capsys, tool
+):
+    """Issue #399: kill in repo A still ends a route attached only in repo B when the agent start is in repo A."""
+    from agroute.native_agy import agent_event
+    from agroute.route_store import append_route_records
+
+    (tmp_path / "a").mkdir()
+    (tmp_path / "b").mkdir()
+    repo_a, cfg_a, router_a = _agy_launch_repo(tmp_path / "a", monkeypatch)
+    repo_b, cfg_b, router_b = _agy_launch_repo(tmp_path / "b", monkeypatch)
+    monkeypatch.chdir(repo_a)
+
+    chosen = (
+        {"model": "agy/flash", "effort": "standard"}
+        if tool == "invoke_subagent"
+        else {"model": "agy/gemini-4-carbon-medium", "effort": "medium"}
+    )
+    route_b = router_b.plan(
+        "agy", {"decision_id": "1" * 64, "chosen": chosen},
+        prompt="attached in b", session_id=ROOT, now="2026-12-09T17:59:00Z",
+    )
+    worker_name = f"w-{route_b['route_id']}"
+    attach = (
+        {"format": "agroute-route-attach-v1", "route_id": route_b["route_id"],
+         "attached_at": "2026-12-09T18:00:00Z", "subagent_id": PARKED}
+        if tool == "invoke_subagent"
+        else {"format": "agroute-route-attach-v1", "route_id": route_b["route_id"],
+              "attached_at": "2026-12-09T18:00:00Z", "worker_name": worker_name}
+    )
+    append_route_records(router_b.config.state_root, [attach])
+    append_route_records(router_a.config.state_root, [
+        agent_event(agent_id=PARKED, owner_session_id=ROOT, event="started",
+                    source=f"hook:PostToolUse:{tool}", at="2026-12-09T18:00:00Z"),
+    ])
+
+    if tool == "swarm":
+        agy_state.swarm(ROOT, {worker_name: {
+            "conversation_id": PARKED, "role": "worker", "phase": "KILLED", "killed": True,
+            "applied_model": "gemini-4-carbon-medium",
+        }})
+        tool_call = {"name": "swarm", "args": {"action": "kill", "name": worker_name}}
+    else:
+        tool_call = {"name": "manage_subagents", "args": {"Action": "kill", "ConversationIds": [PARKED]}}
+
+    _hook(monkeypatch, capsys, cfg_a, {
+        "hookEventName": "PostToolUse", "conversationId": ROOT,
+        "workspacePaths": [str(repo_a)], "cwd": str(repo_a), "error": "",
+        "toolCall": tool_call,
+    }, now="2026-12-09T18:00:10Z")
+
+    ended_b = [
+        r for r in read_route_records(router_b.config.state_root)
+        if r.get("format") == "agroute-route-ended-v1" and r.get("route_id") == route_b["route_id"]
+    ]
+    assert len(ended_b) == 1
+    listed = _list_json(cfg_b, capsys, now="2026-12-09T18:00:15Z")
+    row = next(r for r in listed["routes"] if r["route_id"] == route_b["route_id"])
+    assert (row["state"], row["route_status"]) == ("killed", "done")
+
+
+def test_agy_kill_stores_no_ended_event_anywhere_for_foreign_agent(tmp_path, agy_state, monkeypatch, capsys):
+    """Issue #399: a kill naming an own agent and another session's agent records no ended event anywhere for the foreign one."""
+    other_sid = "11111111-0000-4000-8000-000000000099"
+    foreign_child = "22222222-0000-4000-8000-000000000099"
+    (tmp_path / "cur").mkdir()
+    (tmp_path / "other").mkdir()
+    repo_cur, cfg_cur, router_cur = _agy_launch_repo(tmp_path / "cur", monkeypatch)
+    repo_other, cfg_other, router_other = _agy_launch_repo(tmp_path / "other", monkeypatch)
+    monkeypatch.chdir(repo_cur)
+
+    r_own = router_other.plan(
+        "agy", {"decision_id": "1" * 64, "chosen": {"model": "agy/flash", "effort": "standard"}},
+        prompt="own unowned", session_id=None, now="2026-12-09T17:59:00Z",
+    )
+    r_foreign = router_other.plan(
+        "agy", {"decision_id": "2" * 64, "chosen": {"model": "agy/flash", "effort": "standard"}},
+        prompt="foreign unowned", session_id=None, now="2026-12-09T17:59:05Z",
+    )
+
+    _hook(monkeypatch, capsys, cfg_cur, {
+        "hookEventName": "PostToolUse", "conversationId": ROOT,
+        "workspacePaths": [str(repo_cur)], "cwd": str(repo_cur), "error": "",
+        "toolCall": {"name": "invoke_subagent", "args": {
+            "TypeName": "self", "Model": "flash", "Prompt": f"Own.\nagroute-route: {r_own['route_id']}",
+        }},
+        "result": _subagent_result(PARKED),
+    }, now="2026-12-09T18:00:00Z")
+    _hook(monkeypatch, capsys, cfg_cur, {
+        "hookEventName": "PostToolUse", "conversationId": other_sid,
+        "workspacePaths": [str(repo_cur)], "cwd": str(repo_cur), "error": "",
+        "toolCall": {"name": "invoke_subagent", "args": {
+            "TypeName": "self", "Model": "flash", "Prompt": f"Foreign.\nagroute-route: {r_foreign['route_id']}",
+        }},
+        "result": _subagent_result(foreign_child),
+    }, now="2026-12-09T18:00:01Z")
+
+    _hook(monkeypatch, capsys, cfg_cur, {
+        "hookEventName": "PostToolUse", "conversationId": ROOT,
+        "workspacePaths": [str(repo_cur)], "cwd": str(repo_cur), "error": "",
+        "toolCall": {"name": "manage_subagents", "args": {"Action": "kill", "ConversationIds": [PARKED, foreign_child]}},
+    }, now="2026-12-09T18:00:10Z")
+
+    all_ends = [
+        e for r in (router_cur, router_other) for e in _agent_events(r)
+        if e["event"] == "ended"
+    ]
+    assert [(e["agent_id"], e["reason"]) for e in all_ends] == [(PARKED, "killed")]
+    assert [e for e in all_ends if e["agent_id"] == foreign_child] == []

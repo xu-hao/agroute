@@ -132,7 +132,7 @@ def _own_repository_entries(config, payload: dict) -> list[dict]:
     return list(by_state.values())
 
 
-def _ordered_repositories(config, payload: dict) -> list[dict]:
+def _candidate_repositories(config, payload: dict) -> list[dict]:
     entries = _own_repository_entries(config, payload)
     if not getattr(config, "explicit_state", False):
         seen = {entry["state_root"] for entry in entries}
@@ -141,13 +141,9 @@ def _ordered_repositories(config, payload: dict) -> list[dict]:
             if isinstance(sr, str) and sr and sr not in seen:
                 seen.add(sr)
                 entries.append(item)
-    return entries
-
-
-def _candidate_repositories(config, payload: dict) -> list[dict]:
     return [
         entry
-        for entry in _ordered_repositories(config, payload)
+        for entry in entries
         if _readable(entry["state_root"])
     ]
 
@@ -1044,28 +1040,23 @@ def _agy_agent_owners(sr: Path, sid: str, agent_ids: list[str]) -> tuple[set[str
     return own, foreign
 
 
-def _append_agent_events(
-    config, payload: dict, sid: str, events: list[dict], *, db_killed: set[str]
-) -> list[dict] | None:
+def _append_agent_events(config, payload: dict, sid: str, events: list[dict], *, db_killed: set[str]) -> None:
     """Append agent events to the store holding each agent's start, else the session's stores or the own store."""
     if not events:
-        return None
+        return
+    repos = _candidate_repositories(config, payload)
     ended_ids = list(dict.fromkeys(e["agent_id"] for e in events if e.get("event") == "ended"))
-    own_count = len(_own_repository_entries(config, payload))
     placed: dict[str, list[dict]] = {}
-    foreign, session_repos, first_readable = set(), [], None
-    for idx, repo in enumerate(_ordered_repositories(config, payload)):
-        if idx >= own_count and ended_ids and len(placed) == len(ended_ids):
-            break
+    foreign, session_repos = set(), []
+    for repo in repos:
         cr, sr = Path(repo["capture_root"]), Path(repo["state_root"])
-        owners = _agy_agent_owners(sr, sid, ended_ids)
-        if owners is None:
-            continue
-        first_readable = first_readable or repo
-        foreign.update(owners[1])
-        for cid in owners[0]:
-            placed.setdefault(cid, []).append(repo)
-        if (not ended_ids or len(placed) < len(ended_ids)) and load_hook_routes(
+        if ended_ids:
+            owners = _agy_agent_owners(sr, sid, ended_ids)
+            if owners is not None:
+                foreign.update(owners[1])
+                for cid in owners[0]:
+                    placed.setdefault(cid, []).append(repo)
+        if load_hook_routes(
             cr,
             sr,
             str(repo["repository_id"]),
@@ -1076,7 +1067,7 @@ def _append_agent_events(
             run_trackers=False,
         ):
             session_repos.append(repo)
-    fallback = session_repos or ([first_readable] if first_readable is not None else [])
+    fallback = session_repos or (repos[:1] if repos else [])
     owned: dict[Path, tuple[Path, list[dict]]] = {}
     for ev in events:
         cid = ev["agent_id"]
@@ -1104,10 +1095,6 @@ def _append_agent_events(
         return [record for record in records if record["agent_id"] not in repeated]
 
     _append_records_by_state_root(config, owned, filter_records=filter_repeated_kills if db_killed else None)
-    if ended_ids and len(placed) == len(ended_ids):
-        seen_sr: set[str] = set()
-        return [r for rs in placed.values() for r in rs if not (r["state_root"] in seen_sr or seen_sr.add(r["state_root"]))]
-    return None
 
 
 def _launch_route(
@@ -1185,8 +1172,8 @@ def _handle_agy_swarm_add(
 
 def _record_agy_post_tool_agent_events(
     config, tool_name: str, tool_args: dict, payload: dict, sid: str, now_iso: str
-) -> tuple[set[str], list[dict] | None]:
-    """Record Antigravity native kills seen by PostToolUse; return `(killed_ids, placed_repos)`."""
+) -> set[str]:
+    """Record Antigravity native kills seen by PostToolUse; return the killed agent IDs."""
     from .native_agy import AgyNativeTracker, agent_event, valid_conversation_id
 
     source = f"hook:PostToolUse:{tool_name}"
@@ -1203,7 +1190,7 @@ def _record_agy_post_tool_agent_events(
                 if m["name"] == name
             ]
         else:
-            return set(), None
+            return set()
     elif tool_name == "manage_subagents":
         action = str(tool_args.get("Action") or tool_args.get("action") or "").strip().lower()
         if action == "kill_all":
@@ -1215,16 +1202,16 @@ def _record_agy_post_tool_agent_events(
             raw = tool_args.get("ConversationIds") or tool_args.get("conversationIds") or []
             ids = [v for v in raw if isinstance(v, str)] if isinstance(raw, list) else []
         else:
-            return set(), None
+            return set()
         events = [
             agent_event(agent_id=c, owner_session_id=sid, event="ended", reason="killed", source=source, at=now_iso)
             for c in dict.fromkeys(ids)
             if valid_conversation_id(c) and c != sid
         ]
     else:
-        return set(), None
-    placed = _append_agent_events(config, payload, sid, events, db_killed=db_killed)
-    return {e["agent_id"] for e in events}, placed
+        return set()
+    _append_agent_events(config, payload, sid, events, db_killed=db_killed)
+    return {e["agent_id"] for e in events}
 
 
 def _handle_post_tool(config, host: str, payload: dict, now_dt) -> dict:
@@ -1255,11 +1242,8 @@ def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[s
             return {}
 
     agy_killed_ids: set[str] = set()
-    agy_kill_repos: list[dict] | None = None
     if host == "agy" and tool_name in ("swarm", "manage_subagents"):
-        agy_killed_ids, agy_kill_repos = _record_agy_post_tool_agent_events(
-            config, tool_name, tool_args, payload, sid, now_iso
-        )
+        agy_killed_ids = _record_agy_post_tool_agent_events(config, tool_name, tool_args, payload, sid, now_iso)
 
     if tool_name == "spawn_agent":
         _handle_codex_spawn_agent(config, payload, tool_args, sid, now_iso)
@@ -1343,7 +1327,7 @@ def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[s
             return {}
         by_sr: dict[Path, tuple[Path, list[dict]]] = {}
         if action == "kill":
-            for repo in (agy_kill_repos if agy_kill_repos is not None else _candidate_repositories(config, payload)):
+            for repo in _candidate_repositories(config, payload):
                 cr, sr = Path(repo["capture_root"]), Path(repo["state_root"])
                 for r in load_hook_routes(
                     cr,
@@ -1383,9 +1367,8 @@ def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[s
         ids = tool_args.get("ConversationIds") or tool_args.get("conversationIds") or []
         ids = {value for value in ids if isinstance(value, str)} if isinstance(ids, list) else set()
         killed_ids = agy_killed_ids if sub_action == "kill_all" else ids
-        target_repos = agy_kill_repos if (sub_action == "kill" and agy_kill_repos is not None) else _candidate_repositories(config, payload)
         by_sr = {}
-        for repo in target_repos:
+        for repo in _candidate_repositories(config, payload):
             cr, sr = Path(repo["capture_root"]), Path(repo["state_root"])
             owners = _agy_agent_owners(sr, sid, sorted(killed_ids)) if killed_ids else (set(), set())
             foreign_agents = owners[1] if owners is not None else set()
