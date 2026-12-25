@@ -5,6 +5,7 @@ and makes the fake start children of the kind the test names. A command is check
 after it has ended, and a command that answered or ended in time is checked for what it leaves alone.
 """
 
+from contextlib import contextmanager
 import json
 import os
 import pty
@@ -12,6 +13,7 @@ import select
 import signal
 import subprocess
 import sys
+import threading
 import time
 from types import MethodType
 
@@ -19,7 +21,7 @@ import pytest
 
 from conftest import trusted_router
 
-from agroute import AgRouteError, Router, adapters, usage
+from agroute import AgRouteError, Router, adapters, usage, usage_process
 from agroute.adapters import get_adapter
 from agroute.cli import main as cli_main
 
@@ -36,6 +38,7 @@ import os
 import signal
 import subprocess
 import sys
+import threading
 import time
 
 WORK = os.environ.get("AGR359_WORK", "")
@@ -82,9 +85,17 @@ def forking():
         time.sleep(0.05)
 
 
+def forking_threads():
+    for _ in range(4):
+        threading.Thread(target=forking, daemon=True).start()
+    forking()
+
+
 def hang():
     if KIND == "forks":
         forking()
+    if KIND == "forks_threads":
+        forking_threads()
     start_child(KIND)
     time.sleep(300)
 
@@ -191,8 +202,32 @@ def _alive(pid):
     return state != "Z"
 
 
+def _leftovers(work):
+    """Live processes that inherited this test's work directory: descendants of the fakes, found by environment."""
+    entry_wanted = f"AGR359_WORK={work}".encode()
+    found = []
+    for entry in os.listdir("/proc"):
+        if not entry.isdigit() or int(entry) == os.getpid():
+            continue
+        try:
+            with open(f"/proc/{entry}/environ", "rb") as handle:
+                names = handle.read().split(b"\0")
+        except OSError:
+            continue
+        if entry_wanted in names and _alive(int(entry)):
+            found.append(int(entry))
+    return found
+
+
+def _assert_no_leftovers(work):
+    deadline = time.monotonic() + 5
+    while _leftovers(work) and time.monotonic() < deadline:
+        time.sleep(0.05)
+    assert _leftovers(work) == []
+
+
 def _reap(work):
-    for pid in _children(work):
+    for pid in _children(work) + _leftovers(work):
         if _alive(pid):
             try:
                 os.kill(pid, signal.SIGKILL)
@@ -511,3 +546,159 @@ def test_process_with_the_same_name_that_is_not_a_descendant_lives_on(request, t
         _router(tmp_path, "claude").usage_probe("claude", now=T0)
     _assert_ended(work)
     assert bystander.poll() is None
+
+
+@contextmanager
+def _sigint(handler):
+    previous = signal.signal(signal.SIGINT, handler)
+    try:
+        yield
+    finally:
+        signal.signal(signal.SIGINT, previous)
+
+
+def _quiet_command(argv, **extra):
+    return usage_process.Command(argv, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+                                 stderr=subprocess.DEVNULL, **extra)
+
+
+def test_ctrl_c_while_a_timed_out_command_is_ended_is_raised_after_the_cleanup(tmp_path, monkeypatch):
+    pids = []
+    real_end = usage_process.end_tree
+
+    def press_during_the_end(proc):
+        pids.append(proc.pid)
+        os.kill(os.getpid(), signal.SIGINT)
+        real_end(proc)
+
+    monkeypatch.setattr(usage_process, "end_tree", press_during_the_end)
+    with _sigint(signal.default_int_handler):
+        with pytest.raises(KeyboardInterrupt):
+            usage_process.run(["sleep", "300"], cwd=tmp_path, timeout=0.2, stdin=subprocess.DEVNULL)
+    assert pids and not _alive(pids[0])
+
+
+def test_ctrl_c_during_stop_of_an_answered_command_is_raised_after_the_cleanup(tmp_path, monkeypatch):
+    pids = []
+    real_stop = usage_process.stop_leader
+
+    def press_during_the_stop(proc, wait=2.0):
+        os.kill(os.getpid(), signal.SIGINT)
+        real_stop(proc, wait)
+
+    monkeypatch.setattr(usage_process, "stop_leader", press_during_the_stop)
+    with _sigint(signal.default_int_handler):
+        with pytest.raises(KeyboardInterrupt):
+            with _quiet_command(["sleep", "300"]) as cmd:
+                pids.append(cmd.proc.pid)
+                cmd.settle()
+    assert pids and not _alive(pids[0])
+
+
+def test_a_second_ctrl_c_during_the_cleanup_is_not_raised_a_second_time(tmp_path, monkeypatch):
+    calls = []
+    real_end = usage_process.end_tree
+
+    def two_presses_during_the_end(proc):
+        os.kill(os.getpid(), signal.SIGINT)
+        os.kill(os.getpid(), signal.SIGINT)
+        real_end(proc)
+
+    monkeypatch.setattr(usage_process, "end_tree", two_presses_during_the_end)
+    with _sigint(lambda signum, frame: calls.append(signum)):
+        with _quiet_command(["sleep", "300"]) as cmd:
+            cmd.end()
+    assert calls == [signal.SIGINT]
+
+
+def test_sigint_ignored_by_the_caller_stays_ignored_for_the_command(tmp_path):
+    with _sigint(signal.SIG_IGN):
+        with usage_process.Command(["sh", "-c", "grep ^SigIgn /proc/$$/status; exec sleep 300"],
+                                   stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                                   stderr=subprocess.DEVNULL, text=True) as cmd:
+            line = cmd.proc.stdout.readline()
+            assert signal.getsignal(signal.SIGINT) == signal.SIG_IGN
+            os.kill(os.getpid(), signal.SIGINT)  # ignored, as before: no exception
+            cmd.settle()
+    assert int(line.split()[1], 16) & (1 << (signal.SIGINT - 1)), line
+
+
+def test_a_former_handler_is_called_after_the_cleanup_and_decides(tmp_path):
+    pids, seen = [], []
+
+    def former(signum, frame):
+        seen.append((signum, bool(pids) and not _alive(pids[0])))
+
+    with _sigint(former):
+        with pytest.raises(KeyboardInterrupt):
+            with _quiet_command(["sleep", "300"]) as cmd:
+                pids.append(cmd.proc.pid)
+                os.kill(os.getpid(), signal.SIGINT)
+                cmd.settle()
+    assert seen == [(signal.SIGINT, True)]
+
+
+def test_a_handler_not_set_from_python_is_left_alone(tmp_path, monkeypatch):
+    real_get = signal.getsignal
+    calls = []
+    monkeypatch.setattr(signal, "getsignal", lambda signum: None)
+    with _sigint(lambda signum, frame: calls.append(signum)):
+        sentinel = real_get(signal.SIGINT)
+        with _quiet_command(["sleep", "300"]) as cmd:
+            os.kill(os.getpid(), signal.SIGINT)
+            cmd.settle()
+        assert real_get(signal.SIGINT) is sentinel
+    assert calls == [signal.SIGINT]
+
+
+def test_default_sigint_action_ends_the_process_after_the_cleanup(tmp_path):
+    script = (
+        "import os, signal, subprocess\n"
+        "from agroute import usage_process\n"
+        "signal.signal(signal.SIGINT, signal.SIG_DFL)\n"
+        "try:\n"
+        "    with usage_process.Command(['sleep', '300'], stdin=subprocess.DEVNULL,\n"
+        "                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) as cmd:\n"
+        "        print(cmd.proc.pid, flush=True)\n"
+        "        os.kill(os.getpid(), signal.SIGINT)\n"
+        "except KeyboardInterrupt:\n"
+        "    print('caught', flush=True)\n"
+        "print('survived', flush=True)\n"
+    )
+    proc = subprocess.run([sys.executable, "-c", script], cwd=tmp_path, env=_env(tmp_path),
+                          capture_output=True, text=True, timeout=60)
+    pid = int(proc.stdout.split()[0])
+    assert proc.returncode == -signal.SIGINT, (proc.returncode, proc.stdout, proc.stderr)
+    assert "caught" not in proc.stdout and "survived" not in proc.stdout
+    assert not _alive(pid)
+
+
+def test_timeout_in_a_thread_other_than_the_main_one_ends_the_tree(request, tmp_path, monkeypatch):
+    bindir, work = _install(request, tmp_path, monkeypatch, "forks_threads")
+    outcome = []
+
+    def worker():
+        try:
+            usage_process.run([str(bindir / "probe")], cwd=tmp_path, timeout=LIMIT, stdin=subprocess.DEVNULL)
+        except subprocess.TimeoutExpired as exc:
+            outcome.append(exc)
+
+    before = signal.getsignal(signal.SIGINT)
+    thread = threading.Thread(target=worker)
+    thread.start()
+    thread.join(120)
+    assert not thread.is_alive()
+    assert len(outcome) == 1
+    assert signal.getsignal(signal.SIGINT) is before
+    _assert_ended(work)
+    _assert_no_leftovers(work)
+
+
+def test_forking_threads_inside_a_timed_out_probe_leave_nothing_behind(request, tmp_path, monkeypatch):
+    bindir, work = _install(request, tmp_path, monkeypatch, "forks_threads")
+    monkeypatch.setattr(usage, "PROBE_TIMEOUT_SECONDS", LIMIT)
+    with pytest.raises(AgRouteError):
+        _router(tmp_path, "codex", probe=[sys.executable, str(bindir / "probe")]).usage_probe("codex", now=T0)
+    _assert_ended(work)
+    _assert_no_leftovers(work)
+    assert len(_children(work)) >= 2

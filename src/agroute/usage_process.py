@@ -17,42 +17,68 @@ from __future__ import annotations
 from collections import namedtuple
 from contextlib import contextmanager, suppress
 import os
-import selectors
 import signal
 import subprocess
 import threading
+import time
 
 READ_AFTER_KILL_SECONDS = 0.5  # the output of a pipe that a process outside the tree still holds
+STOP_WAIT_SECONDS = 0.5  # the time for every thread of a process to show as stopped after SIGSTOP
 _PIDFD = hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")
 _Stat = namedtuple("_Stat", "ppid state start")
 
 
 class _Guard:
-    """Interrupt state of one command: the first Ctrl-C raises; later ones are ignored while it ends."""
+    """Interrupt state of one command. The first Ctrl-C starts the end and is remembered; any others are
+    absorbed. When the command is over, the remembered interrupt is passed on to the caller's handler."""
 
     def __init__(self) -> None:
         self.ending = False
+        self.interrupt = None  # (signum, frame) of the Ctrl-C to pass on
 
 
 @contextmanager
 def _interrupt_guard():
     guard = _Guard()
-    if threading.current_thread() is not threading.main_thread():
+    previous = _caller_handler()
+    if previous is None:  # not the main thread, ignored, or not set from Python: nothing to take over
         yield guard
         return
-    previous = signal.getsignal(signal.SIGINT)
 
     def on_sigint(signum, frame):
-        if guard.ending:
+        if guard.interrupt is not None:
             return
-        guard.ending = True
-        raise KeyboardInterrupt
+        guard.interrupt = (signum, frame)
+        if not guard.ending:  # a Ctrl-C while the command runs: unwind to its end, which runs next
+            guard.ending = True
+            raise KeyboardInterrupt
 
     signal.signal(signal.SIGINT, on_sigint)
     try:
         yield guard
     finally:
-        signal.signal(signal.SIGINT, previous if previous is not None else signal.SIG_DFL)
+        signal.signal(signal.SIGINT, previous)
+        if guard.interrupt is not None:
+            _pass_on(previous, *guard.interrupt)
+
+
+def _caller_handler():
+    """The SIGINT handler of the calling program that the guard takes over, or None to leave SIGINT alone:
+    off the main thread, when ignored, and when it was not set from Python (it could not be restored)."""
+    if threading.current_thread() is not threading.main_thread():
+        return None
+    previous = signal.getsignal(signal.SIGINT)
+    if previous is None or previous == signal.SIG_IGN:
+        return None
+    return previous
+
+
+def _pass_on(previous, signum, frame) -> None:
+    """Call the caller's handler once the end is done; for the default action the process ends."""
+    if previous == signal.SIG_DFL:
+        os.kill(os.getpid(), signum)
+    else:
+        previous(signum, frame)
 
 
 class Command:
@@ -105,7 +131,7 @@ class Command:
                         with suppress(OSError):
                             handle.close()
         finally:
-            self._guard_cm.__exit__(None, None, None)
+            self._guard_cm.__exit__(exc_type, exc, tb)
         return False
 
 
@@ -179,7 +205,28 @@ def _freeze(pid: int, parent: int) -> dict | None:
         _close(fd)
         return None
     _send(pid, fd, signal.SIGSTOP)
+    _wait_stopped(pid)
     return {"pid": pid, "fd": fd, "start": info.start}
+
+
+def _wait_stopped(pid: int) -> None:
+    """SIGSTOP reaches the threads of a process one at a time: wait, for a short time, until each shows as stopped,
+    so that no thread can still fork when the children are read."""
+    deadline = time.monotonic() + STOP_WAIT_SECONDS
+    while not _all_stopped(pid) and time.monotonic() < deadline:
+        time.sleep(0.005)
+
+
+def _all_stopped(pid: int) -> bool:
+    try:
+        tids = os.listdir(f"/proc/{pid}/task")
+    except OSError:
+        return True  # gone
+    for tid in tids:
+        info = _read_stat(f"/proc/{pid}/task/{tid}/stat")
+        if info is not None and info.state not in ("T", "t", "Z", "X"):
+            return False
+    return True
 
 
 def _send(pid: int, fd: int | None, sig: int) -> None:
@@ -197,8 +244,12 @@ def _close(fd: int | None) -> None:
 
 
 def _stat(pid: int) -> _Stat | None:
+    return _read_stat(f"/proc/{pid}/stat")
+
+
+def _read_stat(path: str) -> _Stat | None:
     try:
-        with open(f"/proc/{pid}/stat", "rb") as handle:
+        with open(path, "rb") as handle:
             text = handle.read().decode("ascii", "replace")
         fields = text.rsplit(")", 1)[1].split()
         return _Stat(int(fields[1]), fields[0], int(fields[19]))

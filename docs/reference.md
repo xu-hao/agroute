@@ -824,10 +824,17 @@ A usage command runs in the process group and session of agr and keeps agr's std
 signal that the terminal or a caller sends to the group reaches it as it reaches any other program agr starts.
 When a command runs past its time limit, fails, or agr is interrupted while it runs, agr ends the command and
 every process below it that it can find through `/proc`, at once and without a grace period. Each process is
-stopped before its children are read, so none can start a process that is not seen, and then all of them are
-killed. A process that the command started in its own session or group is found as well, as long as its parent
-is alive. Output written before the end is kept; a pipe that a process outside that tree still holds is given
-up after half a second.
+stopped (all its threads, for up to half a second) before its children are read, so none can start a process
+that is not seen, and then all of them are killed. A process that the command started in its own session or
+group is found as well, as long as its parent is alive. Output written before the end is kept; a pipe that a
+process outside that tree still holds is given up after half a second.
+
+A Ctrl-C that arrives while the end runs, or while a Codex or Antigravity answer is being stopped, is not lost:
+the end completes first, and then the interrupt takes effect, once. If the calling program set its own SIGINT
+handler, agr calls that handler after the end, so the handler decides what the Ctrl-C does; if it returns without
+raising, the interrupted operation still stops with `KeyboardInterrupt`. An ignored SIGINT stays ignored, for
+agr and for the command it runs, and a handler that was not set from Python is left alone. Off the main thread
+agr does not change SIGINT.
 
 When a Codex quota answer or an Antigravity plan answer has arrived, only the direct process of that command is
 stopped, as before, and anything it started keeps running. A command that ends within its limit is not touched,

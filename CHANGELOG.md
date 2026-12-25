@@ -6,8 +6,10 @@
   codex, Antigravity and Claude probes, the Claude login checks, and a custom `usage_probe_cmd`) runs in
   agr's own process group and session with agr's stdin and terminal, as before. When it runs past its time
   limit, fails, or agr is interrupted while it runs, agr ends the command and every process below it that it
-  finds through `/proc`, at once and without a grace period: each process is stopped before its children
-  are read, so none can start a process unseen, and then all are killed. Output written so far is kept.
+  finds through `/proc`, at once and without a grace period: each process, with all its threads, is stopped
+  before its children are read, so none can start a process unseen, and then all are killed. Output written
+  so far is kept. A Ctrl-C during the end is not lost: it takes effect once the end is complete, and the
+  caller's own SIGINT handler is called then. An ignored SIGINT stays ignored for agr and the command.
   A command that answered is stopped as before, with its direct process only, and a command that ends in time
   is not touched.
 - **Link Claude subagents from the first transcript message when no hook record exists (#351).**
