@@ -17,7 +17,9 @@ import pytest
 from agroute import Router, adapters
 from agroute.cli import main
 from agroute.liveness import capture_process_identity
-from agroute.route_store import ROUTE_ENDED_FORMAT, append_route_records
+from agroute.route_store import (
+    ROUTE_CLOSE_FORMAT, ROUTE_ENDED_FORMAT, ROUTE_STALE_FORMAT, append_route_records,
+)
 from agroute.routes import ROUTE_ATTACH_FORMAT, load_hook_routes, load_repository_routes
 from tui_helpers import settle
 
@@ -33,7 +35,7 @@ STATES = (
 )
 GRADES = ("clean", "loud", "silent", "interrupted")
 
-PLAN_AT = "2026-12-01T10:01:{:02d}Z"
+PLAN_AT = "2026-12-01T10:{:02d}:{:02d}Z"
 RUN_AT = "2026-12-01T11:00:00Z"
 END_AT = "2026-12-01T11:05:00Z"
 CLOSE_AT = "2026-12-01T12:00:00Z"
@@ -96,7 +98,7 @@ class World:
             "claude",
             {"decision_id": decision, "chosen": {"model": "claude/claude-opus-5-5", "effort": "high"}},
             prompt=f"task {self.planned}", session_id=session, pid=pid, replaces=replaces,
-            now=PLAN_AT.format(self.planned),
+            now=PLAN_AT.format(*divmod(60 + self.planned, 60)),
         )["route_id"]
         self.decisions[route_id] = decision
         return route_id
@@ -577,6 +579,20 @@ def test_a_hook_sees_the_processes_of_a_session_that_it_does_not_load(world):
     assert (listed, hook[0]["state"]) == ("working", "working")
 
 
+def test_a_hook_follows_an_attach_to_the_ends_of_an_agent(world):
+    route = world.plan(session="s1")
+    world.attach(route, subagent_id="attached-1")  # no event of the agent names the route
+    world.record(world.event(None, "attached-1", "started"),
+                 world.event(None, "attached-1", "ended", reason="killed", at="2026-12-01T11:10:00Z"))
+    world.ended(route, "completed")
+    config = world.router.config
+    read = (config.capture_root, config.state_root, config.project_identity or config.capture_root.name)
+    assert world.state_of(route) == "killed"
+    assert world.snapshot(limit=0)["state_counts"]["states"]["killed"] == 1
+    for wanted in ({}, {"route_ids": [route]}):
+        assert [row["state"] for row in load_hook_routes(*read, open_only=False, **wanted)] == ["killed"], wanted
+
+
 def test_the_route_index_keeps_the_released_format(world):
     """A change of the index version or of its columns makes every released program and every hook rebuild it,
     and on a large store a rebuild takes longer than a host lets a hook run (#353)."""
@@ -642,9 +658,12 @@ def test_a_close_does_not_hide_a_wrapped_worker_that_still_runs(world, status, a
     assert world.state_of(route) == after
 
 
-EVIDENCE = ("none", "hook", "scan", "attach", "end record")
+# "scan link": the agent's stored events name no route, so only the runtime scan (or an attach) links them.
+EVIDENCE = ("none", "hook", "scan", "attach", "end record", "scan link", "scan link, two hosts",
+            "scan link after end", "attach link")
+# "old ...": only the record that settles the route, as stored before agr kept the links that the scan shows.
 SETTLEMENTS = ("open", "done", "switched", "cancelled", "session end", "owner gone", "graded", "graded then cancelled",
-               "replaced")
+               "replaced", "old done", "old switched", "old cancelled", "old stale")
 
 
 def _generate(world) -> dict[tuple[str, str], str]:
@@ -666,8 +685,27 @@ def _generate(world) -> dict[tuple[str, str], str]:
             world.attach(route, subagent_id=agent)
         elif evidence == "end record":
             world.ended(route, "completed")
+        elif evidence.endswith("link") or evidence.startswith("scan link"):
+            stored = [{**event, "route_id": None} for event in launch]
+            if evidence == "scan link, two hosts":
+                stored[0]["host"] = "agy"  # an old mistake of a hook: the start names another host than the end
+            elif evidence == "scan link after end":  # the agent ran again after the route's end, and was lost
+                world.ended(route, "completed")
+                stored = [world.event(None, agent, "started", session=session, at="2026-12-01T11:10:00Z"),
+                          world.event(None, agent, "ended", reason="owner_gone", session=session,
+                                      at="2026-12-01T11:15:00Z", source="hook:SessionEnd")]
+            world.record(*stored)
+            if evidence == "attach link":
+                world.attach(route, subagent_id=agent)
+            else:
+                world.see(*[{**event, "source": "state:tasks", "route_source": "first_message"} for event in launch])
         if settlement in ("done", "switched", "cancelled"):
             world.close(route, settlement)
+        elif settlement == "old stale":
+            world.record({"format": ROUTE_STALE_FORMAT, "route_id": route, "stale_at": CLOSE_AT, "reason": "exit"})
+        elif settlement.startswith("old "):
+            world.record({"format": ROUTE_CLOSE_FORMAT, "route_id": route, "closed_at": CLOSE_AT,
+                          "close_status": settlement.removeprefix("old ")})
         elif settlement == "session end":
             world.session_end(session)
         elif settlement.startswith("graded"):
@@ -684,13 +722,22 @@ def test_the_state_counts_do_not_depend_on_the_limit(world):
     routes = _generate(world)
     everything = world.snapshot(limit=None)
     for limit in (0, 1, 200):
-        states = world.snapshot(limit=limit)["state_counts"]["states"]
-        assert states == everything["state_counts"]["states"], limit
         assert world.snapshot(limit=limit)["state_counts"] == everything["state_counts"], limit
-    states = {row["route_id"]: row["state"] for row in everything["routes"]}
+    assert world.router.snapshot(all_repos=False)["state_counts"] == everything["state_counts"]
+    for args in ((), ("--all",), ("--limit", "1")):  # the default of agr list is 50
+        assert json.loads(world.cli("list", "--json", *args))["state_counts"] == everything["state_counts"], args
+    rows = {row["route_id"]: row for row in everything["routes"]}
     for settlement, state in (("switched", "switched"), ("cancelled", "called_off"), ("session end", "abandoned"),
                               ("replaced", "switched"), ("done", "ungraded")):
-        assert states[routes["scan", settlement]] == state, settlement
+        assert rows[routes["scan", settlement]]["state"] == state, settlement
+    # An end counts as recorded only for an agent that a record links to the route, not one only the scan links.
+    for evidence, missing in (("scan link", True), ("scan link, two hosts", True), ("scan link after end", False),
+                              ("attach link", False)):
+        row = rows[routes[evidence, "graded"]]
+        assert (row["state"], row["end_not_recorded"]) == ("clean", missing), evidence
+    for settlement, state in (("old done", "ungraded"), ("old switched", "replaced"), ("old cancelled", "cancelled"),
+                              ("old stale", "expired")):
+        assert rows[routes["scan link", settlement]]["state"] == state, settlement
 
 
 @pytest.mark.parametrize("first", ["completed", "killed"])

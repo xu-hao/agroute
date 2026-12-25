@@ -656,8 +656,9 @@ def read_event_summaries(db: sqlite3.Connection, sequences) -> dict[int, dict]:
 
 def state_fact(record: dict) -> dict:
     """What a list read derives the state of a route from without loading the route (#353), taken from the
-    summary of one event: a close status and the outcome of a linked run, the owning and worker processes, a
-    launch, and how and when an agent or a launch ended. What is not set is left out; an exit code of 0 is set.
+    summary of one event: a close status and the outcome of a linked run, the owning and worker processes, an
+    attached agent, a launch, and how and when an agent or a launch ended. What is not set is left out; an exit
+    code of 0 is set.
     """
     fmt = record.get("format")
     if fmt == ROUTE_CLOSE_FORMAT:
@@ -674,7 +675,8 @@ def state_fact(record: dict) -> dict:
     else:  # a plan or an attach
         owner, worker = record.get("owner_process"), record.get("worker_process")
         fact = {"owner": owner if isinstance(owner, dict) else None,
-                "worker": worker if isinstance(worker, dict) else None}
+                "worker": worker if isinstance(worker, dict) else None,
+                "subagent": _text(record.get("subagent_id"))}
         fact["launch"] = bool(
             _text(record.get("subagent_id")) or _text(record.get("worker_name")) or fact["worker"]
         )

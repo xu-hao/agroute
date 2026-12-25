@@ -2009,24 +2009,58 @@ def _settle_agents(states: dict, events: list[dict], processes: dict, alive, *, 
     return settled
 
 
-def _agent_ends(records) -> tuple[dict[tuple[str, str], list[tuple]], dict[tuple[str, str], datetime]]:
-    """`({(host, agent id): [(time, reason, None)]}, {(host, agent id): time})`: the recorded ends of each
-    agent's latest run, and when that run started.
+def _agent_ends(records) -> tuple[dict, dict, dict]:
+    """`({agent: [(time, reason, None)]}, {agent: time}, {route id: agents})` of the stored `records`: the ends of
+    the latest run of each `(host, agent id)`, when that run started, and the agents that a record links to each
+    route, by an event that names the route or by an attach that names the agent.
     """
     ends: dict[tuple[str, str], list[tuple]] = {}
     starts: dict[tuple[str, str], datetime] = {}
+    linked: dict[str, set[tuple[str, str]]] = {}
+    by_id: dict[str, set[tuple[str, str]]] = {}
     for item in records:
         if item.get("format") == AGENT_EVENT_FORMAT:
             key = (item.get("host"), item.get("agent_id"))
             if not (isinstance(key[0], str) and isinstance(key[1], str)):
                 continue
+            by_id.setdefault(key[1], set()).add(key)
+            if isinstance(item.get("route_id"), str) and item["route_id"]:
+                linked.setdefault(item["route_id"], set()).add(key)
             if item.get("event") == "ended":
                 ends.setdefault(key, []).append((item.get("at"), item.get("reason"), None))
             elif item.get("event") == "started":
                 starts[key] = max(starts.get(key, _NO_TIME), _event_time(item.get("at")))
-    return {
+    for route_id, agent_id in _attached_agents(records):
+        linked.setdefault(route_id, set()).update(by_id.get(agent_id, ()))
+    latest = {
         key: [end for end in found if _event_time(end[0]) >= starts.get(key, _NO_TIME)] for key, found in ends.items()
-    }, starts
+    }
+    return latest, starts, linked
+
+
+def _attached_agents(records) -> list[tuple[str, str]]:
+    """`(route id, agent id)` of the attach records that name an agent. An attach names no host."""
+    return [
+        (item["route_id"], item["subagent_id"]) for item in records
+        if item.get("format") == ROUTE_ATTACH_FORMAT
+        and isinstance(item.get("route_id"), str) and isinstance(item.get("subagent_id"), str) and item["subagent_id"]
+    ]
+
+
+def _recorded_ends(agents, ends_of: dict, starts: dict, ended: tuple | None) -> tuple[list, list]:
+    """`(recorded, agent ends)` of a route's latest run, from stored records alone, so that every read of the
+    route finds the same (#353). `agents` are those that a record links to the route; a link that only the
+    runtime scan shows does not count. `ended` is `(time, reason, exit code)` of the route's ended record, or
+    `None`. `recorded` leaves out an end that only the end of a session shows: it says nothing about how the
+    run ended.
+    """
+    agent_ends = [
+        end for agent in agents for end in ends_of.get(agent, ()) if _event_time(end[0]) >= starts.get(agent, _NO_TIME)
+    ]
+    recorded = [end for end in agent_ends if end[1] != "owner_gone"]
+    if ended is not None and _of_latest_run(ended[0], agents, starts):
+        recorded.append(ended)
+    return recorded, agent_ends
 
 
 def _of_latest_run(at, agents, starts: dict) -> bool:
@@ -2326,7 +2360,7 @@ class _Correlation:
         self.summaries, self.detail = summaries, detail
         self.alive = is_process_alive if alive is None else alive
         self.seen = seen  # agents the runtime scan reports as running
-        self.agent_ends, self.agent_starts = agent_ends or ({}, {})  # recorded, see `_agent_ends`
+        self.agent_ends, self.agent_starts, self.agent_links = agent_ends or ({}, {}, {})  # see `_agent_ends`
         self.stopped: set[tuple[str, str]] = set()  # agents a start record alone no longer shows as running
         self.obs_by_decision = obs_by_decision
         self.observations_by_id = observations_by_id
@@ -2535,19 +2569,20 @@ def _plan_routes(c: _Correlation, plans: list[dict]) -> list[dict]:
             waiting_agent=waiting_agents[0] if waiting_agents else None,
         )
 
-        linked_agents = agents_by_route.get(route_id, [])
-        recorded = [  # an end that only the session's end shows says nothing about how the run ended
-            end for a in linked_agents for end in c.agent_ends.get((a["host"], a["agent_id"]), ())
-            if end[1] != "owner_gone"
-        ]
-        if ended_record is not None and _of_latest_run(
-            ended_record.get("ended_at"), [(a["host"], a["agent_id"]) for a in linked_agents], c.agent_starts
-        ):
-            recorded.append((ended_record.get("ended_at"), ended_record.get("reason"), ended_record.get("exit_code")))
-        # Recorded ends come first; without one, what the runtime scan or the worker process shows.
-        ends = recorded or [(a.get("at"), a.get("reason"), None) for a in route_agents if a["state"] == "ended"]
-        if not ends and worker_alive is False:
-            ends = [(None, None, None)]
+        linked_agents = agents_by_route.get(route_id, [])  # the runtime scan's links too
+        recorded, agent_ends = _recorded_ends(
+            c.agent_links.get(route_id, ()), c.agent_ends, c.agent_starts,
+            None if ended_record is None else
+            (ended_record.get("ended_at"), ended_record.get("reason"), ended_record.get("exit_code")),
+        )
+        # Recorded ends come first. A read can leave out a closed, stale, graded or ended route, and then it has
+        # the stored records alone; for an open one, the runtime scan or the worker process can show the end.
+        if close_rec is not None or stale is not None or hh_outcome or ended_record is not None:
+            ends = recorded or agent_ends
+        else:
+            ends = recorded or [(a.get("at"), a.get("reason"), None) for a in route_agents if a["state"] == "ended"]
+            if not ends and worker_alive is False:
+                ends = [(None, None, None)]
         contradictions = _route_contradictions(route_status, outcome)
         state = derive_state(
             contradictions=contradictions,
@@ -2944,6 +2979,7 @@ class _Store:
         self.agent_buckets: dict[tuple[str, str], list] = {}
         self.running_agents: set[tuple[str, str]] = set()
         self.route_agents: dict[str, set[tuple[str, str]]] = {}
+        self.agents_by_id: dict[str, set[tuple[str, str]]] = {}
         self.session_agents: dict[tuple[str, str], set[tuple[str, str]]] = {}
         self.sessions: set[tuple[str, str]] = set()
         self.attached: list[tuple[str, str]] = []
@@ -2997,6 +3033,7 @@ class _Store:
             elif kind == "agent":
                 ag_key = (host, agent)
                 self.agents.setdefault(ag_key, []).append(sequence)
+                self.agents_by_id.setdefault(agent, set()).add(ag_key)
                 if route_id:
                     self.route_agents.setdefault(route_id, set()).add(ag_key)
                 if session:
@@ -3076,12 +3113,21 @@ class _Store:
                     known["worker"] = fact.get("worker")  # an owner-only attach ends the worker binding
                 if "owner" in fact:
                     known["attach_owner"] = fact["owner"]
+                if "subagent" in fact:
+                    known.setdefault("subagents", set()).add(fact["subagent"])
                 known["launch"] = known.get("launch") or fact.get("launch", False)
             elif kind == "ended":
                 known = self.facts.setdefault(route_id, {})
                 known["launch"] = True
                 known.setdefault("ends", []).append((fact.get("at"), fact.get("reason"), fact.get("exit_code")))
         self.untold = []
+
+    def linked_agents(self, route_id: str) -> set[tuple[str, str]]:
+        """The agents that a record links to the route, as `_agent_ends` finds them in all records."""
+        found = set(self.route_agents.get(route_id, ()))
+        for agent_id in self.facts.get(route_id, {}).get("subagents", ()):
+            found.update(self.agents_by_id.get(agent_id, ()))
+        return found
 
     def named_sessions(self) -> dict[str, list[dict]]:
         if self._named is None or self._named[0] != self.top:
@@ -3262,7 +3308,7 @@ class _Repository:
         for sequence in self.selected:
             route_id = store.plans[sequence][0]
             wanted.update(store.events.get(route_id, ()))
-            for ag_key in store.route_agents.get(route_id, ()):
+            for ag_key in store.linked_agents(route_id):
                 wanted.update(store.agents.get(ag_key, ()))
         loaded = store.load_events(wanted) if detail else store.load_summaries(wanted)
         return _sort_route_records(loaded)
@@ -3380,25 +3426,20 @@ class _Repository:
                     obs = self.observations_by_id.get(link, obs)
             grade = obs.get("outcome") if obs and obs.get("outcome") in OBSERVED_STATUSES else None
             close_status = facts.get("status") if route_id in store.closed else None
-            agents = store.route_agents.get(route_id, ())
-            agent_ends = [
-                end for agent in agents for sequence in store.agents.get(agent, ())
-                if (end := store.agent_ends.get(sequence))
-                and _event_time(end[0]) >= store.agent_starts.get(agent, _NO_TIME)
-            ]
-            recorded = [end for end in agent_ends if end[1] != "owner_gone"]
-            recorded += [
-                (at, reason, code) for at, reason, code in [
-                    end for end in facts.get("ends", ()) if not (end[1] == "completed" and (route_id, end[0]) in wrong)
-                ][-1:] if _of_latest_run(at, agents, store.agent_starts)
-            ]
+            agents = store.linked_agents(route_id)
+            ends_of = {
+                agent: [end for seq in store.agents.get(agent, ()) if (end := store.agent_ends.get(seq))]
+                for agent in agents
+            }
+            ended = [end for end in facts.get("ends", ()) if not (end[1] == "completed" and (route_id, end[0]) in wrong)]
+            recorded, agent_ends = _recorded_ends(agents, ends_of, store.agent_starts, ended[-1] if ended else None)
             owner = facts.get("attach_owner") or facts.get("plan_owner")
             contradictions = _route_contradictions(close_status, grade)
             state = derive_state(
                 contradictions=contradictions, busy=False, grade=grade, close_status=close_status,
                 launched=bool(facts.get("launch")) or route_id in store.route_agents,
                 gone=route_id in store.over["stale"] or (owner is not None and not alive(owner)),
-                waiting=False, ends=recorded or agent_ends,  # as the fallback to the agent states of a loaded route
+                waiting=False, ends=recorded or agent_ends,  # as `_plan_routes` for such a route
             )
             yield route_id, state, state in GRADES and not recorded, contradictions
 
@@ -4014,6 +4055,8 @@ def _select_hook_records_by_ids(
             and isinstance(rec.get("host"), str)
             and isinstance(rec.get("agent_id"), str)
         }
+        for _, agent_id in _attached_agents(loaded_map.values()):
+            agent_ids.update(db.execute("SELECT host, agent FROM indexed WHERE kind='agent' AND agent=?", (agent_id,)))
         if agent_ids:
             extra_agent_seqs: list[int] = []
             for ag_host, ag_id in sorted(agent_ids):
@@ -4090,6 +4133,13 @@ def _select_hook_records_from_store(
         for ag_key in store.route_agents.get(rid, ()):
             wanted_seqs.update(store.agents.get(ag_key, ()))
     loaded = store.load_events(wanted_seqs) if detail else store.load_summaries(wanted_seqs)
+    attached = {
+        seq for _, agent_id in _attached_agents(loaded)
+        for key in store.agents_by_id.get(agent_id, ()) for seq in store.agents[key]
+    } - wanted_seqs
+    if attached:  # the events of an agent that only an attach links to its route
+        wanted_seqs |= attached
+        loaded = store.load_events(wanted_seqs) if detail else store.load_summaries(wanted_seqs)
     return _sort_route_records(loaded), wanted_seqs
 
 

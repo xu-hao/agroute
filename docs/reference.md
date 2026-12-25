@@ -2107,8 +2107,10 @@ recorded end counts only for the run that it can end, not for a later start of t
 end record of the route that its own launch hook wrote for one agent does not end the other agents
 of the route.
 A graded route whose end was never recorded keeps its grade, `agr show` and the detail view say
-`end not recorded`, and the states screen counts it apart. A howhard receipt or raw observation that
-`agr` did not plan has no state.
+`end not recorded`, and the states screen counts it apart. An agent's end counts for a route only
+when a stored record (an agent event or an attach) names the route and that agent; a link that only
+the runtime scan shows does not count. A howhard receipt or raw observation that `agr` did not plan
+has no state.
 
 `agr list --json` also gives `state_counts`, the numbers of the states screen: `states` (every state,
 zeros too), `end_not_recorded` (graded routes by grade), `contradictions` (by kind) and
