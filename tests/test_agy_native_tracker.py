@@ -1459,3 +1459,53 @@ def test_lock_prefix_stability(tmp_path, monkeypatch, change, expected):
     monkeypatch.setattr(os, "read", read_hook)
     assert lock_held(lock, read_proc_locks(proc)) is expected
     assert opens == (3 if expected is None else 2)
+
+
+def test_agy_post_tool_hook_reads_documented_result_field(owned_repo, agy_state, monkeypatch, capsys):
+    """PostToolUse reads documented `result` (string/JSON-in-text) and `error: ""`."""
+    repo, cfg, router, route = owned_repo
+    base = {
+        "hookEventName": "PostToolUse",
+        "conversationId": ROOT,
+        "workspacePaths": [str(repo)],
+        "cwd": str(repo),
+        "error": "",
+    }
+    # 1. invoke_subagent with documented `result` as plain text + JSON, plus `error: ""`
+    _hook(monkeypatch, capsys, cfg, {
+        **base,
+        "toolCall": {"name": "invoke_subagent", "args": {
+            "TypeName": "self", "Model": "flash", "Role": "Worker",
+            "Prompt": f"Do work.\nagroute-route: {route['route_id']}",
+        }},
+        "result": "Subagent launched.\n" + json.dumps({"conversationId": RUNNING}),
+    })
+    # 2. swarm add with documented `result` as plain text + JSON
+    _hook(monkeypatch, capsys, cfg, {
+        **base,
+        "toolCall": {"name": "swarm", "args": {"action": "add", "name": f"w-{ROSTER_ROUTE}"}},
+        "result": "Created At: 2026-12-09T18:00:00Z\n" + json.dumps({
+            "status": "added", "name": f"w-{ROSTER_ROUTE}", "model": "gemini-4-hydrogen-medium",
+            "conversation_id": PARKED,
+        }),
+    })
+    # 3. invoke_subagent where `result` is plain text without a launch JSON (e.g. an answer quoting an id)
+    _hook(monkeypatch, capsys, cfg, {
+        **base,
+        "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "self", "Prompt": "echo"}},
+        "result": f'The agent answered: "conversationId": "{FINISHED}"',
+    })
+    # 4. invoke_subagent where an earlier hook replaced `result` with ""
+    _hook(monkeypatch, capsys, cfg, {
+        **base,
+        "toolCall": {"name": "invoke_subagent", "args": {"TypeName": "self", "Prompt": "replaced"}},
+        "result": "",
+        "toolResult": {"conversationId": BACKGROUND},
+    })
+
+    events = [(e["agent_id"], e["event"], e["source"], e["route_id"], e["model"])
+              for e in _agent_events(router)]
+    assert events == [
+        (RUNNING, "started", "hook:PostToolUse:invoke_subagent", route["route_id"], None),
+        (PARKED, "started", "hook:PostToolUse:swarm", ROSTER_ROUTE, "gemini-4-hydrogen-medium"),
+    ]

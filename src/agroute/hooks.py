@@ -872,7 +872,9 @@ def _handle_codex_close_agent(config, payload: dict, tool_args: dict, sid: str, 
 
 
 def _tool_result(payload: dict) -> object:
-    raw = payload.get("toolResult")
+    raw = payload.get("result")
+    if raw is None:
+        raw = payload.get("toolResult")
     if raw is None:
         raw = payload.get("tool_response")
     if isinstance(raw, str):
@@ -881,6 +883,32 @@ def _tool_result(payload: dict) -> object:
         except ValueError:
             return raw
     return raw
+
+
+def _tool_result_dicts(result: object) -> list[dict]:
+    """Return top-level JSON objects from a parsed or plain-text tool result."""
+    if isinstance(result, dict):
+        return [result]
+    if isinstance(result, list):
+        return [item for item in result if isinstance(item, dict)]
+    if not isinstance(result, str) or "{" not in result:
+        return []
+    decoder = json.JSONDecoder()
+    dicts: list[dict] = []
+    idx = 0
+    while idx < len(result):
+        pos = result.find("{", idx)
+        if pos == -1:
+            break
+        try:
+            obj, end = decoder.raw_decode(result, pos)
+        except ValueError:
+            idx = pos + 1
+            continue
+        if isinstance(obj, dict):
+            dicts.append(obj)
+        idx = end
+    return dicts
 
 
 def _append_agent_events(config, payload: dict, sid: str, events: list[dict], *, db_killed: set[str]) -> None:
@@ -934,31 +962,31 @@ def _record_agy_post_tool_agent_events(
     result = _tool_result(payload)
     db_killed: set[str] = set()
     if tool_name == "invoke_subagent":
-        haystack = json.dumps(result) if isinstance(result, (dict, list)) else str(result or "")
-        child_ids = [c for c in dict.fromkeys(_CHILD_ID_RE.findall(haystack)) if valid_conversation_id(c)]
+        child_ids = [
+            c
+            for d in _tool_result_dicts(result)
+            for c in (d.get("conversationId") or d.get("conversation_id"),)
+            if isinstance(c, str) and valid_conversation_id(c) and c != sid
+        ]
+        child_ids = list(dict.fromkeys(child_ids))
         token = route_token(json.dumps(tool_args)) if len(child_ids) == 1 else None
         events = [
             agent_event(agent_id=c, owner_session_id=sid, event="started", source=source, at=now_iso,
                         route_id=token)
             for c in child_ids
-            if c != sid
         ]
     elif tool_name == "swarm":
         action = str(tool_args.get("action") or "").strip().lower()
         name = str(tool_args.get("name") or "").strip()
-        if isinstance(result, str) and "{" in result:
-            try:
-                result = json.loads(result[result.index("{"):])
-            except ValueError:
-                result = None
-        if action == "add" and isinstance(result, dict) and result.get("status") == "added":
-            cid = result.get("conversation_id")
-            model = result.get("model")
+        added = next((d for d in _tool_result_dicts(result) if d.get("status") == "added"), None)
+        if action == "add" and added is not None:
+            cid = added.get("conversation_id")
+            model = added.get("model")
             if not valid_conversation_id(cid) or cid == sid:
                 return
             events = [agent_event(
                 agent_id=cid, owner_session_id=sid, event="started", source=source, at=now_iso,
-                route_id=roster_route_id(result.get("name") or name),
+                route_id=roster_route_id(added.get("name") or name),
                 model=model if isinstance(model, str) and model else None,
             )]
         elif action == "kill" and name:
@@ -1032,14 +1060,16 @@ def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[s
         return {}
 
     if tool_name == "invoke_subagent":
-        raw_result = payload.get("toolResult") or payload.get("tool_response")
-        child_id = None
-        if isinstance(raw_result, dict):
-            child_id = raw_result.get("conversationId")
-        if not isinstance(child_id, str):
-            match = _CONVERSATION_ID_RE.search(json.dumps(raw_result) if isinstance(raw_result, dict) else str(raw_result))
-            child_id = match.group(1) if match else None
-        if not isinstance(child_id, str) or not child_id.strip():
+        child_id = next(
+            (
+                c.strip()
+                for d in _tool_result_dicts(_tool_result(payload))
+                for c in (d.get("conversationId") or d.get("conversation_id"),)
+                if isinstance(c, str) and c.strip()
+            ),
+            None,
+        )
+        if not child_id:
             return {}
         link = link_native_launch(
             config,

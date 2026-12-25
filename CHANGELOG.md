@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Read Antigravity `PostToolUse` tool output from `result` (#379).**
+  `agr hook post-tool` now reads the documented `result` field (as well as legacy `toolResult` and
+  `tool_response`) through one shared helper across `invoke_subagent` and `swarm`, extracting
+  launched conversation IDs only from structured JSON objects rather than arbitrary text.
+
 - **Keep `agr hook` within the 10-second host hook timeout (#356).**
   `agr hook` now loads configuration without importing the TUI or planning/routing modules, checks
   the repository registry before taking `repositories.lock`, opens only the hook's own repositories
