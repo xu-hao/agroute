@@ -484,6 +484,24 @@ async def test_swarm_kill_and_subagent_kill_all_drop_routed_count_immediately_wh
         prompt="Review beta",
         now="2026-12-01T00:02:00Z",
     )
+    _run_hook(
+        monkeypatch,
+        capsys,
+        ["post-tool", "--host", "agy", "--config", str(cfg), "--no-user-config", "--now", "2026-12-01T00:02:02Z"],
+        {
+            "conversationId": "conv-swarm-coord",
+            "workspacePaths": [str(repo)],
+            "cwd": str(repo),
+            "toolCall": {
+                "name": "swarm",
+                "args": {
+                    "action": "add",
+                    "name": r_beta["invocation"]["parameters"]["name"],
+                    "model": "gemini-4-carbon-medium",
+                },
+            },
+        },
+    )
 
     # Plan 3: `invoke_subagent` worker (`pro` tier).
     r_sub = router.plan(
@@ -494,6 +512,27 @@ async def test_swarm_kill_and_subagent_kill_all_drop_routed_count_immediately_wh
         now="2026-12-01T00:03:00Z",
     )
     assert r_sub["invocation"]["tool_name"] == "invoke_subagent"
+    _run_hook(
+        monkeypatch,
+        capsys,
+        ["post-tool", "--host", "agy", "--config", str(cfg), "--no-user-config", "--now", "2026-12-01T00:03:02Z"],
+        {
+            "conversationId": "conv-swarm-coord",
+            "workspacePaths": [str(repo)],
+            "cwd": str(repo),
+            "toolCall": {
+                "name": "invoke_subagent",
+                "args": {
+                    "TypeName": "self",
+                    "Model": "pro",
+                    "Prompt": f"Survey codebase\n\nagroute-route: {r_sub['route_id']}",
+                },
+            },
+            "result": "Created the following subagent:\n" + json.dumps({
+                "conversationId": "22222222-0000-4000-8000-000000000099",
+            }),
+        },
+    )
 
     assert router.snapshot(all_repos=False, now="2026-12-01T00:04:00Z")["routed_count"] == 3
 
@@ -524,7 +563,7 @@ async def test_swarm_kill_and_subagent_kill_all_drop_routed_count_immediately_wh
     app = build_app(lambda: snap_after_kill, refresh_interval=60.0)
     async with app.run_test(size=(130, 28)) as pilot:
         await settle(app, pilot)
-        assert "0 working · 0 waiting · 0 finished · 0 exited · 1 killed · 1 unknown" in str(
+        assert "1 working · 0 waiting · 0 finished · 0 exited · 1 killed · 1 unknown" in str(
             app.query_one("#route-subject", Static).render())
         table = app.query_one("#routes", DataTable)
         assert table.get_row(r_beta["route_id"])[0].plain == "killed*"

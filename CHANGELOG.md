@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Antigravity agents keep their right state after an end or a kill (#399).** A finished agent could read
+  `working` again when the report of its start came late, a kill ended routes whose agent had never
+  started, and the route of a killed agent could stay open when it named no session. All three now
+  show what really happened.
 - **Fast lists of large route stores (#365).** With 3,000 routes the first `agr list --all` took about three
   minutes and each later one about half a minute; both now take about three seconds, with the same output.
   Several `agr list` and `agr tui` at once no longer stop each other with `database is locked`: reading writes

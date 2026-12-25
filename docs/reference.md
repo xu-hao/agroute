@@ -2753,22 +2753,29 @@ The `source` is `hook:PostToolUse:<tool>` and `at` is the hook time:
   field is present, the hook keeps attaching `worker_name` alone.
 - `swarm` `action = "kill"` → `ended` / `killed` for the named worker without a `route_id` on the
   agent event (a recorded `started` event already carries any route link). The worker's
-  conversation is resolved from the coordinator's `swarm/members.json`.
+  conversation is resolved from the coordinator's `swarm/members.json`. Only a launched route
+  (one with an attached `worker_name` or linked worker agent, never a planned route whose name
+  was only in the plan) gets an `agroute-route-ended-v1` record.
 - `manage_subagents` `Action = "kill"` → `ended` / `killed` for each listed ID. `"kill_all"`
   does the same for each child in the conversation's `subagents/` directory whose
   `conversation_summaries.db` row belongs to that conversation and shows it is still working
   (`killed = 0` and either `RUNNING`, `IDLE` with `not_fully_idle = 1`, or `IDLE` with an
   uncompleted runtime background task). For rows with
   `killed = 1`, the hook records a kill at hook time unless the latest recorded event in that
-  store already ended the child as `killed`. A later `started` event makes the child eligible
-  again. A swarm member already marked `killed` / `phase = KILLED` is excluded because the
+  store already ended the child as `killed`. A later runtime `started` event makes the child
+  eligible again. A swarm member already marked `killed` / `phase = KILLED` is excluded because the
   roster already records its end. The DB must be readable and have the expected schema.
   Absent rows, finished rows with `killed = 0`, and unrecognized statuses with no killed flag
-  produce no hook event.
+  produce no hook event. Both `kill` and `kill_all` end launched `invoke_subagent` routes linked
+  to the killing session's agents (including routes with no `owner_session`, never another
+  session's route or a planned unlaunched route).
 
-Failed tool calls and malformed IDs record nothing. Records go to the linked route's store when
-matched, else to the stores that hold routes owned by the conversation, or to the configured store
-when there are none. Agent
+Both `invoke_subagent` and `swarm` `add` launch hooks report the initial start of a new
+conversation and never revive an agent whose end was already recorded or seen by a runtime scan
+(a real new launch or a runtime wake-up still counts as work). Failed tool calls and malformed IDs
+record nothing. Records go to the linked route's store when matched (for kills as well as starts),
+else to the stores that hold routes owned by the conversation, or to the configured store when
+there are none. Agent
 events never become routes. Hooks fire inside child conversations with the child's own
 `conversationId`. The tracker does not depend on Stop hooks for children, because no Stop
 hook for a child was observed directly.
