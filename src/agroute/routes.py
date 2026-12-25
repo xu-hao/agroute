@@ -47,6 +47,7 @@ from .route_store import (
     ROUTE_ENDED_FORMAT,
     ROUTE_STALE_FORMAT,
     append_route_records,
+    cancelled_route_for_decision_ro,
     decision_summary,
     decision_summary_ex,
     howhard_payload_decisions,
@@ -65,7 +66,7 @@ from .route_store import (
 )
 from .source_reads import SourceReads, appended_rows, db_change_stamp
 from .state import StoreWriteError, check, claim, git_path, store_write_error
-from .trust import ConfigApprovalError, git_fault, registered_store_usable, store_fault
+from .trust import ConfigApprovalError, git_fault, registered_store_usable, shell_quote, store_fault
 from .usage import _now_utc, _usage_locked, reconcile_reservation_on_close_locked
 from .validation import AgRouteError, effort_id, format_timestamp, number, registered_agents, text
 
@@ -688,6 +689,27 @@ def _route_contradictions(route_status: str | None, outcome: str | None) -> list
     return []
 
 
+def format_close_command(
+    route_id: str,
+    *,
+    status: str,
+    state_root: Path | str | None = None,
+    repository: Path | str | None = None,
+    superseded_by: str | None = None,
+) -> str:
+    """Format a complete, shell-quoted `agr close` command (including `--state-dir` and `cd`)."""
+    parts = ["agr", "close", shell_quote(str(route_id)), "--status", shell_quote(str(status))]
+    if superseded_by is not None:
+        val = str(superseded_by)
+        parts.extend(["--superseded-by", val if (val.startswith("<") and val.endswith(">")) else shell_quote(val)])
+    if state_root is not None:
+        parts.extend(["--state-dir", shell_quote(str(state_root))])
+    cmd = " ".join(parts)
+    if repository is not None:
+        return f"(cd {shell_quote(str(repository))} && {cmd})"
+    return cmd
+
+
 def _cancelled_route_in_store(state_root: Path, decision_id: str) -> str | None:
     """Return a cancelled route ID for `decision_id` in `state_root`, or `None`."""
     with indexed_store(state_root) as db:
@@ -726,23 +748,23 @@ def _cancelled_route_in_store(state_root: Path, decision_id: str) -> str | None:
     return None
 
 
-def cancelled_route_for_decision(config, decision_id: str) -> tuple[Path, str] | None:
-    """Return `(state_root, route_id)` if `decision_id` already belongs to a cancelled route."""
-    rid = _cancelled_route_in_store(config.state_root, decision_id)
-    if rid is not None:
-        return config.state_root, rid
+def cancelled_route_in_own_store(config, decision_id: str) -> str | None:
+    """Return a cancelled route ID for `decision_id` in `config.state_root`, or `None`."""
+    return _cancelled_route_in_store(config.state_root, decision_id)
+
+
+def cancelled_route_in_other_stores(config, decision_id: str) -> tuple[Path, Path, str] | None:
+    """Return `(capture_root, state_root, route_id)` if another registered store holds a cancelled route
+    for `decision_id`, skipping busy, damaged, missing, or unreadable stores without waiting or writing."""
     if getattr(config, "explicit_state", False):
         return None
     for repo in registered_repositories(config):
         sr = Path(repo["state_root"])
         if sr == config.state_root:
             continue
-        try:
-            rid = _cancelled_route_in_store(sr, decision_id)
-        except (RouteStoreError, ConfigApprovalError, OSError):
-            continue
+        rid = cancelled_route_for_decision_ro(sr, decision_id)
         if rid is not None:
-            return sr, rid
+            return Path(repo["capture_root"]), sr, rid
     return None
 
 
@@ -1356,11 +1378,20 @@ def close_plan_route(
                 _, obs_by_dec, _, _ = _load_howhard_observations(cancel_hh_root, cancel_store_db)
                 existing_obs = obs_by_dec.get(dec_id)
         if isinstance(existing_obs, dict) and existing_obs.get("outcome") in GRADED_OBSERVATION_OUTCOMES:
+            done_cmd = format_close_command(
+                resolved_route_id, status="done", state_root=config.state_root, repository=config.capture_root
+            )
+            switched_cmd = format_close_command(
+                resolved_route_id,
+                status="switched",
+                superseded_by="<ROUTE_ID>",
+                state_root=config.state_root,
+                repository=config.capture_root,
+            )
             close_warnings.append(
                 f"close: route '{resolved_route_id}' decision already has a '{existing_obs['outcome']}' "
                 f"observation ({existing_obs.get('id') or 'receipt'}); cancelling creates a contradiction until "
-                f"corrected with 'agr close {resolved_route_id} --status done' or "
-                f"'--status switched --superseded-by <ROUTE_ID>'"
+                f"corrected with {done_cmd} or {switched_cmd}"
             )
         elif _route_has_launch_evidence(config.state_root, resolved_route_id):
             close_warnings.append(

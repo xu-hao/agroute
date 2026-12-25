@@ -295,9 +295,10 @@ coordinator identity. Use `--owner-pid PID` to rebind the coordinator explicitly
 `--session-id ID` to rebind the conversation.
 `agr close ROUTE_ID --status cancelled --note "Declined after review"` abandons an unlaunched
 plan whose `decision_id` will not be reused. Never cancel a running worker or cancel a route and
-re-plan with the same decision (`agr plan` refuses to reuse a cancelled route's decision; use
-`agr plan --replaces ROUTE_ID` while open, or create a fresh `howhard` decision in another
-repository). `--status` otherwise defaults to `done`, or `switched` with `--switched-to` /
+re-plan with the same decision (`agr plan` refuses to reuse a cancelled route's decision, and
+`--replaces` only accepts an open route; pass `agr plan --replaces ROUTE_ID` while the failed
+route is still open, or if it was already cancelled create a fresh `howhard` decision and plan
+without `--replaces`). `--status` otherwise defaults to `done`, or `switched` with `--switched-to` /
 `--superseded-by`. Closure also accepts `--note`, `--tokens`, `--seconds`, and `--credit-usd`.
 
 On a `done` or `switched` route, pass measured quota credit with `--credit-usd` whenever

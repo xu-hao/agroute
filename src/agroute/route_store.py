@@ -665,6 +665,127 @@ def read_events(db: sqlite3.Connection, sequences) -> dict[int, dict]:
     return found
 
 
+def cancelled_route_for_decision_ro(root: Path, decision_id: str) -> str | None:
+    """Look for a cancelled route matching `decision_id` in `root` without waiting or writing.
+
+    Missing, symlinked, busy, damaged, foreign, or unreadable stores are skipped at once.
+    """
+    db_path = root / DATABASE
+    try:
+        if db_path.is_symlink() or not db_path.is_file():
+            return None
+        for suffix in ("-journal", "-wal", "-shm"):
+            sidecar = root / f"{DATABASE}{suffix}"
+            if sidecar.exists() and not sidecar.is_file():
+                return None
+        db = sqlite3.connect(
+            db_path.resolve().as_uri() + "?mode=ro",
+            uri=True,
+            timeout=0.0,
+            isolation_level=None,
+        )
+    except (sqlite3.Error, OSError):
+        return None
+    try:
+        db.execute("PRAGMA busy_timeout = 0")
+        try:
+            require_own_schema(db, root)
+        except RouteStoreError:
+            return None
+        cols = _table_columns(db, "route_index")
+        has_meta = bool(_table_columns(db, "route_index_meta"))
+        if cols == _INDEX_COL_TUPLE and has_meta:
+            meta = db.execute("SELECT version, top_sequence FROM route_index_meta WHERE singleton = 1").fetchone()
+            max_row = db.execute("SELECT MAX(sequence) FROM route_events").fetchone()
+            max_seq = int(max_row[0]) if max_row and isinstance(max_row[0], int) else 0
+            if meta is not None and meta[0] == _INDEX_VERSION and isinstance(meta[1], int):
+                top_seq = int(meta[1])
+                rids = [
+                    r[0]
+                    for r in db.execute(
+                        "SELECT DISTINCT route_id FROM route_index WHERE kind='plan' AND decision_id=?",
+                        (decision_id,),
+                    ).fetchall()
+                    if isinstance(r[0], str) and r[0]
+                ]
+                tail_records: list[dict] = []
+                if max_seq > top_seq:
+                    for _, payload in db.execute(
+                        "SELECT sequence, payload FROM route_events WHERE sequence > ? ORDER BY sequence",
+                        (top_seq,),
+                    ):
+                        rec = _event_record(payload)
+                        if rec is None:
+                            continue
+                        tail_records.append(rec)
+                        if rec.get("format") not in (
+                            ROUTE_CLOSE_FORMAT, ROUTE_ATTACH_FORMAT, ROUTE_ENDED_FORMAT,
+                            ROUTE_STALE_FORMAT, AGENT_EVENT_FORMAT,
+                        ) and rec.get("decision_id") == decision_id:
+                            rid = rec.get("route_id")
+                            if isinstance(rid, str) and rid and rid not in rids:
+                                rids.append(rid)
+                if not rids:
+                    return None
+                marks = ", ".join("?" for _ in rids)
+                close_seqs = [
+                    r[0]
+                    for r in db.execute(
+                        f"SELECT sequence FROM route_index WHERE kind='close' AND route_id IN ({marks}) ORDER BY sequence",
+                        tuple(rids),
+                    ).fetchall()
+                ]
+                close_by_id: dict[str, str] = {}
+                if close_seqs:
+                    seq_marks = ", ".join("?" for _ in close_seqs)
+                    for _, payload in db.execute(
+                        f"SELECT sequence, payload FROM route_events WHERE sequence IN ({seq_marks}) ORDER BY sequence",
+                        tuple(close_seqs),
+                    ):
+                        rec = _event_record(payload)
+                        if rec is not None and rec.get("format") == ROUTE_CLOSE_FORMAT:
+                            rid = rec.get("route_id")
+                            c_status = rec.get("close_status")
+                            if isinstance(rid, str) and rid in rids and c_status in CLOSE_STATUSES:
+                                close_by_id[rid] = str(c_status)
+                for rec in tail_records:
+                    if rec.get("format") == ROUTE_CLOSE_FORMAT:
+                        rid = rec.get("route_id")
+                        c_status = rec.get("close_status")
+                        if isinstance(rid, str) and rid in rids and c_status in CLOSE_STATUSES:
+                            close_by_id[rid] = str(c_status)
+                for rid in rids:
+                    if close_by_id.get(rid) == "cancelled":
+                        return rid
+                return None
+
+        rids_scan: list[str] = []
+        close_by_id = {}
+        for _, payload in db.execute("SELECT sequence, payload FROM route_events ORDER BY sequence"):
+            rec = _event_record(payload)
+            if rec is None:
+                continue
+            fmt = rec.get("format")
+            if fmt == ROUTE_CLOSE_FORMAT:
+                rid = rec.get("route_id")
+                c_status = rec.get("close_status")
+                if isinstance(rid, str) and rid and c_status in CLOSE_STATUSES:
+                    close_by_id[rid] = str(c_status)
+            elif fmt not in (ROUTE_ATTACH_FORMAT, ROUTE_ENDED_FORMAT, ROUTE_STALE_FORMAT, AGENT_EVENT_FORMAT):
+                if rec.get("decision_id") == decision_id:
+                    rid = rec.get("route_id")
+                    if isinstance(rid, str) and rid and rid not in rids_scan:
+                        rids_scan.append(rid)
+        for rid in rids_scan:
+            if close_by_id.get(rid) == "cancelled":
+                return rid
+        return None
+    except (sqlite3.Error, OSError):
+        return None
+    finally:
+        db.close()
+
+
 def read_reservation_snapshot(root: Path) -> bytes | None:
     """Return the committed reservation snapshot, or None for a legacy JSON-only store."""
     db_path = root / DATABASE

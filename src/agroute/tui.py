@@ -17,7 +17,7 @@ from .adapters import get_adapter
 from .config import FREE_PLAN
 from .decision_trace import build_decision_trace, render_decision_inputs, render_decision_trace
 from .message_log import read_agent_messages
-from .routes import DETAIL_FIELDS, OBSERVED_STATUSES, load_route_detail
+from .routes import DETAIL_FIELDS, OBSERVED_STATUSES, format_close_command, load_route_detail
 from .trust import shell_quote, shown_path
 from .validation import AgRouteError, displayable, registered_agents
 
@@ -258,14 +258,21 @@ def _row_outcome_label(row: dict) -> str:
 
 
 def _outcome_cell_label(row: dict, width: int | None = None) -> str:
-    """The outcome as shown in a table: `!` marks a mismatched receipt or contradiction.
+    """The outcome as shown in a table: `!` marks a mismatched receipt and `?` marks a contradiction.
 
     Within `width` the label is cut and the mark kept.
     """
     label = _row_outcome_label(row)
-    if row.get("outcome_source") != "mismatched_receipt" and not row.get("contradictions"):
+    mark = (
+        ("!" if row.get("outcome_source") == "mismatched_receipt" else "")
+        + ("?" if row.get("contradictions") else "")
+    )
+    if not mark:
         return label if width is None else label[:width]
-    return f"{label}!" if width is None else f"{label[: width - 1]}!"
+    if width is None:
+        return f"{label}{mark}"
+    keep = max(0, width - len(mark))
+    return f"{label[:keep]}{mark}"[:width]
 
 
 def _run_label(row: dict) -> str:
@@ -548,11 +555,23 @@ def _modal_detail(row: dict) -> str:
         )
     if "cancelled_and_graded" in contradictions:
         exec_hint = row.get("execution_id") or "observation"
+        done_cmd = format_close_command(
+            row["route_id"],
+            status="done",
+            state_root=row.get("state_root"),
+            repository=row.get("repository"),
+        )
+        switched_cmd = format_close_command(
+            row["route_id"],
+            status="switched",
+            superseded_by="<ROUTE_ID>",
+            state_root=row.get("state_root"),
+            repository=row.get("repository"),
+        )
         lines.append(
             f"Warning: this route is cancelled, yet its decision has a '{outcome_disp}' observation "
-            f"({exec_hint}). To correct it: if this route actually ran, run "
-            f"`agr close {row['route_id']} --status done`; if another route replaced it on the same "
-            f"decision, run `agr close {row['route_id']} --status switched --superseded-by <ROUTE_ID>`"
+            f"({exec_hint}). To correct it: if this route actually ran, run `{done_cmd}`; if another "
+            f"route replaced it on the same decision, run `{switched_cmd}`"
         )
     feedback = row.get("feedback") or {}
     for label, key in (("Feedback", "command_template"), ("Feedback close", "close_command_template")):

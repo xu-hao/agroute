@@ -1863,11 +1863,12 @@ not create a howhard capability observation. JSON exposes `route_status`, `outco
 `contradictions` lists contradiction kinds on the route row (`["cancelled_and_graded"]` when a
 `cancelled` route also carries a `clean`, `loud`, or `silent` observation; `[]` otherwise,
 including `cancelled` with `interrupted`), without altering `route_status` or `outcome`.
-`agr list` and `agr tui` mark such an outcome with `!` (for example `clean!`), `agr list`
-explains the mark below the table, the detail pane adds `[contradicts cancelled route]`, and
-`agr show` / the detail modal name `Contradictions:` and the `agr close` commands that correct
-it (`--status done` if the route actually ran, or `--status switched --superseded-by <ROUTE_ID>`
-if another route replaced it on the same decision).
+`agr list` and `agr tui` mark such an outcome with `?` (for example `clean?`, distinct from
+`!` on a mismatched receipt), `agr list` explains the mark (`outcome?:`) below the table, the
+detail pane adds `[contradicts cancelled route]`, and `agr show` / the detail modal name
+`Contradictions:` and the complete shell-quoted `agr close` commands (including `--state-dir`
+and target directory) that correct it (`--status done` if the route actually ran, or
+`--status switched --superseded-by <ROUTE_ID>` if another route replaced it on the same decision).
 
 - `agr tui [--repo NAME] [--agent AGENT] [--current-repo] [--limit N | --all] [--refresh-interval SEC] [--no-probe]`:
   interactive Textual terminal dashboard with two full-height `DataTable` views toggled with `u`
@@ -2800,7 +2801,9 @@ against the continuation’s route store.
 Alternatively, link separately planned routes with `--from` and `--superseded-by`, or re-plan
 with `agr plan --replaces ROUTE_ID`. Abandoned plans whose `decision_id` will not be reused use
 `--status cancelled`; `agr plan` (without `--replaces`) refuses to reuse a `decision_id` that
-already belongs to a `cancelled` route in the store or any readable registered store, and
+already belongs to a `cancelled` route in the store or (checked before taking the usage lock via a
+non-blocking read-only probe that skips busy, damaged, missing, or unreadable stores without
+writing indexes) another registered store, and inside the usage lock checks only the own store.
 `agr close --status cancelled` warns when a graded observation already exists or a launch is
 linked.
 Closed routes no longer hold calibration as in-flight work; measured close credit may

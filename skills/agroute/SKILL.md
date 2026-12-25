@@ -123,9 +123,12 @@ while `howhard` owns model/effort selection, execution accounting, and writable 
        `agroute` so that tier (or agent) is excluded before re-running `agr candidates`
        (`agr usage set --agent AGENT --tier TIER --rate-limited --cooldown-until RESET_AT` or
        `agr usage ingest --agent AGENT [--tier TIER] --text "HTTP 429: ..."`), and record the
-       execution as `howhard observe ... interrupted --cause usage_limit`. When recording
-       feedback after fallback execution, record raw native feedback
-       (`howhard observe ... --native`) without attaching the unexecuted receipt.
+       execution as `howhard observe ... interrupted --cause usage_limit`. When re-planning on the
+       open route, pass `--replaces OLD_ROUTE_ID` without cancelling it first; if a failed launch
+       was already closed with `--status cancelled`, create a fresh `howhard` decision and plan a
+       new route without `--replaces`. When recording feedback after fallback execution, record
+       raw native feedback (`howhard observe ... --native`) without attaching the unexecuted
+       receipt.
    - When `execution_mode == "cli"` (`target_agent != host_agent`), run `invocation.argv`
      (`agr exec ROUTE_ID -- <worker_argv...>`). Capture output in a task-owned file if needed;
      `agr exec` binds the worker PID and records its exit automatically. While the worker runs,

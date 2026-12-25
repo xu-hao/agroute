@@ -39,8 +39,10 @@ from .routes import (
     attach_plan_route,
     build_snapshot,
     build_worker_cli_invocation,
-    cancelled_route_for_decision,
+    cancelled_route_in_other_stores,
+    cancelled_route_in_own_store,
     close_plan_route,
+    format_close_command,
     load_repository_routes,
     mint_route_id,
     record_plan_route,
@@ -1268,13 +1270,32 @@ class Router:
         table(decision, "decision")
         decision_id = text(decision.get("decision_id"), "decision.decision_id", max_length=128)
         if replaced_route_id is None:
-            conflict = cancelled_route_for_decision(self.config, decision_id)
-            if conflict is not None:
-                conflict_sr, conflict_rid = conflict
+            own_conflict = cancelled_route_in_own_store(self.config, decision_id)
+            if own_conflict is not None:
+                fix_cmd = format_close_command(
+                    own_conflict,
+                    status="done",
+                    state_root=self.config.state_root,
+                    repository=self.config.capture_root,
+                )
+                raise AgRouteError(
+                    f"plan: decision '{decision_id}' already belongs to cancelled route '{own_conflict}' "
+                    f"in {self.config.state_root}; create a new howhard decision instead of reusing a cancelled "
+                    f"route's decision (if '{own_conflict}' actually ran, update it with `{fix_cmd}`)"
+                )
+            other_conflict = cancelled_route_in_other_stores(self.config, decision_id)
+            if other_conflict is not None:
+                conflict_cr, conflict_sr, conflict_rid = other_conflict
+                fix_cmd = format_close_command(
+                    conflict_rid,
+                    status="done",
+                    state_root=conflict_sr,
+                    repository=conflict_cr,
+                )
                 raise AgRouteError(
                     f"plan: decision '{decision_id}' already belongs to cancelled route '{conflict_rid}' "
-                    f"in {conflict_sr}; create a new howhard decision instead of reusing a cancelled route's "
-                    f"decision (if '{conflict_rid}' actually ran, update it with 'agr close {conflict_rid} --status done')"
+                    f"in {conflict_sr}; create a new howhard decision instead of reusing a cancelled "
+                    f"route's decision (if '{conflict_rid}' actually ran, update it with `{fix_cmd}`)"
                 )
         chosen = table(decision.get("chosen"), "decision.chosen")
         chosen_raw_model = text(chosen.get("model"), "decision.chosen.model", max_length=256)
@@ -1623,6 +1644,8 @@ class Router:
         # it, including callers using a different configuration for the same state root.
         publication = pre_plan_locked(self.config) if pending_refresh is None else nullcontext()
         with publication, _usage_locked(self.config):
+            if pending_refresh is not None:
+                pending_refresh.commit_locked(self.config, now_dt)
             close_record: dict | None = None
             if replaced_route_id is not None:
                 resolve_open_plan_route(self.config.state_root, replaced_route_id, action="plan --replaces")
@@ -1634,16 +1657,19 @@ class Router:
                     "superseded_by": planned_route_id,
                 }
             else:
-                conflict = cancelled_route_for_decision(self.config, decision_id)
-                if conflict is not None:
-                    conflict_sr, conflict_rid = conflict
-                    raise AgRouteError(
-                        f"plan: decision '{decision_id}' already belongs to cancelled route '{conflict_rid}' "
-                        f"in {conflict_sr}; create a new howhard decision instead of reusing a cancelled route's "
-                        f"decision (if '{conflict_rid}' actually ran, update it with 'agr close {conflict_rid} --status done')"
+                own_conflict = cancelled_route_in_own_store(self.config, decision_id)
+                if own_conflict is not None:
+                    fix_cmd = format_close_command(
+                        own_conflict,
+                        status="done",
+                        state_root=self.config.state_root,
+                        repository=self.config.capture_root,
                     )
-            if pending_refresh is not None:
-                pending_refresh.commit_locked(self.config, now_dt)
+                    raise AgRouteError(
+                        f"plan: decision '{decision_id}' already belongs to cancelled route '{own_conflict}' "
+                        f"in {self.config.state_root}; create a new howhard decision instead of reusing a cancelled "
+                        f"route's decision (if '{own_conflict}' actually ran, update it with `{fix_cmd}`)"
+                    )
             live_mq = None
             if needs_reservation or pending_refresh is not None:
                 live_store = _read_store_locked(self.config, now_dt)

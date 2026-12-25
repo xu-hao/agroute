@@ -2,18 +2,17 @@
 
 ## Unreleased
 
-- **Flag cancelled routes that also carry a graded observation, and block reusing a cancelled
-  route's decision (#352).** `agr plan` (without `--replaces`) now refuses to reuse a
-  `decision_id` that already belongs to a `cancelled` route in the store or another registered
-  store, `agr close --status cancelled` warns when a graded observation or linked launch already
-  exists, and the `Stop` hook reminder warns against cancelling running or re-planned routes.
-  Existing `cancelled` routes with a `clean`, `loud`, or `silent` observation (not `interrupted`)
-  keep their `route_status` and `outcome` unchanged and expose `"cancelled_and_graded"` in a
-  `contradictions` field on each route row; `agr list` and `agr tui` mark the outcome with `!`,
-  `agr show` and the detail pane explain the contradiction and the `agr close` commands to
-  correct it, and quota calibration ignores a cancelled route when bounding intervals if a
-  non-cancelled route shares its `decision_id`, counting each observation once without dropping
-  measured use.
+- **Flag cancelled routes that carry a graded observation and block reusing a cancelled route's decision (#352).**
+  `agr plan` without `--replaces` now refuses to reuse a `decision_id` from a `cancelled` route
+  (checking other registered stores read-only without waiting before taking the usage lock, and
+  checking only the own store under the lock), while `agr close --status cancelled` warns when a
+  graded observation or linked launch already exists.
+  Existing `cancelled` routes with a graded observation keep their `route_status` and `outcome`,
+  expose `"cancelled_and_graded"` in `contradictions`, show `?` (`clean?`) in `agr list` and
+  `agr tui` (distinct from `!` on mismatched receipts), and display complete shell-quoted
+  `agr close` correction commands in `agr show`, `agr tui`, and error messages.
+  Quota calibration also ignores a cancelled route when bounding intervals if a non-cancelled
+  route shares its `decision_id`, counting each observation once.
 
 ## 0.17.0 — 2026-12-25
 
