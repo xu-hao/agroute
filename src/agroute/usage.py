@@ -26,6 +26,7 @@ from .validation import (
     AgRouteAuthError,
     AgRouteError,
     AgRouteNoQuotaWindowsError,
+    AgRouteProbeTimeoutError,
     agent_id,
     boolean,
     format_timestamp,
@@ -1719,7 +1720,7 @@ def ensure_fresh_usage(config, targets, *, host=None, now=None, pending_refresh=
             contained = name in scoped_only and attempts[name] == 1
             probed = False
             try:
-                probe_usage(config, name, now=now, pending_refresh=pending_refresh, contained=contained)
+                probe_usage(config, name, now=now, pending_refresh=pending_refresh, contained=contained, host=host)
                 probed = True
                 store = current_store()
                 now_dt = _now_utc(now)
@@ -1733,6 +1734,20 @@ def ensure_fresh_usage(config, targets, *, host=None, now=None, pending_refresh=
                 _record_probe_failure(config, name, exc, now, pending_refresh=pending_refresh)
                 attempts[name] = REFRESH_ATTEMPTS
                 failures[name] = f"{name} authentication unavailable: {exc.auth_reason}"
+            except AgRouteProbeTimeoutError as exc:
+                attempt_count = attempts[name]
+                attempts[name] = REFRESH_ATTEMPTS
+                if contained and not probed:
+                    reason = routing_freshness_reason(
+                        current_store()["agents"][name], cfg, _now_utc(now), agent_name=name, is_host=(name == host)
+                    )
+                    if reason is None:
+                        failures.pop(name, None)
+                        continue
+                _record_probe_failure(config, name, exc, now, pending_refresh=pending_refresh)
+                label = "attempt" if attempt_count == 1 else "attempts"
+                failures[name] = (f"{name} quota refresh infrastructure incident after {attempt_count} {label}: "
+                                  f"{exc}; retry with agr usage probe --agent {name}")
             except AgRouteError as exc:
                 if contained and not probed:
                     # `probe_usage` recorded a scoped failure; the shared windows stay fresh and usable.
@@ -3906,7 +3921,7 @@ def _record_probe_failure(config, name, exc, now, *, pending_refresh=None, conta
             _write_shared_probe_cache(name, ag)
 
 
-def probe_usage(config, agent=None, *, now=None, pending_refresh=None, contained=False):
+def probe_usage(config, agent=None, *, now=None, pending_refresh=None, contained=False, host=None):
     targets = [agent_id(agent, "agent")] if agent is not None else [
         name for name in registered_agents() if config.agents[name]["enabled"]
     ]
@@ -3959,7 +3974,17 @@ def probe_usage(config, agent=None, *, now=None, pending_refresh=None, contained
                         superseded_auth.append(obs_auth["event_id"])
                     if superseded_auth:
                         patch["_superseded_auth_events"] = list(dict.fromkeys(superseded_auth))
+            timeout_fallback = patch.pop("_usage_timeout_fallback", None) if isinstance(patch, dict) else None
             results[name] = apply_usage_patch(config, name, patch, source="probe", now=now, pending_refresh=pending_refresh)
+            if timeout_fallback:
+                effective_host = host if host is not None else config.default_host
+                reason = routing_freshness_reason(
+                    results[name], config.agents[name], _now_utc(now), agent_name=name,
+                    is_host=(name == effective_host),
+                )
+                if reason is not None:
+                    results.pop(name, None)
+                    raise AgRouteProbeTimeoutError(f"{timeout_fallback}; {reason} after partial report")
         except (AgRouteError, OSError, subprocess.TimeoutExpired) as exc:
             if not isinstance(exc, AgRouteError):
                 exc = AgRouteError(f"usage probe: provider '{name}' failed: {exc}")

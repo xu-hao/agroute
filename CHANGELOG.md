@@ -13,6 +13,16 @@
   `agr close` correction commands in `agr show`, `agr tui`, and error messages.
   Quota calibration also ignores a cancelled route when bounding intervals if a non-cancelled
   route shares its `decision_id`, counting each observation once.
+- **Do not record a background Claude `Agent` launch as completed at start (#350).**
+  The `PostToolUse` `Agent` hook now checks `tool_response.status` as well as `run_in_background`,
+  so `async_launched` never writes an `agroute-route-ended-v1` record. Route readers ignore
+  previously stored `completed` ended records whose matching `hook:PostToolUse:Agent` event at the
+  same timestamp has only `started`, keeping valid synchronous, `cli_exit`, and kill records intact.
+- **Fall back to the one-turn quota probe when Claude `/usage` times out (#349).**
+  Claude Code reads the whole local session history for `/usage`, so it can pass its 60-second limit
+  when the machine is busy. For a `claude.ai` login, `agr` now runs the one-turn quota probe once
+  after a `/usage` timeout to supply the shared windows; if that call fails too, the refresh stops
+  after one pass and names both reasons. API-key and other logins still fail without the call.
 
 ## 0.17.0 — 2026-12-25
 
