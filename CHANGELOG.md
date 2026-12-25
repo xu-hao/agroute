@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **An agent that only its launch links to a route counts on that route (#396).** `agr` listed such an agent
+  as started outside agr, while its route showed `unknown`. The route now shows whether the agent works,
+  waits or has ended, and the agent is counted once.
 - **`agr` no longer drops its own locks (#398).** When `agr tui` and other commands with several threads
   checked whether a store had changed, they could lose the lock of a write in progress. A second program
   could then write at the same time and damage the store. The check now leaves the lock in place.

@@ -2193,10 +2193,14 @@ gives the grade, tokens, seconds and cost. A recorded end counts only for the ru
 for a later start of the same agent. An end record of the route that its own launch hook wrote for one
 agent does not end the other agents of the route.
 A graded route whose end was never recorded keeps its grade, `agr show` and the detail view say
-`end not recorded`, and the states screen counts it apart. An agent's end counts for a route only
-when a stored record (an agent event or an attach) names the route and that agent; a link that only
-the runtime scan shows does not count. A howhard receipt or raw observation that `agr` did not plan
-has no state.
+`end not recorded`, and the states screen counts it apart. When an agent's events name no route, it
+belongs to the route whose attach record names it (`subagent_id`), as long as only one route does:
+that route follows the agent's `working`, `waiting`, and ended state, and the agent is not listed
+outside agr. If two or more routes attach the same agent, neither takes its running or waiting state:
+the agent stays in `unrouted_agents` while it works or waits, and an open route without agent events
+keeps what its own records show. An agent's end counts for a route only when a stored record (an
+agent event or an attach) names the route and that agent; a link that only the runtime scan shows
+does not count. A howhard receipt or raw observation that `agr` did not plan has no state.
 
 `agr list --json` also gives `state_counts`, the numbers of the states screen: `states` (every state,
 zeros too), `end_not_recorded` (graded routes by grade), `contradictions` (by kind) and
@@ -2224,11 +2228,12 @@ running state, and snapshots (`agr list --json`, `agr tui`) count running agents
   - `planned`: no launch linked.
   - `unknown`.
 - `run_evidence`: `deterministic` when the state comes from process identity or runtime-emitted
-  host instrumentation (`agroute-agent-event-v1` records linked by `route_id`, or adapter
-  tracker scans of runtime state); `model` when it rests only on model-performed steps (no launch
-  recorded, a recorded `subagent_id` or worker name, an `ended` marker, or `agr close`), and `null`
-  only when `run_state` is `unknown`. Linked agent events take precedence over `agr close`, and a
-  wrapped worker that still runs over `agr close` and over a recorded end of the route.
+  host instrumentation (`agroute-agent-event-v1` records or adapter tracker scans of runtime state
+  linked by `route_id` or by a single route's `subagent_id` attach); `model` when it rests only on
+  model-performed steps (no launch recorded, a recorded `subagent_id` or worker name without agent
+  events, an `ended` marker, or `agr close`), and `null` only when `run_state` is `unknown`. Linked
+  agent events take precedence over `agr close`, and a wrapped worker that still runs over
+  `agr close` and over a recorded end of the route.
 - `run_source`: the source behind `run_state` (`process`, `hook:<event>[:<tool>]`,
   `state:<what was read>`, `agr close`, `agr attach`, or `hook`).
 - `running_verified_count`: live wrapped (`agr exec`) workers, also those of a closed, graded or
