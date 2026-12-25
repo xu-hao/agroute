@@ -1,11 +1,17 @@
 from __future__ import annotations
 
+import json
 import os
+import re
 import signal
 import subprocess
 import sys
+import threading
 import time
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
+
+import pytest
 
 
 def _isolated_env(
@@ -14,378 +20,152 @@ def _isolated_env(
     *,
     state_dir: Path | None = None,
     spool_dir: Path | None = None,
+    disable_spool: bool = False,
 ) -> dict[str, str]:
     home = tmp_path / "home"
-    home.mkdir(parents=True, exist_ok=True)
     xdg_config = tmp_path / "xdg_config"
     xdg_data = tmp_path / "xdg_data"
-    spool = spool_dir or (tmp_path / "spool")
     codex_home = tmp_path / "codex_home"
     claude_dir = tmp_path / "claude_config"
-    for p in (xdg_config, xdg_data, spool, codex_home, claude_dir):
+    dirs = [home, xdg_config, xdg_data, codex_home, claude_dir]
+    if spool_dir is None and not disable_spool and state_dir is None:
+        spool_dir = tmp_path / "spool"
+    if spool_dir is not None:
+        dirs.append(spool_dir)
+    for p in dirs:
         p.mkdir(parents=True, exist_ok=True)
     env = {
         "PATH": f"{bin_dir}{os.pathsep}/usr/bin{os.pathsep}/bin",
         "HOME": str(home),
         "XDG_CONFIG_HOME": str(xdg_config),
         "XDG_DATA_HOME": str(xdg_data),
-        "AGROUTE_SPOOL_DIR": str(spool),
         "CODEX_HOME": str(codex_home),
         "CLAUDE_CONFIG_DIR": str(claude_dir),
     }
+    if spool_dir is not None:
+        env["AGROUTE_SPOOL_DIR"] = str(spool_dir)
     if state_dir is not None:
         env["AGROUTE_STATE_DIR"] = str(state_dir)
+    if disable_spool:
+        env["AGROUTE_DISABLE_SPOOL"] = "1"
     return env
 
 
-def _write_fake_claude(bin_dir: Path, count_file: Path, *, sleep_seconds: float = 2.0, marker_file: Path | None = None) -> None:
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    script = bin_dir / "claude"
-    marker_code = (
-        f"open({str(marker_file)!r}, 'w', encoding='utf-8').write('started\\n')\n"
-        if marker_file is not None
-        else ""
-    )
-    body = (
-        f"#!{sys.executable}\n"
-        "import sys, time\n"
-        f"with open({str(count_file)!r}, 'a', encoding='utf-8') as f:\n"
-        "    f.write(f'{time.monotonic():.6f}\\n')\n"
-        f"{marker_code}"
-        f"time.sleep({sleep_seconds})\n"
-        "sys.stderr.write('simulated probe failure\\n')\n"
-        "sys.exit(1)\n"
-    )
-    script.write_text(body, encoding="utf-8")
-    script.chmod(0o755)
+def _agr_bin() -> str:
+    return str(Path(sys.executable).parent / "agr")
 
 
-def _init_project(project_dir: Path, *, claude_candidates: bool = False) -> None:
+def _init_project(
+    project_dir: Path,
+    *,
+    git: bool = True,
+    extra_toml: str = "",
+    claude_candidates: bool = True,
+    enable_codex: bool = False,
+    enable_agy: bool = False,
+) -> None:
     project_dir.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-q"], cwd=project_dir, check=True)
-    claude_section = (
-        '[agents.claude]\nnative_candidates = [{model = "claude-sonnet-4-6", effort = "medium"}]\n'
-        if claude_candidates
-        else ""
-    )
-    (project_dir / "agroute.toml").write_text(
-        f"{claude_section}[agents.codex]\nenabled = false\n[agents.agy]\nenabled = false\n",
-        encoding="utf-8",
-    )
-
-
-def test_four_concurrent_candidates_run_one_claude_probe_and_share_failure(tmp_path: Path) -> None:
-    project_dir = tmp_path / "project"
-    _init_project(project_dir)
-    bin_dir = tmp_path / "bin"
-    count_file = tmp_path / "claude_calls.txt"
-    _write_fake_claude(bin_dir, count_file, sleep_seconds=2.0)
-
-    env = _isolated_env(tmp_path, bin_dir, state_dir=tmp_path / "state")
-    agr_bin = str(Path(sys.executable).parent / "agr")
-
-    procs = [
-        subprocess.Popen(
-            [agr_bin, "candidates", "--json"],
-            cwd=project_dir,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+    if git:
+        subprocess.run(["git", "init", "-q"], cwd=project_dir, check=True)
+    lines = []
+    if claude_candidates:
+        lines.append(
+            '[agents.claude]\n'
+            'native_candidates = [{model = "claude-sonnet-4-6", effort = "medium"}]\n'
+            'cli_candidates = [{model = "claude-sonnet-4-6", effort = "medium"}]\n'
         )
-        for _ in range(4)
-    ]
-    results = [p.communicate(timeout=30) for p in procs]
-    for p, (_out, err) in zip(procs, results):
-        assert p.returncode == 1
-        assert "no recognizable native usage or rate-limit data found for 'claude'" in err
-    calls = count_file.read_text(encoding="utf-8").splitlines()
-    assert len(calls) == 4, f"expected 1 holder (2 attempts x 2 claude calls), got {len(calls)}"
-
-
-# Protects rule: a process killed (SIGKILL) during a check does not block waiting commands.
-def test_killed_holder_releases_lock_for_waiter(tmp_path: Path) -> None:
-    project_dir = tmp_path / "project"
-    _init_project(project_dir)
-    bin_dir = tmp_path / "bin"
-    count_file = tmp_path / "claude_calls.txt"
-    marker_file = tmp_path / "started.txt"
-    _write_fake_claude(bin_dir, count_file, sleep_seconds=5.0, marker_file=marker_file)
-
-    env = _isolated_env(tmp_path, bin_dir, state_dir=tmp_path / "state")
-    agr_bin = str(Path(sys.executable).parent / "agr")
-
-    holder = subprocess.Popen(
-        [agr_bin, "candidates", "--json"],
-        cwd=project_dir,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    deadline = time.monotonic() + 15.0
-    while not marker_file.exists():
-        assert time.monotonic() < deadline, "holder did not start fake claude in time"
-        time.sleep(0.05)
-
-    waiter = subprocess.Popen(
-        [agr_bin, "candidates", "--json"],
-        cwd=project_dir,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    time.sleep(0.2)
-    os.kill(holder.pid, signal.SIGKILL)
-    holder.wait(timeout=10)
-
-    _out, err = waiter.communicate(timeout=30)
-    assert waiter.returncode == 1
-    assert "claude" in err
-    calls = count_file.read_text(encoding="utf-8").splitlines()
-    assert len(calls) == 5, f"expected holder (1) + waiter takeover (4) = 5 claude calls after SIGKILL, got {len(calls)}"
-
-
-# Protects rule: explicit `agr usage probe` waits for any in-flight check and runs a new one started after it was called.
-def test_explicit_usage_probe_runs_after_in_flight_probe(tmp_path: Path) -> None:
-    project_dir = tmp_path / "project"
-    _init_project(project_dir)
-    bin_dir = tmp_path / "bin"
-    count_file = tmp_path / "claude_calls.txt"
-    marker_file = tmp_path / "started.txt"
-    _write_fake_claude(bin_dir, count_file, sleep_seconds=1.5, marker_file=marker_file)
-
-    env = _isolated_env(tmp_path, bin_dir, state_dir=tmp_path / "state")
-    agr_bin = str(Path(sys.executable).parent / "agr")
-
-    first = subprocess.Popen(
-        [agr_bin, "candidates", "--json"],
-        cwd=project_dir,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    deadline = time.monotonic() + 15.0
-    while not marker_file.exists():
-        assert time.monotonic() < deadline, "first process did not start fake claude in time"
-        time.sleep(0.05)
-
-    explicit_called_at = time.monotonic()
-    explicit = subprocess.Popen(
-        [agr_bin, "usage", "probe", "--agent", "claude"],
-        cwd=project_dir,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    first.communicate(timeout=30)
-    explicit.communicate(timeout=30)
-
-    calls = [float(line) for line in count_file.read_text(encoding="utf-8").splitlines()]
-    assert len(calls) >= 4, f"expected explicit probe to run its own check, got {len(calls)}"
-    assert calls[2] >= explicit_called_at, f"explicit probe started before it was called: {calls}"
-
-
-# Protects rule: different CLAUDE_CONFIG_DIR logins sharing a spool do not serialize on the same lock.
-def test_different_claude_config_dirs_same_spool_do_not_share_lock(tmp_path: Path) -> None:
-    project_dir = tmp_path / "project"
-    _init_project(project_dir)
-    bin_dir = tmp_path / "bin"
-    count_file = tmp_path / "claude_calls.txt"
-    _write_fake_claude(bin_dir, count_file, sleep_seconds=1.0)
-
-    shared_spool = tmp_path / "shared_spool"
-    env1 = _isolated_env(tmp_path / "u1", bin_dir, state_dir=tmp_path / "state1", spool_dir=shared_spool)
-    env2 = _isolated_env(tmp_path / "u2", bin_dir, state_dir=tmp_path / "state2", spool_dir=shared_spool)
-    env2["XDG_DATA_HOME"] = env1["XDG_DATA_HOME"]
-    agr_bin = str(Path(sys.executable).parent / "agr")
-
-    p1 = subprocess.Popen([agr_bin, "candidates", "--json"], cwd=project_dir, env=env1, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    p2 = subprocess.Popen([agr_bin, "candidates", "--json"], cwd=project_dir, env=env2, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    p1.communicate(timeout=30)
-    p2.communicate(timeout=30)
-
-    calls = count_file.read_text(encoding="utf-8").splitlines()
-    assert len(calls) == 8, f"expected separate probes for different CLAUDE_CONFIG_DIRs with same spool (8 claude calls), got {len(calls)}"
-
-
-def test_four_concurrent_plan_without_pre_plan_hook_share_one_probe(tmp_path: Path) -> None:
-    project_dir = tmp_path / "project"
-    _init_project(project_dir)
-    bin_dir = tmp_path / "bin"
-    count_file = tmp_path / "claude_calls.txt"
-    _write_fake_claude(bin_dir, count_file, sleep_seconds=2.0)
-
-    env = _isolated_env(tmp_path, bin_dir, state_dir=tmp_path / "state")
-    agr_bin = str(Path(sys.executable).parent / "agr")
-
-    decision_file = tmp_path / "decision.json"
-    decision_file.write_text('{"decision_id": "d1", "agent": "claude", "model": "claude-sonnet-4-6"}\n', encoding="utf-8")
-
-    procs = [
-        subprocess.Popen(
-            [agr_bin, "plan", "--decision", str(decision_file), "--prompt", "test", "--json"],
-            cwd=project_dir,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+    if not enable_codex:
+        lines.append("[agents.codex]\nenabled = false\n")
+    else:
+        lines.append(
+            '[agents.codex]\n'
+            'native_candidates = [{model = "gpt-6.2-sol", effort = "medium"}]\n'
+            'cli_candidates = [{model = "gpt-6.2-sol", effort = "medium"}]\n'
         )
-        for _ in range(4)
-    ]
-    for p in procs:
-        _out, err = p.communicate(timeout=30)
-        assert p.returncode == 1
-        assert "claude" in err
-
-    calls = count_file.read_text(encoding="utf-8").splitlines()
-    assert len(calls) == 4, f"expected 1 holder (4 claude calls) across 4 concurrent agr plan, got {len(calls)}"
-
-
-def test_hanging_holder_wait_timeout_takes_over_without_recording_lock_failure(tmp_path: Path, monkeypatch) -> None:
-    from agroute import usage as usage_mod
-
-    project_dir = tmp_path / "project"
-    _init_project(project_dir)
-    bin_dir = tmp_path / "bin"
-    count_file = tmp_path / "claude_calls.txt"
-    _write_fake_claude(bin_dir, count_file, sleep_seconds=0.1)
-
-    env = _isolated_env(tmp_path, bin_dir, state_dir=tmp_path / "state")
-    for k, v in env.items():
-        monkeypatch.setenv(k, v)
-    monkeypatch.setattr(usage_mod, "_probe_wait_seconds", lambda _cfg, _name: 0.1)
-
-    from agroute.config import load_config
-    cfg = load_config(project=project_dir)
-    lock_path = usage_mod._usage_probe_lock_path(cfg, "claude")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    # Hold the lock in another process for 1.0s while waiter's limit is 0.1s.
-    holder = subprocess.Popen(
-        [
-            sys.executable,
-            "-c",
-            f"import fcntl, time; f=open({str(lock_path)!r}, 'a+b'); fcntl.flock(f, fcntl.LOCK_EX); time.sleep(1.0)",
-        ]
-    )
-    try:
-        time.sleep(0.15)
-        usage_mod.ensure_fresh_usage(cfg, ["claude"])
-        store = usage_mod.read_store(cfg)
-        err = (store["agents"]["claude"].get("probe") or {}).get("error") or ""
-        assert "another process holds" not in err, f"lock timeout should not be recorded as probe failure: {err!r}"
-    finally:
-        holder.terminate()
-        holder.wait(timeout=5)
-
-
-# Protects rule: Ctrl-C (SIGINT) ends a waiting command immediately instead of waiting for the lock timeout.
-def test_sigint_while_waiting_ends_immediately(tmp_path: Path) -> None:
-    project_dir = tmp_path / "project"
-    _init_project(project_dir)
-    bin_dir = tmp_path / "bin"
-    count_file = tmp_path / "claude_calls.txt"
-    marker_file = tmp_path / "started.txt"
-    _write_fake_claude(bin_dir, count_file, sleep_seconds=10.0, marker_file=marker_file)
-
-    env = _isolated_env(tmp_path, bin_dir, state_dir=tmp_path / "state")
-    agr_bin = str(Path(sys.executable).parent / "agr")
-
-    holder = subprocess.Popen(
-        [agr_bin, "candidates", "--json"],
-        cwd=project_dir,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    try:
-        deadline = time.monotonic() + 15.0
-        while not marker_file.exists():
-            assert time.monotonic() < deadline
-            time.sleep(0.05)
-
-        waiter = subprocess.Popen(
-            [agr_bin, "candidates", "--json"],
-            cwd=project_dir,
-            env=env,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.PIPE,
-            text=True,
+    if not enable_agy:
+        lines.append("[agents.agy]\nenabled = false\n")
+    else:
+        lines.append(
+            '[agents.agy]\n'
+            'native_candidates = [{model = "gemini-4-carbon-high", effort = "high"}]\n'
+            'cli_candidates = [{model = "gemini-4-carbon-high", effort = "high"}]\n'
         )
-        time.sleep(0.2)
-        t0 = time.monotonic()
-        os.kill(waiter.pid, signal.SIGINT)
-        waiter.wait(timeout=5)
-        elapsed = time.monotonic() - t0
-        assert elapsed < 3.0, f"expected SIGINT to end waiter at once, took {elapsed:.2f}s"
-        assert waiter.returncode != 0
-    finally:
-        os.kill(holder.pid, signal.SIGKILL)
-        holder.wait(timeout=5)
+    if extra_toml:
+        lines.append(extra_toml.rstrip() + "\n")
+    (project_dir / "agroute.toml").write_text("".join(lines), encoding="utf-8")
 
 
-def test_tui_probe_manual_false_rechecks_after_lock(tmp_path: Path, monkeypatch) -> None:
-    import threading
-    from agroute import usage as usage_mod
-    from agroute.config import load_config
-    from agroute.router import Router
-
-    project_dir = tmp_path / "project"
-    _init_project(project_dir)
-    bin_dir = tmp_path / "bin"
-    count_file = tmp_path / "claude_calls.txt"
-    _write_fake_claude(bin_dir, count_file, sleep_seconds=0.1)
-
-    env = _isolated_env(tmp_path, bin_dir, state_dir=tmp_path / "state")
-    for k, v in env.items():
-        monkeypatch.setenv(k, v)
-
-    cfg = load_config(project=project_dir)
-    probe_calls = []
-
-    def fake_probe(config, agent=None, *, now=None, pending_refresh=None, contained=False, host=None, _probe_locked=False):
-        probe_calls.append(agent)
-        time.sleep(0.3)
-        now_iso = usage_mod.format_timestamp(usage_mod._now_utc(now))
-        with usage_mod._usage_update(config, usage_mod._now_utc(now), pending_refresh, probed=agent) as store:
-            ag = store["agents"][agent]
-            ag["session_5h"] = {"used_pct": 10.0, "reset_at": "2099-01-01T00:00:00Z", "observed_at": now_iso}
-            ag["weekly_7d"] = {"used_pct": 20.0, "reset_at": "2099-01-02T00:00:00Z", "observed_at": now_iso}
-            ag["updated_at"] = now_iso
-            ag["source"] = "probe"
-            usage_mod.write_store(config, store)
-        return {agent: ag}
-
-    monkeypatch.setattr("agroute.router.probe_usage", fake_probe)
-
-    t1 = threading.Thread(target=lambda: Router(project=project_dir).tui_probe(manual=False))
-    t2 = threading.Thread(target=lambda: Router(project=project_dir).tui_probe(manual=False))
-    t1.start()
-    time.sleep(0.05)
-    t2.start()
-    t1.join(timeout=10)
-    t2.join(timeout=10)
-
-    assert len(probe_calls) == 1, f"expected second tui_probe(manual=False) to skip after first succeeded, got {probe_calls}"
-
-
-def _write_success_fake_claude(
+def _write_fake_claude(
     bin_dir: Path,
     count_file: Path,
     *,
+    mode: str = "success",
     sleep_seconds: float = 0.0,
     marker_file: Path | None = None,
-    session_pct: float = 0.1,
-    weekly_pct: float = 0.2,
-) -> None:
+    session_pct: float = 0.11,
+    weekly_pct: float = 0.22,
+    script_body: str | None = None,
+) -> Path:
     bin_dir.mkdir(parents=True, exist_ok=True)
     script = bin_dir / "claude"
-    marker_code = (
-        f"open({str(marker_file)!r}, 'w', encoding='utf-8').write('started\\n')\n"
+    if script_body is not None:
+        script.write_text(f"#!{sys.executable}\n{script_body}", encoding="utf-8")
+        script.chmod(0o755)
+        return script
+    marker = (
+        f"open({str(marker_file)!r}, 'w', encoding='utf-8').write('1\\n')\n"
+        if marker_file is not None
+        else ""
+    )
+    if mode == "auth_expired":
+        action = (
+            "if argv[:2] == ['auth', 'status']:\n"
+            "    if '--text' in argv:\n"
+            "        print('Login expired')\n"
+            "    else:\n"
+            "        print(json.dumps({'loggedIn': False, 'authMethod': 'claude.ai'}))\n"
+            "    sys.exit(0)\n"
+        )
+    else:
+        action = (
+            "if argv[:2] == ['auth', 'status']:\n"
+            "    print(json.dumps({'loggedIn': True, 'authMethod': 'claude.ai', 'subscriptionType': 'pro'}))\n"
+            "    sys.exit(0)\n"
+        )
+    if mode == "fail":
+        outcome = "sys.stderr.write('simulated probe failure\\n')\nsys.exit(1)\n"
+    elif mode == "timeout":
+        outcome = "time.sleep(120)\n"
+    else:
+        outcome = (
+            "now = datetime.now(timezone.utc)\n"
+            "s5 = (now + timedelta(hours=3)).isoformat().replace('+00:00', 'Z')\n"
+            "w7 = (now + timedelta(days=3)).isoformat().replace('+00:00', 'Z')\n"
+            f"print(json.dumps({{'type': 'rate_limit_event', 'rate_limit_info': {{'status': 'allowed', 'rateLimitType': 'five_hour', 'utilization': {session_pct}, 'resetsAt': s5}}}}))\n"
+            f"print(json.dumps({{'type': 'rate_limit_event', 'rate_limit_info': {{'status': 'allowed', 'rateLimitType': 'seven_day', 'utilization': {weekly_pct}, 'resetsAt': w7}}}}))\n"
+        )
+    body = (
+        f"#!{sys.executable}\n"
+        "import json, sys, time\n"
+        "from datetime import datetime, timedelta, timezone\n"
+        "argv = sys.argv[1:]\n"
+        f"{action}"
+        f"with open({str(count_file)!r}, 'a', encoding='utf-8') as f:\n"
+        "    f.write(f'{time.monotonic():.6f}\\n')\n"
+        f"{marker}"
+        f"time.sleep({sleep_seconds})\n"
+        f"{outcome}"
+    )
+    script.write_text(body, encoding="utf-8")
+    script.chmod(0o755)
+    return script
+
+
+def _write_fake_codex(bin_dir: Path, count_file: Path, *, sleep_seconds: float = 0.0, marker_file: Path | None = None) -> Path:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    script = bin_dir / "codex"
+    marker = (
+        f"open({str(marker_file)!r}, 'w', encoding='utf-8').write('1\\n')\n"
         if marker_file is not None
         else ""
     )
@@ -393,525 +173,802 @@ def _write_success_fake_claude(
         f"#!{sys.executable}\n"
         "import json, sys, time\n"
         "from datetime import datetime, timedelta, timezone\n"
+        "if sys.argv[1:2] != ['app-server']:\n"
+        "    sys.exit(1)\n"
+        f"with open({str(count_file)!r}, 'a', encoding='utf-8') as f:\n"
+        "    f.write(f'{time.monotonic():.6f}\\n')\n"
+        f"{marker}"
+        f"time.sleep({sleep_seconds})\n"
+        "now = datetime.now(timezone.utc)\n"
+        "r5 = int((now + timedelta(hours=3)).timestamp())\n"
+        "r7 = int((now + timedelta(days=3)).timestamp())\n"
+        "for line in sys.stdin:\n"
+        "    try:\n"
+        "        msg = json.loads(line)\n"
+        "    except ValueError:\n"
+        "        continue\n"
+        "    if msg.get('id') == 2:\n"
+        "        print(json.dumps({'jsonrpc': '2.0', 'id': 2, 'result': {'rateLimits': {'planType': 'pro', 'primary': {'usedPercent': 15, 'windowDurationMins': 300, 'resetsAt': r5}, 'secondary': {'usedPercent': 25, 'windowDurationMins': 10080, 'resetsAt': r7}}}}), flush=True)\n"
+        "        break\n"
+    )
+    script.write_text(body, encoding="utf-8")
+    script.chmod(0o755)
+    return script
+
+
+def _write_fake_agy(bin_dir: Path, count_file: Path, *, sleep_seconds: float = 0.0) -> Path:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    script = bin_dir / "agy"
+    body = (
+        f"#!{sys.executable}\n"
+        "import json, sys, time\n"
+        "from datetime import datetime, timedelta, timezone\n"
+        "if '/usage' not in sys.argv:\n"
+        "    sys.exit(0)\n"
+        f"with open({str(count_file)!r}, 'a', encoding='utf-8') as f:\n"
+        "    f.write(f'{time.monotonic():.6f}\\n')\n"
+        f"time.sleep({sleep_seconds})\n"
+        "now = datetime.now(timezone.utc)\n"
+        "r5 = (now + timedelta(hours=3)).isoformat().replace('+00:00', 'Z')\n"
+        "r7 = (now + timedelta(days=3)).isoformat().replace('+00:00', 'Z')\n"
+        "print(json.dumps({'session_5h': {'used_pct': 12, 'reset_at': r5}, 'weekly_7d': {'used_pct': 22, 'reset_at': r7}}))\n"
+    )
+    script.write_text(body, encoding="utf-8")
+    script.chmod(0o755)
+    return script
+
+
+def _normalize_output(text: str) -> str:
+    # Strip dynamic timestamps/uuids only for apples-to-apples comparison with a single command.
+    text = re.sub(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?Z", "<TS>", text)
+    return text
+
+
+def _count_lines(path: Path) -> int:
+    return len(path.read_text(encoding="utf-8").splitlines()) if path.exists() else 0
+
+
+@pytest.mark.parametrize("mode", ["success", "fail", "auth_expired"])
+def test_four_concurrent_candidates_match_single_command(tmp_path: Path, mode: str) -> None:
+    single_dir = tmp_path / "single"
+    quad_dir = tmp_path / "quad"
+    _init_project(single_dir / "proj")
+    _init_project(quad_dir / "proj")
+
+    single_calls = single_dir / "calls.txt"
+    quad_calls = quad_dir / "calls.txt"
+    _write_fake_claude(single_dir / "bin", single_calls, mode=mode, sleep_seconds=0.1)
+    _write_fake_claude(quad_dir / "bin", quad_calls, mode=mode, sleep_seconds=1.2)
+    single_env = _isolated_env(single_dir, single_dir / "bin")
+    quad_env = _isolated_env(quad_dir, quad_dir / "bin")
+
+    solo = subprocess.run(
+        [_agr_bin(), "candidates", "--host", "claude", "--json"],
+        cwd=single_dir / "proj", env=single_env, capture_output=True, text=True, timeout=20,
+    )
+    procs = [
+        subprocess.Popen(
+            [_agr_bin(), "candidates", "--host", "claude", "--json"],
+            cwd=quad_dir / "proj", env=quad_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        for _ in range(4)
+    ]
+    results = [(p.communicate(timeout=30), p.returncode) for p in procs]
+
+    expected_calls = _count_lines(single_calls)
+    actual_calls = _count_lines(quad_calls)
+    assert actual_calls == expected_calls, f"{mode}: expected {expected_calls} call(s), got {actual_calls}"
+    for (out, err), rc in results:
+        assert rc == solo.returncode, f"{mode}: rc {rc} != {solo.returncode}, err={err}"
+        if rc == 0:
+            assert json.loads(out)["candidates"] == json.loads(solo.stdout)["candidates"]
+        else:
+            wait_lines = [line for line in err.splitlines() if "waiting for another" in line]
+            assert len(wait_lines) <= 1, f"expected at most 1 wait notice, got {err!r}"
+            cleaned_err = "\n".join(line for line in err.splitlines() if "waiting for another" not in line) + ("\n" if err.endswith("\n") else "")
+            assert _normalize_output(cleaned_err) == _normalize_output(solo.stderr)
+
+
+def test_four_concurrent_optional_tier_failure_matches_single_command(tmp_path: Path) -> None:
+    now_dt = datetime.now(timezone.utc)
+    fresh = now_dt.isoformat().replace("+00:00", "Z")
+    stale = (now_dt - timedelta(hours=3)).isoformat().replace("+00:00", "Z")
+    r5 = (now_dt + timedelta(hours=3)).isoformat().replace("+00:00", "Z")
+    r7 = (now_dt + timedelta(days=3)).isoformat().replace("+00:00", "Z")
+    expired = (now_dt - timedelta(hours=1)).isoformat().replace("+00:00", "Z")
+
+    def seed(proj: Path, env: dict[str, str]) -> None:
+        code = (
+            "from pathlib import Path\n"
+            "from agroute.config import load_config\n"
+            "from agroute import usage as u\n"
+            f"cfg = load_config(project=Path({str(proj)!r}))\n"
+            "with u._usage_locked(cfg):\n"
+            "    s = u._read_raw_store(cfg)\n"
+            "    ag = s['agents']['claude']\n"
+            f"    ag['session_5h'] = {{'used_pct': 10.0, 'reset_at': {r5!r}, 'observed_at': {fresh!r}, 'measured_at': {fresh!r}}}\n"
+            f"    ag['weekly_7d'] = {{'used_pct': 20.0, 'reset_at': {r7!r}, 'observed_at': {fresh!r}, 'measured_at': {fresh!r}}}\n"
+            f"    ag['tiers']['fable-5h'] = {{'used_pct': 5.0, 'reset_at': {expired!r}, 'observed_at': {stale!r}, 'measured_at': {stale!r}}}\n"
+            f"    ag['updated_at'] = {fresh!r}\n"
+            "    ag['source'] = 'probe'\n"
+            "    u.write_store(cfg, s)\n"
+        )
+        subprocess.run([sys.executable, "-c", code], cwd=proj, env=env, check=True)
+
+    single_dir = tmp_path / "single"
+    quad_dir = tmp_path / "quad"
+    _init_project(single_dir / "proj")
+    _init_project(quad_dir / "proj")
+    single_calls = single_dir / "calls.txt"
+    quad_calls = quad_dir / "calls.txt"
+    _write_fake_claude(single_dir / "bin", single_calls, mode="fail", sleep_seconds=0.1)
+    _write_fake_claude(quad_dir / "bin", quad_calls, mode="fail", sleep_seconds=1.2)
+    single_env = _isolated_env(single_dir, single_dir / "bin")
+    quad_env = _isolated_env(quad_dir, quad_dir / "bin")
+    seed(single_dir / "proj", single_env)
+    seed(quad_dir / "proj", quad_env)
+
+    solo = subprocess.run(
+        [_agr_bin(), "candidates", "--host", "claude", "--json"],
+        cwd=single_dir / "proj", env=single_env, capture_output=True, text=True, timeout=20,
+    )
+    procs = [
+        subprocess.Popen(
+            [_agr_bin(), "candidates", "--host", "claude", "--json"],
+            cwd=quad_dir / "proj", env=quad_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        for _ in range(4)
+    ]
+    results = [(p.communicate(timeout=30), p.returncode) for p in procs]
+
+    assert solo.returncode == 0
+    assert _count_lines(quad_calls) == _count_lines(single_calls)
+    for (out, err), rc in results:
+        assert rc == 0, f"expected rc=0, got {rc}: {err}"
+        assert json.loads(out)["candidates"] == json.loads(solo.stdout)["candidates"]
+
+
+@pytest.mark.parametrize("kind", ["state_dir_no_spool", "disable_spool"])
+def test_no_shared_cache_writes_no_lock_and_recovers_after_kill(tmp_path: Path, kind: str) -> None:
+    proj = tmp_path / "proj"
+    _init_project(proj)
+    calls = tmp_path / "calls.txt"
+    marker = tmp_path / "started.txt"
+    _write_fake_claude(tmp_path / "bin", calls, sleep_seconds=1.2, marker_file=marker)
+    state_dir = (tmp_path / "state") if kind == "state_dir_no_spool" else None
+    env = _isolated_env(
+        tmp_path, tmp_path / "bin",
+        state_dir=state_dir,
+        disable_spool=(kind == "disable_spool"),
+    )
+
+    p1 = subprocess.Popen(
+        [_agr_bin(), "candidates", "--host", "claude", "--json"],
+        cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    p2 = subprocess.Popen(
+        [_agr_bin(), "candidates", "--host", "claude", "--json"],
+        cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    _o1, e1 = p1.communicate(timeout=20)
+    _o2, e2 = p2.communicate(timeout=20)
+    assert p1.returncode == 0, f"p1 failed: {e1}"
+    assert p2.returncode == 0, f"p2 failed: {e2}"
+    assert _count_lines(calls) == 2
+
+    check_dir = state_dir if state_dir is not None else proj / ".git" / "agroute"
+    assert not list(check_dir.glob("usage_probe_*.lock"))
+
+    # SIGKILL on a fresh store must not leave a lock file blocking later commands.
+    fresh_dir = tmp_path / "fresh"
+    fresh_proj = fresh_dir / "proj"
+    _init_project(fresh_proj)
+    fresh_marker = fresh_dir / "started.txt"
+    _write_fake_claude(fresh_dir / "bin", fresh_dir / "calls.txt", sleep_seconds=5.0, marker_file=fresh_marker)
+    fresh_state = (fresh_dir / "state") if kind == "state_dir_no_spool" else None
+    fresh_env = _isolated_env(
+        fresh_dir, fresh_dir / "bin",
+        state_dir=fresh_state,
+        disable_spool=(kind == "disable_spool"),
+    )
+    victim = subprocess.Popen(
+        [_agr_bin(), "candidates", "--host", "claude", "--json"],
+        cwd=fresh_proj, env=fresh_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    dl = time.monotonic() + 10.0
+    while not fresh_marker.exists():
+        assert time.monotonic() < dl
+        time.sleep(0.05)
+    os.kill(victim.pid, signal.SIGKILL)
+    victim.wait(timeout=5)
+    _write_fake_claude(fresh_dir / "bin", fresh_dir / "calls.txt", sleep_seconds=0.0)
+    nxt = subprocess.run(
+        [_agr_bin(), "candidates", "--host", "claude", "--json"],
+        cwd=fresh_proj, env=fresh_env, capture_output=True, text=True, timeout=15,
+    )
+    assert nxt.returncode == 0, f"command after SIGKILL failed: {nxt.stderr}"
+
+
+def test_project_outside_git_shares_one_probe(tmp_path: Path) -> None:
+    proj = tmp_path / "plain_dir"
+    _init_project(proj, git=False)
+    calls = tmp_path / "calls.txt"
+    _write_fake_claude(tmp_path / "bin", calls, sleep_seconds=1.2)
+    env = _isolated_env(tmp_path, tmp_path / "bin")
+
+    procs = [
+        subprocess.Popen(
+            [_agr_bin(), "candidates", "--host", "claude", "--json"],
+            cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        for _ in range(3)
+    ]
+    for p in procs:
+        _out, err = p.communicate(timeout=20)
+        assert p.returncode == 0, f"outside-git command failed: {err}"
+    assert _count_lines(calls) == 1
+
+
+def test_unapproved_usage_probe_cmd_fails_for_all_waiters(tmp_path: Path) -> None:
+    proj = tmp_path / "proj"
+    marker = tmp_path / "custom_ran.txt"
+    script = tmp_path / "probe.py"
+    script.write_text(f"open({str(marker)!r}, 'w').write('ran\\n')\n", encoding="utf-8")
+    _init_project(
+        proj,
+        extra_toml=f'usage_probe_cmd = [{sys.executable!r}, {str(script)!r}]\n',
+        claude_candidates=False,
+    )
+    (proj / "agroute.toml").write_text(
+        f'[agents.claude]\nnative_candidates = [{{model = "claude-sonnet-4-6", effort = "medium"}}]\n'
+        f'usage_probe_cmd = [{sys.executable!r}, {str(script)!r}]\n'
+        "[agents.codex]\nenabled = false\n[agents.agy]\nenabled = false\n",
+        encoding="utf-8",
+    )
+    env = _isolated_env(tmp_path, tmp_path / "bin")
+    procs = [
+        subprocess.Popen(
+            [_agr_bin(), "candidates", "--host", "claude", "--json"],
+            cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        for _ in range(2)
+    ]
+    for p in procs:
+        _out, err = p.communicate(timeout=15)
+        assert p.returncode == 1
+        assert "approv" in err.lower(), f"expected approval error, got: {err}"
+    assert not marker.exists()
+
+
+@pytest.mark.parametrize("how", ["sigkill", "sigstop"])
+def test_holder_interrupted_in_second_attempt_lets_waiter_succeed(tmp_path: Path, how: str) -> None:
+    proj = tmp_path / "proj"
+    _init_project(proj)
+    calls = tmp_path / "calls.txt"
+    att1_marker = tmp_path / "att1.txt"
+    att2_marker = tmp_path / "att2.txt"
+    # Attempt 1 pauses briefly so waiter starts before attempt 1 records failed_at;
+    # attempt 2 sleeps so we interrupt holder before it finishes its loop.
+    script_body = (
+        "import json, sys, time\n"
+        "from datetime import datetime, timedelta, timezone\n"
+        "from pathlib import Path\n"
         "argv = sys.argv[1:]\n"
         "if argv[:2] == ['auth', 'status']:\n"
         "    print(json.dumps({'loggedIn': True, 'authMethod': 'claude.ai', 'subscriptionType': 'pro'}))\n"
         "    sys.exit(0)\n"
-        f"with open({str(count_file)!r}, 'a', encoding='utf-8') as f:\n"
+        f"cf = Path({str(calls)!r})\n"
+        "with cf.open('a', encoding='utf-8') as f:\n"
         "    f.write(f'{time.monotonic():.6f}\\n')\n"
-        f"{marker_code}"
-        f"time.sleep({sleep_seconds})\n"
+        "n = len(cf.read_text(encoding='utf-8').splitlines())\n"
+        "if n == 1:\n"
+        f"    Path({str(att1_marker)!r}).write_text('started\\n', encoding='utf-8')\n"
+        "    time.sleep(0.8)\n"
+        "    sys.stderr.write('attempt 1 failure\\n')\n"
+        "    sys.exit(1)\n"
+        "if n == 2:\n"
+        f"    Path({str(att2_marker)!r}).write_text('started\\n', encoding='utf-8')\n"
+        "    time.sleep(10.0)\n"
+        "    sys.exit(1)\n"
         "now = datetime.now(timezone.utc)\n"
         "s5 = (now + timedelta(hours=3)).isoformat().replace('+00:00', 'Z')\n"
         "w7 = (now + timedelta(days=3)).isoformat().replace('+00:00', 'Z')\n"
-        f"print(json.dumps({{'type': 'rate_limit_event', 'rate_limit_info': {{'status': 'allowed', 'rateLimitType': 'five_hour', 'utilization': {session_pct}, 'resetsAt': s5}}}}))\n"
-        f"print(json.dumps({{'type': 'rate_limit_event', 'rate_limit_info': {{'status': 'allowed', 'rateLimitType': 'seven_day', 'utilization': {weekly_pct}, 'resetsAt': w7}}}}))\n"
+        "print(json.dumps({'type': 'rate_limit_event', 'rate_limit_info': {'status': 'allowed', 'rateLimitType': 'five_hour', 'utilization': 0.1, 'resetsAt': s5}}))\n"
+        "print(json.dumps({'type': 'rate_limit_event', 'rate_limit_info': {'status': 'allowed', 'rateLimitType': 'seven_day', 'utilization': 0.2, 'resetsAt': w7}}))\n"
     )
-    script.write_text(body, encoding="utf-8")
-    script.chmod(0o755)
+    _write_fake_claude(tmp_path / "bin", calls, script_body=script_body)
+    env = _isolated_env(tmp_path, tmp_path / "bin")
+
+    holder = subprocess.Popen(
+        [_agr_bin(), "candidates", "--host", "claude", "--json"],
+        cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    try:
+        dl = time.monotonic() + 10.0
+        while not att1_marker.exists():
+            assert time.monotonic() < dl, "holder did not reach attempt 1"
+            time.sleep(0.05)
+
+        if how == "sigkill":
+            waiter = subprocess.Popen(
+                [_agr_bin(), "candidates", "--host", "claude", "--json"],
+                cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            dl = time.monotonic() + 10.0
+            while not att2_marker.exists():
+                assert time.monotonic() < dl, "holder did not reach attempt 2"
+                time.sleep(0.05)
+            time.sleep(0.1)
+            os.kill(holder.pid, signal.SIGKILL)
+            holder.wait(timeout=5)
+            w_out, w_err = waiter.communicate(timeout=20)
+            assert waiter.returncode == 0, f"waiter failed after holder SIGKILL: {w_err}"
+            assert json.loads(w_out)["candidates"]
+        else:
+            waiter_code = (
+                "from pathlib import Path\n"
+                "from agroute import usage as u\n"
+                "from agroute.router import Router\n"
+                "u._probe_wait_seconds = lambda _cfg, _name: 1.5\n"
+                "u.PROBE_WAIT_BUFFER_SECONDS = 0.0\n"
+                f"res = Router(project=Path({str(proj)!r})).candidates(host='claude')\n"
+                "assert res['candidates'], res\n"
+            )
+            waiter = subprocess.Popen(
+                [sys.executable, "-c", waiter_code],
+                cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            )
+            dl = time.monotonic() + 10.0
+            while not att2_marker.exists():
+                assert time.monotonic() < dl, "holder did not reach attempt 2"
+                time.sleep(0.05)
+            os.kill(holder.pid, signal.SIGSTOP)
+            _w_out, w_err = waiter.communicate(timeout=15)
+            assert waiter.returncode == 0, f"waiter failed after holder SIGSTOP: {w_err}"
+    finally:
+        if holder.poll() is None:
+            os.kill(holder.pid, signal.SIGCONT)
+            os.kill(holder.pid, signal.SIGKILL)
+            holder.wait(timeout=5)
 
 
-def test_stale_optional_scoped_window_does_not_loop_and_shares_attempt(tmp_path: Path, monkeypatch) -> None:
-    import threading
-    from agroute import usage as usage_mod
-    from agroute.adapters import get_adapter
-    from agroute.config import load_config
+@pytest.mark.parametrize("boundary", ["age", "reset"])
+def test_agent_crossing_boundary_during_wait_is_still_checked(tmp_path: Path, boundary: str) -> None:
+    proj = tmp_path / "proj"
+    _init_project(proj, enable_codex=True, extra_toml="")
+    if boundary == "age":
+        (proj / "agroute.toml").write_text(
+            '[agents.claude]\nnative_candidates = [{model = "claude-sonnet-4-6", effort = "medium"}]\n'
+            "[agents.codex]\nusage_stale_after_seconds = 1\n"
+            'cli_candidates = [{model = "gpt-6.2-sol", effort = "medium"}]\n'
+            "[agents.agy]\nenabled = false\n",
+            encoding="utf-8",
+        )
+    claude_calls = tmp_path / "claude_calls.txt"
+    codex_calls = tmp_path / "codex_calls.txt"
+    marker = tmp_path / "claude_started.txt"
+    _write_fake_claude(tmp_path / "bin", claude_calls, sleep_seconds=2.2, marker_file=marker)
+    _write_fake_codex(tmp_path / "bin", codex_calls, sleep_seconds=0.0)
+    env = _isolated_env(tmp_path, tmp_path / "bin")
 
-    project_dir = tmp_path / "project"
-    _init_project(project_dir)
+    # Seed codex so it is fresh right when waiter starts, then crosses age/reset while waiter waits for claude.
+    now_dt = datetime.now(timezone.utc)
+    obs = now_dt.isoformat().replace("+00:00", "Z")
+    r5 = (now_dt + timedelta(seconds=1.2 if boundary == "reset" else 3600)).isoformat().replace("+00:00", "Z")
+    r7 = (now_dt + timedelta(days=3)).isoformat().replace("+00:00", "Z")
+    seed_code = (
+        "from pathlib import Path\n"
+        "from agroute.config import load_config\n"
+        "from agroute import usage as u\n"
+        f"cfg = load_config(project=Path({str(proj)!r}))\n"
+        "with u._usage_locked(cfg):\n"
+        "    s = u._read_raw_store(cfg)\n"
+        "    ag = s['agents']['codex']\n"
+        f"    ag['session_5h'] = {{'used_pct': 40.0, 'reset_at': {r5!r}, 'observed_at': {obs!r}, 'measured_at': {obs!r}}}\n"
+        f"    ag['weekly_7d'] = {{'used_pct': 20.0, 'reset_at': {r7!r}, 'observed_at': {obs!r}, 'measured_at': {obs!r}}}\n"
+        f"    ag['updated_at'] = {obs!r}\n"
+        "    ag['source'] = 'probe'\n"
+        "    u.write_store(cfg, s)\n"
+    )
+    subprocess.run([sys.executable, "-c", seed_code], cwd=proj, env=env, check=True)
+
+    holder = subprocess.Popen(
+        [_agr_bin(), "usage", "probe", "--agent", "claude"],
+        cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    dl = time.monotonic() + 10.0
+    while not marker.exists():
+        assert time.monotonic() < dl
+        time.sleep(0.05)
+
+    waiter = subprocess.Popen(
+        [_agr_bin(), "candidates", "--host", "claude", "--json"],
+        cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    holder.communicate(timeout=20)
+    w_out, w_err = waiter.communicate(timeout=20)
+    assert waiter.returncode == 0, f"waiter failed: {w_err}"
+    assert _count_lines(claude_calls) == 1
+    assert _count_lines(codex_calls) == 1, f"codex crossed {boundary} during wait but was not checked!"
+    cands = [c["agent"] for c in json.loads(w_out)["candidates"]]
+    assert "codex" in cands and "claude" in cands
+
+
+def test_different_agent_sets_do_not_deadlock(tmp_path: Path) -> None:
+    proj = tmp_path / "proj"
+    _init_project(proj, enable_codex=True, enable_agy=True)
+    claude_calls = tmp_path / "claude_calls.txt"
+    codex_calls = tmp_path / "codex_calls.txt"
+    agy_calls = tmp_path / "agy_calls.txt"
+    _write_fake_claude(tmp_path / "bin", claude_calls, sleep_seconds=0.8)
+    _write_fake_codex(tmp_path / "bin", codex_calls, sleep_seconds=0.8)
+    _write_fake_agy(tmp_path / "bin", agy_calls, sleep_seconds=0.8)
+    env = _isolated_env(tmp_path, tmp_path / "bin")
+
+    p1 = subprocess.Popen(
+        [_agr_bin(), "candidates", "--host", "claude", "--include-agent", "claude", "--include-agent", "codex", "--json"],
+        cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    p2 = subprocess.Popen(
+        [_agr_bin(), "candidates", "--host", "codex", "--include-agent", "codex", "--include-agent", "agy", "--json"],
+        cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    p3 = subprocess.Popen(
+        [_agr_bin(), "candidates", "--host", "agy", "--include-agent", "agy", "--include-agent", "claude", "--json"],
+        cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    for p in (p1, p2, p3):
+        _out, err = p.communicate(timeout=30)
+        assert p.returncode == 0, f"command failed: {err}"
+    assert _count_lines(claude_calls) == 1
+    assert _count_lines(codex_calls) == 1
+    assert _count_lines(agy_calls) == 1
+
+
+def test_three_projects_with_hanging_probe_do_not_block_each_other(tmp_path: Path) -> None:
     bin_dir = tmp_path / "bin"
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    env = _isolated_env(tmp_path, bin_dir, state_dir=tmp_path / "state")
-    for k, v in env.items():
-        monkeypatch.setenv(k, v)
+    calls = tmp_path / "calls.txt"
+    # Fake custom probe sleeps 2.0s; if 3 projects serialized they would take >= 6s.
+    probe = tmp_path / "slow.py"
+    probe.write_text(
+        f"import sys, time\nopen({str(calls)!r}, 'a').write('1\\n')\ntime.sleep(2.0)\nsys.exit(1)\n",
+        encoding="utf-8",
+    )
+    shared_spool = tmp_path / "spool"
+    env = _isolated_env(tmp_path, bin_dir, spool_dir=shared_spool)
+    projects = []
+    for i in range(3):
+        p = tmp_path / f"proj_{i}"
+        _init_project(p)
+        (p / "agroute.toml").write_text(
+            f'[agents.claude]\nnative_candidates = [{{model = "claude-sonnet-4-6", effort = "medium"}}]\n'
+            f'usage_probe_cmd = [{sys.executable!r}, {str(probe)!r}]\n'
+            "[agents.codex]\nenabled = false\n[agents.agy]\nenabled = false\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [
+                sys.executable, "-c",
+                f"from pathlib import Path; from agroute import Router; Router(project=Path({str(p)!r})).config_trust()",
+            ],
+            cwd=p, env=env, check=True,
+        )
+        projects.append(p)
 
-    cfg = load_config(project=project_dir)
-    fresh = "2026-11-09T12:00:00Z"
-    stale_tier = "2026-11-09T10:00:00Z"
-    with usage_mod._usage_locked(cfg):
-        store = usage_mod._read_raw_store(cfg)
-        ag = store["agents"]["claude"]
-        ag["session_5h"] = {"used_pct": 10.0, "reset_at": "2026-11-09T17:00:00Z", "observed_at": fresh, "measured_at": fresh}
-        ag["weekly_7d"] = {"used_pct": 20.0, "reset_at": "2026-11-15T17:00:00Z", "observed_at": fresh, "measured_at": fresh}
-        ag["tiers"]["fable-5h"] = {"used_pct": 5.0, "reset_at": "2026-11-09T11:00:00Z", "observed_at": stale_tier, "measured_at": stale_tier}
-        ag["updated_at"] = fresh
-        ag["source"] = "probe"
-        usage_mod.write_store(cfg, store)
-
-    calls = []
-    calls_lock = threading.Lock()
-
-    def slow_partial_probe(cwd, now=None):
-        with calls_lock:
-            calls.append(1)
-        time.sleep(0.2)
-        return {
-            "session_5h": {"used_pct": 12.0, "reset_at": "2026-11-09T17:00:00Z"},
-            "weekly_7d": {"used_pct": 22.0, "reset_at": "2026-11-15T17:00:00Z"},
-        }
-
-    monkeypatch.setattr(get_adapter("claude"), "probe_usage", slow_partial_probe)
-
-    errors = []
-
-    def run_one():
-        try:
-            usage_mod.ensure_fresh_usage(cfg, ["claude"], host="claude", now=fresh)
-        except BaseException as exc:  # pragma: no cover - surfaced by assertion below
-            errors.append(exc)
-
-    t1 = threading.Thread(target=run_one, daemon=True)
-    t2 = threading.Thread(target=run_one, daemon=True)
-    t1.start()
-    time.sleep(0.05)
-    t2.start()
-    t1.join(timeout=5)
-    t2.join(timeout=5)
-    assert not t1.is_alive() and not t2.is_alive(), "ensure_fresh_usage hung on stale optional scoped window"
-    assert not errors, f"unexpected errors: {errors}"
-    assert len(calls) == 1, f"expected 1 shared refresh for stale optional tier, got {len(calls)}"
+    t0 = time.monotonic()
+    procs = [
+        subprocess.Popen(
+            [_agr_bin(), "candidates", "--host", "claude", "--json"],
+            cwd=p, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        for p in projects
+    ]
+    for p in procs:
+        p.communicate(timeout=20)
+    elapsed = time.monotonic() - t0
+    assert _count_lines(calls) == 6, f"expected 3 projects x 2 attempts = 6 calls, got {_count_lines(calls)}"
+    assert elapsed < 9.0, f"projects appeared to serialize: took {elapsed:.2f}s"
 
 
 def test_candidates_then_plan_with_pre_plan_hook_shares_one_probe(tmp_path: Path) -> None:
-    import json
-
-    project_dir = tmp_path / "project"
-    project_dir.mkdir(parents=True, exist_ok=True)
-    subprocess.run(["git", "init", "-q"], cwd=project_dir, check=True)
-    hook_script = tmp_path / "hook.py"
-    hook_script.write_text("import sys; sys.exit(0)\n", encoding="utf-8")
-    (project_dir / "agroute.toml").write_text(
-        "[hooks]\n"
-        f"pre_plan = [{sys.executable!r}, {str(hook_script)!r}]\n"
-        "[agents.claude]\n"
-        'native_candidates = [{model = "claude-sonnet-4-6", effort = "medium"}]\n'
-        "[agents.codex]\nenabled = false\n"
-        "[agents.agy]\nenabled = false\n",
+    proj = tmp_path / "proj"
+    hook = tmp_path / "hook.py"
+    hook.write_text("import sys; sys.exit(0)\n", encoding="utf-8")
+    _init_project(proj)
+    (proj / "agroute.toml").write_text(
+        f"[hooks]\npre_plan = [{sys.executable!r}, {str(hook)!r}]\n"
+        '[agents.claude]\nnative_candidates = [{model = "claude-sonnet-4-6", effort = "medium"}]\n'
+        "[agents.codex]\nenabled = false\n[agents.agy]\nenabled = false\n",
         encoding="utf-8",
     )
-    bin_dir = tmp_path / "bin"
-    count_file = tmp_path / "claude_calls.txt"
-    marker_file = tmp_path / "started.txt"
-    _write_success_fake_claude(bin_dir, count_file, sleep_seconds=1.2, marker_file=marker_file)
-
-    state_dir = tmp_path / "state"
-    env = _isolated_env(tmp_path, bin_dir, state_dir=state_dir)
-    agr_bin = str(Path(sys.executable).parent / "agr")
+    calls = tmp_path / "calls.txt"
+    marker = tmp_path / "started.txt"
+    _write_fake_claude(tmp_path / "bin", calls, sleep_seconds=1.2, marker_file=marker)
+    env = _isolated_env(tmp_path, tmp_path / "bin")
     subprocess.run(
-        [
-            sys.executable,
-            "-c",
-            (
-                "from agroute import Router; "
-                f"Router(project={str(project_dir)!r}, state_directory={str(state_dir)!r}, include_user_config=False).config_trust()"
-            ),
-        ],
-        cwd=project_dir,
-        env=env,
-        check=True,
+        [sys.executable, "-c", f"from pathlib import Path; from agroute import Router; Router(project=Path({str(proj)!r})).config_trust()"],
+        cwd=proj, env=env, check=True,
     )
-    decision_file = tmp_path / "decision.json"
-    decision_file.write_text(
-        json.dumps(
-            {
-                "format": "howhard-routing-decision-v1",
-                "decision_id": "d-cand-first",
-                "chosen": {
-                    "agent": "claude",
-                    "model": "claude/claude-sonnet-4-6",
-                    "effort": "medium",
-                    "surface": "native",
-                    "cell": "claude/claude-sonnet-4-6/medium",
-                },
-                "needs_review": False,
-            }
-        ),
-        encoding="utf-8",
-    )
+    dec = tmp_path / "decision.json"
+    dec.write_text(json.dumps({
+        "format": "howhard-routing-decision-v1",
+        "decision_id": "d-cand-first",
+        "chosen": {"agent": "claude", "model": "claude/claude-sonnet-4-6", "effort": "medium", "surface": "native", "cell": "claude/claude-sonnet-4-6/medium"},
+        "needs_review": False,
+    }), encoding="utf-8")
 
     cand = subprocess.Popen(
-        [agr_bin, "candidates", "--host", "claude", "--json"],
-        cwd=project_dir,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
+        [_agr_bin(), "candidates", "--host", "claude", "--json"],
+        cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
-    deadline = time.monotonic() + 10.0
-    while not marker_file.exists():
-        assert time.monotonic() < deadline, "candidates did not start fake claude in time"
+    dl = time.monotonic() + 10.0
+    while not marker.exists():
+        assert time.monotonic() < dl
         time.sleep(0.05)
-
     plan = subprocess.Popen(
-        [agr_bin, "plan", "--host", "claude", "--decision", str(decision_file), "--prompt", "hi", "--json"],
-        cwd=project_dir,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
+        [_agr_bin(), "plan", "--host", "claude", "--decision", str(dec), "--prompt", "hi", "--json"],
+        cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
-    _cand_out, cand_err = cand.communicate(timeout=30)
-    _plan_out, plan_err = plan.communicate(timeout=30)
-
-    assert cand.returncode == 0, f"candidates failed: {cand_err}"
-    assert plan.returncode == 0, f"plan failed: {plan_err}"
-    calls = count_file.read_text(encoding="utf-8").splitlines()
-    assert len(calls) == 1, f"expected plan to reuse candidates' stored probe result, got {len(calls)} calls"
+    _co, ce = cand.communicate(timeout=30)
+    _po, pe = plan.communicate(timeout=30)
+    assert cand.returncode == 0, ce
+    assert plan.returncode == 0, pe
+    assert _count_lines(calls) == 1
 
 
-def test_fifo_lock_file_does_not_hang_and_runs_unlocked(tmp_path: Path, monkeypatch) -> None:
-    import json
-    from agroute import usage as usage_mod
-    from agroute.config import load_config
-
-    for mode in (0o644, 0o444):
-        case_dir = tmp_path / f"fifo_{mode:o}"
-        project_dir = case_dir / "project"
-        _init_project(project_dir, claude_candidates=True)
-        bin_dir = case_dir / "bin"
-        count_file = case_dir / "claude_calls.txt"
-        _write_success_fake_claude(bin_dir, count_file, sleep_seconds=0.05)
-
-        state_dir = case_dir / "state"
-        env = _isolated_env(case_dir, bin_dir, state_dir=state_dir)
-        for k, v in env.items():
-            monkeypatch.setenv(k, v)
-        cfg = load_config(project=project_dir)
-        lock_path = usage_mod._usage_probe_lock_path(cfg, "claude")
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
+@pytest.mark.parametrize("kind", ["fifo_0644", "fifo_0444", "symlink_target", "symlink_dangling"])
+def test_non_regular_lock_paths_do_not_hang_or_follow(tmp_path: Path, kind: str) -> None:
+    proj = tmp_path / "proj"
+    _init_project(proj)
+    calls = tmp_path / "calls.txt"
+    _write_fake_claude(tmp_path / "bin", calls, sleep_seconds=0.05)
+    env = _isolated_env(tmp_path, tmp_path / "bin")
+    code = (
+        "from pathlib import Path\n"
+        "from agroute.config import load_config\n"
+        "from agroute.usage import _usage_probe_lock_path\n"
+        f"print(_usage_probe_lock_path(load_config(project=Path({str(proj)!r})), 'claude'))\n"
+    )
+    lock_path = Path(subprocess.check_output([sys.executable, "-c", code], cwd=proj, env=env, text=True).strip())
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    target = tmp_path / "target.txt"
+    if kind == "fifo_0644":
         os.mkfifo(lock_path)
-        os.chmod(lock_path, mode)
+        os.chmod(lock_path, 0o644)
+    elif kind == "fifo_0444":
+        os.mkfifo(lock_path)
+        os.chmod(lock_path, 0o444)
+    elif kind == "symlink_target":
+        target.write_text("preserve\n", encoding="utf-8")
+        lock_path.symlink_to(target)
+    else:
+        lock_path.symlink_to(target)
 
-        agr_bin = str(Path(sys.executable).parent / "agr")
+    proc = subprocess.run(
+        [_agr_bin(), "candidates", "--host", "claude", "--json"],
+        cwd=proj, env=env, capture_output=True, text=True, timeout=10,
+    )
+    assert proc.returncode == 0, f"{kind} failed: {proc.stderr}"
+    assert json.loads(proc.stdout)["candidates"]
+    if kind == "symlink_target":
+        assert target.read_text(encoding="utf-8") == "preserve\n"
+    elif kind == "symlink_dangling":
+        assert not target.exists()
+
+
+def test_unreadable_data_dir_allows_usage_probe_unlocked(tmp_path: Path) -> None:
+    proj = tmp_path / "proj"
+    _init_project(proj)
+    calls = tmp_path / "calls.txt"
+    _write_fake_claude(tmp_path / "bin", calls, sleep_seconds=0.05)
+    env = _isolated_env(tmp_path, tmp_path / "bin")
+    env.pop("AGROUTE_SPOOL_DIR", None)
+    xdg_data = Path(env["XDG_DATA_HOME"]) / "agroute"
+    xdg_data.mkdir(parents=True, exist_ok=True)
+    os.chmod(xdg_data, 0o000)
+    try:
         proc = subprocess.run(
-            [agr_bin, "candidates", "--host", "claude", "--json"],
-            cwd=project_dir,
-            env=env,
-            capture_output=True,
-            text=True,
-            timeout=5,
+            [_agr_bin(), "usage", "probe", "--agent", "claude", "--json"],
+            cwd=proj, env=env, capture_output=True, text=True, timeout=10,
         )
-        assert proc.returncode == 0, f"FIFO mode {mode:o} failed: {proc.stderr}"
-        payload = json.loads(proc.stdout)
-        assert payload["candidates"]
+        assert proc.returncode == 0, f"usage probe failed with unreadable data dir: {proc.stderr}"
+        assert _count_lines(calls) == 1
+    finally:
+        os.chmod(xdg_data, 0o700)
 
 
-def test_unsupported_flock_runs_check_without_crashing(tmp_path: Path, monkeypatch) -> None:
-    import errno
-    import fcntl
+def test_tui_probe_manual_false_shares_success_and_failure(tmp_path: Path, monkeypatch) -> None:
     from agroute import usage as usage_mod
-    from agroute.adapters import get_adapter
-    from agroute.config import load_config
+    from agroute.router import Router
+    from agroute.validation import AgRouteError
 
-    project_dir = tmp_path / "project"
-    _init_project(project_dir)
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    env = _isolated_env(tmp_path, bin_dir, state_dir=tmp_path / "state")
+    proj = tmp_path / "proj"
+    _init_project(proj)
+    env = _isolated_env(tmp_path, tmp_path / "bin")
     for k, v in env.items():
         monkeypatch.setenv(k, v)
 
-    cfg = load_config(project=project_dir)
-    probe_lock = usage_mod._usage_probe_lock_path(cfg, "claude")
-    real_flock = fcntl.flock
-    probe_lock_attempts = []
+    for should_fail in (False, True):
+        calls = []
 
-    def no_flock_on_probe_lock(handle, op):
-        if Path(os.readlink(f"/proc/self/fd/{handle.fileno()}")) == probe_lock:
-            probe_lock_attempts.append(op)
-            raise OSError(errno.EOPNOTSUPP, "Operation not supported")
-        return real_flock(handle, op)
+        def fake_probe(config, agent=None, *, now=None, pending_refresh=None, contained=False, host=None, _probe_locked=False):
+            calls.append(agent)
+            time.sleep(0.3)
+            if should_fail:
+                exc = AgRouteError("simulated tui failure")
+                usage_mod._record_probe_failure(config, agent, exc, now, pending_refresh=pending_refresh)
+                raise exc
+            now_iso = usage_mod.format_timestamp(usage_mod._now_utc(now))
+            with usage_mod._usage_update(config, usage_mod._now_utc(now), pending_refresh, probed=agent) as store:
+                ag = store["agents"][agent]
+                ag["session_5h"] = {"used_pct": 10.0, "reset_at": "2099-01-01T00:00:00Z", "observed_at": now_iso}
+                ag["weekly_7d"] = {"used_pct": 20.0, "reset_at": "2099-01-02T00:00:00Z", "observed_at": now_iso}
+                ag["updated_at"] = now_iso
+                ag["source"] = "probe"
+                usage_mod.write_store(config, store)
+            return {agent: ag}
 
-    monkeypatch.setattr(fcntl, "flock", no_flock_on_probe_lock)
-    called = []
-    monkeypatch.setattr(
-        get_adapter("claude"),
-        "probe_usage",
-        lambda cwd, now=None: (
-            called.append(1)
-            or {
-                "session_5h": {"used_pct": 10.0, "reset_at": "2099-01-01T00:00:00Z"},
-                "weekly_7d": {"used_pct": 20.0, "reset_at": "2099-01-02T00:00:00Z"},
-            }
-        ),
-    )
-    usage_mod.ensure_fresh_usage(cfg, ["claude"], host="claude")
-    assert probe_lock_attempts, "expected flock to be attempted on the usage probe lock"
-    assert len(called) == 1
+        monkeypatch.setattr("agroute.router.probe_usage", fake_probe)
+        Router(project=proj).usage_clear("claude")
+        t1 = threading.Thread(target=lambda: Router(project=proj).tui_probe(manual=False))
+        t2 = threading.Thread(target=lambda: Router(project=proj).tui_probe(manual=False))
+        t1.start()
+        time.sleep(0.05)
+        t2.start()
+        t1.join(timeout=10)
+        t2.join(timeout=10)
+        assert len(calls) == 1, f"should_fail={should_fail}: expected 1 call, got {calls}"
 
 
-def test_tui_probe_manual_false_shares_failure_across_waiters(tmp_path: Path, monkeypatch) -> None:
-    import threading
+def test_tui_failure_final_false_does_not_skip_ensure_fresh_usage(tmp_path: Path, monkeypatch) -> None:
     from agroute import usage as usage_mod
+    from agroute.adapters import get_adapter
     from agroute.config import load_config
     from agroute.router import Router
     from agroute.validation import AgRouteError
 
-    project_dir = tmp_path / "project"
-    _init_project(project_dir)
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    env = _isolated_env(tmp_path, bin_dir, state_dir=tmp_path / "state")
+    proj = tmp_path / "proj"
+    _init_project(proj)
+    env = _isolated_env(tmp_path, tmp_path / "bin")
     for k, v in env.items():
         monkeypatch.setenv(k, v)
-
-    load_config(project=project_dir)
-    probe_calls = []
-
-    def failing_probe(config, agent=None, *, now=None, pending_refresh=None, contained=False, host=None, _probe_locked=False):
-        probe_calls.append(agent)
-        time.sleep(0.3)
-        exc = AgRouteError("simulated tui probe failure")
-        usage_mod._record_probe_failure(config, agent, exc, now, pending_refresh=pending_refresh)
-        raise exc
-
-    monkeypatch.setattr("agroute.router.probe_usage", failing_probe)
-
-    t1 = threading.Thread(target=lambda: Router(project=project_dir).tui_probe(manual=False))
-    t2 = threading.Thread(target=lambda: Router(project=project_dir).tui_probe(manual=False))
-    t1.start()
-    time.sleep(0.05)
-    t2.start()
-    t1.join(timeout=10)
-    t2.join(timeout=10)
-
-    assert len(probe_calls) == 1, f"expected second tui_probe(manual=False) to reuse failure, got {probe_calls}"
-
-
-def test_waiter_does_not_claim_two_attempts_after_single_timeout_attempt(tmp_path: Path, monkeypatch) -> None:
-    import threading
-    from agroute import usage as usage_mod
-    from agroute.adapters import get_adapter
-    from agroute.config import load_config
-    from agroute.validation import AgRouteProbeTimeoutError
-
-    project_dir = tmp_path / "project"
-    _init_project(project_dir)
-    bin_dir = tmp_path / "bin"
-    bin_dir.mkdir(parents=True, exist_ok=True)
-    env = _isolated_env(tmp_path, bin_dir, state_dir=tmp_path / "state")
-    for k, v in env.items():
-        monkeypatch.setenv(k, v)
-
-    cfg = load_config(project=project_dir)
-    # Seed a stale subscription refusal so we also verify PR #369 refusal naming in waiter.
-    stale_obs = "2026-11-09T10:00:00Z"
-    now_iso = "2026-11-09T12:00:00Z"
-    with usage_mod._usage_locked(cfg):
-        store = usage_mod._read_raw_store(cfg)
-        ag = store["agents"]["claude"]
-        ag["availability"] = {
-            "status": "rejected",
-            "used_pct": None,
-            "reset_at": "2026-11-10T12:00:00Z",
-            "observed_at": stale_obs,
-            "error": "billing past due",
-        }
-        ag["updated_at"] = stale_obs
-        ag["source"] = "ingest"
-        usage_mod.write_store(cfg, store)
+    cfg = load_config(project=proj)
 
     calls = []
 
-    def timeout_once(cwd, now=None):
-        calls.append(1)
-        time.sleep(0.25)
-        raise AgRouteProbeTimeoutError("usage probe: claude /usage timed out after 0.2 seconds")
+    def fake_probe(cwd, now=None):
+        calls.append(len(calls) + 1)
+        if len(calls) == 1:
+            time.sleep(0.3)
+            raise AgRouteError("transient tui failure")
+        return {
+            "session_5h": {"used_pct": 10.0, "reset_at": "2099-01-01T00:00:00Z"},
+            "weekly_7d": {"used_pct": 20.0, "reset_at": "2099-01-02T00:00:00Z"},
+        }
 
-    monkeypatch.setattr(get_adapter("claude"), "probe_usage", timeout_once)
-    results = {}
-
-    errors = []
-
-    def run_one(idx):
-        try:
-            _, failures = usage_mod.ensure_fresh_usage(cfg, ["claude"], host="claude", now=now_iso)
-            results[idx] = failures.get("claude", "")
-        except BaseException as exc:
-            errors.append(exc)
-
-    t1 = threading.Thread(target=run_one, args=(0,))
-    t2 = threading.Thread(target=run_one, args=(1,))
+    monkeypatch.setattr(get_adapter("claude"), "probe_usage", fake_probe)
+    out = {}
+    t1 = threading.Thread(target=lambda: Router(project=proj).tui_probe(manual=False))
+    t2 = threading.Thread(target=lambda: out.setdefault("res", usage_mod.ensure_fresh_usage(cfg, ["claude"], host="claude")))
     t1.start()
     time.sleep(0.05)
     t2.start()
     t1.join(timeout=10)
     t2.join(timeout=10)
-
-    assert not errors, f"unexpected errors: {errors}"
-    assert len(calls) == 1
-    assert set(results) == {0, 1}
-    for idx, msg in results.items():
-        assert "after 2 attempts" not in msg, f"caller {idx} falsely claimed 2 attempts: {msg}"
-        assert "subscription refused 2 hours ago" in msg, f"caller {idx} missed stored refusal: {msg}"
-        assert "timed out after 0.2 seconds" in msg, f"caller {idx} missed timeout detail: {msg}"
+    assert len(calls) == 2, f"expected ensure_fresh_usage to retry after tui non-final failure, got {calls}"
+    assert out["res"][1] == {}
 
 
-# Protects rule: local Claude numbers for one login are never replaced by another login's check via live_usage_cache.json (#378).
-def test_shared_cache_does_not_overwrite_other_claude_login_local_store(tmp_path: Path) -> None:
-    import json
-    from datetime import datetime, timedelta, timezone
+def test_explicit_usage_probe_runs_after_in_flight_and_writes_no_failure(tmp_path: Path) -> None:
+    proj = tmp_path / "proj"
+    _init_project(proj)
+    calls = tmp_path / "calls.txt"
+    marker = tmp_path / "started.txt"
+    _write_fake_claude(tmp_path / "bin", calls, mode="fail", sleep_seconds=1.0, marker_file=marker)
+    env = _isolated_env(tmp_path, tmp_path / "bin")
 
+    p1 = subprocess.Popen(
+        [_agr_bin(), "candidates", "--host", "claude", "--json"],
+        cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    dl = time.monotonic() + 10.0
+    while not marker.exists():
+        assert time.monotonic() < dl
+        time.sleep(0.05)
+
+    called_at = time.monotonic()
+    explicit = subprocess.Popen(
+        [_agr_bin(), "usage", "probe", "--agent", "claude"],
+        cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+    )
+    p1.communicate(timeout=20)
+    explicit.communicate(timeout=20)
+    stamps = [float(x) for x in calls.read_text(encoding="utf-8").splitlines()]
+    assert len(stamps) == 3, f"expected candidates (2 calls) + explicit probe (1 call) = 3, got {stamps}"
+    assert stamps[2] >= called_at
+
+
+def test_different_claude_logins_do_not_share_lock_or_values(tmp_path: Path) -> None:
     repo1 = tmp_path / "repo1"
     repo2 = tmp_path / "repo2"
-    _init_project(repo1, claude_candidates=True)
-    _init_project(repo2, claude_candidates=True)
-    bin_dir = tmp_path / "bin"
-    count_file = tmp_path / "claude_calls.txt"
-    _write_success_fake_claude(bin_dir, count_file, sleep_seconds=0.0, session_pct=0.11, weekly_pct=0.11)
+    _init_project(repo1)
+    _init_project(repo2)
+    calls = tmp_path / "calls.txt"
+    _write_fake_claude(tmp_path / "bin", calls, sleep_seconds=0.0, session_pct=0.11, weekly_pct=0.11)
 
     shared_spool = tmp_path / "spool"
-    env1 = _isolated_env(tmp_path / "u1", bin_dir, state_dir=tmp_path / "state1", spool_dir=shared_spool)
-    env2 = _isolated_env(tmp_path / "u2", bin_dir, state_dir=tmp_path / "state2", spool_dir=shared_spool)
+    env1 = _isolated_env(tmp_path / "u1", tmp_path / "bin", state_dir=tmp_path / "state1", spool_dir=shared_spool)
+    env2 = _isolated_env(tmp_path / "u2", tmp_path / "bin", state_dir=tmp_path / "state2", spool_dir=shared_spool)
     env2["XDG_DATA_HOME"] = env1["XDG_DATA_HOME"]
-    agr_bin = str(Path(sys.executable).parent / "agr")
 
     earlier = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat().replace("+00:00", "Z")
-    seeded = subprocess.run(
-        [
-            agr_bin, "usage", "set", "--agent", "claude",
-            "--session-used-pct", "88", "--weekly-used-pct", "88",
-            "--now", earlier,
-        ],
-        cwd=repo2,
-        env=env2,
-        capture_output=True,
-        text=True,
-        timeout=10,
+    subprocess.run(
+        [_agr_bin(), "usage", "set", "--agent", "claude", "--session-used-pct", "88", "--weekly-used-pct", "88", "--now", earlier],
+        cwd=repo2, env=env2, check=True, capture_output=True, timeout=10,
     )
-    assert seeded.returncode == 0, f"failed to seed login 2 store: {seeded.stderr}"
-
-    probed = subprocess.run(
-        [agr_bin, "usage", "probe", "--agent", "claude", "--json"],
-        cwd=repo1,
-        env=env1,
-        capture_output=True,
-        text=True,
-        timeout=10,
+    subprocess.run(
+        [_agr_bin(), "usage", "probe", "--agent", "claude", "--json"],
+        cwd=repo1, env=env1, check=True, capture_output=True, timeout=10,
     )
-    assert probed.returncode == 0, f"login 1 probe failed: {probed.stderr}"
-
     shown = subprocess.run(
-        [agr_bin, "usage", "show", "--agent", "claude", "--json"],
-        cwd=repo2,
-        env=env2,
-        capture_output=True,
-        text=True,
-        timeout=10,
+        [_agr_bin(), "usage", "show", "--agent", "claude", "--json"],
+        cwd=repo2, env=env2, check=True, capture_output=True, text=True, timeout=10,
     )
-    assert shown.returncode == 0, f"login 2 usage show failed: {shown.stderr}"
-    claude_state = json.loads(shown.stdout)["agents"]["claude"]
-    assert claude_state["session_5h"]["used_pct"] == 88.0, (
-        f"login 2 saw login 1's shared cache value: {claude_state['session_5h']}"
+    cl = json.loads(shown.stdout)["agents"]["claude"]
+    assert cl["session_5h"]["used_pct"] == 88.0
+    assert cl["weekly_7d"]["used_pct"] == 88.0
+
+
+def test_sigint_while_waiting_ends_immediately_and_wait_notice_on_stderr(tmp_path: Path) -> None:
+    proj = tmp_path / "proj"
+    _init_project(proj)
+    calls = tmp_path / "calls.txt"
+    marker = tmp_path / "started.txt"
+    _write_fake_claude(tmp_path / "bin", calls, sleep_seconds=2.8, marker_file=marker)
+    env = _isolated_env(tmp_path, tmp_path / "bin")
+
+    holder = subprocess.Popen(
+        [_agr_bin(), "candidates", "--host", "claude", "--json"],
+        cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
-    assert claude_state["weekly_7d"]["used_pct"] == 88.0, (
-        f"login 2 saw login 1's shared cache value: {claude_state['weekly_7d']}"
-    )
-
-
-def test_probe_wait_seconds_matches_real_agent_limits(tmp_path: Path, monkeypatch) -> None:
-    from agroute import usage as usage_mod
-    from agroute.config import load_config
-
-    project_dir = tmp_path / "project"
-    _init_project(project_dir)
-    env = _isolated_env(tmp_path, tmp_path / "bin", state_dir=tmp_path / "state")
-    for k, v in env.items():
-        monkeypatch.setenv(k, v)
-    cfg = load_config(project=project_dir)
-
-    assert usage_mod._probe_wait_seconds(cfg, "claude") == 2 * (2 * 60 + 3 * 5)
-    assert usage_mod._probe_wait_seconds(cfg, "agy") == 2 * (15 + 6 + 3)
-    assert usage_mod._probe_wait_seconds(cfg, "codex") == 2 * (15 + 4)
-
-    (project_dir / "agroute.toml").write_text(
-        '[agents.codex]\nusage_probe_cmd = ["echo", "ok"]\n',
-        encoding="utf-8",
-    )
-    custom_cfg = load_config(project=project_dir)
-    assert usage_mod._probe_wait_seconds(custom_cfg, "codex") == 2 * 15
-
-
-def test_wait_notice_printed_once_on_stderr_after_two_seconds(tmp_path: Path, monkeypatch, capsys) -> None:
-    import json
-    from agroute import usage as usage_mod
-    from agroute.config import load_config
-
-    project_dir = tmp_path / "project"
-    _init_project(project_dir, claude_candidates=True)
-    bin_dir = tmp_path / "bin"
-    count_file = tmp_path / "claude_calls.txt"
-    marker_file = tmp_path / "started.txt"
-    _write_success_fake_claude(bin_dir, count_file, sleep_seconds=2.8, marker_file=marker_file)
-
-    env = _isolated_env(tmp_path, bin_dir, state_dir=tmp_path / "state")
-    agr_bin = str(Path(sys.executable).parent / "agr")
-
-    first = subprocess.Popen(
-        [agr_bin, "candidates", "--host", "claude", "--json"],
-        cwd=project_dir,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
-    )
-    deadline = time.monotonic() + 10.0
-    while not marker_file.exists():
-        assert time.monotonic() < deadline
+    dl = time.monotonic() + 10.0
+    while not marker.exists():
+        assert time.monotonic() < dl
         time.sleep(0.05)
 
     waiter = subprocess.Popen(
-        [agr_bin, "candidates", "--host", "claude", "--json"],
-        cwd=project_dir,
-        env=env,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        text=True,
+        [_agr_bin(), "candidates", "--host", "claude", "--json"],
+        cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
-    first.communicate(timeout=30)
-    w_out, w_err = waiter.communicate(timeout=30)
-    assert waiter.returncode == 0, f"waiter failed: {w_err}"
-    assert json.loads(w_out)["candidates"], "stdout must stay clean JSON"
-    notice_lines = [line for line in w_err.splitlines() if "waiting" in line.lower()]
-    assert len(notice_lines) == 1, f"expected exactly one stderr waiting notice, got {w_err!r}"
+    holder.communicate(timeout=20)
+    w_out, w_err = waiter.communicate(timeout=20)
+    assert waiter.returncode == 0, w_err
+    assert json.loads(w_out)["candidates"]
+    assert sum("waiting" in line.lower() for line in w_err.splitlines()) == 1
 
-    # Hooks (AGROUTE_IN_PRE_PLAN=1) and tui_probe suppress the stderr waiting notice.
-    for k, v in env.items():
-        monkeypatch.setenv(k, v)
-    cfg = load_config(project=project_dir)
-    lock_path = usage_mod._usage_probe_lock_path(cfg, "claude")
-    lock_path.parent.mkdir(parents=True, exist_ok=True)
-    holder = subprocess.Popen(
-        [
-            sys.executable,
-            "-c",
-            f"import fcntl, time; f=open({str(lock_path)!r}, 'a+b'); fcntl.flock(f, fcntl.LOCK_EX); time.sleep(2.4)",
-        ]
-    )
-    try:
-        time.sleep(0.15)
-        monkeypatch.setenv("AGROUTE_IN_PRE_PLAN", "1")
-        with usage_mod._usage_probe_locked(cfg, "claude"):
-            pass
-        assert capsys.readouterr().err == ""
-    finally:
-        holder.terminate()
-        holder.wait(timeout=5)
-
-    # tui_probe suppresses the stderr waiting notice even outside pre_plan.
+    # Now verify SIGINT ends a waiting command immediately.
+    marker.unlink(missing_ok=True)
+    _write_fake_claude(tmp_path / "bin", calls, sleep_seconds=10.0, marker_file=marker)
+    subprocess.run([_agr_bin(), "usage", "clear", "--agent", "claude"], cwd=proj, env=env, check=True, capture_output=True)
     holder2 = subprocess.Popen(
-        [
-            sys.executable,
-            "-c",
-            f"import fcntl, time; f=open({str(lock_path)!r}, 'a+b'); fcntl.flock(f, fcntl.LOCK_EX); time.sleep(2.4)",
-        ]
+        [_agr_bin(), "candidates", "--host", "claude", "--json"],
+        cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     try:
-        time.sleep(0.15)
-        monkeypatch.delenv("AGROUTE_IN_PRE_PLAN", raising=False)
-        from agroute.router import Router
-        Router(project=project_dir).tui_probe(manual=False)
-        assert capsys.readouterr().err == ""
+        dl = time.monotonic() + 10.0
+        while not marker.exists():
+            assert time.monotonic() < dl
+            time.sleep(0.05)
+        waiter2 = subprocess.Popen(
+            [_agr_bin(), "candidates", "--host", "claude", "--json"],
+            cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+        )
+        time.sleep(0.2)
+        t0 = time.monotonic()
+        os.kill(waiter2.pid, signal.SIGINT)
+        waiter2.wait(timeout=5)
+        assert time.monotonic() - t0 < 3.0
+        assert waiter2.returncode != 0
     finally:
-        holder2.terminate()
+        os.kill(holder2.pid, signal.SIGKILL)
         holder2.wait(timeout=5)

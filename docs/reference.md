@@ -815,25 +815,15 @@ partial or failed report keeps existing valid tiers. `agr usage clear` (with `--
 or across all agents) also removes the cleared agent entries from the shared live usage cache
 (`$XDG_DATA_HOME/agroute/live_usage_cache.json`).
 
-Concurrent `agr` commands that need fresh usage for the same agent and login serialize on a
-per-(agent, login) `flock` lock alongside the shared live usage cache (or in `state_root` when the
-shared cache is disabled); if the lock path is not a regular file (such as a FIFO or device),
-cannot be opened, or the filesystem does not support `flock`, `agr` runs the check without locking.
-Waiting callers re-read the store and shared live usage cache after acquiring the lock and reuse
-fresh evidence or a newly recorded failure reason (including any stored subscription refusal and
-the holder's failure detail without guessing an attempt count); explicit `agr usage probe` always
-runs a new check after any in-flight probe finishes. Two projects with stale local Claude numbers
-still check one after the other, each for itself, because the shared live usage cache does not
-replace existing local Claude data. Waiting longer than two seconds emits one short line on
-stderr (never on stdout, and not from hooks or `agr tui`). The wait limit matches each agent's
-probe bounds times the attempt budget (270 seconds for built-in Claude, 48 seconds for built-in
-Antigravity, 38 seconds for built-in Codex, and 30 seconds for a custom `usage_probe_cmd`). If a
-holding process hangs past the wait limit, waiting callers time out and take over (which can run
-more than one check if multiple waiters wake at once). When `agr plan` with `hooks.pre_plan` waits
-for another command's check before recording any probe updates of its own, it adopts what that
-command stored; if `agr plan` probes first and holds its result pending `hooks.pre_plan`, a
-concurrent command that writes `usage.json` before admission completes can still cause `agr plan`
-to fail with `plan: quota state changed during pre_plan admission; retry planning`.
+Concurrent `agr` commands for the same agent, login, and project share one usage check using a
+`flock` lock file next to `live_usage_cache.json`; without a shared cache or when the lock file
+cannot be opened or is not a regular file, each command checks without locking. Waiting callers
+reuse fresh evidence or a final failure recorded by the holder when it finishes, and print one
+short notice on stderr after waiting longer than two seconds (never on stdout, and not from hooks
+or `agr tui`). If the holder is killed, fails before finishing, or hangs past the wait limit (the
+sum of the needed agents' probe bounds plus 10 seconds), waiters make their own check. Explicit
+`agr usage probe` always runs a new check after any in-flight one finishes, and separate projects
+do not wait for each other.
 
 A refresh has at most two attempts, each bounded to 15 seconds for a custom `usage_probe_cmd`,
 Codex RPC, or Antigravity `/usage` probe; the built-in Claude `/usage` probe and the Claude
