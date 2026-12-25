@@ -183,9 +183,8 @@ class Command:
                 raise KeyboardInterrupt
         except BaseException:
             if self.proc is not None:  # __exit__ does not run when __enter__ raises: the tree is ended here
-                with _LOCK:
-                    _LIVE.discard(self)
                 self.end()
+                with _LOCK: _LIVE.discard(self)
             self._stack.close()  # passes on a remembered Ctrl-C to the caller's handler, which raises it
             raise
         return self

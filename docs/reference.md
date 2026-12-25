@@ -853,7 +853,8 @@ check is ended too. In a program that uses agr as a library and runs a command o
 installed: SIGTERM or SIGHUP takes the default action and that command keeps running. A SIGTERM, SIGHUP or Ctrl-C that
 arrives while a command is being started is passed on once the start has returned, so the command is ended: a SIGTERM
 or SIGHUP then ends agr by that signal, and a Ctrl-C raises `KeyboardInterrupt` once, as it does while the command runs.
-If the program cannot be started and a Ctrl-C came first, the Ctrl-C is raised instead of the start error. SIGKILL cannot be handled, so after SIGKILL to agr the command and its children keep running.
+If the program cannot be started and a Ctrl-C came first, the Ctrl-C is raised instead of the start error. SIGKILL
+cannot be handled, so after SIGKILL to agr the command and its children keep running.
 
 When a Codex quota answer or an Antigravity plan answer has arrived, only the direct process of that command is
 stopped, as before, and anything it started keeps running. A command that ends within its limit is not touched, and

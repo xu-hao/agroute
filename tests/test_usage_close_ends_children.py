@@ -396,6 +396,7 @@ def test_a_second_screen_in_the_same_process_checks_normally(request, tmp_path, 
 START_WINDOW = r"""
 import os, signal, subprocess, sys, time
 from agroute import usage_process
+signal.signal(signal.SIGINT, signal.default_int_handler)  # the caller of the tests can hand it down ignored
 mode, pidfile, names = sys.argv[1], sys.argv[2], sys.argv[3].split(",")
 signums = [getattr(signal, name) for name in names if name]
 real = subprocess.Popen
