@@ -2,7 +2,22 @@
 
 ## Unreleased
 
-- **End a usage check when its agr tui screen closes, or when agr gets SIGTERM or SIGHUP (#375).** Closing the screen (`q`, Ctrl-Q, or an error) ends the usage commands that its checks run, with the processes below them that still have a parent, and none of those checks starts another command or records a failure. While a command runs, SIGTERM and SIGHUP end every usage command and agr then exits by the signal, as before. A process whose parent has already ended is not ended, and SIGKILL cannot be handled, so the command keeps running.
+- **End a usage check when `agr tui` closes or agr is told to stop (#375).** Closing the screen (`q`,
+  Ctrl-Q or an error) ends the usage check that it started, with the programs of that check, and
+  stores no failure for it. SIGTERM and SIGHUP do the same for every `agr` command, and so does a
+  Ctrl-C while the check is just starting. Before, the check went on in the background until
+  its time limit. A program that has detached itself from the check keeps running, and nothing can be
+  ended after SIGKILL.
+- **Share one usage check across concurrent `agr` processes (#361).**
+  Concurrent `agr` commands for the same agent, login, and project now share one usage check and
+  reuse its final result or failure reason.
+  After waiting longer than two seconds, `agr` prints one short line on stderr (never on stdout,
+  and not from hooks or `agr tui`).
+  If the other command is killed, hangs past the wait limit, or no lock file can be used, the
+  waiter checks for itself, and explicit `agr usage probe` always runs a new check after any
+  in-flight one finishes.
+  `agr tui` now counts its 60-second automatic check interval from the end of the last check so
+  a slow check cannot starve waiting commands.
 - **Start a hanging or failing `agy models` once per command, not up to four times (#388).**
   `agr models --refresh` waited 60 seconds for a hanging `agy models`, and `agr candidates`,
   `agr plan` and `agr inventory` 30 seconds; now each waits 15 seconds at most. A failed answer is

@@ -689,7 +689,14 @@ class Router:
 
     def tui_probe(self, manual=False, *, now=None):
         """Probe enabled providers, restricting automatic attempts to stale data."""
-        from .usage import _now_utc, _refresh_trigger, read_store
+        from .usage import (
+            _acquire_usage_probe_locks,
+            _now_utc,
+            _refresh_trigger,
+            format_refresh_failure_reason,
+            read_store,
+        )
+        from .validation import AgRouteAuthError, AgRouteProbeTimeoutError
 
         store = read_store(self.config, _now_utc(now))
         for name, cfg in self.config.agents.items():
@@ -700,6 +707,36 @@ class Router:
                 reason, scoped_only = _refresh_trigger(name, store["agents"][name], cfg, _now_utc(now))
                 if reason is None:
                     continue
+                with _acquire_usage_probe_locks(
+                    self.config, [name], notify_wait=False, final_only=False, now=now
+                ) as locks:
+                    now_dt = _now_utc(now)
+                    store = read_store(self.config, now_dt)
+                    reason, scoped_only = _refresh_trigger(name, store["agents"][name], cfg, now_dt)
+                    if reason is None or locks.reused_failure(name) is not None:
+                        continue
+                    try:
+                        probe_usage(self.config, name, now=now, contained=scoped_only, _probe_locked=True)
+                    except AgRouteAuthError as exc:
+                        locks.write_result(name, f"{name} authentication unavailable: {exc.auth_reason}", final=True)
+                        continue
+                    except AgRouteProbeTimeoutError as exc:
+                        refreshed_at = _now_utc(now)
+                        detail = (
+                            f"{name} quota refresh infrastructure incident after 1 attempt: "
+                            f"{exc}; retry with agr usage probe --agent {name}"
+                        )
+                        locks.write_result(
+                            name,
+                            format_refresh_failure_reason(name, read_store(self.config, refreshed_at)["agents"][name], refreshed_at, detail),
+                            final=True,
+                        )
+                        continue
+                    except (AgRouteError, OSError) as exc:
+                        locks.write_result(name, str(exc), final=False)
+                        continue
+                    locks.write_result(name, None, final=True)
+                continue
             try:
                 probe_usage(self.config, name, now=now, contained=scoped_only)
             except (AgRouteError, OSError):

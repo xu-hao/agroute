@@ -71,6 +71,15 @@ def _agr_pid(shell):
         return int(handle.read().split()[0])
 
 
+def _screen_waits(term):
+    """Whether the agr of the shell has the lock file of the shared check open, as it does while it waits for it."""
+    try:
+        fds = f"/proc/{_agr_pid(term.pid)}/fd"
+        return any("usage_probe_codex" in os.readlink(f"{fds}/{fd}") for fd in os.listdir(fds))
+    except (OSError, IndexError):  # agr not started yet, or a descriptor closed meanwhile: the caller asks again
+        return False
+
+
 def _wait_children_reading(term, work, timeout=WAIT):
     """Wait for the check's child while the terminal is read, so that the screen never blocks on a full pty."""
     deadline = time.monotonic() + timeout
@@ -153,6 +162,30 @@ def test_closing_the_screen_ends_the_check_and_its_children(request, tmp_path, m
     _wait_children_reading(term, work)
     term.send(key)
     assert _agr_status(term) == 0
+    _assert_ended(work, timeout=WAIT)
+
+
+def test_closing_the_screen_does_not_wait_for_the_check_of_another_command(request, tmp_path, monkeypatch):
+    """Commands of one login share a check (#361): the screen closes at once while its own check waits for it."""
+    _, work = _install(request, tmp_path, monkeypatch, "exits")
+    _repository(tmp_path)
+    cfg = _config(tmp_path, ("codex",))
+    other = subprocess.Popen(_agr("usage", "probe", "--agent", "codex", "--config", str(cfg)), cwd=tmp_path,
+                             env=_isolated_env(tmp_path), stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    request.addfinalizer(lambda: other.poll() is None and other.kill())
+    _wait_children(work)
+    running = _recorded_pids(work)
+    term = _tui_in_shell(request, tmp_path, cfg)
+    deadline = time.monotonic() + WAIT
+    while not _screen_waits(term) and time.monotonic() < deadline:
+        term.read(0.05)
+    assert _screen_waits(term), "the check of the screen does not wait"
+    started = time.monotonic()
+    term.send(b"q")
+    assert _agr_status(term) == 0
+    assert time.monotonic() - started < 10
+    assert other.poll() is None and all(_alive(pid) for pid in running), "the check of the other command goes on"
+    os.kill(other.pid, signal.SIGTERM)
     _assert_ended(work, timeout=WAIT)
 
 
@@ -437,19 +470,15 @@ except KeyboardInterrupt:
 ], ids=["sigterm", "sighup", "sigint", "sigint-then-sigterm", "sigterm-then-sigint"])
 def test_signal_during_the_start_ends_the_command_and_its_child(request, tmp_path, mode, signals, expected):
     pidfile = tmp_path / "program.pid"
+    child_file = pidfile.with_name(pidfile.name + ".child")
+    request.addfinalizer(lambda: [_kill_quietly(int(f.read_text())) for f in (pidfile, child_file) if f.exists()])
     result = subprocess.run([sys.executable, "-c", START_WINDOW, mode, str(pidfile), ",".join(signals)],
                             env=_isolated_env(tmp_path), cwd=tmp_path, stdin=subprocess.DEVNULL,
                             capture_output=True, text=True, timeout=120)
     assert result.returncode == expected, (result.returncode, result.stdout, result.stderr)
     assert "not ended" not in result.stdout
     assert pidfile.exists(), "the program was not started"
-    program = int(pidfile.read_text())
-    pids = [program]
-    child_file = pidfile.with_name(pidfile.name + ".child")
-    if child_file.exists():
-        pids.append(int(child_file.read_text()))
-        request.addfinalizer(lambda: _kill_quietly(pids[-1]))
-    request.addfinalizer(lambda: _kill_quietly(program))
+    pids = [int(f.read_text()) for f in (pidfile, child_file) if f.exists()]
     assert _wait_dead(pids), f"left running: {[pid for pid in pids if _alive(pid)]}"
 
 

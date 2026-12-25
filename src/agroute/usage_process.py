@@ -32,7 +32,7 @@ _Stat = namedtuple("_Stat", "ppid state start")
 _LOCK = threading.RLock()  # guards _LIVE and the closed flags; reentrant, as a signal handler can run inside it
 _LIVE: set = set()  # every command that runs now, for SIGTERM and SIGHUP (a settled one has left)
 _SCREEN: contextvars.ContextVar = contextvars.ContextVar("usage_screen", default=None)
-_STARTING = 0  # commands on this thread between their registration and the return of their start
+_STARTING = 0  # commands between their registration and the return of their start; changed under _LOCK
 _PENDING: list = []  # the signals that came during a start: passed on once it has returned
 
 

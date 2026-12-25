@@ -1924,6 +1924,7 @@ def build_app(
                     # A provider failure must not terminate the interface.
                     pass
                 finally:
+                    self._last_probe = time.monotonic()
                     self._probing = False
                     if self.is_running:
                         if self._reading:
