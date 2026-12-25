@@ -12,6 +12,10 @@
   when the machine is busy. For a `claude.ai` login, `agr` now runs the one-turn quota probe once
   after a `/usage` timeout to supply the shared windows; if that call fails too, the refresh stops
   after one pass and names both reasons. API-key and other logins still fail without the call.
+- **Link Claude subagents from the first transcript message when no hook record exists (#351).**
+  `ClaudeNativeTracker` now reads the first `user` record of `agent-<id>.jsonl` (up to 1 MB, cached
+  by file identity) and links the agent when it names one unquoted route token for a known route
+  owned by the same session.
 
 ## 0.17.0 — 2026-12-25
 

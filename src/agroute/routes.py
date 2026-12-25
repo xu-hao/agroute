@@ -1331,6 +1331,7 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
                 "host": host,
                 "agent_id": agent_id,
                 "route_id": route_id,
+                "route_from_first_message": route_id is not None and rec.get("route_source") == "first_message",
                 "owner_session_id": None,
                 "model": None,
                 "max_turn": 0,
@@ -1342,6 +1343,9 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
             buckets[key] = bucket
         if bucket["route_id"] is None and route_id is not None:
             bucket["route_id"] = route_id
+            bucket["route_from_first_message"] = rec.get("route_source") == "first_message"
+        elif route_id is not None and route_id == bucket["route_id"] and rec.get("route_source") != "first_message":
+            bucket["route_from_first_message"] = False
         for field in ("owner_session_id", "model"):
             if bucket[field] is None and isinstance(rec.get(field), str):
                 bucket[field] = rec[field]
@@ -1412,6 +1416,8 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
         }
         if winner["resumable"]:
             state_entry["resumable"] = True
+        if bucket["route_from_first_message"]:
+            state_entry["route_from_first_message"] = True
         for field in ("owner_session_id", "model"):
             if bucket[field] is not None:
                 state_entry[field] = bucket[field]
@@ -2330,6 +2336,7 @@ def load_repository_routes(
     agent_states = _agent_events_by_agent(
         records.raw + _tracker_events(tracked_sessions, project_root=capture_root)
     )
+    _validate_agent_routes(agent_states, records)
     hh_root = _resolve_howhard_root(capture_root, state_root)
     journal = _observation_root(capture_root, hh_root)
     obs_by_decision: dict[str, dict] = {}
@@ -2352,6 +2359,27 @@ def load_repository_routes(
     routes = _plan_routes(c, records.plans) + _decision_routes(c, hh_events) + _observation_routes(c, raw_observations)
     _report_agents(agent_states, capture_root, state_root, repository_id, agents_out, agents_detail_out)
     return routes
+
+
+def _validate_agent_routes(agent_states: dict[tuple[str, str], dict], records: _Records) -> None:
+    """Apply strict linking rules only to first-message-only links; recorded links stay as-is."""
+    plan_by_route = {
+        rec["route_id"]: rec for rec in records.plans if isinstance(rec.get("route_id"), str)
+    }
+    for state in agent_states.values():
+        route_id = state.get("route_id")
+        if not route_id or not state.get("route_from_first_message"):
+            continue
+        plan_rec = plan_by_route.get(route_id)
+        if plan_rec is None:
+            state["route_id"] = None
+            continue
+        owner_sess = records.session_by_route.get(route_id, plan_rec.get("owner_session"))
+        if not isinstance(owner_sess, dict) or (
+            owner_sess.get("session_id") != state.get("owner_session_id")
+            or (owner_sess.get("host") is not None and owner_sess.get("host") != state.get("host"))
+        ):
+            state["route_id"] = None
 
 
 def _report_agents(agent_states, capture_root, state_root, repository_id, agents_out, agents_detail_out) -> None:
@@ -2719,6 +2747,7 @@ class _Repository:
 
     def build(self, alive, *, detail: bool) -> list[dict]:
         records = self.records(detail=detail)
+        _validate_agent_routes(self.agent_states, records)
         decision_ids = [rec.get("decision_id") for rec in records.plans if isinstance(rec.get("decision_id"), str)]
         decision_ids.extend(ev["decision_id"] for ev in self.shown_decisions)
         c = _Correlation(
