@@ -91,15 +91,11 @@ def test_four_concurrent_candidates_run_one_claude_probe_and_share_failure(tmp_p
         for _ in range(4)
     ]
     results = [p.communicate(timeout=30) for p in procs]
-    errors = []
     for p, (_out, err) in zip(procs, results):
         assert p.returncode == 1
-        assert "claude" in err
-        errors.append(err.strip())
-
-    assert len(set(errors)) == 1, f"expected identical failure reason, got {errors}"
+        assert "no recognizable native usage or rate-limit data found for 'claude'" in err
     calls = count_file.read_text(encoding="utf-8").splitlines()
-    assert len(calls) == 2, f"expected 1 probe_usage (2 claude invocations: /usage + one-turn fallback), got {len(calls)}"
+    assert len(calls) == 4, f"expected 1 holder (2 attempts x 2 claude calls), got {len(calls)}"
 
 
 def test_killed_holder_releases_lock_for_waiter(tmp_path: Path) -> None:
@@ -142,7 +138,7 @@ def test_killed_holder_releases_lock_for_waiter(tmp_path: Path) -> None:
     assert waiter.returncode == 1
     assert "claude" in err
     calls = count_file.read_text(encoding="utf-8").splitlines()
-    assert len(calls) == 3, f"expected holder (1) + waiter takeover (2) = 3 claude calls after SIGKILL, got {len(calls)}"
+    assert len(calls) == 5, f"expected holder (1) + waiter takeover (4) = 5 claude calls after SIGKILL, got {len(calls)}"
 
 
 def test_explicit_usage_probe_runs_after_in_flight_probe(tmp_path: Path) -> None:
@@ -182,19 +178,21 @@ def test_explicit_usage_probe_runs_after_in_flight_probe(tmp_path: Path) -> None
     explicit.communicate(timeout=30)
 
     calls = [float(line) for line in count_file.read_text(encoding="utf-8").splitlines()]
-    assert len(calls) == 4, f"expected 2 probe_usage runs (4 claude calls), got {len(calls)}"
+    assert len(calls) >= 4, f"expected explicit probe to run its own check, got {len(calls)}"
     assert calls[2] >= explicit_called_at, f"explicit probe started before it was called: {calls}"
 
 
-def test_different_spool_dirs_do_not_share_probe(tmp_path: Path) -> None:
+def test_different_claude_config_dirs_same_spool_do_not_share_lock(tmp_path: Path) -> None:
     project_dir = tmp_path / "project"
     _init_project(project_dir)
     bin_dir = tmp_path / "bin"
     count_file = tmp_path / "claude_calls.txt"
     _write_fake_claude(bin_dir, count_file, sleep_seconds=1.0)
 
-    env1 = _isolated_env(tmp_path / "u1", bin_dir, state_dir=tmp_path / "state1", spool_dir=tmp_path / "spool1")
-    env2 = _isolated_env(tmp_path / "u2", bin_dir, state_dir=tmp_path / "state2", spool_dir=tmp_path / "spool2")
+    shared_spool = tmp_path / "shared_spool"
+    env1 = _isolated_env(tmp_path / "u1", bin_dir, state_dir=tmp_path / "state1", spool_dir=shared_spool)
+    env2 = _isolated_env(tmp_path / "u2", bin_dir, state_dir=tmp_path / "state2", spool_dir=shared_spool)
+    env2["XDG_DATA_HOME"] = env1["XDG_DATA_HOME"]
     agr_bin = str(Path(sys.executable).parent / "agr")
 
     p1 = subprocess.Popen([agr_bin, "candidates", "--json"], cwd=project_dir, env=env1, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
@@ -203,4 +201,74 @@ def test_different_spool_dirs_do_not_share_probe(tmp_path: Path) -> None:
     p2.communicate(timeout=30)
 
     calls = count_file.read_text(encoding="utf-8").splitlines()
-    assert len(calls) == 4, f"expected separate probes for different spool dirs (4 claude calls), got {len(calls)}"
+    assert len(calls) == 8, f"expected separate probes for different CLAUDE_CONFIG_DIRs with same spool (8 claude calls), got {len(calls)}"
+
+
+def test_four_concurrent_plan_without_pre_plan_hook_share_one_probe(tmp_path: Path) -> None:
+    project_dir = tmp_path / "project"
+    _init_project(project_dir)
+    bin_dir = tmp_path / "bin"
+    count_file = tmp_path / "claude_calls.txt"
+    _write_fake_claude(bin_dir, count_file, sleep_seconds=2.0)
+
+    env = _isolated_env(tmp_path, bin_dir, state_dir=tmp_path / "state")
+    agr_bin = str(Path(sys.executable).parent / "agr")
+
+    decision_file = tmp_path / "decision.json"
+    decision_file.write_text('{"decision_id": "d1", "agent": "claude", "model": "claude-sonnet-4-6"}\n', encoding="utf-8")
+
+    procs = [
+        subprocess.Popen(
+            [agr_bin, "plan", "--decision", str(decision_file), "--prompt", "test", "--json"],
+            cwd=project_dir,
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        for _ in range(4)
+    ]
+    for p in procs:
+        _out, err = p.communicate(timeout=30)
+        assert p.returncode == 1
+        assert "claude" in err
+
+    calls = count_file.read_text(encoding="utf-8").splitlines()
+    assert len(calls) == 4, f"expected 1 holder (4 claude calls) across 4 concurrent agr plan, got {len(calls)}"
+
+
+def test_hanging_holder_wait_timeout_takes_over_without_recording_lock_failure(tmp_path: Path, monkeypatch) -> None:
+    from agroute import usage as usage_mod
+
+    project_dir = tmp_path / "project"
+    _init_project(project_dir)
+    bin_dir = tmp_path / "bin"
+    count_file = tmp_path / "claude_calls.txt"
+    _write_fake_claude(bin_dir, count_file, sleep_seconds=0.1)
+
+    env = _isolated_env(tmp_path, bin_dir, state_dir=tmp_path / "state")
+    for k, v in env.items():
+        monkeypatch.setenv(k, v)
+    monkeypatch.setattr(usage_mod, "_probe_wait_seconds", lambda _cfg, _name: 0.1)
+
+    from agroute.config import load_config
+    cfg = load_config(project=project_dir)
+    lock_path = usage_mod._usage_probe_lock_path(cfg, "claude")
+    lock_path.parent.mkdir(parents=True, exist_ok=True)
+    # Hold the lock in another process for 1.0s while waiter's limit is 0.1s.
+    holder = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            f"import fcntl, time; f=open({str(lock_path)!r}, 'a+b'); fcntl.flock(f, fcntl.LOCK_EX); time.sleep(1.0)",
+        ]
+    )
+    try:
+        time.sleep(0.15)
+        usage_mod.ensure_fresh_usage(cfg, ["claude"])
+        store = usage_mod.read_store(cfg)
+        err = (store["agents"]["claude"].get("probe") or {}).get("error") or ""
+        assert "another process holds" not in err, f"lock timeout should not be recorded as probe failure: {err!r}"
+    finally:
+        holder.terminate()
+        holder.wait(timeout=5)

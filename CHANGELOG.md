@@ -2,14 +2,11 @@
 
 ## Unreleased
 
-- **Share one usage probe across concurrent `agr` processes (#361).**
-  Automatic quota refreshes in `ensure_fresh_usage` now serialize per agent using an `flock` lock
-  in the shared spool directory (`usage_probe_<agent>.lock` alongside `live_usage_cache.json`, or
-  in `state_root` when the shared cache is disabled). Concurrent commands wait up to the probe's
-  timeout for an in-flight check, reuse its fresh result or failure reason instead of re-probing,
-  and take over automatically if the holding process exits or is killed. Explicit `agr usage probe`
-  still waits for any in-flight check and runs a fresh probe started after it was called.
-
+- **Share one usage check across concurrent `agr` processes (#361).**
+  Concurrent `agr` commands that need fresh quota for the same agent and login now wait for a
+  single in-flight check and reuse its result or failure reason instead of each running their own.
+  If the checking process exits, is killed, or exceeds the check time limit, a waiting command
+  takes over; explicit `agr usage probe` always runs a new check after any in-flight one finishes.
 - **Flag cancelled routes that carry a graded observation and block reusing a cancelled route's decision (#352).**
   `agr plan` without `--replaces` now refuses to reuse a `decision_id` from a `cancelled` route
   (checking other registered stores read-only without waiting before taking the usage lock, and
