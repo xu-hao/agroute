@@ -781,7 +781,9 @@ def _first_nonempty_str(mapping: dict, keys: tuple[str, ...]) -> str | None:
     return None
 
 
-def _codex_open_spawn_routes(config, payload: dict, *, open_only: bool = True) -> list[tuple[Path, Path, dict]]:
+def _codex_open_spawn_routes(
+    config, payload: dict, *, open_only: bool = True, skip_trackers_unless_ended: bool = True
+) -> list[tuple[Path, Path, dict]]:
     out: list[tuple[Path, Path, dict]] = []
     for repo in _candidate_repositories(config, payload):
         cr, sr = Path(repo["capture_root"]), Path(repo["state_root"])
@@ -795,7 +797,7 @@ def _codex_open_spawn_routes(config, payload: dict, *, open_only: bool = True) -
             detail=True,
             need_observations=True,
             run_trackers=True,
-            skip_trackers_unless_ended=True,
+            skip_trackers_unless_ended=skip_trackers_unless_ended,
         ):
             if (
                 (not open_only or route.get("route_status") in ("routed", "review"))
@@ -865,65 +867,24 @@ def _handle_codex_spawn_agent(config, payload: dict, tool_args: dict, sid: str, 
     }])})
 
 
-def _codex_routes_for_agent(routes_by_sr: dict[Path, set[str]], agent_id: str) -> dict[Path, set[str]]:
-    """For each state root, the Codex route IDs with any agent event or attach record naming `agent_id`."""
-    found: dict[Path, set[str]] = {}
-    for sr, rids in routes_by_sr.items():
-        if not rids:
-            continue
-        try:
-            with indexed_store(sr) as db:
-                if db is None:
-                    continue
-                matched = {
-                    rid
-                    for (rid,) in db.execute(
-                        "SELECT DISTINCT route_id FROM indexed "
-                        "WHERE kind='agent' AND host='codex' AND agent=? AND route_id IS NOT NULL",
-                        (agent_id,),
-                    )
-                }
-                ordered = sorted(rids)
-                attach_seqs: list[int] = []
-                for start in range(0, len(ordered), 500):
-                    batch = ordered[start : start + 500]
-                    marks = ",".join("?" for _ in batch)
-                    attach_seqs.extend(
-                        seq
-                        for (seq,) in db.execute(
-                            f"SELECT sequence FROM indexed WHERE kind='attach' AND route_id IN ({marks})",
-                            batch,
-                        )
-                    )
-                if attach_seqs:
-                    for rec in read_events(db, attach_seqs).values():
-                        rid = rec.get("route_id")
-                        if isinstance(rid, str) and rec.get("subagent_id") == agent_id:
-                            matched.add(rid)
-                if matched:
-                    found[sr] = matched
-        except RouteStoreError:
-            continue
-    return found
-
-
 def _handle_codex_close_agent(config, payload: dict, tool_args: dict, sid: str, now_iso: str) -> None:
     """End only the Codex route linked to `closed_id`, or a single unlinked route when `closed_id` has no link."""
-    all_routes = [
-        item
-        for item in _codex_open_spawn_routes(config, payload, open_only=False)
-        if _session_matches_or_unowned(item[2], sid)
-    ]
+    def load_routes(*, scan: bool) -> list[tuple[Path, Path, dict]]:
+        return [
+            item
+            for item in _codex_open_spawn_routes(
+                config, payload, open_only=False, skip_trackers_unless_ended=not scan
+            )
+            if _session_matches_or_unowned(item[2], sid)
+        ]
+
+    all_routes = load_routes(scan=False)
     open_routes = [item for item in all_routes if item[2].get("route_status") in ("routed", "review")]
     if not open_routes:
         return
     closed_id = _first_nonempty_str(tool_args, ("id", "agent_id", "agentId", "target", "subagent_id"))
     if closed_id is None:
         closed_id = _first_nonempty_str(_codex_tool_response_dict(payload), ("agent_id", "agentId", "id", "target"))
-    routes_by_sr: dict[Path, set[str]] = {}
-    for _, sr, route in all_routes:
-        routes_by_sr.setdefault(sr, set()).add(route["route_id"])
-    agent_routes = _codex_routes_for_agent(routes_by_sr, closed_id) if closed_id is not None else {}
     tokens = route_tokens_in(tool_args)
     if tokens:
         chosen = _codex_select_single_route(open_routes, sid=sid, tokens=tokens, require_owner=False, unlinked_only=False)
@@ -932,16 +893,23 @@ def _handle_codex_close_agent(config, payload: dict, tool_args: dict, sid: str, 
         from .native_codex import agent_path_route_id
 
         closed_route_id = agent_path_route_id(closed_id)
-        linked_any = [
-            item
-            for item in all_routes
-            if closed_id is not None
-            and (
-                closed_id in (item[2].get("subagent_id"), item[2].get("agent_id"))
-                or (closed_route_id is not None and item[2].get("route_id") == closed_route_id)
-                or item[2]["route_id"] in agent_routes.get(item[1], ())
-            )
-        ]
+
+        def find_linked(routes: list[tuple[Path, Path, dict]]) -> list[tuple[Path, Path, dict]]:
+            return [
+                item
+                for item in routes
+                if closed_id is not None
+                and (
+                    closed_id in (item[2].get("subagent_id"), item[2].get("agent_id"), *(item[2].get("agent_ids") or ()))
+                    or (closed_route_id is not None and item[2].get("route_id") == closed_route_id)
+                )
+            ]
+
+        linked_any = find_linked(all_routes)
+        if not linked_any and closed_id is not None:
+            all_routes = load_routes(scan=True)
+            open_routes = [item for item in all_routes if item[2].get("route_status") in ("routed", "review")]
+            linked_any = find_linked(all_routes)
         if linked_any:
             targets = [item for item in linked_any if item[2].get("route_status") in ("routed", "review")]
         else:
