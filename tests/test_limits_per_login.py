@@ -628,3 +628,356 @@ def test_validate_store_refuses_unclaimed_login_usage_files(tmp_path: Path, file
         validate_store(store)
     (store / "store.json").write_text('{"format":"agroute-store-v1","project":"' + "0" * 32 + '"}', encoding="utf-8")
     validate_store(store)
+
+
+FIXED_T0 = "2026-11-21T10:00:00Z"
+FIXED_T1 = "2026-11-21T10:02:00Z"
+FIXED_T2 = "2026-11-21T10:04:00Z"
+FIXED_T3 = "2026-11-21T10:06:00Z"
+FIXED_RESET_5H = "2026-11-21T15:00:00Z"
+FIXED_RESET_7D = "2026-11-25T00:00:00Z"
+
+
+def _write_fixed_credit_fakes(bin_dir: Path) -> None:
+    bin_dir.mkdir(parents=True, exist_ok=True)
+    claude_script = bin_dir / "claude"
+    claude_script.write_text(
+        f"#!{sys.executable}\n"
+        "import json, sys\n"
+        "if sys.argv[1:3] == ['auth', 'status']:\n"
+        "    print(json.dumps({'loggedIn': True, 'authMethod': 'claude.ai', 'subscriptionType': 'max'}))\n"
+        "    sys.exit(0)\n"
+        "print(json.dumps({\n"
+        "    'type': 'result',\n"
+        "    'usage_report': {\n"
+        "        'rate_limits': {\n"
+        "            'limits': [\n"
+        f"                {{'kind': 'session', 'percent': 10.0, 'resets_at': {FIXED_RESET_5H!r}}},\n"
+        f"                {{'kind': 'weekly_all', 'percent': 10.0, 'resets_at': {FIXED_RESET_7D!r}}},\n"
+        f"                {{'kind': 'weekly_fable', 'percent': 75.0, 'resets_at': {FIXED_RESET_7D!r}}},\n"
+        "            ]\n"
+        "        }\n"
+        "    },\n"
+        "}))\n",
+        encoding="utf-8",
+    )
+    claude_script.chmod(0o755)
+
+    codex_script = bin_dir / "codex"
+    codex_script.write_text(
+        f"#!{sys.executable}\n"
+        "from datetime import datetime\n"
+        "import json, sys\n"
+        f"reset_5h = int(datetime.fromisoformat({FIXED_RESET_5H.replace('Z', '+00:00')!r}).timestamp())\n"
+        f"reset_7d = int(datetime.fromisoformat({FIXED_RESET_7D.replace('Z', '+00:00')!r}).timestamp())\n"
+        "if sys.argv[1:2] == ['app-server']:\n"
+        "    for line in sys.stdin:\n"
+        "        msg = json.loads(line)\n"
+        "        if msg.get('id') == 2:\n"
+        "            print(json.dumps({\n"
+        "                'id': 2,\n"
+        "                'result': {\n"
+        "                    'rateLimits': {\n"
+        "                        'planType': 'plus',\n"
+        "                        'ordinaryUsageAllowed': True,\n"
+        "                        'primary': {'usedPercent': 15.0, 'windowDurationMins': 300, 'resetsAt': reset_5h},\n"
+        "                        'secondary': {'usedPercent': 15.0, 'windowDurationMins': 10080, 'resetsAt': reset_7d},\n"
+        "                    }\n"
+        "                },\n"
+        "            }), flush=True)\n"
+        "            sys.exit(0)\n"
+        "    sys.exit(1)\n",
+        encoding="utf-8",
+    )
+    codex_script.chmod(0o755)
+
+
+def _setup_credit_login_project(tmp_path: Path, agent: str) -> tuple[Path, dict, dict, str, str]:
+    bin_dir = tmp_path / "bin"
+    _write_fixed_credit_fakes(bin_dir)
+    proj = tmp_path / "proj"
+    proj.mkdir(parents=True, exist_ok=True)
+    subprocess.run(["git", "init", "-q"], cwd=proj, check=True)
+    if agent == "claude":
+        cfg_text = (
+            "[agents.claude]\n"
+            'plan = "max-5x"\n'
+            'native_candidates = [{model = "claude-fable-5-2", effort = "high"}]\n'
+            'cli_candidates = [{model = "claude-fable-5-2", effort = "high"}]\n'
+            "[agents.codex]\nenabled = false\n"
+            "[agents.agy]\nenabled = false\n"
+        )
+        qualified_model, effort = "claude/claude-fable-5-2", "high"
+    else:
+        cfg_text = (
+            "[agents.codex]\n"
+            'plan = "plus-20"\n'
+            'native_candidates = [{model = "gpt-6.2-sol", effort = "medium"}]\n'
+            'cli_candidates = [{model = "gpt-6.2-sol", effort = "medium"}]\n'
+            "[agents.claude]\nenabled = false\n"
+            "[agents.agy]\nenabled = false\n"
+        )
+        qualified_model, effort = "codex/gpt-6.2-sol", "medium"
+    (proj / "agroute.toml").write_text(cfg_text, encoding="utf-8")
+
+    root = tmp_path / "root"
+    spool = tmp_path / "spool"
+    home = root / "home"
+    default_claude = home / ".claude"
+    default_codex = home / ".codex"
+    login2_dir = tmp_path / f"{agent}_login2"
+    for p in (default_claude, default_codex, login2_dir):
+        p.mkdir(parents=True, exist_ok=True)
+
+    env1 = _isolated_env(
+        root,
+        bin_dir,
+        spool_dir=spool,
+        claude_dir=default_claude,
+        codex_dir=default_codex,
+    )
+    env2 = _isolated_env(
+        root,
+        bin_dir,
+        spool_dir=spool,
+        claude_dir=(login2_dir if agent == "claude" else default_claude),
+        codex_dir=(login2_dir if agent == "codex" else default_codex),
+    )
+    return proj, env1, env2, qualified_model, effort
+
+
+def _write_credit_decision(
+    tmp_path: Path,
+    name: str,
+    decision_id: str,
+    qualified_model: str,
+    effort: str,
+    needed_credit_usd: float,
+) -> Path:
+    path = tmp_path / f"{name}.json"
+    path.write_text(
+        json.dumps(
+            {
+                "format": "howhard-decision-v9",
+                "decision_id": decision_id,
+                "chosen": {"model": qualified_model, "effort": effort},
+                "selection": {
+                    "cap_met": True,
+                    "needs_review": False,
+                    "cells": [
+                        {
+                            "model": qualified_model,
+                            "effort": effort,
+                            "J": 2.0,
+                            "needed_credit_usd": needed_credit_usd,
+                            "session_cost_usd": round(needed_credit_usd * 0.2, 6),
+                            "cost_per_credit": 0.2,
+                            "admissible": True,
+                        }
+                    ],
+                },
+            }
+        ),
+        encoding="utf-8",
+    )
+    return path
+
+
+def _available_credit(proj: Path, env: dict, agent: str, qualified_model: str, now: str) -> float:
+    res = _run_agr(proj, env, "candidates", "--host", agent, "--now", now, "--json")
+    assert res.returncode == 0, res.stderr
+    cands = {c["model"]: c for c in json.loads(res.stdout)["candidates"]}
+    avail = cands[qualified_model]["credit_budget"]["available_credit_usd"]
+    shown = _run_agr(proj, env, "usage", "show", "--agent", agent, "--now", now, "--json")
+    assert shown.returncode == 0, shown.stderr
+    bare_model = qualified_model.split("/", 1)[1]
+    shown_avail = json.loads(shown.stdout)["agents"][agent]["models"][bare_model]["credit_budget"]["available_credit_usd"]
+    assert shown_avail == pytest.approx(avail)
+    return avail
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+def test_plan_of_login1_leaves_credit_of_login2_unchanged(tmp_path: Path, agent: str) -> None:
+    from agroute.route_store import read_reservation_snapshot
+
+    proj, env1, env2, qualified_model, effort = _setup_credit_login_project(tmp_path, agent)
+    assert _available_credit(proj, env1, agent, qualified_model, FIXED_T0) == pytest.approx(15.0)
+    assert _available_credit(proj, env2, agent, qualified_model, FIXED_T0) == pytest.approx(15.0)
+
+    dec1 = _write_credit_decision(tmp_path, "dec1", f"dec-{agent}-l1", qualified_model, effort, 10.0)
+    p1 = _run_agr(proj, env1, "plan", "--host", agent, "--decision", str(dec1), "--prompt", "worker 1", "--now", FIXED_T0, "--json")
+    assert p1.returncode == 0, p1.stderr
+
+    assert _available_credit(proj, env1, agent, qualified_model, FIXED_T0) == pytest.approx(5.0)
+    assert _available_credit(proj, env2, agent, qualified_model, FIXED_T0) == pytest.approx(15.0)
+
+    # Login 2 can still reserve 10 USD of its own 15 USD without affecting login 1's 5 USD.
+    dec2 = _write_credit_decision(tmp_path, "dec2", f"dec-{agent}-l2", qualified_model, effort, 10.0)
+    p2 = _run_agr(proj, env2, "plan", "--host", agent, "--decision", str(dec2), "--prompt", "worker 2", "--now", FIXED_T0, "--json")
+    assert p2.returncode == 0, p2.stderr
+    assert _available_credit(proj, env1, agent, qualified_model, FIXED_T0) == pytest.approx(5.0)
+    assert _available_credit(proj, env2, agent, qualified_model, FIXED_T0) == pytest.approx(5.0)
+
+    login2_key = json.loads(_run_agr(proj, env2, "usage", "show", "--agent", agent, "--now", FIXED_T0, "--json").stdout)["agents"][agent]["login_key"]
+    state_root = Path(json.loads(_run_agr(proj, env1, "paths").stdout)["state_root"])
+    snap = json.loads(read_reservation_snapshot(state_root).decode("utf-8"))["reservations"]
+    by_dec = {entry["decision_id"]: entry for entry in snap}
+    assert "login_key" not in by_dec[f"dec-{agent}-l1"]
+    assert by_dec[f"dec-{agent}-l2"]["login_key"] == login2_key
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+def test_new_reading_and_clear_of_login2_keep_reservation_of_login1(tmp_path: Path, agent: str) -> None:
+    proj, env1, env2, qualified_model, effort = _setup_credit_login_project(tmp_path, agent)
+    assert _available_credit(proj, env1, agent, qualified_model, FIXED_T0) == pytest.approx(15.0)
+    assert _available_credit(proj, env2, agent, qualified_model, FIXED_T0) == pytest.approx(15.0)
+
+    dec1 = _write_credit_decision(tmp_path, "dec1", f"dec-keep-{agent}-1", qualified_model, effort, 10.0)
+    assert _run_agr(proj, env1, "plan", "--host", agent, "--decision", str(dec1), "--prompt", "w1", "--now", FIXED_T0, "--json").returncode == 0
+    assert _available_credit(proj, env1, agent, qualified_model, FIXED_T0) == pytest.approx(5.0)
+
+    # New probe reading on login 2 must not release login 1's reservation.
+    assert _run_agr(proj, env2, "usage", "probe", "--agent", agent, "--now", FIXED_T1, "--json").returncode == 0
+    assert _available_credit(proj, env1, agent, qualified_model, FIXED_T1) == pytest.approx(5.0)
+
+    # Ingested reading on login 2 must not release login 1's reservation either.
+    if agent == "claude":
+        ingest_text = json.dumps({
+            "type": "result",
+            "usage_report": {
+                "rate_limits": {
+                    "limits": [
+                        {"kind": "session", "percent": 10.0, "resets_at": FIXED_RESET_5H},
+                        {"kind": "weekly_all", "percent": 10.0, "resets_at": FIXED_RESET_7D},
+                        {"kind": "weekly_fable", "percent": 75.0, "resets_at": FIXED_RESET_7D},
+                    ]
+                }
+            },
+        })
+    else:
+        ingest_text = json.dumps({
+            "rate_limits": {
+                "session_5h": {"used_pct": 15.0, "reset_at": FIXED_RESET_5H},
+                "weekly_7d": {"used_pct": 15.0, "reset_at": FIXED_RESET_7D},
+            }
+        })
+    assert _run_agr(proj, env2, "usage", "ingest", "--agent", agent, "--text", ingest_text, "--now", FIXED_T1, "--json").returncode == 0
+    assert _available_credit(proj, env1, agent, qualified_model, FIXED_T1) == pytest.approx(5.0)
+
+    # `agr usage clear` on login 2 (targeted and all-agents) must keep login 1's reservation.
+    assert _run_agr(proj, env2, "usage", "clear", "--agent", agent).returncode == 0
+    assert _available_credit(proj, env1, agent, qualified_model, FIXED_T2) == pytest.approx(5.0)
+    assert _run_agr(proj, env2, "usage", "clear").returncode == 0
+    assert _available_credit(proj, env1, agent, qualified_model, FIXED_T2) == pytest.approx(5.0)
+
+    # Reserve 6 USD on login 2, then probe login 1: login 1's reservation releases while login 2's stays.
+    assert _available_credit(proj, env2, agent, qualified_model, FIXED_T2) == pytest.approx(15.0)
+    dec2 = _write_credit_decision(tmp_path, "dec2", f"dec-keep-{agent}-2", qualified_model, effort, 6.0)
+    assert _run_agr(proj, env2, "plan", "--host", agent, "--decision", str(dec2), "--prompt", "w2", "--now", FIXED_T2, "--json").returncode == 0
+    assert _available_credit(proj, env2, agent, qualified_model, FIXED_T2) == pytest.approx(9.0)
+
+    assert _run_agr(proj, env1, "usage", "probe", "--agent", agent, "--now", FIXED_T3, "--json").returncode == 0
+    assert _available_credit(proj, env1, agent, qualified_model, FIXED_T3) == pytest.approx(15.0)
+    assert _available_credit(proj, env2, agent, qualified_model, FIXED_T3) == pytest.approx(9.0)
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+def test_close_from_other_login_releases_route_reservation(tmp_path: Path, agent: str) -> None:
+    proj, env1, env2, qualified_model, effort = _setup_credit_login_project(tmp_path, agent)
+    assert _available_credit(proj, env1, agent, qualified_model, FIXED_T0) == pytest.approx(15.0)
+    assert _available_credit(proj, env2, agent, qualified_model, FIXED_T0) == pytest.approx(15.0)
+
+    dec1 = _write_credit_decision(tmp_path, "dec1", f"dec-close-{agent}-1", qualified_model, effort, 10.0)
+    p1 = _run_agr(proj, env1, "plan", "--host", agent, "--decision", str(dec1), "--prompt", "w1", "--now", FIXED_T0, "--json")
+    assert p1.returncode == 0, p1.stderr
+    route1 = json.loads(p1.stdout)["route_id"]
+    assert _available_credit(proj, env1, agent, qualified_model, FIXED_T0) == pytest.approx(5.0)
+
+    c_from_2 = _run_agr(proj, env2, "close", route1, "--status", "cancelled", "--now", FIXED_T1, "--json")
+    assert c_from_2.returncode == 0, c_from_2.stderr
+    assert _available_credit(proj, env1, agent, qualified_model, FIXED_T1) == pytest.approx(15.0)
+
+    dec2 = _write_credit_decision(tmp_path, "dec2", f"dec-close-{agent}-2", qualified_model, effort, 10.0)
+    p2 = _run_agr(proj, env2, "plan", "--host", agent, "--decision", str(dec2), "--prompt", "w2", "--now", FIXED_T1, "--json")
+    assert p2.returncode == 0, p2.stderr
+    route2 = json.loads(p2.stdout)["route_id"]
+    assert _available_credit(proj, env2, agent, qualified_model, FIXED_T1) == pytest.approx(5.0)
+
+    c_from_1 = _run_agr(proj, env1, "close", route2, "--status", "cancelled", "--now", FIXED_T2, "--json")
+    assert c_from_1.returncode == 0, c_from_1.stderr
+    assert _available_credit(proj, env2, agent, qualified_model, FIXED_T2) == pytest.approx(15.0)
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+def test_reservation_without_login_key_belongs_to_default_login(tmp_path: Path, agent: str) -> None:
+    proj, env1, env2, qualified_model, _ = _setup_credit_login_project(tmp_path, agent)
+    assert _available_credit(proj, env1, agent, qualified_model, FIXED_T0) == pytest.approx(15.0)
+    assert _available_credit(proj, env2, agent, qualified_model, FIXED_T0) == pytest.approx(15.0)
+
+    state_root = Path(json.loads(_run_agr(proj, env1, "paths").stdout)["state_root"])
+    bare_model = qualified_model.split("/", 1)[1]
+    pools = (
+        [
+            {"pool_group": "shared", "window": "session_5h", "reset_at": FIXED_RESET_5H},
+            {"pool_group": "fable", "window": "weekly_7d", "reset_at": FIXED_RESET_7D},
+            {"pool_group": "shared", "window": "weekly_7d", "reset_at": FIXED_RESET_7D},
+        ]
+        if agent == "claude"
+        else [
+            {"pool_group": "shared", "window": "session_5h", "reset_at": FIXED_RESET_5H},
+            {"pool_group": "shared", "window": "weekly_7d", "reset_at": FIXED_RESET_7D},
+        ]
+    )
+    (state_root / "reservations.json").write_text(
+        json.dumps(
+            {
+                "format": "agroute-reservations-v1",
+                "reservations": [
+                    {
+                        "route_id": f"route-legacy-{agent}",
+                        "decision_id": f"dec-legacy-{agent}",
+                        "agent": agent,
+                        "model": bare_model,
+                        "reserved_credit_usd": 10.0,
+                        "created_at": FIXED_T1,
+                        "pools": pools,
+                    }
+                ],
+            },
+            indent=2,
+            sort_keys=True,
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+
+    assert _available_credit(proj, env1, agent, qualified_model, FIXED_T1) == pytest.approx(5.0)
+    assert _available_credit(proj, env2, agent, qualified_model, FIXED_T1) == pytest.approx(15.0)
+
+    # Clearing login 2 leaves the keyless reservation for the default login; probing login 1 releases it.
+    assert _run_agr(proj, env2, "usage", "clear", "--agent", agent).returncode == 0
+    assert _available_credit(proj, env1, agent, qualified_model, FIXED_T1) == pytest.approx(5.0)
+    assert _run_agr(proj, env1, "usage", "probe", "--agent", agent, "--now", FIXED_T2, "--json").returncode == 0
+    assert _available_credit(proj, env1, agent, qualified_model, FIXED_T2) == pytest.approx(15.0)
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+def test_stored_reservation_of_default_login_has_no_login_key(tmp_path: Path, agent: str) -> None:
+    from agroute.route_store import read_reservation_snapshot
+
+    proj, env1, _, qualified_model, effort = _setup_credit_login_project(tmp_path, agent)
+    assert _available_credit(proj, env1, agent, qualified_model, FIXED_T0) == pytest.approx(15.0)
+
+    dec = _write_credit_decision(tmp_path, "dec_def", f"dec-def-{agent}", qualified_model, effort, 10.0)
+    p = _run_agr(proj, env1, "plan", "--host", agent, "--decision", str(dec), "--prompt", "default worker", "--now", FIXED_T0, "--json")
+    assert p.returncode == 0, p.stderr
+
+    state_root = Path(json.loads(_run_agr(proj, env1, "paths").stdout)["state_root"])
+    raw_bytes = read_reservation_snapshot(state_root)
+    assert raw_bytes is not None
+    parsed = json.loads(raw_bytes.decode("utf-8"))
+    assert len(parsed["reservations"]) == 1
+    entry = parsed["reservations"][0]
+    assert "login_key" not in entry
+    assert set(entry) == {"route_id", "decision_id", "agent", "model", "reserved_credit_usd", "created_at", "pools"}
+

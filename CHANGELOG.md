@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- **Each login keeps its own reserved credit (#407).** With two logins of one agent in one project, a plan's
+  reserved credit now counts only for that login, and a new reading or `agr usage clear` of another login leaves it in place.
 - **An agent of Claude Code keeps its route when the session is elsewhere (#401).** An agent that had ended and
   got more work while its session was in another repository still read `finished`. Its route now reads
   `working`.

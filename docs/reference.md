@@ -641,14 +641,18 @@ Subscription quotas belong to the account, so the store's location follows state
 
 For a known credit ceiling `C_credit` and usage percentage `u`, remaining credit is
 `round(max(0, C_credit * (100 - u) / 100 - max(C_credit * rho / 100, kappa) - R_inflight), 6)`,
-where `R_inflight` is the sum of active in-flight credit reservations on that pool and window.
+where `R_inflight` is the sum of active in-flight credit reservations on that pool and window
+for the current login.
 When `agr plan` admits a cell with a positive `needed_credit_usd`, it verifies available credit
 and records an in-flight reservation under the usage lock across every consumed quota pool
 (including overlapping pools such as Claude `fable` and
 `shared`) so back-to-back launches cannot overcommit the same stale snapshot. A reservation is
 updated with measured spend once a matching `howhard` observation lands before the next probe,
-released when a fresh probe/ingest/set updates that window or `agr usage clear` runs, and
-expires automatically when the window resets or after 5 hours. When active, each window's
+released when a fresh probe/ingest/set updates that window or `agr usage clear` runs for that
+login, and expires automatically when the window resets or after 5 hours. Each reservation
+stores `login_key` only for a non-default login (entries without it belong to the default
+login), while `agr close` and `agr plan --replaces` match a reservation by its route regardless
+of login. When active, each window's
 `credit_calibration` metadata reports `reserved_credit_usd`. Raw `used_pct` is never inflated
 by reservations, keeping credit calibration grounded in measured usage deltas.
 
