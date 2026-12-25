@@ -490,13 +490,13 @@ def main(argv=None):
 
     try:
         if args.command == "hook":
-            from .config import load_cli_config
-            from .hooks import run_hook
-
             if hasattr(sys.stdin, "reconfigure"):
                 sys.stdin.reconfigure(errors="surrogateescape")  # a payload can hold a path that is not UTF-8
             raw_in = sys.stdin.read()
             try:
+                from .config import load_cli_config
+                from .hooks import run_hook
+
                 cfg = load_cli_config(
                     args.config,
                     state_directory=args.state_dir,

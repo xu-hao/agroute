@@ -14,6 +14,7 @@ import pytest
 from agroute import Router, hooks, route_store, routes
 from agroute.cli import main
 from agroute.native_claude import ClaudeNativeTracker
+from agroute.state import claim
 
 
 @pytest.fixture(autouse=True)
@@ -466,3 +467,394 @@ def test_agr_hook_does_not_import_heavy_cli_or_tui_modules(tmp_path):
         text=True,
     )
     assert proc.returncode == 0, proc.stderr + proc.stdout
+
+
+def test_multi_plan_route_with_different_hosts_matches_per_plan_in_post_tool_and_link(tmp_path, monkeypatch, capsys):
+    session_id = "sess-multi-plan-1"
+    repo = tmp_path / "repo-multi"
+    (repo / ".git" / "howhard").mkdir(parents=True)
+    router = Router(None, project=repo, include_user_config=False)
+    sr = router.config.state_root
+    claim(router.config)
+    rid_open = "route-aabbccddeeff"
+    rid_tok = "route-112233445566"
+    route_store.append_route_records(
+        sr,
+        [
+            # Plan 1 is agy/invoke_subagent; Plan 2 for same route_id is claude/Agent.
+            {
+                "format": "agroute-route-plan-v1",
+                "route_id": rid_open,
+                "created_at": "2026-12-25T08:00:00Z",
+                "host_agent": "agy",
+                "target_agent": "agy",
+                "execution_mode": "native",
+                "resolved_target": {"agent": "agy", "model": "gemini-3.1-pro", "effort": "high"},
+                "model": "gemini-3.1-pro",
+                "qualified_model": "agy/gemini-3.1-pro",
+                "effort": "high",
+                "owner_session": {"host": "agy", "session_id": session_id},
+                "invocation": {"kind": "native_tool", "tool_name": "invoke_subagent", "parameters": {"Prompt": "work"}},
+            },
+            {
+                "format": "agroute-route-plan-v1",
+                "route_id": rid_open,
+                "created_at": "2026-12-25T08:01:00Z",
+                "host_agent": "claude",
+                "target_agent": "claude",
+                "execution_mode": "native",
+                "resolved_target": {"agent": "claude", "model": "claude-opus-5-5", "effort": "high"},
+                "model": "claude-opus-5-5",
+                "qualified_model": "claude/claude-opus-5-5",
+                "effort": "high",
+                "owner_session": {"host": "claude", "session_id": "other-sess"},
+                "invocation": {"kind": "native_tool", "tool_name": "Agent", "parameters": {"prompt": "work"}},
+            },
+            # Token test: Plan 1 matches host="claude" (wrong tool & session); Plan 2 has host="codex" (right tool & session).
+            {
+                "format": "agroute-route-plan-v1",
+                "route_id": rid_tok,
+                "created_at": "2026-12-25T08:00:00Z",
+                "host_agent": "claude",
+                "target_agent": "claude",
+                "execution_mode": "native",
+                "resolved_target": {"agent": "claude", "model": "claude-opus-5-5", "effort": "high"},
+                "model": "claude-opus-5-5",
+                "qualified_model": "claude/claude-opus-5-5",
+                "effort": "high",
+                "owner_session": {"host": "claude", "session_id": "other-sess"},
+                "invocation": {"kind": "native_tool", "tool_name": "spawn_agent", "parameters": {}},
+            },
+            {
+                "format": "agroute-route-plan-v1",
+                "route_id": rid_tok,
+                "created_at": "2026-12-25T08:01:00Z",
+                "host_agent": "codex",
+                "target_agent": "codex",
+                "execution_mode": "native",
+                "resolved_target": {"agent": "codex", "model": "gpt-5.4", "effort": "high"},
+                "model": "gpt-5.4",
+                "qualified_model": "codex/gpt-5.4",
+                "effort": "high",
+                "owner_session": {"host": "codex", "session_id": session_id},
+                "invocation": {"kind": "native_tool", "tool_name": "Agent", "parameters": {}},
+            },
+        ],
+    )
+
+    # 1. Untokenized invoke_subagent on host="agy" must still find Plan 1 and attach subagent_id.
+    monkeypatch.chdir(repo)
+    monkeypatch.setattr(
+        "sys.stdin",
+        io.StringIO(
+            json.dumps(
+                {
+                    "conversationId": session_id,
+                    "workspacePaths": [str(repo)],
+                    "toolCall": {"name": "invoke_subagent", "args": {"Prompt": "do it"}},
+                    "toolResult": {"conversationId": "11111111-1111-1111-1111-111111111111"},
+                }
+            )
+        ),
+    )
+    assert main(["hook", "post-tool", "--host", "agy"]) == 0
+    capsys.readouterr()
+    recs = route_store.read_route_records(sr)
+    assert any(
+        r.get("format") == "agroute-route-attach-v1"
+        and r.get("route_id") == rid_open
+        and r.get("subagent_id") == "11111111-1111-1111-1111-111111111111"
+        for r in recs
+    )
+
+    # 2. Token link_native_launch on host="claude" must NOT link Plan 2 whose host_agent="codex".
+    link = hooks.link_native_launch(
+        router.config,
+        {"cwd": str(repo)},
+        host="claude",
+        tool="Agent",
+        launch_input={"prompt": f"work\nagroute-route: {rid_tok}\n"},
+        session_id=session_id,
+    )
+    assert link == hooks.LaunchLink(None, "none")
+
+
+def test_package_dir_hides_internal_helpers_and_hook_import_failure_fails_open(tmp_path):
+    import agroute
+
+    names = set(dir(agroute))
+    assert set(agroute.__all__) <= names
+    assert "_EXPORTS" not in names
+    assert "import_module" not in names
+    assert "TYPE_CHECKING" not in names
+
+    repo = tmp_path / "repo-imp"
+    (repo / ".git" / "agroute").mkdir(parents=True)
+    source_root = Path(__file__).parents[1] / "src"
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(source_root)
+    env["HOME"] = str(tmp_path / "home")
+    env["AGROUTE_SPOOL_DIR"] = str(tmp_path / "spool")
+    env["CLAUDE_CONFIG_DIR"] = str(tmp_path / "claude")
+    env["CODEX_HOME"] = str(tmp_path / "codex")
+    env["PATH"] = f"{Path(sys.executable).parent}:/usr/bin:/bin"
+    code = (
+        "import io, sys\n"
+        "sys.modules['agroute.hooks'] = None\n"
+        "from agroute.cli import main\n"
+        "sys.stdin = io.StringIO('{}')\n"
+        "sys.exit(main(['hook', 'stop', '--host', 'claude']))\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert json.loads(proc.stdout) == {}
+
+
+def test_live_bound_worker_pids_uses_latest_attach_per_route(tmp_path, monkeypatch):
+    repo = tmp_path / "repo-pids"
+    (repo / ".git" / "howhard").mkdir(parents=True)
+    router = Router(None, project=repo, include_user_config=False)
+    sr = router.config.state_root
+    route_store.append_route_records(
+        sr,
+        [
+            {
+                "format": "agroute-route-attach-v1",
+                "route_id": "route-000000000001",
+                "attached_at": "2026-12-25T08:00:00Z",
+                "worker_process": {"pid": 11111, "boot_id": "b1", "start_token": "11111:1"},
+            },
+            {
+                "format": "agroute-route-attach-v1",
+                "route_id": "route-000000000001",
+                "attached_at": "2026-12-25T08:01:00Z",
+                "worker_process": {"pid": 22222, "boot_id": "b1", "start_token": "22222:1"},
+            },
+            {
+                "format": "agroute-route-attach-v1",
+                "route_id": "route-000000000002",
+                "attached_at": "2026-12-25T08:00:00Z",
+                "worker_process": {"pid": 33333, "boot_id": "b1", "start_token": "33333:1"},
+            },
+            {
+                "format": "agroute-route-attach-v1",
+                "route_id": "route-000000000002",
+                "attached_at": "2026-12-25T08:01:00Z",
+                "owner_process": {"pid": 44444, "boot_id": "b1", "start_token": "44444:1"},
+            },
+        ],
+    )
+    monkeypatch.setattr(routes, "is_process_alive", lambda proc: True)
+    assert routes.live_bound_worker_pids(sr) == {22222}
+
+
+def test_load_hook_routes_matches_load_repository_routes_for_hook_fields(tmp_path):
+    repo = tmp_path / "repo-mix"
+    (repo / ".git" / "howhard").mkdir(parents=True)
+    router = Router(None, project=repo, include_user_config=False)
+    sr = router.config.state_root
+    sid = "sess-mix-1"
+    other = "sess-mix-other"
+    (repo / ".git" / "howhard" / "outcomes.jsonl").write_text(
+        json.dumps(
+            {
+                "id": "obs-graded-1",
+                "decision_id": "d" * 64,
+                "outcome": "clean",
+                "observed_at": "2026-12-25T08:05:00Z",
+                "model": "claude/claude-opus-5-5",
+            }
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    records = [
+        # 1. Multi-plan route_id with different hosts, sessions, tools, models
+        {
+            "format": "agroute-route-plan-v1",
+            "route_id": "route-aaaa00000001",
+            "created_at": "2026-12-25T08:00:00Z",
+            "host_agent": "agy",
+            "target_agent": "agy",
+            "execution_mode": "native",
+            "resolved_target": {"agent": "agy", "model": "gemini-3.1-pro", "effort": "high"},
+            "model": "gemini-3.1-pro",
+            "qualified_model": "agy/gemini-3.1-pro",
+            "effort": "high",
+            "owner_session": {"host": "agy", "session_id": sid},
+            "invocation": {"kind": "native_tool", "tool_name": "invoke_subagent", "parameters": {"Prompt": "p1"}},
+        },
+        {
+            "format": "agroute-route-plan-v1",
+            "route_id": "route-aaaa00000001",
+            "created_at": "2026-12-25T08:00:05Z",
+            "host_agent": "claude",
+            "target_agent": "claude",
+            "execution_mode": "native",
+            "resolved_target": {"agent": "claude", "model": "claude-opus-5-5", "effort": "high"},
+            "model": "claude-opus-5-5",
+            "qualified_model": "claude/claude-opus-5-5",
+            "effort": "high",
+            "owner_session": {"host": "claude", "session_id": other},
+            "invocation": {"kind": "native_tool", "tool_name": "Agent", "parameters": {"prompt": "p2"}},
+        },
+        # 2. Unowned route later attached to sid + subagent_id + cli worker
+        {
+            "format": "agroute-route-plan-v1",
+            "route_id": "route-aaaa00000002",
+            "created_at": "2026-12-25T08:01:00Z",
+            "host_agent": "codex",
+            "target_agent": "codex",
+            "execution_mode": "native",
+            "resolved_target": {"agent": "codex", "model": "gpt-5.4", "effort": "high"},
+            "model": "gpt-5.4",
+            "qualified_model": "codex/gpt-5.4",
+            "effort": "high",
+            "needs_review": True,
+            "invocation": {"kind": "native_tool", "tool_name": "spawn_agent", "parameters": {}},
+        },
+        {
+            "format": "agroute-route-attach-v1",
+            "route_id": "route-aaaa00000002",
+            "attached_at": "2026-12-25T08:01:10Z",
+            "owner_session": {"host": "codex", "session_id": sid},
+            "subagent_id": "codex-sub-1",
+        },
+        # 3. Wrong async ended record (#350) that must stay open
+        {
+            "format": "agroute-route-plan-v1",
+            "route_id": "route-aaaa00000003",
+            "created_at": "2026-12-25T08:02:00Z",
+            "host_agent": "claude",
+            "target_agent": "claude",
+            "execution_mode": "native",
+            "resolved_target": {"agent": "claude", "model": "claude-opus-5-5", "effort": "high"},
+            "model": "claude-opus-5-5",
+            "qualified_model": "claude/claude-opus-5-5",
+            "effort": "high",
+            "owner_session": {"host": "claude", "session_id": sid},
+            "invocation": {"kind": "native_tool", "tool_name": "Agent", "parameters": {}},
+        },
+        {
+            "format": "agroute-agent-event-v1",
+            "host": "claude",
+            "agent_id": "ag-async-3",
+            "owner_session_id": sid,
+            "event": "started",
+            "reason": None,
+            "source": "hook:PostToolUse:Agent",
+            "at": "2026-12-25T08:02:05Z",
+            "route_id": "route-aaaa00000003",
+            "model": "claude-sonnet-4-6",
+        },
+        {
+            "format": "agroute-route-ended-v1",
+            "route_id": "route-aaaa00000003",
+            "ended_at": "2026-12-25T08:02:05Z",
+            "reason": "completed",
+        },
+        # 4. Closed, stale, and graded routes
+        {
+            "format": "agroute-route-plan-v1",
+            "route_id": "route-aaaa00000004",
+            "created_at": "2026-12-25T08:03:00Z",
+            "host_agent": "claude",
+            "target_agent": "codex",
+            "execution_mode": "cli",
+            "resolved_target": {"agent": "codex", "model": "gpt-5.4", "effort": "high"},
+            "model": "gpt-5.4",
+            "qualified_model": "codex/gpt-5.4",
+            "effort": "high",
+            "owner_session": {"host": "claude", "session_id": sid},
+            "invocation": {"kind": "cli", "tool_name": "cli_exec", "parameters": {}},
+        },
+        {
+            "format": "agroute-route-close-v1",
+            "route_id": "route-aaaa00000004",
+            "closed_at": "2026-12-25T08:03:30Z",
+            "close_status": "done",
+        },
+        {
+            "format": "agroute-route-plan-v1",
+            "route_id": "route-aaaa00000005",
+            "created_at": "2026-12-25T08:04:00Z",
+            "host_agent": "claude",
+            "target_agent": "claude",
+            "execution_mode": "native",
+            "decision_id": "d" * 64,
+            "resolved_target": {"agent": "claude", "model": "claude-opus-5-5", "effort": "high"},
+            "model": "claude-opus-5-5",
+            "qualified_model": "claude/claude-opus-5-5",
+            "effort": "high",
+            "owner_session": {"host": "claude", "session_id": sid},
+            "invocation": {"kind": "native_tool", "tool_name": "Agent", "parameters": {}},
+        },
+        {
+            "format": "agroute-route-plan-v1",
+            "route_id": "route-aaaa00000006",
+            "created_at": "2026-12-25T08:05:00Z",
+            "host_agent": "agy",
+            "target_agent": "agy",
+            "execution_mode": "native",
+            "resolved_target": {"agent": "agy", "model": "gemini-3.1-pro", "effort": "high"},
+            "model": "gemini-3.1-pro",
+            "qualified_model": "agy/gemini-3.1-pro",
+            "effort": "high",
+            "owner_session": {"host": "agy", "session_id": sid},
+            "invocation": {"kind": "native_tool", "tool_name": "swarm", "parameters": {"name": "w6"}},
+        },
+        {
+            "format": "agroute-route-stale-v1",
+            "route_id": "route-aaaa00000006",
+            "stale_at": "2026-12-25T08:05:10Z",
+            "session_id": sid,
+            "reason": "session_end",
+        },
+    ]
+    route_store.append_route_records(sr, records)
+
+    hook_fields = (
+        "route_id", "route_status", "outcome", "execution_mode", "host_agent", "target_agent",
+        "model", "qualified_model", "actual_model", "model_mismatch", "effort", "decision_id",
+        "host_affinity_applied", "owner_session", "owner_process", "worker_process", "worker_alive",
+        "worker_name", "subagent_id", "agent_id", "invocation", "created_at",
+    )
+    full_routes = [
+        r for r in routes.load_repository_routes(repo, sr, "repo-mix")
+        if r.get("route_status") is not None
+    ]
+
+    def project(rows):
+        return sorted(
+            ({k: r.get(k) for k in hook_fields} for r in rows),
+            key=lambda r: (r["route_id"], r["host_agent"], r["created_at"]),
+        )
+
+    for host_f in (None, "agy", "claude", "codex"):
+        for sess_f in (None, sid, other):
+            for open_only in (True, False):
+                for route_ids in (None, ("route-aaaa00000001", "route-aaaa00000003")):
+                    got = routes.load_hook_routes(
+                        repo,
+                        sr,
+                        "repo-mix",
+                        route_ids=route_ids,
+                        session_id=sess_f,
+                        host=host_f,
+                        open_only=open_only,
+                        detail=True,
+                    )
+                    expected = [
+                        r for r in full_routes
+                        if (route_ids is None or r["route_id"] in route_ids)
+                        and (host_f is None or r["host_agent"] == host_f)
+                        and (sess_f is None or (r.get("owner_session") or {}).get("session_id") == sess_f)
+                        and (not open_only or (r["route_status"] in ("routed", "review") or (r["route_status"] == "done" and r["outcome"] is None)))
+                    ]
+                    assert project(got) == project(expected), (host_f, sess_f, open_only, route_ids)

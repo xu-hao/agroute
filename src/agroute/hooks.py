@@ -286,6 +286,7 @@ def link_native_launch(
                 # a route no session owns).
                 if (
                     route["route_id"] == token
+                    and route.get("host_agent") == host
                     and route.get("route_status") in ("routed", "review")
                     and (route.get("invocation") or {}).get("tool_name") == tool
                     and owner(route) in (None, sid)
@@ -321,7 +322,8 @@ def link_native_launch(
                 run_trackers=True,
                 skip_trackers_unless_ended=True,
             )
-            if route.get("route_status") in ("routed", "review")
+            if route.get("host_agent") == host
+            and route.get("route_status") in ("routed", "review")
             and owner(route) == sid
             and (route.get("invocation") or {}).get("tool_name") == tool
             and (wanted is None or adapter.normalize_model(str(route.get("model") or "")) == wanted)
