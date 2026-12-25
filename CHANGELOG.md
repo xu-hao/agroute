@@ -7,6 +7,12 @@
   up to 30 minutes, instead of retrying every minute. A success or a change of login ends the wait, and `P`,
   `agr candidates`, `agr plan` and `agr usage probe` check at once. The quotas view (`u`) shows when the next
   automatic check is due. A login that has expired is still checked every minute.
+- **End a usage check when `agr tui` closes or agr is told to stop (#375).** Closing the screen (`q`,
+  Ctrl-Q or an error) ends the usage check that it started, with the programs of that check, and
+  stores no failure for it. SIGTERM and SIGHUP do the same for every `agr` command, and so does a
+  Ctrl-C while the check is just starting. Before, the check went on in the background until
+  its time limit. A program that has detached itself from the check keeps running, and nothing can be
+  ended after SIGKILL.
 - **Share one usage check across concurrent `agr` processes (#361).**
   Concurrent `agr` commands for the same agent, login, and project now share one usage check and
   reuse its final result or failure reason.
