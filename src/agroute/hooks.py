@@ -878,7 +878,7 @@ def _tool_result(payload: dict) -> object:
     if isinstance(raw, str):
         try:
             return json.loads(raw)
-        except ValueError:
+        except (ValueError, RecursionError):
             return raw
     return raw
 
