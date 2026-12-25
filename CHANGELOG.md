@@ -3,10 +3,25 @@
 ## Unreleased
 
 - **Share one usage check across concurrent `agr` processes (#361).**
-  Concurrent `agr` commands that need fresh quota for the same agent and login now wait for a
-  single in-flight check and reuse its result or failure reason instead of each running their own.
-  If the checking process exits, is killed, or exceeds the check time limit, a waiting command
-  takes over; explicit `agr usage probe` always runs a new check after any in-flight one finishes.
+  Concurrent `agr` commands that need fresh quota for the same agent and login now wait on a
+  per-(agent, login) `flock` lock and reuse the holder's fresh evidence (including newer shared
+  cache entries across repositories) or failure reason (including any stored subscription refusal,
+  without inventing an attempt count). If the lock path is not a regular file, cannot be opened,
+  or `flock` is unsupported, `agr` checks without locking; waiting longer than two seconds prints
+  one short line on stderr (not on stdout, and not from hooks or `agr tui`). Wait limits match
+  each agent's real probe timeouts times the attempt budget. `agr plan` with `hooks.pre_plan`
+  adopts stored results when it waits before probing, and explicit `agr usage probe` always runs
+  a new check after any in-flight one finishes.
+- **Name a stale subscription refusal together with the failed refresh (#360).**
+  When a stored subscription refusal becomes stale and the next refresh fails with a time-out or
+  bad exit, `agr candidates`, `agr candidates --json`, `agr usage show`, `agr plan`, and `agr tui`
+  now name the last known refusal with its age in plain words first, followed by the failed
+  refresh. Refusals cleared by a later successful check, a login change, or `agr usage clear`, as
+  well as past rate-limit resets, are not named.
+- **Link Claude subagents from the first transcript message when no hook record exists (#351).**
+  `ClaudeNativeTracker` now reads the first `user` record of `agent-<id>.jsonl` (up to 1 MB, cached
+  by file identity) and links the agent when it names one unquoted route token for a known route
+  owned by the same session.
 - **Flag cancelled routes that carry a graded observation and block reusing a cancelled route's decision (#352).**
   `agr plan` without `--replaces` now refuses to reuse a `decision_id` from a `cancelled` route
   (checking other registered stores read-only without waiting before taking the usage lock, and

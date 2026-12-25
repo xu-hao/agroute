@@ -1,6 +1,5 @@
 """Lightweight native quota and rate-limit tracking across Codex, Claude Code, and Antigravity."""
 
-import hashlib
 from contextlib import contextmanager, nullcontext, suppress
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
@@ -12,7 +11,9 @@ from pathlib import Path
 import re
 import selectors
 import shutil
+import stat
 import subprocess
+import sys
 import time
 
 from .adapters import get_adapter
@@ -638,34 +639,83 @@ def _usage_probe_lock_path(config, agent_name: str) -> Path:
     return config.state_root / name
 
 
-def _probe_wait_seconds(config, agent_name: str) -> float:
-    if agent_name == "claude" and not config.agents[agent_name]["usage_probe_cmd"]:
+CLAUDE_AUTH_CHECK_TIMEOUT_SECONDS = 5
+AGY_PLAN_PROBE_TIMEOUT_SECONDS = 6
+AGY_PLAN_STOP_TIMEOUT_SECONDS = 3
+CODEX_RPC_STOP_TIMEOUT_SECONDS = 4
+PROBE_WAIT_NOTICE_SECONDS = 2.0
+
+
+def _probe_attempt_timeout_seconds(config, agent_name: str) -> float:
+    if config.agents[agent_name]["usage_probe_cmd"]:
+        return float(PROBE_TIMEOUT_SECONDS)
+    if agent_name == "claude":
         from .adapters import CLAUDE_PROBE_TIMEOUT_SECONDS
-        return float(REFRESH_ATTEMPTS * (2 * CLAUDE_PROBE_TIMEOUT_SECONDS + PROBE_TIMEOUT_SECONDS))
-    return float(REFRESH_ATTEMPTS * PROBE_TIMEOUT_SECONDS)
+        # /usage + one-turn fallback + auth status (+ --text) + probe_plan_tier
+        return float(2 * CLAUDE_PROBE_TIMEOUT_SECONDS + 3 * CLAUDE_AUTH_CHECK_TIMEOUT_SECONDS)
+    if agent_name == "agy":
+        return float(PROBE_TIMEOUT_SECONDS + AGY_PLAN_PROBE_TIMEOUT_SECONDS + AGY_PLAN_STOP_TIMEOUT_SECONDS)
+    if agent_name == "codex":
+        return float(PROBE_TIMEOUT_SECONDS + CODEX_RPC_STOP_TIMEOUT_SECONDS)
+    return float(PROBE_TIMEOUT_SECONDS)
+
+
+def _probe_wait_seconds(config, agent_name: str) -> float:
+    return float(REFRESH_ATTEMPTS * _probe_attempt_timeout_seconds(config, agent_name))
+
+
+def _open_usage_probe_lock(lock_path: Path):
+    """Open a regular lock file without blocking on FIFOs or devices, or return None if unavailable."""
+    try:
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+    except OSError:
+        if not lock_path.exists():
+            return None
+    base_flags = os.O_NONBLOCK | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR | base_flags, 0o666)
+    except OSError:
+        try:
+            fd = os.open(lock_path, os.O_RDONLY | base_flags)
+        except OSError:
+            return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return None
+        return os.fdopen(fd, "rb")
+    except OSError:
+        with suppress(OSError):
+            os.close(fd)
+        return None
+
+
+def _emit_wait_notice(agent_name: str) -> None:
+    with suppress(OSError, ValueError):
+        if sys.stderr is not None:
+            sys.stderr.write(f"agroute: waiting for another {agent_name} usage check\n")
+            sys.stderr.flush()
 
 
 @contextmanager
-def _usage_probe_locked(config, agent_name: str):
+def _usage_probe_locked(config, agent_name: str, *, notify_wait: bool = True):
     lock_path = _usage_probe_lock_path(config, agent_name)
-    try:
-        lock_path.parent.mkdir(parents=True, exist_ok=True)
-        handle = lock_path.open("a+b")
-    except OSError:
-        if lock_path.exists():
-            try:
-                handle = lock_path.open("rb")
-            except OSError:
-                yield
-                return
-        else:
-            yield
-            return
+    handle = _open_usage_probe_lock(lock_path)
+    if handle is None:
+        yield
+        return
+    should_notify = notify_wait and os.environ.get("AGROUTE_IN_PRE_PLAN") != "1"
     with handle:
-        cm = locked(handle, lock_path, seconds=_probe_wait_seconds(config, agent_name))
+        cm = locked(
+            handle,
+            lock_path,
+            seconds=_probe_wait_seconds(config, agent_name),
+            on_wait=(lambda: _emit_wait_notice(agent_name)) if should_notify else None,
+            notify_after=PROBE_WAIT_NOTICE_SECONDS if should_notify else None,
+        )
         try:
             cm.__enter__()
-        except LockTimeoutError:
+        except (LockTimeoutError, OSError):
             yield
             return
         try:
@@ -680,6 +730,25 @@ def _format_probe_incident(name: str, attempt_count: int, detail: object) -> str
         f"{name} quota refresh infrastructure incident after {attempt_count} {label}: "
         f"{detail}; retry with agr usage probe --agent {name}"
     )
+
+
+def _shared_probe_failure_reason(name: str, state: dict, prior_failed_at, now_dt) -> str | None:
+    """Return a failure reason if another holder recorded a new probe failure while we waited."""
+    probe_info = state.get("probe") or {}
+    failed_at = probe_info.get("failed_at")
+    if failed_at is None or failed_at == prior_failed_at:
+        return None
+    auth_info = state.get("auth") or {}
+    if isinstance(auth_info, dict) and auth_info.get("status"):
+        return (
+            f"{name} authentication unavailable: "
+            f"{auth_info.get('error') or probe_info.get('error', 'unknown error')}"
+        )
+    stored = format_stored_refusal_status_reason(name, state, now_dt)
+    if stored is not None:
+        return stored
+    detail = f"{name} quota refresh infrastructure incident ({probe_info.get('error') or 'usage probe failed'}); retry with agr usage probe --agent {name}"
+    return format_refresh_failure_reason(name, state, now_dt, detail)
 
 
 def _read_shared_probe_cache(agent_name: str) -> dict:
@@ -1008,6 +1077,31 @@ def _read_reconciled_store(config, raw_store=None, *, now_dt=None):
                         )
                     ):
                         ag["auth"] = cached_auth
+            elif cached:
+                cached_clean = _without_replaced(ag, cached, cfg, now_dt)
+                local_auth = ag.get("auth") or {}
+                local_avail = ag.get("availability") or {}
+                local_block_time = _order_time(
+                    ag,
+                    _latest(
+                        local_auth.get("observed_at") if local_auth.get("status") else None,
+                        local_avail.get("observed_at") if local_avail.get("status") == "rejected" else None,
+                    ),
+                )
+                for key, win in _patch_windows(cached_clean):
+                    validated = _validate_window(win, f"cached.claude.{key}")
+                    previous = _get_window(ag, key)
+                    prev_obs = previous.get("observed_at")
+                    new_obs = validated.get("observed_at")
+                    if not new_obs:
+                        continue
+                    if prev_obs and parse_timestamp(new_obs) <= parse_timestamp(prev_obs):
+                        continue
+                    if local_block_time and parse_timestamp(new_obs) <= parse_timestamp(local_block_time):
+                        continue
+                    if key == "availability" and local_avail.get("status") == "rejected" and validated.get("status") != "rejected":
+                        continue
+                    _put_window(ag, key, _merge_window(previous, validated))
             for key, win in _patch_windows(patch):
                 _put_window(ag, key, _merge_window(_get_window(ag, key), win))
             _reconcile_claude_access(ag)
@@ -1282,6 +1376,43 @@ def _access_failure_reason(agent, state):
     if reason is None and state.get("detected_plan") == FREE_PLAN:
         reason = f"free plan, no subscription: {agent} reports the plan '{FREE_PLAN}'"
     return reason
+
+
+def _format_age_words(seconds: float) -> str:
+    secs = max(0, int(seconds))
+    if secs < 60:
+        return f"{secs} second{'s' if secs != 1 else ''} ago"
+    if secs < 3600:
+        mins = secs // 60
+        return f"{mins} minute{'s' if mins != 1 else ''} ago"
+    if secs < 86400:
+        hours = secs // 3600
+        return f"{hours} hour{'s' if hours != 1 else ''} ago"
+    days = secs // 86400
+    return f"{days} day{'s' if days != 1 else ''} ago"
+
+
+def format_refresh_failure_reason(agent: str, state: dict, now_dt: datetime, refresh_detail: str) -> str:
+    """Prefix a failed refresh detail with any stored subscription refusal and its age in plain words."""
+    avail = state.get("availability") if isinstance(state, dict) else None
+    if isinstance(avail, dict) and avail.get("status") == "rejected":
+        reset_at = avail.get("reset_at")
+        if reset_at and now_dt >= parse_timestamp(reset_at):
+            return refresh_detail
+        observed = avail.get("observed_at") or state.get("updated_at")
+        age = _format_age_words((now_dt - parse_timestamp(observed)).total_seconds()) if observed else "previously"
+        text = avail.get("error") or (f"{agent} access rejected until {reset_at}" if reset_at else f"{agent} access rejected")
+        return f"{agent} subscription refused {age}: {text}; {refresh_detail}"
+    return refresh_detail
+
+
+def format_stored_refusal_status_reason(agent: str, state: dict, now_dt: datetime) -> str | None:
+    """Return the combined refusal and failed-refresh reason for usage_status when a probe failed."""
+    probe_reason = _probe_failure_reason(state)
+    if not probe_reason:
+        return None
+    detail = f"{agent} quota refresh infrastructure incident ({probe_reason}); retry with agr usage probe --agent {agent}"
+    return format_refresh_failure_reason(agent, state, now_dt, detail)
 
 
 def usage_warnings(agent, state, cfg, now_dt):
@@ -1703,6 +1834,15 @@ class PendingUsageRefresh:
         self.probes = []
         self.cache_agents = set()
         self.targets = []
+        self.has_updates = False
+
+    def reload_if_unmodified(self, config, now_dt=None):
+        """Adopt what another process wrote while waiting, as long as we hold no updates of our own."""
+        if self.has_updates:
+            return
+        self.baseline = _read_raw_store(config)
+        self.store, self.dirty = _read_reconciled_store(config, self.baseline, now_dt=now_dt)
+        self.reservations = read_reservations(config)
 
     def commit_locked(self, config, now_dt):
         from .calibration import record_usage_calibration_snapshot
@@ -1731,6 +1871,16 @@ def _usage_update(config, now_dt, pending_refresh, *, probed=None):
         yield store
 
 
+def _needs_usage_refresh(name, state, cfg, now_dt, *, is_host=False, attempts_made=0):
+    """Return `(needs_probe, scoped_only)` for `ensure_fresh_usage`, using the same rule before and under the lock."""
+    if not cfg["enabled"] or _fresh_global_block(state, cfg, now_dt, agent_name=name):
+        return False, False
+    if attempts_made == 0:
+        reason, only_scoped = _refresh_trigger(name, state, cfg, now_dt, is_host=is_host)
+        return reason is not None, only_scoped
+    return routing_freshness_reason(state, cfg, now_dt, agent_name=name, is_host=is_host) is not None, False
+
+
 def ensure_fresh_usage(config, targets, *, host=None, now=None, pending_refresh=None):
     """Refresh routing inputs with one retry, isolating per-bucket and infrastructure failures."""
     def current_store():
@@ -1747,16 +1897,11 @@ def ensure_fresh_usage(config, targets, *, host=None, now=None, pending_refresh=
         for name in names:
             cfg, state = config.agents[name], store["agents"][name]
             is_host = name == host
-            if not cfg["enabled"] or _fresh_global_block(state, cfg, now_dt, agent_name=name):
-                failures.pop(name, None)
-                continue
-            if attempts[name] == 0:
-                reason, only_scoped = _refresh_trigger(name, state, cfg, now_dt, is_host=is_host)
-                needs_probe = reason is not None
-                if only_scoped:
-                    scoped_only.add(name)
-            else:
-                needs_probe = routing_freshness_reason(state, cfg, now_dt, agent_name=name, is_host=is_host) is not None
+            needs_probe, only_scoped = _needs_usage_refresh(
+                name, state, cfg, now_dt, is_host=is_host, attempts_made=attempts[name]
+            )
+            if attempts[name] == 0 and only_scoped:
+                scoped_only.add(name)
             if not needs_probe:
                 failures.pop(name, None)
             else:
@@ -1771,36 +1916,44 @@ def ensure_fresh_usage(config, targets, *, host=None, now=None, pending_refresh=
                         continue
                     exc = AgRouteError(f"usage probe: refresh budget exhausted with {reason}")
                     _record_probe_failure(config, name, exc, now, pending_refresh=pending_refresh)
-                    failures[name] = (f"{name} quota refresh infrastructure incident after {REFRESH_ATTEMPTS} attempts: "
-                                      f"{exc}; retry with agr usage probe --agent {name}")
+                    failures[name] = format_refresh_failure_reason(
+                        name,
+                        store["agents"][name],
+                        now_dt,
+                        f"{name} quota refresh infrastructure incident after {REFRESH_ATTEMPTS} attempts: "
+                        f"{exc}; retry with agr usage probe --agent {name}",
+                    )
             break
+        made_progress = False
         for name in pending:
             if attempts[name] >= REFRESH_ATTEMPTS:
                 continue
             cfg = config.agents[name]
+            attempts_before = attempts[name]
             prior_failed_at = (store["agents"][name].get("probe") or {}).get("failed_at")
             with _usage_probe_locked(config, name):
-                store = current_store()
                 now_dt = _now_utc(now)
+                if pending_refresh is not None:
+                    pending_refresh.reload_if_unmodified(config, now_dt)
+                store = current_store()
                 state = store["agents"][name]
-                if routing_freshness_reason(state, cfg, now_dt, agent_name=name, is_host=(name == host)) is None:
+                needs_probe, only_scoped = _needs_usage_refresh(
+                    name, state, cfg, now_dt, is_host=(name == host), attempts_made=attempts[name]
+                )
+                if not needs_probe:
                     failures.pop(name, None)
                     continue
-                probe_info = state.get("probe") or {}
-                failed_at_raw = probe_info.get("failed_at")
-                if attempts[name] == 0 and failed_at_raw is not None and failed_at_raw != prior_failed_at:
-                    attempts[name] = REFRESH_ATTEMPTS
-                    auth_info = state.get("auth") or {}
-                    if isinstance(auth_info, dict) and auth_info.get("status"):
-                        failures[name] = (
-                            f"{name} authentication unavailable: "
-                            f"{auth_info.get('error') or probe_info.get('error', 'unknown error')}"
-                        )
+                if attempts[name] == 0:
+                    if only_scoped:
+                        scoped_only.add(name)
                     else:
-                        failures[name] = _format_probe_incident(
-                            name, REFRESH_ATTEMPTS, probe_info.get("error") or "usage probe failed"
-                        )
-                    continue
+                        scoped_only.discard(name)
+                    shared_failure = _shared_probe_failure_reason(name, state, prior_failed_at, now_dt)
+                    if shared_failure is not None:
+                        attempts[name] = REFRESH_ATTEMPTS
+                        failures[name] = shared_failure
+                        made_progress = True
+                        continue
                 while attempts[name] < REFRESH_ATTEMPTS:
                     attempts[name] += 1
                     # Only the first attempt can be an optional-scope refresh; a later one is owed to a mandatory window.
@@ -1836,20 +1989,34 @@ def ensure_fresh_usage(config, targets, *, host=None, now=None, pending_refresh=
                                 failures.pop(name, None)
                                 break
                         _record_probe_failure(config, name, exc, now, pending_refresh=pending_refresh)
-                        failures[name] = _format_probe_incident(name, attempt_count, exc)
+                        failures[name] = format_refresh_failure_reason(
+                            name,
+                            current_store()["agents"][name],
+                            _now_utc(now),
+                            _format_probe_incident(name, attempt_count, exc),
+                        )
                     except AgRouteError as exc:
                         if contained and not probed:
                             # `probe_usage` recorded a scoped failure; the shared windows stay fresh and usable.
                             failures.pop(name, None)
                             break
                         _record_probe_failure(config, name, exc, now, pending_refresh=pending_refresh)
-                        failures[name] = _format_probe_incident(name, attempts[name], exc)
+                        failures[name] = format_refresh_failure_reason(
+                            name,
+                            current_store()["agents"][name],
+                            _now_utc(now),
+                            _format_probe_incident(name, attempts[name], exc),
+                        )
                     else:
                         failures.pop(name, None)
                         break
+            if attempts[name] > attempts_before:
+                made_progress = True
         # Another provider's probe may cross this provider's reset or age
         # boundary. Recheck everyone without renewing any attempt budget.
         store = current_store()
+        if not made_progress:
+            break
     final_store = current_store()
     if pending_refresh is not None:
         pending_refresh.targets = names
@@ -3841,6 +4008,7 @@ def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pendin
         store["agents"][agent] = current
         if pending_refresh is not None:
             pending_refresh.dirty = True
+            pending_refresh.has_updates = True
             pending_refresh.probes.append((agent, patch))
             pending_refresh.cache_agents.add(agent)
             return state_for_output(effective_agent_state(current, now_dt))
@@ -3983,6 +4151,7 @@ def _record_probe_failure(config, name, exc, now, *, pending_refresh=None, conta
             probe["warnings"] = [*(w for w in probe.get("warnings", []) if not w.startswith(prefix)), warning]
             if pending_refresh is not None:
                 pending_refresh.dirty = True
+                pending_refresh.has_updates = True
             else:
                 write_store(config, store)
                 if share:
@@ -4004,6 +4173,7 @@ def _record_probe_failure(config, name, exc, now, *, pending_refresh=None, conta
             ag["auth"] = auth_entry
         if pending_refresh is not None:
             pending_refresh.dirty = True
+            pending_refresh.has_updates = True
             return
         write_store(config, store)
         if share:

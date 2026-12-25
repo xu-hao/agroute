@@ -814,12 +814,23 @@ while sibling buckets in the same report still apply. A
 partial or failed report keeps existing valid tiers. `agr usage clear` (with `--agent X`
 or across all agents) also removes the cleared agent entries from the shared live usage cache
 (`$XDG_DATA_HOME/agroute/live_usage_cache.json`). Concurrent `agr` commands that need fresh
-usage for the same agent and login serialize on a per-agent `flock` lock alongside the shared live
-usage cache (or in `state_root` when the shared cache is disabled); waiting callers reuse the
-resulting fresh evidence or failure reason, while explicit `agr usage probe` always runs a new
-check after any in-flight probe finishes. If a holding process hangs past the wait limit, waiting
-callers time out and take over (which can run more than one check if multiple waiters wake at
-once).
+usage for the same agent and login serialize on a per-(agent, login) `flock` lock alongside the
+shared live usage cache (or in `state_root` when the shared cache is disabled); if the lock path
+is not a regular file (such as a FIFO or device), cannot be opened, or the filesystem does not
+support `flock`, `agr` runs the check without locking. Waiting callers re-read the store and
+shared live usage cache after acquiring the lock and reuse fresh evidence or a newly recorded
+failure reason (including any stored subscription refusal and the holder's failure detail without
+guessing an attempt count); explicit `agr usage probe` always runs a new check after any in-flight
+probe finishes. Waiting longer than two seconds emits one short line on stderr (never on stdout,
+and not from hooks or `agr tui`). The wait limit matches each agent's probe bounds times the
+attempt budget (270 seconds for built-in Claude, 48 seconds for built-in Antigravity, 38 seconds
+for built-in Codex, and 30 seconds for a custom `usage_probe_cmd`). If a holding process hangs
+past the wait limit, waiting callers time out and take over (which can run more than one check if
+multiple waiters wake at once). When `agr plan` with `hooks.pre_plan` waits for another command's
+check before recording any probe updates of its own, it adopts what that command stored; if
+`agr plan` probes first and holds its result pending `hooks.pre_plan`, a concurrent command that
+writes `usage.json` before admission completes can still cause `agr plan` to fail with
+`plan: quota state changed during pre_plan admission; retry planning`.
 
 A refresh has at most two attempts, each bounded to 15 seconds for a custom `usage_probe_cmd`,
 Codex RPC, or Antigravity `/usage` probe; the built-in Claude `/usage` probe and the Claude
@@ -857,7 +868,9 @@ satisfy this even when every configured candidate consumes the stale scope: rout
 candidate from that provider, each excluded for its own window, but records no provider incident. If a
 contained refresh fails, it records `probe.attempted_at` and a `probe.warnings` entry, leaves
 `probe.failed_at` unset, and the stale scope excludes only the candidates that consume it. Quota evidence
-newer than that attempt removes the warning. A failed refresh of a mandatory window remains an infrastructure incident. Claude evidence newer
+newer than that attempt removes the warning. A failed refresh of a mandatory window remains an infrastructure incident; if a stored
+subscription refusal is still present (not cleared or expired), the reason names that refusal and
+its age first, followed by the failed refresh. Claude evidence newer
 than a failed probe (an ingested or transcript `rate_limit_event`, or a successful probe) clears that
 failure record, so a stale scoped window cannot keep it alive.
 
@@ -1028,7 +1041,8 @@ seconds without having printed usable output fails the probe, naming both reason
 printed before a timeout is used (for `/usage`, only when it is a refusal or carries evidence for
 both shared windows; otherwise the one-turn call runs). After a `/usage` timeout, the refresh stops after
 that first pass (whether the one-turn call failed or was skipped for a non-`claude.ai` login);
-after a null report, the usual two-attempt budget and infrastructure incident apply. An API-key
+after a null report, the usual two-attempt budget and infrastructure incident apply (with any stored
+unexpired subscription refusal and its age named first). An API-key
 login, which would be billed for the call and has no subscription windows, and any other
 authentication method keep failing without the call. `usageScopes` entries carry
 opaque identifiers and are not mapped to models, so per-model windows come only from a `/usage`
@@ -2221,7 +2235,8 @@ verified and model-reported counts:
 ### Claude Code native subagents (`Agent` tool)
 
 Claude Code `Agent` subagents are tracked from runtime-emitted hooks and runtime-written
-session state, never from model text. Every signal becomes an `agroute-agent-event-v1` record
+session state. The only model-written text they read is the route line in the first message of a
+subagent (see the table below). Every signal becomes an `agroute-agent-event-v1` record
 (`host = "claude"`, `agent_id`, `owner_session_id`, `event` = `started` or `ended`, `reason`
 = `completed`, `killed`, `failed` or `owner_gone`, `source`, `at`, `route_id`, `model`) in
 the owning repository's `<state_root>/routes.sqlite3` (the repository holding the `route_id`
@@ -2244,6 +2259,7 @@ counting never requires).
 | `SubagentStop` for internal side agents (empty `agent_type`) | Yes | Ignored. |
 | `SubagentStop` after `TaskStop` | Not documented | Not relied on; `TaskStop` ends the agent. |
 | `<projects>/<project>/<session>/subagents/agent-<id>.meta.json` with `toolUseId`, `model`, `finished` | No (measured on Claude Code 2.1.340) | Read by `scan`: `finished: true` is `ended`/`completed` (`state:subagent-meta`, stamped with the file's modified time). |
+| First `user` record of `<projects>/<project>/<session>/subagents/agent-<id>.jsonl` (read once per file identity, up to 1 MB) | No (same) | Read by `scan`: links the agent when it names one unquoted `agroute-route: route-<12 hex>` token, the route is known, and its owner session matches. A hook record that names a route takes precedence. |
 | The runtime's task-notification record in the parent transcript `<session>.jsonl`, written either as a `user` record (dequeued between turns) with string content, or as an `attachment` record (`attachment.type = "queued_command"`, `commandMode = "task-notification"`, text in `prompt`, absorbed mid-turn), both with `origin = {kind: "task-notification", producer: "session-task"}`; the text holds `<task-id>`, `<tool-use-id>` and `<status>` | No (same) | Read by `scan`: `completed`, `killed` or `failed` ends the agent at the record `timestamp` (`state:task-notification`). Only the envelope header before `<summary>` or `<result>` is parsed, because `<result>` is the subagent's own output. The same text in assistant messages, tool results, queue echoes or other records is ignored. |
 | Open handle on `<tasks_root>/<project>/<session>/tasks` (default `$TMPDIR/claude-<uid>`) per live `claude` process, read through `/proc/<pid>/fd` | No (same) | Read by `scan`: a session no live `claude` process holds ends its agents with `ended`/`owner_gone` (`process`). When a live process holds the session, an agent whose newest runtime file (`agent-<id>.meta.json` or `agent-<id>.jsonl` in the same `subagents` directory) was written before that process started also ends with `owner_gone`. A subagent cannot outlive the process that started it, and a killed process records no end. A subagent the live process started or resumed has a newer file and stays running. With several holders, the earliest start counts. |
 
