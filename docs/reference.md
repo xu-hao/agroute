@@ -726,7 +726,18 @@ candidate cells with the fields supported by the current `howhard` candidate con
 (native-quota-tracking)=
 ## Native quota and rate-limit tracking
 
-`agroute` tracks pre-task subscription quota windows in `<state_root>/usage.json`:
+`agroute` tracks pre-task subscription quota windows in `<state_root>/usage.json` (and shares
+recent checks in `$XDG_DATA_HOME/agroute/live_usage_cache.json`). One login is an agent and
+its resolved configuration directory: `CLAUDE_CONFIG_DIR` or `~/.claude` for `claude`,
+`CODEX_HOME` or `~/.codex` for `codex`, and a single login for `agy`. The default login of
+an agent (variable unset, or resolving to `~/.claude` or `~/.codex`; always for `agy`) uses
+`usage.json` and `live_usage_cache.json`; any other login keeps only that agent in
+`<state_root>/usage-<agent>-<key>.json` and `$XDG_DATA_HOME/agroute/live_usage_cache-<agent>-<key>.json`
+(where `<key>` is a 12-character SHA-256 hash of the resolved directory, shown as `login_key`
+in `agr usage show` only for non-default logins). When a login file is written, other login
+files not modified for 30 days are deleted; nothing else is cleaned. An older `agr` (0.17.0)
+running at the same time with a second login still writes into the common `usage.json` and
+`live_usage_cache.json` files. Each agent's state records:
 
 - `session_5h`: 5-hour rolling session window (`used_pct` in `0.0..100.0`, `reset_at` ISO-8601 UTC).
 - `weekly_7d`: 7-day rolling weekly window (`used_pct` in `0.0..100.0`, `reset_at` ISO-8601 UTC).
@@ -816,11 +827,12 @@ reset is counted from the time of the ingest, or from `--now`.
 Individual malformed buckets or rows are isolated as `status = "invalid"` with `probe.warnings`
 while sibling buckets in the same report still apply. A
 partial or failed report keeps existing valid tiers. `agr usage clear` (with `--agent X`
-or across all agents) also removes the cleared agent entries from the shared live usage cache
-(`$XDG_DATA_HOME/agroute/live_usage_cache.json`).
+or across all agents) also removes the cleared entries from the current login's store and
+shared live usage cache (`$XDG_DATA_HOME/agroute/live_usage_cache.json` or
+`live_usage_cache-<agent>-<key>.json`).
 
-Concurrent `agr` commands for the same agent, login, and project share one usage check using
-mode `0600` `flock` lock files next to `live_usage_cache.json`. Waiters poll without holding
+Concurrent `agr` commands for the same agent and login share one usage check across projects
+using mode `0600` `flock` lock files next to `live_usage_cache.json`. Waiters poll without holding
 any lock and reuse fresh evidence or a final failure record as soon as a holder finishes, printing
 one short notice on stderr after waiting longer than two seconds (never on stdout, and not from
 hooks or `agr tui`). A failure caused by the settings of the other command is shared too. If the
@@ -828,7 +840,7 @@ holder is killed, fails before finishing, or hangs past the wait limit (the sum 
 agents' probe bounds plus 10 seconds), waiters make their own check. Without a shared cache or
 when a lock file cannot be opened for writing or is not a regular file, each command checks
 without locking. Explicit `agr usage probe` waits for any in-flight check and always runs a new
-one afterward, and separate projects do not wait for each other. The small lock files stay after
+one afterward, and separate logins do not wait for each other. The small lock files stay after
 commands finish.
 
 A refresh has at most two attempts, each bounded to 15 seconds for a custom `usage_probe_cmd`,
@@ -877,7 +889,7 @@ exclusions. Probe failure metadata is persisted without advancing quota evidence
 success without recognized current quota or availability evidence is not a successful probe; old
 cached evidence cannot become a fresh probe result. `usage show` and
 history remain inspectable without starting a probe. Reads reconcile timestamped Codex session
-windows and Codex or Antigravity shared-cache windows individually with local evidence,
+windows and same-login shared-cache windows (including Claude) individually with local evidence,
 retaining newer local measurements and the local probe record. Expiry and supersession of individual
 rejections continue to follow the rules below.
 

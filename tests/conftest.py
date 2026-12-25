@@ -44,6 +44,8 @@ def isolated_env(monkeypatch, tmp_path, tmp_path_factory, request):
     work_cwd = tmp_path / "cwd"
     work_cwd.mkdir(parents=True, exist_ok=True)
     monkeypatch.chdir(work_cwd)
+    home = tmp_path_factory.mktemp("home")
+    monkeypatch.setenv("HOME", str(home))
     monkeypatch.delenv("AGROUTE_STATE_DIR", raising=False)
     monkeypatch.delenv("AGROUTE_USER_CONFIG", raising=False)
     # A suite run from inside an agent session must not inherit that session's identity:
@@ -66,6 +68,7 @@ def isolated_env(monkeypatch, tmp_path, tmp_path_factory, request):
 
     codex_home = tmp_path / "codex-home"
     codex_home.mkdir(parents=True, exist_ok=True)
+    (home / ".codex").symlink_to(codex_home)
     (codex_home / "models_cache.json").write_text(
         json.dumps(
             {
@@ -129,6 +132,7 @@ def isolated_env(monkeypatch, tmp_path, tmp_path_factory, request):
         encoding="utf-8",
     )
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude_home))
+    (home / ".claude").symlink_to(claude_home)
 
     spool_dir = tmp_path / "agroute-spool"
     spool_dir.mkdir(parents=True, exist_ok=True)

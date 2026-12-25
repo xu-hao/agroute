@@ -21,7 +21,7 @@ import uuid
 
 from . import usage_process
 from .adapters import get_adapter
-from .files import atomic_write, locked, parse_json, read_regular, spool_root
+from .files import atomic_write, locked, parse_json, read_regular, resolve_path, spool_root
 from .source_reads import file_stamp, kept
 from .route_store import append_route_records, read_reservation_snapshot
 from .state import StoreWriteError, _is_writable_dir, check, claim, identity_locked, store_write_error
@@ -182,15 +182,19 @@ def _validate_auth(raw, where):
     return result
 
 
-def _validate_store_payload(payload):
+def _validate_store_payload(payload, *, agent: str | None = None):
     table(payload, "usage store")
     keys(payload, ["format", "agents"], where="usage store")
     if payload["format"] != USAGE_STORE_FORMAT:
         raise AgRouteError(f"usage store: unsupported format {payload['format']!r}")
     agents_obj = table(payload["agents"], "usage store.agents")
-    valid_agents = registered_agents()
-    extra_agents = tuple(name for name in valid_agents if name not in AGENTS)
-    keys(agents_obj, AGENTS, optional=extra_agents, where="usage store.agents")
+    if agent is None:
+        valid_agents = registered_agents()
+        extra_agents = tuple(name for name in valid_agents if name not in AGENTS)
+        keys(agents_obj, AGENTS, optional=extra_agents, where="usage store.agents")
+    else:
+        valid_agents = (agent,)
+        keys(agents_obj, [agent], where="usage store.agents")
     normalized = {"format": USAGE_STORE_FORMAT, "agents": {}}
     for name in valid_agents:
         where = f"usage store.agents.{name}"
@@ -638,17 +642,54 @@ PROBE_WAIT_NOTICE_SECONDS = 2.0
 PROBE_WAIT_BUFFER_SECONDS = 10.0
 
 
-def _agent_login_key(config, agent_name: str) -> str:
-    from .discovery import _codex_home
+_LOGIN_FILE_TTL_SECONDS = 30 * 86400
+_USAGE_LOGIN_RE = re.compile(r"^usage-[a-z0-9_-]+-[0-9a-f]{12}\.json$")
+_CACHE_LOGIN_RE = re.compile(r"^live_usage_cache-[a-z0-9_-]+-[0-9a-f]{12}\.json$")
+
+
+def _agent_login_key(agent_name: str, *, always: bool = False) -> str | None:
+    from .discovery import _claude_home, _codex_home
 
     if agent_name == "claude":
-        login = os.environ.get("CLAUDE_CONFIG_DIR") or str(Path.home() / ".claude")
+        home = _claude_home()
+        if not always:
+            if not os.environ.get("CLAUDE_CONFIG_DIR"):
+                return None
+            if home == resolve_path(Path.home() / ".claude", "Claude home", denied_ok=True):
+                return None
     elif agent_name == "codex":
-        login = str(_codex_home())
+        home = _codex_home()
+        if not always:
+            if not os.environ.get("CODEX_HOME"):
+                return None
+            if home == resolve_path(Path.home() / ".codex", "Codex home", denied_ok=True):
+                return None
     else:
-        login = agent_name
-    raw = f"{login}\0{config.state_root.resolve()}"
-    return hashlib.sha256(os.fsencode(raw)).hexdigest()[:12]
+        return hashlib.sha256(agent_name.encode("utf-8")).hexdigest()[:12] if always else None
+    return hashlib.sha256(os.fsencode(home)).hexdigest()[:12]
+
+
+def _agent_usage_paths(config, agent_name: str) -> tuple[Path | None, Path | None]:
+    key = _agent_login_key(agent_name)
+    cache_path = _live_usage_cache_file()
+    if key is None:
+        return (config.state_root / "usage.json" if config is not None else None), cache_path
+    return (
+        (config.state_root / f"usage-{agent_name}-{key}.json" if config is not None else None),
+        (cache_path.parent / f"live_usage_cache-{agent_name}-{key}.json" if cache_path is not None else None),
+    )
+
+
+def _prune_old_login_files(directory: Path, pattern: re.Pattern[str], keep_name: str) -> None:
+    cutoff = time.time() - _LOGIN_FILE_TTL_SECONDS
+    with suppress(OSError):
+        for entry in os.scandir(directory):
+            if entry.name == keep_name or not pattern.fullmatch(entry.name):
+                continue
+            with suppress(OSError):
+                st = entry.stat(follow_symlinks=False)
+                if stat.S_ISREG(st.st_mode) and st.st_mtime < cutoff:
+                    os.unlink(entry.path)
 
 
 def _usage_probe_lock_path(config, agent_name: str) -> Path | None:
@@ -656,7 +697,7 @@ def _usage_probe_lock_path(config, agent_name: str) -> Path | None:
         cache_path = _live_usage_cache_file()
         if cache_path is None:
             return None
-        return cache_path.parent / f"usage_probe_{agent_name}_{_agent_login_key(config, agent_name)}.lock"
+        return cache_path.parent / f"usage_probe_{agent_name}_{_agent_login_key(agent_name, always=True)}.lock"
     except (OSError, RuntimeError, ValueError, AgRouteError):  # an unusable folder: check without the lock
         return None
 
@@ -871,7 +912,7 @@ def _acquire_usage_probe_locks(
 
 
 def _read_shared_probe_cache(agent_name: str) -> dict:
-    cache_path = _live_usage_cache_file()
+    _, cache_path = _agent_usage_paths(None, agent_name)
     if cache_path is None or not os.path.isfile(cache_path):
         return {}
     try:
@@ -902,7 +943,7 @@ def _read_shared_probe_cache(agent_name: str) -> dict:
 
 
 def _write_shared_probe_cache(agent_name: str, state: dict) -> None:
-    cache_path = _live_usage_cache_file()
+    _, cache_path = _agent_usage_paths(None, agent_name)
     if cache_path is None:
         return
     try:
@@ -924,24 +965,28 @@ def _write_shared_probe_cache(agent_name: str, state: dict) -> None:
         agents_map[agent_name] = cached
         existing["agents"] = agents_map
         atomic_write(cache_path, json.dumps(existing, indent=2, sort_keys=True) + "\n")
+        _prune_old_login_files(cache_path.parent, _CACHE_LOGIN_RE, cache_path.name)
     except OSError:
         pass
 
 
 def _clear_shared_probe_cache(agent_names) -> None:
-    cache_path = _live_usage_cache_file()
-    if cache_path is None or not cache_path.is_file():
-        return
-    try:
-        existing = json.loads(cache_path.read_text(encoding="utf-8"))
-    except (OSError, ValueError):
-        return
-    agents_map = existing.get("agents") if isinstance(existing, dict) else None
-    if not isinstance(agents_map, dict) or not any(name in agents_map for name in agent_names):
-        return
+    by_path: dict[Path, list[str]] = {}
     for name in agent_names:
-        agents_map.pop(name, None)
-    atomic_write(cache_path, json.dumps(existing, indent=2, sort_keys=True) + "\n")
+        _, cache_path = _agent_usage_paths(None, name)
+        if cache_path is not None and cache_path.is_file():
+            by_path.setdefault(cache_path, []).append(name)
+    for cache_path, names in by_path.items():
+        try:
+            existing = json.loads(cache_path.read_text(encoding="utf-8"))
+        except (OSError, ValueError):
+            continue
+        agents_map = existing.get("agents") if isinstance(existing, dict) else None
+        if not isinstance(agents_map, dict) or not any(name in agents_map for name in names):
+            continue
+        for name in names:
+            agents_map.pop(name, None)
+        atomic_write(cache_path, json.dumps(existing, indent=2, sort_keys=True) + "\n")
 
 
 def discover_live_usage_patch(agent_name: str, now_dt=None) -> dict:
@@ -954,16 +999,25 @@ def discover_live_usage_patch(agent_name: str, now_dt=None) -> dict:
         return _read_shared_probe_cache(agent_name)
 
 
-def _read_raw_store(config):
-    check(config)
-    path = config.state_root / "usage.json"
+def _read_usage_file(path: Path, *, agent: str | None = None) -> dict:
     if not path.exists():
-        return _empty_store()
+        return _empty_store() if agent is None else {"format": USAGE_STORE_FORMAT, "agents": {agent: _empty_agent_state()}}
     try:
         raw = parse_json(read_regular(path))
     except (OSError, ValueError) as exc:
         raise AgRouteError(f"usage store: invalid JSON at {path}: {exc}") from exc
-    return _validate_store_payload(raw)
+    return _validate_store_payload(raw, agent=agent)
+
+
+def _read_raw_store(config):
+    check(config)
+    common_path = config.state_root / "usage.json"
+    store = _read_usage_file(common_path)
+    for name in registered_agents():
+        login_path, _ = _agent_usage_paths(config, name)
+        if login_path is not None and login_path != common_path:
+            store["agents"][name] = _read_usage_file(login_path, agent=name)["agents"][name]
+    return store
 
 
 def read_store(config, now_dt=None):
@@ -1166,10 +1220,20 @@ def _read_reconciled_store(config, raw_store=None, *, now_dt=None):
             late = [patch.pop("_late", {}), _read_shared_probe_cache(name)]
             patch = _without_replaced(ag, patch, cfg, now_dt)
             cached = _without_future(late[1], now_dt)
-            # A cache is fallback data, never a new successful probe.
+            for key, win in _patch_windows(_without_replaced(ag, cached, cfg, now_dt)):
+                validated = _validate_window(win, f"cached.claude.{key}")
+                previous = _get_window(ag, key)
+                prev_obs, new_obs = previous.get("observed_at"), validated.get("observed_at")
+                if not new_obs and (_window_has_evidence(previous) or ag["updated_at"]):
+                    continue
+                if prev_obs and new_obs and parse_timestamp(new_obs) <= parse_timestamp(prev_obs):
+                    continue
+                _put_window(ag, key, _merge_window(previous, validated))
+                if ag["source"] is None:
+                    ag["source"] = "discovered"
+            cached_auth = _validate_auth(cached.get("auth", {}), "cached.claude.auth") if cached else {}
             if ag["updated_at"] is None and not patch:
                 if cached:
-                    cached_auth = _validate_auth(cached.get("auth", {}), "cached.claude.auth")
                     local_auth = ag.get("auth") or {}
                     local_fail = ag.get("probe", {}).get("failed_at")
                     cached_success = (cached.get("probe") or {}).get("succeeded_at") or cached.get("updated_at")
@@ -1179,8 +1243,6 @@ def _read_reconciled_store(config, raw_store=None, *, now_dt=None):
                         and not cached_auth.get("status")
                         and parse_timestamp(cached_success) > parse_timestamp(local_block_time)
                     ):
-                        for key, win in _patch_windows(cached):
-                            _put_window(ag, key, _validate_window(win, f"cached.claude.{key}"))
                         for key in ("updated_at", "source", "rate_limited", "cooldown_until", "probe", "detected_plan", "plan_reported_at", "auth"):
                             if key in cached:
                                 ag[key] = deepcopy(cached[key])
@@ -1196,8 +1258,51 @@ def _read_reconciled_store(config, raw_store=None, *, now_dt=None):
                         )
                     ):
                         ag["auth"] = cached_auth
+            elif cached:
+                cached_valid = _claude_access_evidence_time(cached)
+                local_auth = ag.get("auth") or {}
+                if cached_auth.get("status"):
+                    superseded = set(local_auth.get("superseded_events", []))
+                    valid_clocks = [t for t in (ag.get("probe", {}).get("succeeded_at"), ag.get("updated_at")) if t]
+                    newest_valid = max(valid_clocks, key=parse_timestamp) if valid_clocks else None
+                    c_obs = cached_auth.get("observed_at")
+                    if (
+                        (cached_auth.get("event_id") is None or cached_auth["event_id"] not in superseded)
+                        and (newest_valid is None or (c_obs is not None and parse_timestamp(c_obs) >= parse_timestamp(newest_valid)))
+                        and (local_auth.get("observed_at") is None or (c_obs is not None and parse_timestamp(c_obs) >= parse_timestamp(local_auth["observed_at"])))
+                    ):
+                        ag["auth"] = cached_auth
+                elif local_auth.get("status") and cached_valid and (
+                    not local_auth.get("observed_at")
+                    or parse_timestamp(cached_valid) > parse_timestamp(_order_time(ag, local_auth["observed_at"]))
+                ):
+                    sup = list(local_auth.get("superseded_events", []))
+                    if local_auth.get("event_id"):
+                        sup.append(local_auth["event_id"])
+                    ag["auth"] = {"superseded_events": list(dict.fromkeys(sup))[-256:]} if sup else {}
             for key, win in _patch_windows(patch):
                 _put_window(ag, key, _merge_window(_get_window(ag, key), win))
+            avail = ag.get("availability", {})
+            s_at = (cached.get("probe") or {}).get("succeeded_at") if cached else None
+            if (
+                avail.get("status") == "rejected"
+                and not avail.get("error")
+                and s_at
+                and cached.get("source") == "probe"
+                and all(
+                    (win := cached.get(k))
+                    and _claude_access_evidence_time({k: win})
+                    and win.get("observed_at")
+                    and parse_timestamp(win["observed_at"]) >= parse_timestamp(s_at)
+                    and (not win.get("reset_at") or now_dt < parse_timestamp(win["reset_at"]))
+                    for k in ("session_5h", "weekly_7d")
+                )
+            ):
+                refusal_at = _order_time(ag, avail.get("observed_at"))
+                if not refusal_at or parse_timestamp(s_at) > parse_timestamp(refusal_at):
+                    recovered = _merge_window(avail, {**_empty_window(), "status": "allowed", "observed_at": s_at})
+                    recovered.pop("status")
+                    ag["availability"] = recovered
             _reconcile_claude_access(ag)
             if isinstance(patch.get("auth"), dict) and patch["auth"].get("status"):
                 t_auth = _validate_auth(patch["auth"], "discovered.claude.auth")
@@ -1271,21 +1376,47 @@ def _read_reconciled_store(config, raw_store=None, *, now_dt=None):
     return store, recovered
 
 
+def _serialize_agent_state(state):
+    stored = deepcopy(state)
+    reported_at = stored.pop("plan_reported_at")
+    if reported_at is not None:
+        stored["scope_availability"][PLAN_REPORT] = {
+            **_empty_window(), "observed_at": reported_at, "event_id": stored["detected_plan"] or "none",
+        }
+    seen_until = stored.pop("seen_until")
+    if seen_until is not None:
+        stored["scope_availability"][SEEN_UNTIL] = {**_empty_window(), "event_id": seen_until}
+    return stored
+
+
 def write_store(config, store):
     validated = _validate_store_payload(store)
     claim(config)
-    path = config.state_root / "usage.json"
-    stored = deepcopy(validated)
-    for state in stored["agents"].values():
-        reported_at = state.pop("plan_reported_at")
-        if reported_at is not None:
-            state["scope_availability"][PLAN_REPORT] = {
-                **_empty_window(), "observed_at": reported_at, "event_id": state["detected_plan"] or "none",
-            }
-        seen_until = state.pop("seen_until")
-        if seen_until is not None:
-            state["scope_availability"][SEEN_UNTIL] = {**_empty_window(), "event_id": seen_until}
-    atomic_write(path, json.dumps(stored, indent=2, sort_keys=True) + "\n")
+    common_path = config.state_root / "usage.json"
+    empty = _empty_agent_state()
+    default_names = []
+    for name, state in validated["agents"].items():
+        login_path, _ = _agent_usage_paths(config, name)
+        if login_path is None or login_path == common_path:
+            default_names.append(name)
+        elif state != empty or login_path.exists() or login_path.is_symlink():
+            payload = {"format": USAGE_STORE_FORMAT, "agents": {name: _serialize_agent_state(state)}}
+            atomic_write(login_path, json.dumps(payload, indent=2, sort_keys=True) + "\n")
+            _prune_old_login_files(config.state_root, _USAGE_LOGIN_RE, login_path.name)
+    if default_names and (
+        len(default_names) == len(validated["agents"])
+        or common_path.exists()
+        or any(validated["agents"][n] != empty for n in default_names)
+    ):
+        common_store = _read_usage_file(common_path) if len(default_names) < len(validated["agents"]) and common_path.exists() else _empty_store()
+        for name in default_names:
+            common_store["agents"][name] = validated["agents"][name]
+        stored = {
+            "format": USAGE_STORE_FORMAT,
+            "agents": {name: _serialize_agent_state(state) for name, state in common_store["agents"].items()},
+        }
+        atomic_write(common_path, json.dumps(stored, indent=2, sort_keys=True) + "\n")
+        _prune_old_login_files(config.state_root, _USAGE_LOGIN_RE, common_path.name)
     return validated
 
 
