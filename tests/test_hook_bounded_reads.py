@@ -1,0 +1,468 @@
+"""Bounded-read and lazy-import behavioral tests for `agr hook` (#356)."""
+
+from __future__ import annotations
+
+import io
+import json
+import os
+from pathlib import Path
+import subprocess
+import sys
+
+import pytest
+
+from agroute import Router, hooks, route_store, routes
+from agroute.cli import main
+from agroute.native_claude import ClaudeNativeTracker
+
+
+@pytest.fixture(autouse=True)
+def _isolated_env(tmp_path, monkeypatch):
+    home = tmp_path / "home"
+    home.mkdir()
+    monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("XDG_CONFIG_HOME", str(home / ".config"))
+    monkeypatch.setenv("XDG_DATA_HOME", str(home / ".local" / "share"))
+    monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(tmp_path / "spool"))
+    monkeypatch.setenv("CODEX_HOME", str(home / ".codex"))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(home / ".claude"))
+    monkeypatch.setenv("TMPDIR", str(tmp_path / "tmp"))
+    (tmp_path / "tmp").mkdir()
+    # PATH without real codex, claude, or agy binaries
+    monkeypatch.setenv("PATH", f"{Path(sys.executable).parent}:/usr/bin:/bin")
+    for var in ("AGROUTE_SESSION_ID", "CLAUDE_SESSION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID"):
+        monkeypatch.delenv(var, raising=False)
+    route_store._VERIFIED_STORES.clear()
+    routes._STORES.clear()
+    routes._JSON_CACHE.clear()
+    yield
+    route_store._VERIFIED_STORES.clear()
+    routes._STORES.clear()
+    routes._JSON_CACHE.clear()
+
+
+def _seed_repos(tmp_path: Path, session_id: str) -> dict:
+    repos = []
+    open_routes = []
+    for idx in range(5):
+        repo = tmp_path / f"repo-{idx}"
+        (repo / ".git" / "howhard").mkdir(parents=True)
+        router = Router(None, project=repo, include_user_config=False)
+        router.usage_set(
+            "claude",
+            session_used_pct=10.0,
+            session_reset_at="2026-12-26T00:00:00Z",
+            weekly_used_pct=10.0,
+            weekly_reset_at="2026-12-31T00:00:00Z",
+            now="2026-12-25T08:00:00Z",
+        )
+        records = []
+        n_routes = 40 if idx == 0 else 20
+        n_closed = 37 if idx == 0 else 18
+        for r_i in range(n_routes):
+            rid = f"route-{idx:02x}{r_i:010x}"
+            is_open_target = idx == 0 and r_i >= n_closed
+            sess = session_id if is_open_target else f"other-sess-{idx}-{r_i}"
+            model = "claude-sonnet-4-6" if (idx == 0 and r_i == n_routes - 1) else "claude-opus-5-5"
+            if is_open_target:
+                open_routes.append(rid)
+            records.append(
+                {
+                    "format": "agroute-route-v1",
+                    "route_id": rid,
+                    "created_at": f"2026-12-25T07:{r_i:02d}:00Z",
+                    "host_agent": "claude",
+                    "target_agent": "claude",
+                    "execution_mode": "native",
+                    "resolved_target": {"agent": "claude", "model": model, "effort": "high"},
+                    "model": model,
+                    "qualified_model": f"claude/{model}",
+                    "effort": "high",
+                    "decision_id": f"{idx:02x}{r_i:062x}",
+                    "owner_session": {"host": "claude", "session_id": sess},
+                    "invocation": {"tool_name": "Agent", "parameters": {"model": "opus", "prompt": f"task {r_i}"}},
+                }
+            )
+            if r_i < n_closed:
+                records.append(
+                    {
+                        "format": "agroute-route-close-v1",
+                        "route_id": rid,
+                        "closed_at": f"2026-12-25T07:{r_i:02d}:30Z",
+                        "close_status": "done",
+                    }
+                )
+            if r_i == 0 and idx == 0:
+                records.append(
+                    {
+                        "format": "agroute-agent-event-v1",
+                        "host": "claude",
+                        "agent_id": "launched-ag-0",
+                        "owner_session_id": sess,
+                        "event": "started",
+                        "reason": None,
+                        "source": "hook:PostToolUse:Agent",
+                        "at": "2026-12-25T07:01:00Z",
+                        "route_id": rid,
+                        "model": model,
+                    }
+                )
+        route_store.append_route_records(router.config.state_root, records)
+        routes.register_repository(router.config)
+        repos.append({"capture_root": repo, "state_root": router.config.state_root, "router": router})
+
+    # Seed 20 Claude subagent transcripts for session_id
+    sub_dir = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / "-proj-0" / session_id / "subagents"
+    sub_dir.mkdir(parents=True, exist_ok=True)
+    for i in range(20):
+        (sub_dir / f"agent-sub{i:02d}.meta.json").write_text(
+            json.dumps({"toolUseId": f"toolu_{i:04d}", "model": "claude-opus-5-5", "finished": True}),
+            encoding="utf-8",
+        )
+        (sub_dir / f"agent-sub{i:02d}.jsonl").write_text(
+            json.dumps({"type": "user", "message": {"role": "user", "content": f"task {i}"}}) + "\n",
+            encoding="utf-8",
+        )
+    return {"repos": repos, "open_routes": open_routes}
+
+
+def _instrument_reads(monkeypatch) -> dict:
+    counts = {
+        "opened_roots": set(),
+        "load_repository_routes": 0,
+        "read_route_records": 0,
+        "read_events_rows": 0,
+        "read_summaries_rows": 0,
+        "decision_summary_ex": 0,
+        "claude_scans": 0,
+    }
+
+    orig_connect = route_store._connect
+
+    from contextlib import contextmanager
+
+    @contextmanager
+    def count_connect(root, *, writable, repair=True):
+        counts["opened_roots"].add(str(root))
+        with orig_connect(root, writable=writable, repair=repair) as db:
+            yield db
+
+    monkeypatch.setattr(route_store, "_connect", count_connect)
+
+    orig_load = routes.load_repository_routes
+
+    def count_load(*a, **kw):
+        counts["load_repository_routes"] += 1
+        return orig_load(*a, **kw)
+
+    monkeypatch.setattr(routes, "load_repository_routes", count_load)
+    monkeypatch.setattr(hooks, "load_repository_routes", count_load, raising=False)
+
+    orig_read_recs = route_store.read_route_records
+
+    def count_read_recs(*a, **kw):
+        counts["read_route_records"] += 1
+        return orig_read_recs(*a, **kw)
+
+    monkeypatch.setattr(route_store, "read_route_records", count_read_recs)
+    monkeypatch.setattr(hooks, "read_route_records", count_read_recs, raising=False)
+    monkeypatch.setattr(routes, "read_route_records", count_read_recs)
+
+    orig_read_events = route_store.read_events
+
+    def count_read_events(db, seqs):
+        seq_list = list(seqs)
+        counts["read_events_rows"] += len(seq_list)
+        return orig_read_events(db, seq_list)
+
+    monkeypatch.setattr(route_store, "read_events", count_read_events)
+    monkeypatch.setattr(routes, "read_events", count_read_events)
+
+    orig_read_sums = route_store.read_event_summaries
+
+    def count_read_sums(db, seqs):
+        seq_list = list(seqs)
+        counts["read_summaries_rows"] += len(seq_list)
+        return orig_read_sums(db, seq_list)
+
+    monkeypatch.setattr(route_store, "read_event_summaries", count_read_sums)
+    monkeypatch.setattr(routes, "read_event_summaries", count_read_sums)
+
+    orig_dec_ex = route_store.decision_summary_ex
+
+    def count_dec_ex(*a, **kw):
+        counts["decision_summary_ex"] += 1
+        return orig_dec_ex(*a, **kw)
+
+    monkeypatch.setattr(route_store, "decision_summary_ex", count_dec_ex)
+    monkeypatch.setattr(routes, "decision_summary_ex", count_dec_ex)
+
+    orig_scan = ClaudeNativeTracker._session_events
+
+    def count_scan(self, session, reads):
+        counts["claude_scans"] += 1
+        return orig_scan(self, session, reads)
+
+    monkeypatch.setattr(ClaudeNativeTracker, "_session_events", count_scan)
+    return counts
+
+
+def _run_hook(monkeypatch, capsys, cwd: Path, event: str, payload: dict) -> dict:
+    monkeypatch.chdir(cwd)
+    monkeypatch.setattr("sys.stdin", io.StringIO(json.dumps(payload)))
+    rc = main(["hook", event, "--host", "claude"])
+    assert rc == 0
+    out = capsys.readouterr().out.strip()
+    return json.loads(out) if out else {}
+
+
+def test_token_agent_launch_opens_only_owning_repo_and_skips_full_reads(tmp_path, monkeypatch, capsys):
+    session_id = "sess-hook-tok-1"
+    seeded = _seed_repos(tmp_path, session_id)
+    repo0 = seeded["repos"][0]["capture_root"]
+    sr0 = str(seeded["repos"][0]["state_root"])
+    tok_bg, tok_fg, _ = seeded["open_routes"]
+
+    # 1. Background launch with route token and model mismatch
+    counts = _instrument_reads(monkeypatch)
+    route_store._VERIFIED_STORES.clear()
+    routes._STORES.clear()
+    out_bg = _run_hook(
+        monkeypatch,
+        capsys,
+        repo0,
+        "post-tool",
+        {
+            "session_id": session_id,
+            "cwd": str(repo0),
+            "tool_name": "Agent",
+            "tool_input": {
+                "model": "opus",
+                "prompt": f"worker\nagroute-route: {tok_bg}\n",
+                "run_in_background": True,
+            },
+            "tool_response": {
+                "status": "async_launched",
+                "agentId": "ag-bg-1",
+                "resolvedModel": "claude-sonnet-4-6",
+            },
+        },
+    )
+    assert "hookSpecificOutput" in out_bg
+    assert tok_bg in out_bg["hookSpecificOutput"]["additionalContext"]
+    assert counts["opened_roots"] == {sr0}
+    assert counts["load_repository_routes"] == 0
+    assert counts["read_route_records"] == 0
+    assert counts["decision_summary_ex"] == 0
+    assert counts["claude_scans"] == 0
+    assert counts["read_events_rows"] + counts["read_summaries_rows"] <= 4
+
+    # 2. Foreground completion with route token
+    counts = _instrument_reads(monkeypatch)
+    route_store._VERIFIED_STORES.clear()
+    routes._STORES.clear()
+    out_fg = _run_hook(
+        monkeypatch,
+        capsys,
+        repo0,
+        "post-tool",
+        {
+            "session_id": session_id,
+            "cwd": str(repo0),
+            "tool_name": "Agent",
+            "tool_input": {
+                "model": "opus",
+                "prompt": f"worker\nagroute-route: {tok_fg}\n",
+                "run_in_background": False,
+            },
+            "tool_response": {
+                "status": "completed",
+                "agentId": "ag-fg-1",
+                "resolvedModel": "claude-opus-5-5",
+            },
+        },
+    )
+    assert out_fg == {}
+    assert counts["opened_roots"] == {sr0}
+    assert counts["load_repository_routes"] == 0
+    assert counts["read_route_records"] == 0
+    assert counts["decision_summary_ex"] == 0
+    assert counts["claude_scans"] == 0
+    assert counts["read_events_rows"] + counts["read_summaries_rows"] <= 6
+    # Verify both records were written (agent event + route-ended)
+    recs = route_store.read_route_records(Path(sr0))
+    assert any(r.get("format") == "agroute-agent-event-v1" and r.get("agent_id") == "ag-fg-1" and r.get("event") == "ended" for r in recs)
+    assert any(r.get("format") == "agroute-route-ended-v1" and r.get("route_id") == tok_fg for r in recs)
+
+
+def test_untokenized_agent_launch_skips_closed_and_unrelated_repos(tmp_path, monkeypatch, capsys):
+    session_id = "sess-hook-notok-1"
+    seeded = _seed_repos(tmp_path, session_id)
+    repo0 = seeded["repos"][0]["capture_root"]
+    sr0 = str(seeded["repos"][0]["state_root"])
+    tok_sonnet = seeded["open_routes"][2]
+
+    counts = _instrument_reads(monkeypatch)
+    route_store._VERIFIED_STORES.clear()
+    routes._STORES.clear()
+    out = _run_hook(
+        monkeypatch,
+        capsys,
+        repo0,
+        "post-tool",
+        {
+            "session_id": session_id,
+            "cwd": str(repo0),
+            "tool_name": "Agent",
+            "tool_input": {
+                "model": "sonnet",
+                "prompt": "do sonnet work without token",
+                "run_in_background": False,
+            },
+            "tool_response": {
+                "status": "completed",
+                "agentId": "ag-notok-1",
+                "resolvedModel": "claude-sonnet-4-6",
+            },
+        },
+    )
+    assert out == {}
+    assert counts["load_repository_routes"] == 0
+    assert counts["read_route_records"] == 0
+    assert counts["decision_summary_ex"] == 0
+    assert counts["claude_scans"] == 0
+    assert counts["read_events_rows"] + counts["read_summaries_rows"] <= 4
+    recs = route_store.read_route_records(Path(sr0))
+    assert any(r.get("format") == "agroute-route-ended-v1" and r.get("route_id") == tok_sonnet for r in recs)
+
+
+def test_subagent_start_and_stop_do_not_scan_all_records(tmp_path, monkeypatch, capsys):
+    session_id = "sess-hook-sub-1"
+    seeded = _seed_repos(tmp_path, session_id)
+    repo0 = seeded["repos"][0]["capture_root"]
+    sr0 = str(seeded["repos"][0]["state_root"])
+
+    # subagent-start opens only the owning repo
+    counts = _instrument_reads(monkeypatch)
+    route_store._VERIFIED_STORES.clear()
+    routes._STORES.clear()
+    out_start = _run_hook(
+        monkeypatch,
+        capsys,
+        repo0,
+        "subagent-start",
+        {"session_id": session_id, "cwd": str(repo0), "agent_id": "sub-new-1", "agent_type": "Explore"},
+    )
+    assert out_start == {}
+    assert counts["opened_roots"] == {sr0}
+    assert counts["read_route_records"] == 0
+    assert counts["load_repository_routes"] == 0
+
+    # subagent-stop uses indexed lookup instead of reading all route records across 5 repos
+    counts = _instrument_reads(monkeypatch)
+    route_store._VERIFIED_STORES.clear()
+    routes._STORES.clear()
+    out_stop = _run_hook(
+        monkeypatch,
+        capsys,
+        repo0,
+        "subagent-stop",
+        {"session_id": session_id, "cwd": str(repo0), "agent_id": "sub-new-1", "agent_type": "Explore"},
+    )
+    assert out_stop == {}
+    assert counts["read_route_records"] == 0
+    assert counts["load_repository_routes"] == 0
+    recs = route_store.read_route_records(Path(sr0))
+    assert any(r.get("format") == "agroute-agent-event-v1" and r.get("agent_id") == "sub-new-1" and r.get("event") == "ended" for r in recs)
+
+
+def test_stop_hook_reads_only_session_open_routes_and_skips_inactive(tmp_path, monkeypatch, capsys):
+    session_id = "sess-hook-stop-1"
+    seeded = _seed_repos(tmp_path, session_id)
+    repo0 = seeded["repos"][0]["capture_root"]
+
+    # 1. stop_hook_active=True skips reading any repositories
+    counts = _instrument_reads(monkeypatch)
+    route_store._VERIFIED_STORES.clear()
+    routes._STORES.clear()
+    out_active = _run_hook(
+        monkeypatch,
+        capsys,
+        repo0,
+        "stop",
+        {"session_id": session_id, "cwd": str(repo0), "stop_hook_active": True},
+    )
+    assert out_active == {}
+    assert counts["opened_roots"] == set()
+    assert counts["claude_scans"] == 0
+
+    # 2. Session with no open routes reads zero event/summary rows and runs zero tracker scans
+    counts = _instrument_reads(monkeypatch)
+    route_store._VERIFIED_STORES.clear()
+    routes._STORES.clear()
+    out_empty = _run_hook(
+        monkeypatch,
+        capsys,
+        repo0,
+        "stop",
+        {"session_id": "sess-no-routes", "cwd": str(repo0), "stop_hook_active": False},
+    )
+    assert out_empty == {}
+    assert counts["load_repository_routes"] == 0
+    assert counts["read_route_records"] == 0
+    assert counts["read_events_rows"] == 0
+    assert counts["read_summaries_rows"] == 0
+    assert counts["decision_summary_ex"] == 0
+    assert counts["claude_scans"] == 0
+
+    # 3. Session with 3 open routes reads only those 3 routes and scans only that 1 session
+    counts = _instrument_reads(monkeypatch)
+    route_store._VERIFIED_STORES.clear()
+    routes._STORES.clear()
+    out_block = _run_hook(
+        monkeypatch,
+        capsys,
+        repo0,
+        "stop",
+        {"session_id": session_id, "cwd": str(repo0), "stop_hook_active": False},
+    )
+    assert out_block.get("decision") == "block"
+    for rid in seeded["open_routes"]:
+        assert rid in out_block["reason"]
+    assert counts["load_repository_routes"] == 0
+    assert counts["read_route_records"] == 0
+    assert counts["decision_summary_ex"] == 0
+    assert counts["read_events_rows"] + counts["read_summaries_rows"] <= 12
+    assert counts["claude_scans"] == 1
+
+
+def test_agr_hook_does_not_import_heavy_cli_or_tui_modules(tmp_path):
+    repo = tmp_path / "repo"
+    (repo / ".git" / "agroute").mkdir(parents=True)
+    source_root = Path(__file__).parents[1] / "src"
+    env = os.environ.copy()
+    env["PYTHONPATH"] = str(source_root)
+    env["HOME"] = str(tmp_path / "home")
+    env["AGROUTE_SPOOL_DIR"] = str(tmp_path / "spool")
+    env["CLAUDE_CONFIG_DIR"] = str(tmp_path / "claude")
+    env["CODEX_HOME"] = str(tmp_path / "codex")
+    env["PATH"] = f"{Path(sys.executable).parent}:/usr/bin:/bin"
+    code = (
+        "import io, json, sys\n"
+        "from agroute.cli import main\n"
+        "sys.stdin = io.StringIO(json.dumps({'session_id': 's1', 'cwd': sys.argv[1], 'stop_hook_active': True}))\n"
+        "rc = main(['hook', 'stop', '--host', 'claude'])\n"
+        "forbidden = {'textual', 'rich', 'agroute.tui', 'agroute.router', 'agroute.discovery', "
+        "'agroute.calibration', 'agroute.price_store'}\n"
+        "loaded = sorted(forbidden & set(sys.modules))\n"
+        "assert rc == 0, rc\n"
+        "assert not loaded, f'unexpectedly imported: {loaded}'\n"
+    )
+    proc = subprocess.run(
+        [sys.executable, "-c", code, str(repo)],
+        cwd=repo,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+    assert proc.returncode == 0, proc.stderr + proc.stdout

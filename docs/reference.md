@@ -2127,9 +2127,11 @@ verified and model-reported counts:
     `agr exec` writes its own exact CLI lifecycle events; the command-string hook remains a
     fallback for direct worker CLI calls.
   - `stop` requires explicit `fullyIdle == true` on Antigravity (ignoring `protojson`-omitted
-    `fullyIdle` when background subagents or tasks are still running). When `fullyIdle == true`
-    (or on Claude/Codex `Stop` with `stop_hook_active == false`) and unsettled routes exist for
-    that conversation across any registered repository, `stop` nudges once
+    `fullyIdle` when background subagents or tasks are still running). On Claude/Codex `Stop` with
+    `stop_hook_active == true`, it returns `{}` immediately without opening any route store. When
+    `fullyIdle == true` (or on Claude/Codex `Stop` with `stop_hook_active == false`) and unsettled
+    routes exist for that conversation across any registered repository (queried via `route_index`
+    without reading unrelated history or writing decision caches), `stop` nudges once
     (`{"decision": "continue", ...}` on Antigravity `NO_TOOL_CALL` with
     `not continuationActive` and `executionNum == 0`, `{"decision": "block", ...}` on
     Claude/Codex) so forgotten observations/closures complete cleanly. The reminder lists the
@@ -2201,9 +2203,10 @@ session state, never from model text. Every signal becomes an `agroute-agent-eve
 = `completed`, `killed`, `failed` or `owner_gone`, `source`, `at`, `route_id`, `model`) in
 the owning repository's `<state_root>/routes.sqlite3` (the repository holding the `route_id`
 route, else the hook's configured or `cwd` repository; never other registered repositories).
-The hook finds the repository holding a `route_id` from stored plan records only (continuations
-included); it runs no tracker scan, transcript read or howhard join, so the lookup fits within the
-hook timeout.
+The hook checks the configured and `cwd` repositories first, opening other registered
+repositories only when `route_id` is absent there, and finds the repository holding a `route_id`
+from stored plan records only (continuations included); it and the launch-model warning check run
+no tracker scan, transcript read or howhard join, so the lookup fits within the hook timeout.
 Events are idempotent and carry the time the host state changed in `at`. Agent event records
 are never loaded as planned routes. The `Agent` hook no longer ends the newest
 route that matches the requested model; routes are linked only through the optional
@@ -2267,7 +2270,7 @@ fails or is interrupted reports no model to it, so that route keeps `actual_mode
 is not compared.
 Codex and Antigravity routes are not compared and keep `actual_model = null`.
 
-`SubagentStop` and `TaskStop` carry no route token, so `ended` goes to each candidate repository whose store recorded `started` for that agent id. A `started` with no route token (for example `SubagentStart`) goes to the hook's configured repository and to the one resolved from `cwd`, which can be two stores when they differ. Hooks ignore `SubagentStop` and `TaskStop` for agent ids never seen launched in the store and
+`SubagentStop` and `TaskStop` carry no route token, so `ended` goes to each candidate repository whose store recorded `started` for that agent id (checked via `route_index` rather than reading all stored events). A `started` with no route token (for example `SubagentStart`) goes to the hook's configured repository and to the one resolved from `cwd` (without opening other registered repositories), which can be two stores when they differ. Hooks ignore `SubagentStop` and `TaskStop` for agent ids never seen launched in the store and
 ignore `SubagentStop` with an empty `agent_type`. A Claude subagent seen by several of these
 signals counts once. Earlier releases stored `hook:SubagentStart` and `hook:SubagentStop` records
 with `host = "agy"`; reading the route store treats those as `host = "claude"`, so the Claude
@@ -2345,7 +2348,10 @@ contradict each other and name no route.
 **Linking a launch to a route** (`agroute.hooks.link_native_launch(config, payload, *, host,
 tool, model=None, launch_input=None, session_id=None, include_linked=False)`, returning a
 `LaunchLink` with `route_id`, `method`, `candidates`, `state_root` and `capture_root`). The
-`post-tool` hook calls it; it only reads the route store. No host tracker calls it yet: trackers
+`post-tool` hook calls it; it only reads the route store via `route_index` (looking up only the
+named route and checking the hook's own repositories first when a single route token is given,
+and reading only matching open routes for `session_id` otherwise, skipping tracker scans unless
+an `ended` record or dead owner/worker process could reopen the route). No host tracker calls it yet: trackers
 that read runtime state arrive with the per-host tracking work (#197 for Claude Code, #198 for
 Codex and #199 for Antigravity).
 

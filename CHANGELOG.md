@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Keep `agr hook` within the 10-second host hook timeout (#356).**
+  `agr hook` now loads configuration without importing the TUI or planning/routing modules, checks
+  the repository registry before taking `repositories.lock`, opens only the hook's own repositories
+  when a Claude `Agent` token matches locally or on `SubagentStart`, checks `SubagentStop`/
+  `TaskStop` launch state and Stop-reminder link status via `route_index` instead of reading all
+  stored events, reads only matching open or token-named routes without decision-summary writes in
+  `link_native_launch`, `_launch_model_warning`, and `stop`, and returns early on `stop_hook_active`.
+
 ## 0.17.0 — 2026-12-25
 
 - **Keep the last known limit after a clock change until a probe has run (#345).**

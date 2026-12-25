@@ -15,7 +15,6 @@ import subprocess
 import time
 
 from .adapters import get_adapter
-from .discovery import _claude_home, _codex_home
 from .files import atomic_write, locked, parse_json, read_regular, spool_root
 from .source_reads import file_stamp, kept
 from .route_store import append_route_records, read_reservation_snapshot
@@ -347,6 +346,8 @@ def _newest_first(paths, now_dt):
 
 def _discover_codex_live_patch(now_dt=None) -> dict:
     """Discover latest rate_limits from ${CODEX_HOME:-~/.codex}/sessions rollout JSONL files."""
+    from .discovery import _codex_home
+
     now_dt = now_dt or _now_utc()
     sessions_dir = _codex_home() / "sessions"
     if not sessions_dir.is_dir():
@@ -436,6 +437,8 @@ def _is_valid_claude_assistant_turn(obj: dict) -> bool:
 
 def _discover_claude_live_patch(now_dt=None) -> dict:
     """Reconcile bounded recent transcript evidence by quota and event time."""
+    from .discovery import _claude_home
+
     now_dt = now_dt or _now_utc()
     projects_dir = _claude_home() / "projects"
     if not projects_dir.is_dir():
