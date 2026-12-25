@@ -1020,6 +1020,8 @@ def test_sigint_while_waiting_ends_immediately_and_wait_notice_on_stderr(tmp_pat
             assert time.monotonic() < dl
             time.sleep(0.05)
         waiter_code = (
+            "import signal\n"
+            "signal.signal(signal.SIGINT, signal.default_int_handler)  # a caller can hand it down ignored\n"
             "from agroute import cli, usage as u\n"
             "u.PROBE_WAIT_NOTICE_SECONDS = 0.1\n"
             "raise SystemExit(cli.main(['candidates', '--host', 'claude', '--json']))\n"
