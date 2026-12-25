@@ -814,7 +814,9 @@ or across all agents) also removes the cleared agent entries from the shared liv
 
 A refresh has at most two attempts, each bounded to 15 seconds for a custom `usage_probe_cmd`,
 Codex RPC, or Antigravity `/usage` probe; the built-in Claude `/usage` probe and the Claude
-one-turn quota probe described below are each bounded to 60 seconds.
+one-turn quota probe described below are each bounded to 60 seconds. See
+{ref}`One-turn quota probe for Claude subscriptions <claude-one-turn-quota-probe>` for when a
+Claude `/usage` timeout falls back instead of retrying.
 Bucket-scoped failures do not disable an entire multi-pool provider: when at least one quota
 group on the agent has valid, fresh evidence (and no agent-wide failure is active), a sibling
 tier or bucket that failed to parse (`status = "invalid"`), remained stale, or reported an
@@ -1004,17 +1006,22 @@ Some Claude Code releases (starting with 2.1.341) answer a headless `claude -p /
 response, so a null report cannot distinguish an active subscription from a stopped one. Only a
 real exchange carries either answer: a `rate_limit_event` with the live windows, or the billing
 refusal. The built-in probe therefore runs the zero-token `/usage` first (bounded to 60 seconds)
-and, when it reports only the null windows for an account that `claude auth status` reports as
-signed in with `authMethod` `claude.ai`, makes one minimal call (`claude -p` on the cheapest model
-alias, limited to one turn, with no built-in or MCP tools, no skills, a one-line system prompt, and
-`--no-session-persistence`, also bounded to 60 seconds) and applies the rules above to its stream.
-A `/usage` command that times out or fails without a null report fails the probe directly without
-making the one-turn call. `unifiedWindows.five_hour` and `seven_day` supply `session_5h` and
-`weekly_7d`, a stopped or past-due subscription yields its billing refusal, and a call that answers
-without windows, exits unsuccessfully, or exceeds 60 seconds fails the probe, naming both the null
-report and the call's reason; the usual two-attempt budget and infrastructure incident apply. An
-API-key login, which would be billed for the call and has no subscription windows, and any other
-authentication method keep failing on the null report without the call. `usageScopes` entries carry
+and, when it reports only the null windows or times out (Claude Code reads the whole local session
+history for `/usage`, which can pass 60 seconds under load) for an account that `claude auth status`
+reports as signed in with `authMethod` `claude.ai`, makes one minimal call (`claude -p` on the
+cheapest model alias, limited to one turn, with no built-in or MCP tools, no skills, a one-line
+system prompt, and `--no-session-persistence`, also bounded to 60 seconds) and applies the rules
+above to its stream. Other failures of `/usage` (such as a bad exit or a report with no quota
+evidence) fail the probe directly without making the one-turn call. `unifiedWindows.five_hour` and
+`seven_day` supply `session_5h` and `weekly_7d`, a stopped or past-due subscription yields its
+billing refusal, and a call that answers without windows, exits unsuccessfully, or exceeds 60
+seconds without having printed usable output fails the probe, naming both reasons. Output already
+printed before a timeout is used (for `/usage`, only when it is a refusal or carries evidence for
+both shared windows; otherwise the one-turn call runs). After a `/usage` timeout, the refresh stops after
+that first pass (whether the one-turn call failed or was skipped for a non-`claude.ai` login);
+after a null report, the usual two-attempt budget and infrastructure incident apply. An API-key
+login, which would be billed for the call and has no subscription windows, and any other
+authentication method keep failing without the call. `usageScopes` entries carry
 opaque identifiers and are not mapped to models, so per-model windows come only from a `/usage`
 report that lists them and otherwise follow the scoped-window rules above.
 
