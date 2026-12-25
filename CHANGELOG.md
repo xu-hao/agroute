@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **End a usage check with its children when agr tui closes or agr gets SIGTERM or SIGHUP (#375).** Closing
+  the screen of `agr tui` (`q`, Ctrl-Q, or an error) ends every usage command that still runs, with its
+  descendants, at once, and no check starts a command or records a failure after that. While a command runs, SIGTERM
+  and SIGHUP to agr do the same and then agr ends by the signal, as before. SIGKILL cannot be handled and still leaves
+  the command running. Builds on #359.
 - **End the programs that a timed-out usage check started (#359).** A usage command (the built-in
   codex, Antigravity and Claude probes, the Claude login checks, and a custom `usage_probe_cmd`) runs in
   agr's own process group and session with agr's stdin and terminal, as before. When it runs past its time

@@ -15,17 +15,60 @@ such a command left behind keeps running.
 from __future__ import annotations
 
 from collections import namedtuple
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 import os
 import signal
 import subprocess
 import threading
 import time
 
+from .validation import AgRouteError
+
 READ_AFTER_KILL_SECONDS = 0.5  # the output of a pipe that a process outside the tree still holds
 STOP_WAIT_SECONDS = 0.5  # the time for every thread of a process to show as stopped after SIGSTOP
 _PIDFD = hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")
 _Stat = namedtuple("_Stat", "ppid state start")
+_LOCK = threading.RLock()  # guards _LIVE and _ENDED; reentrant, as a signal handler can run inside it
+_LIVE: set = set()  # the commands that run now (a settled one has left)
+_ENDED = False  # set when the screen closes: no command starts after that
+
+
+def ended() -> bool:
+    return _ENDED
+
+
+def end_all() -> None:
+    """End every command that runs now, with its descendants (end_tree), once each; none starts after this.
+    A thread still in communicate or a read is not waited for: its pipes close once the tree is gone."""
+    global _ENDED
+    with _LOCK:
+        _ENDED = True
+        running = list(_LIVE)
+    for cmd in running:
+        cmd.end()
+
+
+@contextmanager
+def terminate_guard():
+    """On the main thread, while a command runs: SIGTERM and SIGHUP end the commands, then take their default action.
+    Installed only where the present handler is the default one, and restored after."""
+    installed = []
+    if threading.current_thread() is threading.main_thread():
+        for signum in (signal.SIGTERM, signal.SIGHUP):
+            if signal.getsignal(signum) == signal.SIG_DFL:
+                signal.signal(signum, _on_terminate)
+                installed.append(signum)
+    try:
+        yield
+    finally:
+        for signum in installed:
+            signal.signal(signum, signal.SIG_DFL)
+
+
+def _on_terminate(signum, frame) -> None:
+    end_all()
+    signal.signal(signum, signal.SIG_DFL)
+    os.kill(os.getpid(), signum)
 
 
 class _Guard:
@@ -89,22 +132,27 @@ class Command:
         self.popen_kwargs = popen_kwargs
         self.proc: subprocess.Popen | None = None
         self._settled_wait: float | None = None
-        self._guard_cm = None
+        self._stack = ExitStack()
         self._guard = None
 
     def __enter__(self) -> Command:
-        self._guard_cm = _interrupt_guard()
-        self._guard = self._guard_cm.__enter__()
         try:
-            self.proc = subprocess.Popen(self.argv, **self.popen_kwargs)
+            self._guard = self._stack.enter_context(_interrupt_guard())
+            self._stack.enter_context(terminate_guard())
+            with _LOCK:  # the start and the registration are one step, so that end_all cannot miss the command
+                if _ENDED:
+                    raise AgRouteError("usage probe: agr tui was closed, so the check does not start")
+                self.proc = subprocess.Popen(self.argv, **self.popen_kwargs)
+                _LIVE.add(self)
         except BaseException:
-            self._guard_cm.__exit__(None, None, None)
+            self._stack.close()
             raise
         return self
 
     def settle(self, wait: float = 2.0) -> None:
         """The command answered: on exit only its direct process is ended, as it was before."""
         self._settled_wait = wait
+        with _LOCK: _LIVE.discard(self)
 
     def end(self) -> None:
         """End the command and its descendants now, at a time limit."""
@@ -131,7 +179,8 @@ class Command:
                         with suppress(OSError):
                             handle.close()
         finally:
-            self._guard_cm.__exit__(exc_type, exc, tb)
+            with _LOCK: _LIVE.discard(self)
+            self._stack.__exit__(exc_type, exc, tb)
         return False
 
 

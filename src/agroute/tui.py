@@ -12,7 +12,7 @@ import time
 from typing import Any, Callable
 import unicodedata
 
-from . import frame
+from . import frame, usage_process
 from .adapters import get_adapter
 from .config import FREE_PLAN
 from .decision_trace import build_decision_trace, render_decision_inputs, render_decision_trace
@@ -1917,7 +1917,8 @@ def build_app(
 
             async def work() -> None:
                 try:
-                    await _off_loop(lambda: probe_factory(manual))
+                    with usage_process.terminate_guard():  # SIGTERM ends the check too (#375)
+                        await _off_loop(lambda: probe_factory(manual))
                 except Exception:
                     # A provider failure must not terminate the interface.
                     pass
@@ -2647,7 +2648,7 @@ def run(
     if hasattr(sys.__stderr__, "reconfigure"):  # where Textual draws the screen
         codecs.register_error("agroute-plain-cells", _plain_cells)
         sys.__stderr__.reconfigure(errors="agroute-plain-cells")
-    build_app(
+    app = build_app(
         snapshot_factory,
         decision_loader=decision_loader,
         refresh_interval=refresh_interval,
@@ -2657,5 +2658,9 @@ def run(
         initial_agent_filter=initial_agent_filter,
         history_factory=history_factory,
         detail_loader=detail_loader,
-    ).run()
+    )
+    try:
+        app.run()
+    finally:
+        usage_process.end_all()  # the checks of a closed screen end with their children (#375)
     return 0
