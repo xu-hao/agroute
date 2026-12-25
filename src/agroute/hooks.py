@@ -1396,6 +1396,8 @@ def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[s
             for r in routes:
                 if r.get("execution_mode") != "cli" or not _is_unsettled_route(r):
                     continue
+                if r.get("worker_alive") is True:
+                    continue  # its worker runs, so this command neither is that worker nor ends it (#353)
                 if r.get("target_agent") != cli_agent:
                     continue
                 if cli_model is not None and r.get("model") != cli_model:
@@ -1407,7 +1409,6 @@ def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[s
         if all_candidates:
             all_candidates.sort(
                 key=lambda item: (
-                    item[2].get("worker_alive") is not True,
                     item[2].get("route_status") in ("routed", "review"),
                     item[2]["created_at"],
                 ),
@@ -1432,8 +1433,7 @@ def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[s
                 if target_route.get("owner_session") is None:
                     attach_rec["owner_session"] = {"host": host, "session_id": sid}
                 by_sr[sr] = (cr, [attach_rec])
-            elif (not bool(tool_args.get("IsDaemon")) and target_route.get("route_status") in ("routed", "review")
-                  and target_route.get("worker_alive") is not True):  # a worker that runs has not exited
+            elif not bool(tool_args.get("IsDaemon")) and target_route.get("route_status") in ("routed", "review"):
                 by_sr[sr] = (
                     cr,
                     [
