@@ -772,7 +772,7 @@ def cancelled_route_in_own_store(config, decision_id: str) -> str | None:
 
 def cancelled_route_in_other_stores(config, decision_id: str) -> tuple[Path, Path, str] | None:
     """Return `(capture_root, state_root, route_id)` if another registered store holds a cancelled route
-    for `decision_id`, skipping busy, damaged, WAL, missing, or unreadable stores without waiting or writing."""
+    for `decision_id`, skipping busy, damaged, missing, or unreadable stores without waiting or writing."""
     if getattr(config, "explicit_state", False):
         return None
     for repo in registered_repositories(config):
@@ -2731,9 +2731,11 @@ class _Store:
         wanted = sorted(set(sequences))
         missing = [seq for seq in wanted if seq not in self.summaries]
         if missing:
+            fetched: dict[int, dict] = {}
             with indexed_store(self.state_root) as db:
                 if db is not None:
-                    self.summaries.update(read_event_summaries(db, missing))
+                    fetched = read_event_summaries(db, missing)
+            self.summaries.update(fetched)
         return [self.summaries[seq] for seq in wanted if seq in self.summaries]
 
     def load_events(self, sequences) -> list[dict]:
@@ -2741,9 +2743,11 @@ class _Store:
         wanted = sorted(set(sequences))
         missing = [seq for seq in wanted if seq not in self.records]
         if missing:
+            fetched: dict[int, dict] = {}
             with indexed_store(self.state_root) as db:
                 if db is not None:
-                    self.records.update(read_events(db, missing))
+                    fetched = read_events(db, missing)
+            self.records.update(fetched)
         return [self.records[seq] for seq in wanted if seq in self.records]
 
 

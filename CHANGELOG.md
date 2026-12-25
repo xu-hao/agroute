@@ -2,11 +2,15 @@
 
 ## Unreleased
 
+- **Read WAL-mode route stores without creating sidecar files (#368).**
+  Read-only commands now read cleanly closed WAL-mode route stores and live WAL stores that have
+  both `-wal` and `-shm` without adding sidecars or writing cached indexes. WAL stores with only
+  one sidecar or concurrent writes during a sidecar-free read are reported as unreadable rather than
+  creating files or showing stale data.
 - **Read Antigravity `PostToolUse` tool output from `result` (#379).**
   `agr hook post-tool` now reads the documented `result` field (as well as legacy `toolResult` and
   `tool_response`) through one shared helper across `invoke_subagent` and `swarm`, extracting
   launched conversation IDs only from structured JSON objects rather than arbitrary text.
-
 - **Keep `agr hook` within the 10-second host hook timeout (#356).**
   `agr hook` now loads configuration without importing the TUI or planning/routing modules, checks
   the repository registry before taking `repositories.lock`, opens only the hook's own repositories
