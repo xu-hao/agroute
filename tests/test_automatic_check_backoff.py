@@ -91,8 +91,11 @@ def _lock_file(proj: Path) -> Path:
 
 def _store_file(proj: Path) -> Path:
     from agroute.config import load_config
+    from agroute.usage import _agent_usage_paths
 
-    return load_config(project=proj).state_root / "usage.json"
+    path, _ = _agent_usage_paths(load_config(project=proj), "claude")
+    assert path is not None
+    return path
 
 
 def test_failed_automatic_checks_wait_longer_each_time_up_to_thirty_minutes(tmp_path, monkeypatch):

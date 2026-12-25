@@ -728,7 +728,16 @@ candidate cells with the fields supported by the current `howhard` candidate con
 (native-quota-tracking)=
 ## Native quota and rate-limit tracking
 
-`agroute` tracks pre-task subscription quota windows in `<state_root>/usage.json`:
+`agroute` tracks pre-task subscription quota windows in `<state_root>/usage.json` (and shares
+recent checks in `$XDG_DATA_HOME/agroute/live_usage_cache.json`). One login is an agent and
+its resolved configuration directory: `CLAUDE_CONFIG_DIR` or `~/.claude` for `claude`,
+`CODEX_HOME` or `~/.codex` for `codex`, and a single login for `agy`. The default login of
+an agent (variable unset, or resolving to `~/.claude` or `~/.codex`; always for `agy`) keeps
+`usage.json` and `live_usage_cache.json`; any other login keeps only that agent in
+`<state_root>/usage-<agent>-<key>.json` and `$XDG_DATA_HOME/agroute/live_usage_cache-<agent>-<key>.json`
+(where `<key>` is a 12-character SHA-256 hash of the resolved directory, shown as `login_key`
+in `agr usage show` only for non-default logins). Files that an older `agr` wrote belong to
+the default login and can hold the numbers of another login until the next check. Each agent's state records:
 
 - `session_5h`: 5-hour rolling session window (`used_pct` in `0.0..100.0`, `reset_at` ISO-8601 UTC).
 - `weekly_7d`: 7-day rolling weekly window (`used_pct` in `0.0..100.0`, `reset_at` ISO-8601 UTC).
@@ -818,8 +827,9 @@ reset is counted from the time of the ingest, or from `--now`.
 Individual malformed buckets or rows are isolated as `status = "invalid"` with `probe.warnings`
 while sibling buckets in the same report still apply. A
 partial or failed report keeps existing valid tiers. `agr usage clear` (with `--agent X`
-or across all agents) also removes the cleared agent entries from the shared live usage cache
-(`$XDG_DATA_HOME/agroute/live_usage_cache.json`).
+or across all agents) also removes the cleared entries from the current login's store and
+shared live usage cache (`$XDG_DATA_HOME/agroute/live_usage_cache.json` or
+`live_usage_cache-<agent>-<key>.json`).
 
 Concurrent `agr` commands for the same agent, login, and project share one usage check using
 mode `0600` `flock` lock files next to `live_usage_cache.json`. Waiters poll without holding

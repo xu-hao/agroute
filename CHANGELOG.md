@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **Each login has its own usage limits (#378).** With two logins of one agent (another `CLAUDE_CONFIG_DIR` or
+  `CODEX_HOME`), `agr` mixed their limits, and the numbers of one login decided for the other. Each login now
+  keeps its own numbers, and `agr usage show` marks a login that is not the default one (`login_key`).
 - **An agent that only its launch links to a route counts on that route (#396).** `agr` listed such an agent
   as started outside agr, while its route showed `unknown`. The route now shows whether the agent works,
   waits or has ended, and the agent is counted once.
