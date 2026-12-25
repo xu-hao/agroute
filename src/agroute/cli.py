@@ -1,6 +1,7 @@
 """Command-line interface for agroute."""
 
 import argparse
+import importlib
 import json
 import os
 from pathlib import Path
@@ -9,6 +10,22 @@ import sys
 from . import __version__
 from .files import atomic_write, read_stdin
 from .validation import AgRouteError, displayable
+
+_LAZY_ATTRS = {
+    "Router": (".router", "Router"),
+    "tui": (".tui", None),
+}
+
+
+def __getattr__(name: str):
+    target = _LAZY_ATTRS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr = target
+    mod = importlib.import_module(mod_name, __package__)
+    value = mod if attr is None else getattr(mod, attr)
+    globals()[name] = value
+    return value
 
 
 def _add_common_flags(parser, *, default=argparse.SUPPRESS, flag=argparse.SUPPRESS):
@@ -508,10 +525,10 @@ def main(argv=None):
             _emit(out, as_json=True)
             return 0
 
-        from . import tui
+        tui = globals().get("tui") or __getattr__("tui")
         from .config import set_agent_plan_in_config
         from .price_store import format_pending_report, format_resolve_report, format_show_report
-        from .router import Router
+        Router = globals().get("Router") or __getattr__("Router")
         from .trust import require_approval, shown_path
 
         if args.command == "config" and args.config_command == "set-plan":
@@ -782,6 +799,16 @@ def main(argv=None):
                     lines.append(
                         "outcome!: recorded with the plan's receipt for a model that did not run "
                         "(agr show ROUTE_ID says how to correct it with raw native feedback)"
+                    )
+                if any("cancelled_and_graded" in (r.get("contradictions") or ()) for r in routes):
+                    show_cmd = (
+                        f"agr show ROUTE_ID --state-dir {tui.shell_quote(str(router.config.state_root))}"
+                        if router.config.explicit_state
+                        else "agr show ROUTE_ID"
+                    )
+                    lines.append(
+                        f"outcome?: cancelled route whose decision has a graded outcome "
+                        f"({show_cmd} says how to correct it)"
                     )
                 for agent in unrouted:
                     lines.append(

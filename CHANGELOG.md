@@ -9,6 +9,21 @@
   `TaskStop` launch state and Stop-reminder link status via `route_index` instead of reading all
   stored events, reads only matching open or token-named routes without decision-summary writes in
   `link_native_launch`, `_launch_model_warning`, and `stop`, and returns early on `stop_hook_active`.
+- **Link Claude subagents from the first transcript message when no hook record exists (#351).**
+  `ClaudeNativeTracker` now reads the first `user` record of `agent-<id>.jsonl` (up to 1 MB, cached
+  by file identity) and links the agent when it names one unquoted route token for a known route
+  owned by the same session.
+- **Flag cancelled routes that carry a graded observation and block reusing a cancelled route's decision (#352).**
+  `agr plan` without `--replaces` now refuses to reuse a `decision_id` from a `cancelled` route
+  (checking other registered stores read-only without waiting before taking the usage lock, and
+  checking only the own store under the lock), while `agr close --status cancelled` warns when a
+  graded observation or linked launch already exists.
+  Existing `cancelled` routes with a graded observation keep their `route_status` and `outcome`,
+  expose `"cancelled_and_graded"` in `contradictions`, show `?` (`clean?`) in `agr list` and
+  `agr tui` (distinct from `!` on mismatched receipts), and display complete shell-quoted
+  `agr close` correction commands in `agr show`, `agr tui`, and error messages.
+  Quota calibration also ignores a cancelled route when bounding intervals if a non-cancelled
+  route shares its `decision_id`, counting each observation once.
 - **Do not record a background Claude `Agent` launch as completed at start (#350).**
   The `PostToolUse` `Agent` hook now checks `tool_response.status` as well as `run_in_background`,
   so `async_launched` never writes an `agroute-route-ended-v1` record. Route readers ignore

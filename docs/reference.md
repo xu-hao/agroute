@@ -615,7 +615,10 @@ Subscription quotas belong to the account, so the store's location follows state
   {ref}`reconciled with these observations <close-credit-reconciliation>`.
 - Routes for the same agent and pool group planned at or before `t_curr` bound the interval.
   A route ends at its matched `howhard` observation, otherwise at a priced `agr close`;
-  cancelled routes are ignored. A route still running at `t_curr` — planned before `t_curr`
+  cancelled routes without a matched observation, and cancelled routes whose `decision_id` also
+  belongs to a non-cancelled route, are ignored when bounding intervals, while any matched
+  observation still counts once and never has its measured use dropped because a route says
+  `cancelled`. A route still running at `t_curr` — planned before `t_curr`
   and ending after it, or neither observed nor closed within 5 hours (`18000` seconds) of
   planning — holds `last_snapshot` at `t_prev`, so mid-run probes (such as the `agr tui`
   auto-probe or concurrent `agr candidates` calls) never split an execution and the first
@@ -1862,8 +1865,17 @@ not count toward `routed_count` (`N routed`). The separate `OUTCOME` column belo
 howhard: `clean`, `loud`, `silent`, or `interrupted`; `—` means no observation. A route
 explicitly closed as `done` via `agr close` without an observation displays `unscored`, an agroute marker that does
 not create a howhard capability observation. JSON exposes `route_status`, `outcome`,
-`outcome_source`, `owner_session`, `owner_process`, `owner_alive`, `worker_process`, `worker_alive`, and `subagent_id`; linked receipts use
+`outcome_source`, `contradictions`, `owner_session`, `owner_process`, `owner_alive`, `worker_process`, `worker_alive`, and `subagent_id`; linked receipts use
 `matched_receipt` and explicitly linked raw observations use `linked_raw`.
+`contradictions` lists contradiction kinds on the route row (`["cancelled_and_graded"]` when a
+`cancelled` route also carries a `clean`, `loud`, or `silent` observation; `[]` otherwise,
+including `cancelled` with `interrupted`), without altering `route_status` or `outcome`.
+`agr list` and `agr tui` mark such an outcome with `?` (for example `clean?`, distinct from
+`!` on a mismatched receipt), `agr list` explains the mark (`outcome?:`) below the table, the
+detail pane adds `[contradicts cancelled route]`, and `agr show` / the detail modal name
+`Contradictions:` and the complete shell-quoted `agr close` commands (including `--state-dir`
+and target directory) that correct it (`--status done` if the route actually ran, or
+`--status switched --superseded-by <ROUTE_ID>` if another route replaced it on the same decision).
 
 - `agr tui [--repo NAME] [--agent AGENT] [--current-repo] [--limit N | --all] [--refresh-interval SEC] [--no-probe]`:
   interactive Textual terminal dashboard with two full-height `DataTable` views toggled with `u`
@@ -2205,7 +2217,8 @@ verified and model-reported counts:
 ### Claude Code native subagents (`Agent` tool)
 
 Claude Code `Agent` subagents are tracked from runtime-emitted hooks and runtime-written
-session state, never from model text. Every signal becomes an `agroute-agent-event-v1` record
+session state. The only model-written text they read is the route line in the first message of a
+subagent (see the table below). Every signal becomes an `agroute-agent-event-v1` record
 (`host = "claude"`, `agent_id`, `owner_session_id`, `event` = `started` or `ended`, `reason`
 = `completed`, `killed`, `failed` or `owner_gone`, `source`, `at`, `route_id`, `model`) in
 the owning repository's `<state_root>/routes.sqlite3` (the repository holding the `route_id`
@@ -2229,6 +2242,7 @@ counting never requires).
 | `SubagentStop` for internal side agents (empty `agent_type`) | Yes | Ignored. |
 | `SubagentStop` after `TaskStop` | Not documented | Not relied on; `TaskStop` ends the agent. |
 | `<projects>/<project>/<session>/subagents/agent-<id>.meta.json` with `toolUseId`, `model`, `finished` | No (measured on Claude Code 2.1.340) | Read by `scan`: `finished: true` is `ended`/`completed` (`state:subagent-meta`, stamped with the file's modified time). |
+| First `user` record of `<projects>/<project>/<session>/subagents/agent-<id>.jsonl` (read once per file identity, up to 1 MB) | No (same) | Read by `scan`: links the agent when it names one unquoted `agroute-route: route-<12 hex>` token, the route is known, and its owner session matches. A hook record that names a route takes precedence. |
 | The runtime's task-notification record in the parent transcript `<session>.jsonl`, written either as a `user` record (dequeued between turns) with string content, or as an `attachment` record (`attachment.type = "queued_command"`, `commandMode = "task-notification"`, text in `prompt`, absorbed mid-turn), both with `origin = {kind: "task-notification", producer: "session-task"}`; the text holds `<task-id>`, `<tool-use-id>` and `<status>` | No (same) | Read by `scan`: `completed`, `killed` or `failed` ends the agent at the record `timestamp` (`state:task-notification`). Only the envelope header before `<summary>` or `<result>` is parsed, because `<result>` is the subagent's own output. The same text in assistant messages, tool results, queue echoes or other records is ignored. |
 | Open handle on `<tasks_root>/<project>/<session>/tasks` (default `$TMPDIR/claude-<uid>`) per live `claude` process, read through `/proc/<pid>/fd` | No (same) | Read by `scan`: a session no live `claude` process holds ends its agents with `ended`/`owner_gone` (`process`). When a live process holds the session, an agent whose newest runtime file (`agent-<id>.meta.json` or `agent-<id>.jsonl` in the same `subagents` directory) was written before that process started also ends with `owner_gone`. A subagent cannot outlive the process that started it, and a killed process records no end. A subagent the live process started or resumed has a newer file and stays running. With several holders, the earliest start counts. |
 
@@ -2802,7 +2816,13 @@ continuation’s outcome with `howhard observe <TASK> <MODEL> <EFFORT> <OUTCOME>
 (omit the effort for a fixed-effort model), then run `agr close CONTINUATION_ID --obs <EXECUTION_ID>`
 against the continuation’s route store.
 Alternatively, link separately planned routes with `--from` and `--superseded-by`, or re-plan
-with `agr plan --replaces ROUTE_ID`. Abandoned plans use `--status cancelled`.
+with `agr plan --replaces ROUTE_ID`. Abandoned plans whose `decision_id` will not be reused use
+`--status cancelled`; `agr plan` (without `--replaces`) refuses to reuse a `decision_id` that
+already belongs to a `cancelled` route in the store or (checked before taking the usage lock via a
+zero-wait, non-writing read-only probe that skips busy, WAL-mode, damaged, missing, or unreadable
+stores) another registered store, and inside the usage lock checks only the own store.
+`agr close --status cancelled` warns when a graded observation already exists (including a
+previously linked raw observation) or a launch is linked.
 Closed routes no longer hold calibration as in-flight work; measured close credit may
 contribute within cleanly bounded quota intervals. Cancellation releases its reservation.
 

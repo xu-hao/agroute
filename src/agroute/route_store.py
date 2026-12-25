@@ -208,10 +208,11 @@ def _roll_back_killed_write(root: Path, exc: sqlite3.OperationalError) -> bool:
 
 
 @contextmanager
-def _connect(root: Path, *, writable: bool, repair: bool = True):
+def _connect(root: Path, *, writable: bool, repair: bool = True, wait: float = 30):
     """A checked connection. `repair=False` is for a store that waits for approval: it is never opened
     for writing, because its journal, like all its files, can come from someone else."""
     connection = None
+    timeout = allowed_wait(wait)
     for name in (DATABASE, *(f"{DATABASE}{suffix}" for suffix in ("-journal", "-wal", "-shm"))):
         # SQLite opens each of them, and a FIFO would make it wait for ever.
         if (root / name).exists() and not (root / name).is_file():
@@ -219,16 +220,16 @@ def _connect(root: Path, *, writable: bool, repair: bool = True):
     try:
         if writable:
             root.mkdir(parents=True, exist_ok=True)
-            connection = sqlite3.connect(root / DATABASE, timeout=allowed_wait(30), isolation_level=None)
+            connection = sqlite3.connect(root / DATABASE, timeout=timeout, isolation_level=None)
         elif (root / DATABASE).exists():
             connection = sqlite3.connect(
                 (root / DATABASE).resolve().as_uri() + "?mode=ro",
                 uri=True,
-                timeout=allowed_wait(30),
+                timeout=timeout,
                 isolation_level=None,
             )
         if connection is not None:
-            connection.execute(f"PRAGMA busy_timeout = {round(allowed_wait(30) * 1000)}")
+            connection.execute(f"PRAGMA busy_timeout = {round(timeout * 1000)}")
             if not writable:
                 try:
                     require_own_schema(connection, root)
@@ -540,19 +541,28 @@ def _ensure_valid_main_index(db: sqlite3.Connection, *, verify_crc: bool = False
 
 
 @contextmanager
-def indexed_store(root: Path):
+def indexed_store(root: Path, *, write: bool = True, wait: float = 30):
     """Yield a read-only connection with verified `indexed` and `indexed_summaries` views, or `None`."""
     db_path = root / DATABASE
     if db_path.is_symlink() or not db_path.is_file():
         _VERIFIED_STORES.pop(str(root), None)
         yield None
         return
+    if not write and wait == 0.0:
+        try:
+            # Reading a WAL database creates -shm/-wal files even with ?mode=ro; skip in zero-wait mode.
+            if 2 in read_regular(db_path, limit=20)[18:20]:
+                yield None
+                return
+        except OSError:
+            yield None
+            return
     store_key = str(root)
-    for may_write in (True, False):
+    for may_write in ((True, False) if write else (False,)):
         stamp = db_change_stamp(db_path)
         verified = _VERIFIED_STORES.get(store_key)
         need_crc = stamp is None or verified is None or verified[0] != stamp
-        with _connect(root, writable=False) as db:
+        with _connect(root, writable=False, repair=write, wait=wait) as db:
             if db is None:
                 yield None
                 return

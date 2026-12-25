@@ -106,8 +106,10 @@ while `howhard` owns model/effort selection, execution accounting, and writable 
        [report the actual launch](references/workflow.md#4-execute-and-record-outcome-in-howhard)
        in the same state and verify the returned child. Never spawn again to fix a missing link.
      - Hooks cannot see most native agents finish, so you are the record of it. Every route
-       needs a `howhard observe` or `agr close` (use `--status cancelled` for one you never
-       launched or abandoned). The `Stop` hook lists your open routes, marks any with
+       needs a `howhard observe` or `agr close` (use `--status cancelled` only for a route that
+       never ran and whose decision will not be reused; never cancel a running worker or cancel
+       before re-planning with the same decision—use `agr plan --replaces ROUTE_ID` instead). The
+       `Stop` hook lists your open routes, marks any with
        `no linked launch`, and prints the exact commands; follow them for finished and abandoned
        work. It reminds once and never closes or marks a route, so you may end your turn while a
        worker still has work to do. `run_state = waiting` means the worker stopped but a message can
@@ -121,9 +123,12 @@ while `howhard` owns model/effort selection, execution accounting, and writable 
        `agroute` so that tier (or agent) is excluded before re-running `agr candidates`
        (`agr usage set --agent AGENT --tier TIER --rate-limited --cooldown-until RESET_AT` or
        `agr usage ingest --agent AGENT [--tier TIER] --text "HTTP 429: ..."`), and record the
-       execution as `howhard observe ... interrupted --cause usage_limit`. When recording
-       feedback after fallback execution, record raw native feedback
-       (`howhard observe ... --native`) without attaching the unexecuted receipt.
+       execution as `howhard observe ... interrupted --cause usage_limit`. When re-planning on the
+       open route, pass `--replaces OLD_ROUTE_ID` without cancelling it first; if a failed launch
+       was already closed with `--status cancelled`, create a fresh `howhard` decision and plan a
+       new route without `--replaces`. When recording feedback after fallback execution, record
+       raw native feedback (`howhard observe ... --native`) without attaching the unexecuted
+       receipt.
    - When `execution_mode == "cli"` (`target_agent != host_agent`), run `invocation.argv`
      (`agr exec ROUTE_ID -- <worker_argv...>`). Capture output in a task-owned file if needed;
      `agr exec` binds the worker PID and records its exit automatically. While the worker runs,
@@ -179,5 +184,6 @@ while `howhard` owns model/effort selection, execution accounting, and writable 
    returned `continuation_route_id`
    with measured `--tokens`, `--seconds`, and `--credit-usd` after completion. The continuation remains howhard-unscored
    (`OUTCOME=unscored` on `done`). Use `agr plan [--profile NAME] --replaces ROUTE_ID` (or `agr close` with
-   `--from` / `--superseded-by`) when superseding a route, or `--status cancelled` to abandon a
-   plan and release its reservation.
+   `--from` / `--superseded-by`) when superseding a route, or `--status cancelled` only to abandon a
+   plan that never ran and whose `decision_id` will not be reused (`agr plan` refuses to reuse a
+   cancelled route's decision; in another repository, create a fresh `howhard` decision instead).
