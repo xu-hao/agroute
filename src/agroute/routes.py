@@ -1985,9 +1985,10 @@ def open_session_agents(state_root: Path, session_id: str) -> list[dict]:
     ]
 
 
-def _settle_agents(states: dict, events: list[dict], processes: dict, alive) -> dict:
+def _settle_agents(states: dict, events: list[dict], processes: dict, alive, *, latest=None) -> dict:
     """The agents as they are now (#353). A start record counts as work, and a recorded end as waiting, only
     while its session can still be alive; what the runtime scan `events` show decides over the records.
+    `latest(session id)` gives a session's latest recorded process to a read that holds only some of its routes.
     """
     runtime = _agent_events_by_agent(events)
     settled = {}
@@ -1998,8 +1999,10 @@ def _settle_agents(states: dict, events: list[dict], processes: dict, alive) -> 
                 state = {**state, "state": "running", "reason": None, "source": seen["source"], "at": seen["at"]}
         elif (state["state"] == "running" or state.get("resumable")) and not (seen and seen.get("resumable")):
             own = state.get("owner_process")
-            known = [own] if own else processes.get((key[0], state.get("owner_session_id")), ())
-            if known and not any(alive(process) for process in known):
+            known = [own] if own else list(processes.get((key[0], state.get("owner_session_id")), ()))
+            if latest and not own and not any(map(alive, known)):  # a later plan of the session may not be loaded
+                known += filter(None, [latest(state.get("owner_session_id"))])
+            if known and not any(map(alive, known)):
                 state = {name: value for name, value in state.items() if name != "resumable"}
                 state.update(state="ended", reason="owner_gone", source="state:process")
         settled[key] = state
@@ -4200,7 +4203,8 @@ def load_hook_routes(
             agent_records.extend(scanned_events)
 
     agent_states = _settle_agents(
-        _agent_events_by_agent(agent_records), scanned_events, _session_processes(records), alive
+        _agent_events_by_agent(agent_records), scanned_events, _session_processes(records), alive,
+        latest=lru_cache(maxsize=None)(lambda session: latest_session_process(state_root, session)),
     )
     _validate_agent_routes(agent_states, records)
     c = _Correlation(

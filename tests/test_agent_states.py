@@ -564,6 +564,19 @@ def test_a_hook_reads_a_route_as_agr_list_does(world, arrange):
         assert decides(load_hook_routes(*read, open_only=False, **wanted)) == listed
 
 
+def test_a_hook_sees_the_processes_of_a_session_that_it_does_not_load(world):
+    old = world.process()["pid"]
+    route = world.plan(session="s1", pid=old)
+    world.launch(route, "resumed-1")  # its start record names no process: the plan's one lives
+    world.plan(session="s1", pid=world.process()["pid"])  # the session goes on in a new process
+    world.kill(old)
+    config = world.router.config
+    read = (config.capture_root, config.state_root, config.project_identity or config.capture_root.name)
+    listed = next(row for row in load_repository_routes(*read) if row["route_id"] == route)["state"]
+    hook = load_hook_routes(*read, open_only=False, route_ids=[route])
+    assert (listed, hook[0]["state"]) == ("working", "working")
+
+
 def test_the_route_index_keeps_the_released_format(world):
     """A change of the index version or of its columns makes every released program and every hook rebuild it,
     and on a large store a rebuild takes longer than a host lets a hook run (#353)."""
