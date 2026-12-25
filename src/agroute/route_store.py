@@ -14,13 +14,16 @@ from __future__ import annotations
 
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
+import errno
 import json
 import os
 from pathlib import Path
 import sqlite3
+import stat
 import zlib
 
-from .files import allowed_wait, parse_json, read_regular
+# Separate binding so tests monkeypatching route_store.read_regular(path) do not receive limit=.
+from .files import allowed_wait, parse_json, read_regular, read_regular as _read_regular_header
 from .observations import label_hint
 from .source_reads import KEPT, db_change_stamp, kept
 from .validation import AgRouteError, format_timestamp
@@ -124,9 +127,21 @@ def writable_store(root: Path) -> bool:
     return not db.exists() or os.access(db, os.W_OK)
 
 
+def uses_wal(path: Path, *, full: bool = False) -> bool:
+    """Whether `path`'s SQLite header (bytes 18-19) names write-ahead logging (version 2)."""
+    header = read_regular(path) if full else _read_regular_header(path, limit=20)
+    return len(header) >= 20 and 2 in header[18:20]
+
+
 def _opportunistically_writable(root: Path) -> bool:
     """Only write opportunistic caches/indexes when `routes.sqlite3` or `store.json` already exists."""
-    return writable_store(root) and ((root / DATABASE).is_file() or (root / "store.json").is_file())
+    db = root / DATABASE
+    try:
+        if db.is_file() and uses_wal(db):
+            return False
+    except OSError:
+        return False
+    return writable_store(root) and (db.is_file() or (root / "store.json").is_file())
 
 
 def _table_columns(db: sqlite3.Connection, table: str, schema: str = "main") -> tuple[str, ...]:
@@ -167,6 +182,71 @@ def require_own_schema(db: sqlite3.Connection, root: Path) -> None:
         ))
 
 
+def _look(path: Path) -> os.stat_result | None:
+    """One look at `path` (following symbolic links), `None` when nothing is there.
+
+    `exists()` and then a second look can disagree: SQLite removes the journal at the end of a write.
+    """
+    try:
+        return os.stat(path)
+    except OSError as exc:
+        if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.EBADF, errno.ELOOP):
+            return None
+        raise
+    except ValueError:
+        return None
+
+
+def _is_non_regular_file(path: Path) -> bool:
+    info = _look(path)
+    return info is not None and not stat.S_ISREG(info.st_mode)
+
+
+@contextmanager
+def open_sqlite_readonly(path: Path, *, timeout: float = 30):
+    """Open `path` read-only without creating files in WAL mode."""
+    for suffix in ("", "-journal", "-wal", "-shm"):
+        candidate = path if not suffix else path.with_name(path.name + suffix)
+        if _is_non_regular_file(candidate):
+            raise RouteStoreError(path.parent, f"{candidate} is not a regular file")
+    wal, shm = path.with_name(path.name + "-wal"), path.with_name(path.name + "-shm")
+    pre_stamp, uri = None, path.resolve().as_uri() + "?mode=ro"
+    try:
+        if uses_wal(path):
+            has_wal, has_shm = wal.is_symlink() or wal.exists(), shm.is_symlink() or shm.exists()
+            if has_wal != has_shm:
+                raise RouteStoreError(path.parent, f"{path} has only one write-ahead sidecar and cannot be read without writing")
+            if not has_wal:
+                pre_stamp = db_change_stamp(path)
+                if pre_stamp is None:
+                    raise RouteStoreError(path.parent, f"{path} uses write-ahead logging and cannot be read without writing")
+                uri += "&immutable=1"
+        connection = sqlite3.connect(uri, uri=True, timeout=timeout, isolation_level=None)
+    except (sqlite3.Error, OSError) as exc:
+        raise RouteStoreError(path.parent, exc) from exc
+    completed = False
+    try:
+        connection.execute(f"PRAGMA busy_timeout = {round(timeout * 1000)}")
+        yield connection
+        completed = True
+    except sqlite3.Error as exc:
+        raise RouteStoreError(path.parent, exc) from exc
+    finally:
+        connection.close()
+        if (
+            completed
+            and pre_stamp is not None
+            and (
+                db_change_stamp(path) != pre_stamp
+                or wal.is_symlink()
+                or wal.exists()
+                or shm.is_symlink()
+                or shm.exists()
+            )
+        ):
+            raise RouteStoreError(path.parent, f"{path} changed while reading in write-ahead logging mode")
+
+
 def review_route_records(root: Path) -> tuple[list[dict], int]:
     """The records of a store that the user has not approved yet, and how many cannot be read.
 
@@ -175,11 +255,12 @@ def review_route_records(root: Path) -> tuple[list[dict], int]:
     path = root / DATABASE
     for suffix in ("-wal", "-journal"):
         sidecar = path.with_name(path.name + suffix)
-        if sidecar.exists() and sidecar.stat().st_size:
+        info = _look(sidecar)
+        if info is not None and info.st_size:
             raise AgRouteError(f"{sidecar} holds an unfinished change")
     if path.exists():
         # The bytes that name the write and read version: 2 means write-ahead logging.
-        if 2 in read_regular(path)[18:20]:
+        if uses_wal(path, full=True):
             raise AgRouteError(f"{path} uses write-ahead logging, so reading it would write files beside it")
         with _connect(root, writable=False, repair=False) as db:
             [(result,)] = db.execute("PRAGMA integrity_check(1)").fetchall()
@@ -235,38 +316,42 @@ def _prepare_write(db: sqlite3.Connection, root: Path) -> None:
 def _connect(root: Path, *, writable: bool, repair: bool = True, wait: float = 30):
     """A checked connection. `repair=False` is for a store that waits for approval: it is never opened
     for writing, because its journal, like all its files, can come from someone else."""
-    connection = None
     timeout = allowed_wait(wait)
+    if not writable:
+        db_path = root / DATABASE
+        if not db_path.exists():
+            yield None
+            return
+        with open_sqlite_readonly(db_path, timeout=timeout) as connection:
+            try:
+                require_own_schema(connection, root)
+            except sqlite3.OperationalError as exc:
+                try:
+                    is_wal = uses_wal(db_path)
+                except OSError as wal_exc:
+                    raise RouteStoreError(root, wal_exc) from wal_exc
+                if not repair or is_wal or not _roll_back_killed_write(root, exc):
+                    raise
+                require_own_schema(connection, root)
+            yield connection
+        return
     for name in (DATABASE, *(f"{DATABASE}{suffix}" for suffix in ("-journal", "-wal", "-shm"))):
         # SQLite opens each of them, and a FIFO would make it wait for ever.
-        if (root / name).exists() and not (root / name).is_file():
-            raise RouteStoreError(root, f"{root / name} is not a regular file")
+        candidate = root / name
+        if _is_non_regular_file(candidate):
+            raise RouteStoreError(root, f"{candidate} is not a regular file")
+    root.mkdir(parents=True, exist_ok=True)
     try:
-        if writable:
-            root.mkdir(parents=True, exist_ok=True)
-            connection = sqlite3.connect(root / DATABASE, timeout=timeout, isolation_level=None)
-        elif (root / DATABASE).exists():
-            connection = sqlite3.connect(
-                (root / DATABASE).resolve().as_uri() + "?mode=ro",
-                uri=True,
-                timeout=timeout,
-                isolation_level=None,
-            )
-        if connection is not None:
-            connection.execute(f"PRAGMA busy_timeout = {round(timeout * 1000)}")
-            if not writable:
-                try:
-                    require_own_schema(connection, root)
-                except sqlite3.OperationalError as exc:
-                    if not repair or not _roll_back_killed_write(root, exc):
-                        raise
-                    require_own_schema(connection, root)
+        connection = sqlite3.connect(root / DATABASE, timeout=timeout, isolation_level=None)
+    except sqlite3.Error as exc:
+        raise RouteStoreError(root, exc) from exc
+    try:
+        connection.execute(f"PRAGMA busy_timeout = {round(timeout * 1000)}")
         yield connection
     except sqlite3.Error as exc:
         raise RouteStoreError(root, exc) from exc
     finally:
-        if connection is not None:
-            connection.close()
+        connection.close()
 
 
 def _decode(payload):
@@ -558,15 +643,6 @@ def indexed_store(root: Path, *, write: bool = True, wait: float = 30):
         _VERIFIED_STORES.pop(str(root), None)
         yield None
         return
-    if not write and wait == 0.0:
-        try:
-            # Reading a WAL database creates -shm/-wal files even with ?mode=ro; skip in zero-wait mode.
-            if 2 in read_regular(db_path, limit=20)[18:20]:
-                yield None
-                return
-        except OSError:
-            yield None
-            return
     store_key = str(root)
     for may_write in ((True, False) if write else (False,)):
         stamp = db_change_stamp(db_path)
@@ -838,17 +914,16 @@ def _decompress_zstd(blob: bytes) -> bytes | None:
         return None
 
 
-def _connect_howhard_payloads_ro(hh_root: Path | None):
+def _query_howhard_payloads(hh_root: Path | None, query):
     if hh_root is None:
         return None
     path = hh_root / HOWHARD_PAYLOADS_DB
     if path.is_symlink() or not path.is_file():
         return None
     try:
-        db = sqlite3.connect(path.resolve().as_uri() + "?mode=ro", uri=True, timeout=30)
-        db.execute("PRAGMA busy_timeout = 30000")
-        return db
-    except sqlite3.Error:
+        with open_sqlite_readonly(path, timeout=30) as db:
+            return query(db)
+    except (RouteStoreError, sqlite3.Error, OSError):
         return None
 
 
@@ -928,19 +1003,18 @@ def howhard_payload_decisions(hh_root: Path | None) -> list[dict]:
 
 
 def _read_payload_decisions(hh_root: Path | None) -> list[dict] | None:
-    db = _connect_howhard_payloads_ro(hh_root)
-    if db is None:
-        return None
-    try:
+    def query(db: sqlite3.Connection) -> tuple[dict, list]:
         ids = dict(db.execute("SELECT rowid, decision_id FROM decisions"))
         try:
             times = db.execute("SELECT rowid, created_at FROM decisions INDEXED BY decisions_created_at").fetchall()
         except sqlite3.Error:
             times = db.execute("SELECT rowid, created_at FROM decisions").fetchall()
-    except sqlite3.Error:
+        return ids, times
+
+    fetched = _query_howhard_payloads(hh_root, query)
+    if fetched is None:
         return None
-    finally:
-        db.close()
+    ids, times = fetched
     pairs = [
         (created_at, ids[rowid])
         for rowid, created_at in times
@@ -955,15 +1029,9 @@ def _read_payload_decisions(hh_root: Path | None) -> list[dict] | None:
 
 def howhard_payload_task_type(hh_root: Path | None, decision_id: str) -> str | None:
     """The `task_type` column of one decision row, or `None`."""
-    db = _connect_howhard_payloads_ro(hh_root)
-    if db is None:
-        return None
-    try:
-        row = db.execute("SELECT task_type FROM decisions WHERE decision_id=?", (decision_id,)).fetchone()
-    except sqlite3.Error:
-        return None
-    finally:
-        db.close()
+    row = _query_howhard_payloads(
+        hh_root, lambda db: db.execute("SELECT task_type FROM decisions WHERE decision_id=?", (decision_id,)).fetchone()
+    )
     return row[0] if row is not None and isinstance(row[0], str) else None
 
 
@@ -1108,15 +1176,9 @@ def load_howhard_decision_document(hh_root: Path | None, decision_id: str) -> di
     """Inflate one canonical receipt JSON dict from `<hh_root>/payloads.sqlite3` by 64-hex ID."""
     if len(decision_id) != 64 or not all(ch in _HEX64 for ch in decision_id):
         return None
-    db = _connect_howhard_payloads_ro(hh_root)
-    if db is None:
-        return None
-    try:
-        row = db.execute("SELECT payload FROM decisions WHERE decision_id=?", (decision_id,)).fetchone()
-    except sqlite3.Error:
-        return None
-    finally:
-        db.close()
+    row = _query_howhard_payloads(
+        hh_root, lambda db: db.execute("SELECT payload FROM decisions WHERE decision_id=?", (decision_id,)).fetchone()
+    )
     if row is None or not isinstance(row[0], (bytes, bytearray, memoryview)):
         return None
     raw = _decompress_zstd(bytes(row[0]))
@@ -1148,23 +1210,22 @@ def load_decision_summaries(
                 results, fallbacks, found_bf = _read_decision_rows(db, wanted, check_ix=cache and not backfill)
                 backfill_rows.extend(found_bf)
     to_fetch = [dec_id for dec_id in wanted if dec_id not in results]
-    payload_rows: list[tuple] = []
-    hh_db = _connect_howhard_payloads_ro(hh_root) if to_fetch else None
-    if hh_db is not None:
-        try:
-            for start in range(0, len(to_fetch), 500):
-                batch = to_fetch[start : start + 500]
-                marks = ",".join("?" for _ in batch)
-                try:
-                    payload_rows.extend(hh_db.execute(
-                        "SELECT decision_id, payload, chosen, context_summary, task_type, risk_class, cap_met, needs_review "
-                        f"FROM decisions WHERE decision_id IN ({marks})",
-                        batch,
-                    ).fetchall())
-                except sqlite3.Error:
-                    break
-        finally:
-            hh_db.close()
+    def _fetch(hh_db: sqlite3.Connection) -> list[tuple]:
+        found: list[tuple] = []
+        for start in range(0, len(to_fetch), 500):
+            batch = to_fetch[start : start + 500]
+            marks = ",".join("?" for _ in batch)
+            try:
+                found.extend(hh_db.execute(
+                    "SELECT decision_id, payload, chosen, context_summary, task_type, risk_class, cap_met, needs_review "
+                    f"FROM decisions WHERE decision_id IN ({marks})",
+                    batch,
+                ).fetchall())
+            except sqlite3.Error:
+                break
+        return found
+
+    payload_rows: list[tuple] = (_query_howhard_payloads(hh_root, _fetch) or []) if to_fetch else []
 
     def _inflate(rows: list[tuple]) -> tuple[list[tuple], list[tuple]]:
         final_out, fb_out = [], []

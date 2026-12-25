@@ -14,6 +14,7 @@ import shutil
 import subprocess
 import time
 
+from . import usage_process
 from .adapters import get_adapter
 from .files import atomic_write, locked, parse_json, read_regular, spool_root
 from .source_reads import file_stamp, kept
@@ -3842,75 +3843,60 @@ def clear_usage(config, agent=None):
 def _probe_codex_app_server(cwd: Path) -> dict | None:
     if not shutil.which("codex"):
         return None
-    proc = None
     try:
-        proc = subprocess.Popen(
+        with usage_process.Command(
             ["codex", "app-server"],
             cwd=cwd,
             stdin=subprocess.PIPE,
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
-        )
-        assert proc.stdin is not None and proc.stdout is not None
-        messages = (
-            {
-                "jsonrpc": "2.0",
-                "id": 1,
-                "method": "initialize",
-                "params": {"clientInfo": {"name": "agroute", "version": "0.2.0"}},
-            },
-            {"jsonrpc": "2.0", "method": "initialized", "params": {}},
-            {"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}},
-        )
-        # A `codex` that has already ended reads nothing. The end of its output then says so.
-        with suppress(BrokenPipeError):
-            for msg in messages:
-                proc.stdin.write(json.dumps(msg) + "\n")
-                proc.stdin.flush()
-        deadline = time.monotonic() + PROBE_TIMEOUT_SECONDS
-        pending = b""
-        with selectors.DefaultSelector() as selector:
-            selector.register(proc.stdout, selectors.EVENT_READ)
-            while True:
-                remaining = deadline - time.monotonic()
-                if remaining <= 0 or not selector.select(remaining):
-                    raise AgRouteError("usage probe: Codex RPC timed out after 15 seconds")
-                chunk = os.read(proc.stdout.fileno(), 65536)
-                if not chunk:
-                    break
-                pending += chunk
-                if len(pending) > 1024 * 1024:
-                    raise AgRouteError("usage probe: Codex RPC response exceeded 1 MiB")
-                while b"\n" in pending:
-                    raw_line, pending = pending.split(b"\n", 1)
-                    line = raw_line.decode("utf-8", errors="replace")
-                    try:
-                        obj = json.loads(line)
-                    except ValueError:
-                        continue
-                    if isinstance(obj, dict) and obj.get("id") == 2:
-                        return parse_native_usage("codex", line)
-        raise AgRouteError("usage probe: Codex RPC ended without a quota response")
+        ) as cmd:
+            proc = cmd.proc
+            assert proc.stdin is not None and proc.stdout is not None
+            messages = (
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "initialize",
+                    "params": {"clientInfo": {"name": "agroute", "version": "0.2.0"}},
+                },
+                {"jsonrpc": "2.0", "method": "initialized", "params": {}},
+                {"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}},
+            )
+            # A `codex` that has already ended reads nothing. The end of its output then says so.
+            with suppress(BrokenPipeError):
+                for msg in messages:
+                    proc.stdin.write(json.dumps(msg) + "\n")
+                    proc.stdin.flush()
+            deadline = time.monotonic() + PROBE_TIMEOUT_SECONDS
+            pending = b""
+            with selectors.DefaultSelector() as selector:
+                selector.register(proc.stdout, selectors.EVENT_READ)
+                while True:
+                    remaining = deadline - time.monotonic()
+                    if remaining <= 0 or not selector.select(remaining):
+                        raise AgRouteError("usage probe: Codex RPC timed out after 15 seconds")
+                    chunk = os.read(proc.stdout.fileno(), 65536)
+                    if not chunk:
+                        break
+                    pending += chunk
+                    if len(pending) > 1024 * 1024:
+                        raise AgRouteError("usage probe: Codex RPC response exceeded 1 MiB")
+                    while b"\n" in pending:
+                        raw_line, pending = pending.split(b"\n", 1)
+                        line = raw_line.decode("utf-8", errors="replace")
+                        try:
+                            obj = json.loads(line)
+                        except ValueError:
+                            continue
+                        if isinstance(obj, dict) and obj.get("id") == 2:
+                            patch = parse_native_usage("codex", line)
+                            cmd.settle()
+                            return patch
+            raise AgRouteError("usage probe: Codex RPC ended without a quota response")
     except OSError as exc:
         raise AgRouteError(f"usage probe: Codex RPC failed: {exc}") from exc
-    finally:
-        if proc is not None:
-            try:
-                proc.terminate()
-                proc.wait(timeout=2)
-            except (OSError, subprocess.TimeoutExpired):
-                try:
-                    proc.kill()
-                    proc.wait(timeout=2)
-                except OSError:
-                    pass
-            finally:
-                for handle in (proc.stdin, proc.stdout):
-                    if handle is not None:
-                        with suppress(BrokenPipeError):  # closing sends what is still buffered
-                            handle.close()
-    return None
 
 
 def _builtin_probe_patch(name: str, cwd: Path, *, now=None) -> dict | None:
@@ -3996,10 +3982,7 @@ def probe_usage(config, agent=None, *, now=None, pending_refresh=None, contained
                     raise AgRouteError(f"usage probe: agents.{name}.usage_probe_cmd is not configured and no live telemetry found")
             else:
                 try:
-                    proc = subprocess.run(
-                        cmd, cwd=config.capture_root, capture_output=True, text=True, encoding="utf-8", errors="replace",
-                        timeout=PROBE_TIMEOUT_SECONDS, check=False,
-                    )
+                    proc = usage_process.run(cmd, cwd=config.capture_root, timeout=PROBE_TIMEOUT_SECONDS)
                 except (OSError, subprocess.TimeoutExpired) as exc:
                     raise AgRouteError(f"usage probe: failed to run probe command for '{name}': {exc}") from exc
                 combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()

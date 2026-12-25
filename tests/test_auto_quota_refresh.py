@@ -7,7 +7,7 @@ import pytest
 
 from conftest import trusted_router
 
-from agroute import AgRouteError, Router
+from agroute import AgRouteError, Router, usage_process
 from agroute.adapters import get_adapter
 
 T0 = "2026-11-09T12:00:00Z"
@@ -120,7 +120,7 @@ def test_command_timeout_is_bounded_and_structured_then_recovers(tmp_path, monke
     def timeout(cmd, **kwargs):
         calls.append((cmd, kwargs["timeout"]))
         raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
-    monkeypatch.setattr(subprocess, "run", timeout)
+    monkeypatch.setattr(usage_process, "run", timeout)
     with pytest.raises(AgRouteError) as exc:
         router.candidates("codex", include_agents=["codex"], now=T0)
     assert len(calls) == 2 and all(call[1] == 15 for call in calls)
@@ -131,7 +131,7 @@ def test_command_timeout_is_bounded_and_structured_then_recovers(tmp_path, monke
 
     def succeed(cmd, **kwargs):
         return subprocess.CompletedProcess(cmd, 0, '5h limit: 10% used (resets 2026-11-09T14:00:00Z)', '')
-    monkeypatch.setattr(subprocess, "run", succeed)
+    monkeypatch.setattr(usage_process, "run", succeed)
     assert router.candidates("codex", include_agents=["codex"], now=T0)["candidates"]
 
 
@@ -219,7 +219,7 @@ def test_agy_failed_builtin_probe_never_fabricates_available_quota(tmp_path, mon
     adapter = get_adapter("agy")
     monkeypatch.setattr(adapter, "probe_usage", MethodType(AgyAdapter.probe_usage, adapter))
     real_which = adapters.shutil.which
-    real_run = subprocess.run
+    real_run = usage_process.run
     monkeypatch.setattr(adapters.shutil, "which", lambda executable: "/fixture/agy" if executable == "agy" else real_which(executable))
     calls = []
     def run(cmd, **kwargs):
@@ -230,7 +230,7 @@ def test_agy_failed_builtin_probe_never_fabricates_available_quota(tmp_path, mon
             raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
         output = '{"event":"result","result":{"status":"SUCCESS"}}' if failure == "success_without_quota" else "not a quota report"
         return subprocess.CompletedProcess(cmd, 0, output, "")
-    monkeypatch.setattr(subprocess, "run", run)
+    monkeypatch.setattr(usage_process, "run", run)
     router = Router(project=tmp_path)
     with pytest.raises(AgRouteError) as exc:
         router.candidates("agy", include_agents=["agy"], now=T0)

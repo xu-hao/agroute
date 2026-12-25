@@ -445,8 +445,8 @@ def test_readonly_wal_and_concurrent_readers_never_write_or_block(tmp_path, monk
         state_dir.chmod(orig_dir_mode)
         db_path.chmod(orig_db_mode)
 
-    # 2. WAL-mode store: review_route_records refuses without creating sidecars; zero-wait indexed_store skips.
-    wal_repo, _, wal_router, _ = _make_store(tmp_path, "wal-store", "no_howhard", n_routes=5)
+    # 2. WAL-mode store: review_route_records refuses without creating sidecars; reads succeed without writing or sidecars (#368).
+    wal_repo, wal_cfg, wal_router, _ = _make_store(tmp_path, "wal-store", "no_howhard", n_routes=5)
     wal_state = wal_router.config.state_root
     wal_db = wal_state / DATABASE
     with closing(sqlite3.connect(wal_db)) as db:
@@ -456,8 +456,17 @@ def test_readonly_wal_and_concurrent_readers_never_write_or_block(tmp_path, monk
         wal_db.with_name(wal_db.name + suffix).unlink(missing_ok=True)
     with pytest.raises(Exception, match="write-ahead logging"):
         review_route_records(wal_state)
+    for k in stats:
+        stats[k] = 0
+    monkeypatch.chdir(wal_repo)
     with indexed_store(wal_state, write=False, wait=0.0) as db:
-        assert db is None
+        assert db is not None
+    rc_wal = main(["list", "--config", str(wal_cfg), "--no-user-config", "--now", NOW, "--json", "--all"])
+    assert rc_wal == 0
+    wal_listed = json.loads(capsys.readouterr().out)
+    assert any(r["route_id"] == "route-t000000" for r in wal_listed["routes"])
+    assert stats["write_txs"] == 0
+    assert stats["routes_rw_connects"] == 0
     assert not wal_db.with_name(wal_db.name + "-wal").exists()
     assert not wal_db.with_name(wal_db.name + "-shm").exists()
 
