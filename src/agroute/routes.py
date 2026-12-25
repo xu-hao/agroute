@@ -655,14 +655,16 @@ def _fold_observations(entries: list[dict]) -> tuple[list[dict], dict[str, dict]
     if not entries:
         return [], {}, [], {}
     by_id: dict[str, dict] = {}
+    root_of: dict[str, str] = {}  # each row's id -> the id of the first row of its amends chain
     ordered_ids: dict[str, None] = {}
-    for item in entries:
+    for item in observations.applied_order(entries):
         obs_id = item.get("id")
         if not isinstance(obs_id, str) or not obs_id:
             continue
         amends = item.get("amends")
-        if isinstance(amends, str) and amends in by_id:
-            prior = by_id[amends]
+        root = root_of.get(amends) if isinstance(amends, str) else None
+        if root is not None:
+            prior = by_id[root]
             merged = dict(prior)
             if prior.get("outcome") in OBSERVED_STATUSES:  # a correction does not grade the run again
                 merged["graded_at"] = prior.get("graded_at") or prior.get("observed_at")
@@ -679,10 +681,11 @@ def _fold_observations(entries: list[dict]) -> tuple[list[dict], dict[str, dict]
                         merged[field] = corr[field]
             if not merged.get("decision_id") and prior.get("decision_id"):
                 merged["decision_id"] = prior["decision_id"]
-            by_id[amends] = merged
-            by_id[obs_id] = merged
+            by_id[root] = merged
+            root_of[obs_id] = root
         else:
             by_id[obs_id] = item
+            root_of[obs_id] = obs_id
             ordered_ids[obs_id] = None
 
     folded = [by_id[key] for key in ordered_ids]
@@ -1848,7 +1851,7 @@ def _route_run_fields(
     waiting = waiting_agent if route_status in ("routed", "review") else None
     if worker_proc is not None and worker_alive is not None and (worker_alive or not (running or waiting)):
         return {
-            "run_state": "running" if worker_alive and not ended else "ended",  # also on a closed route
+            "run_state": "running" if worker_alive else "ended",  # whatever was recorded, an end included
             "run_evidence": "deterministic",
             "run_source": "process",
         }
@@ -2461,6 +2464,8 @@ def _plan_routes(c: _Correlation, plans: list[dict]) -> list[dict]:
         worker_proc = worker_by_route.get(route_id)
         worker_proc = deepcopy(worker_proc) if isinstance(worker_proc, dict) else None
         worker_alive = alive(worker_proc) if worker_proc is not None else None
+        if worker_alive and route_id in ended_by_route and not worker_proc.get("start_token"):
+            worker_alive = False  # the end stands: without a start token, another process may have the pid now
         worker_name = worker_name_by_route.get(route_id) or rec.get("_inv_worker_name")
         if not worker_name and isinstance(rec.get("invocation"), dict):
             inv_p = rec["invocation"].get("parameters") or {}
@@ -2627,7 +2632,7 @@ def _plan_routes(c: _Correlation, plans: list[dict]) -> list[dict]:
         state = derive_state(
             contradictions=contradictions,
             busy=any(a["state"] == "running" for a in route_agents)
-            or (worker_alive is True and not ended),  # work wins over a close
+            or worker_alive is True,  # work wins over a close and over a recorded end
             grade=hh_outcome,
             close_status=str(close_rec["close_status"]) if close_rec is not None else None,
             launched=_launched(
@@ -3451,7 +3456,7 @@ class _Repository:
         store = self.store
         for route_id, facts in store.facts.items():
             worker = facts.get("worker")
-            if worker and not facts.get("ends") and alive(worker):
+            if worker and alive(worker):
                 self.selected.update(store.plan_at.get(route_id, ()))
 
     def unloaded_states(self, alive):
