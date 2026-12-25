@@ -2708,6 +2708,12 @@ piping or updated runtime hooks; `hooks/hooks.json` registers `Bash|Agent|spawn_
 serialize concurrent writers safely; the rollback journal permits read-only readers
 without writable WAL sidecars. The database and its `-wal`, `-shm`, and `-journal` sidecars
 are recognized store entries; an unclaimed database is refused by identity validation.
+If a database was switched to WAL mode without sidecars, readers open it with `?mode=ro&immutable=1`
+and verify its change stamp before and after without writing caches or sidecars; if both `-wal` and
+`-shm` already exist (for instance while another program holds it open), readers open it with
+`?mode=ro` to see current `-wal` data without adding files (SQLite may update read marks inside
+`-shm`). A WAL database with only one sidecar or concurrent writes during an immutable read cannot
+be read safely without writing and is named as unreadable.
 
 Pre-0.6 stores migrate `plans.jsonl` and `routes.jsonl` offline via standalone
 `scripts/migrate-routes.py` (included in the source repository and `.tar.gz` source
@@ -2822,7 +2828,7 @@ Alternatively, link separately planned routes with `--from` and `--superseded-by
 with `agr plan --replaces ROUTE_ID`. Abandoned plans whose `decision_id` will not be reused use
 `--status cancelled`; `agr plan` (without `--replaces`) refuses to reuse a `decision_id` that
 already belongs to a `cancelled` route in the store or (checked before taking the usage lock via a
-zero-wait, non-writing read-only probe that skips busy, WAL-mode, damaged, missing, or unreadable
+zero-wait, non-writing read-only probe that skips busy, damaged, missing, or unreadable
 stores) another registered store, and inside the usage lock checks only the own store.
 `agr close --status cancelled` warns when a graded observation already exists (including a
 previously linked raw observation) or a launch is linked.
