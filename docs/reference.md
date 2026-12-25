@@ -872,7 +872,9 @@ satisfy this even when every configured candidate consumes the stale scope: rout
 candidate from that provider, each excluded for its own window, but records no provider incident. If a
 contained refresh fails, it records `probe.attempted_at` and a `probe.warnings` entry, leaves
 `probe.failed_at` unset, and the stale scope excludes only the candidates that consume it. Quota evidence
-newer than that attempt removes the warning. A failed refresh of a mandatory window remains an infrastructure incident. Claude evidence newer
+newer than that attempt removes the warning. A failed refresh of a mandatory window remains an infrastructure incident; if a stored
+subscription refusal is still present (not cleared or expired), the reason names that refusal and
+its age first, followed by the failed refresh. Claude evidence newer
 than a failed probe (an ingested or transcript `rate_limit_event`, or a successful probe) clears that
 failure record, so a stale scoped window cannot keep it alive.
 
@@ -1043,7 +1045,8 @@ seconds without having printed usable output fails the probe, naming both reason
 printed before a timeout is used (for `/usage`, only when it is a refusal or carries evidence for
 both shared windows; otherwise the one-turn call runs). After a `/usage` timeout, the refresh stops after
 that first pass (whether the one-turn call failed or was skipped for a non-`claude.ai` login);
-after a null report, the usual two-attempt budget and infrastructure incident apply. An API-key
+after a null report, the usual two-attempt budget and infrastructure incident apply (with any stored
+unexpired subscription refusal and its age named first). An API-key
 login, which would be billed for the call and has no subscription windows, and any other
 authentication method keep failing without the call. `usageScopes` entries carry
 opaque identifiers and are not mapped to models, so per-model windows come only from a `/usage`

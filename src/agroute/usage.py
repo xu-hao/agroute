@@ -1222,6 +1222,43 @@ def _access_failure_reason(agent, state):
     return reason
 
 
+def _format_age_words(seconds: float) -> str:
+    secs = max(0, int(seconds))
+    if secs < 60:
+        return f"{secs} second{'s' if secs != 1 else ''} ago"
+    if secs < 3600:
+        mins = secs // 60
+        return f"{mins} minute{'s' if mins != 1 else ''} ago"
+    if secs < 86400:
+        hours = secs // 3600
+        return f"{hours} hour{'s' if hours != 1 else ''} ago"
+    days = secs // 86400
+    return f"{days} day{'s' if days != 1 else ''} ago"
+
+
+def format_refresh_failure_reason(agent: str, state: dict, now_dt: datetime, refresh_detail: str) -> str:
+    """Prefix a failed refresh detail with any stored subscription refusal and its age in plain words."""
+    avail = state.get("availability") if isinstance(state, dict) else None
+    if isinstance(avail, dict) and avail.get("status") == "rejected":
+        reset_at = avail.get("reset_at")
+        if reset_at and now_dt >= parse_timestamp(reset_at):
+            return refresh_detail
+        observed = avail.get("observed_at") or state.get("updated_at")
+        age = _format_age_words((now_dt - parse_timestamp(observed)).total_seconds()) if observed else "previously"
+        text = avail.get("error") or (f"{agent} access rejected until {reset_at}" if reset_at else f"{agent} access rejected")
+        return f"{agent} subscription refused {age}: {text}; {refresh_detail}"
+    return refresh_detail
+
+
+def format_stored_refusal_status_reason(agent: str, state: dict, now_dt: datetime) -> str | None:
+    """Return the combined refusal and failed-refresh reason for usage_status when a probe failed."""
+    probe_reason = _probe_failure_reason(state)
+    if not probe_reason:
+        return None
+    detail = f"{agent} quota refresh infrastructure incident ({probe_reason}); retry with agr usage probe --agent {agent}"
+    return format_refresh_failure_reason(agent, state, now_dt, detail)
+
+
 def usage_warnings(agent, state, cfg, now_dt):
     probe = state.get("probe", {})
     success = probe.get("succeeded_at")
@@ -1709,8 +1746,13 @@ def ensure_fresh_usage(config, targets, *, host=None, now=None, pending_refresh=
                         continue
                     exc = AgRouteError(f"usage probe: refresh budget exhausted with {reason}")
                     _record_probe_failure(config, name, exc, now, pending_refresh=pending_refresh)
-                    failures[name] = (f"{name} quota refresh infrastructure incident after {REFRESH_ATTEMPTS} attempts: "
-                                      f"{exc}; retry with agr usage probe --agent {name}")
+                    failures[name] = format_refresh_failure_reason(
+                        name,
+                        store["agents"][name],
+                        now_dt,
+                        f"{name} quota refresh infrastructure incident after {REFRESH_ATTEMPTS} attempts: "
+                        f"{exc}; retry with agr usage probe --agent {name}",
+                    )
             break
         for name in pending:
             if attempts[name] >= REFRESH_ATTEMPTS:
@@ -1747,16 +1789,26 @@ def ensure_fresh_usage(config, targets, *, host=None, now=None, pending_refresh=
                         continue
                 _record_probe_failure(config, name, exc, now, pending_refresh=pending_refresh)
                 label = "attempt" if attempt_count == 1 else "attempts"
-                failures[name] = (f"{name} quota refresh infrastructure incident after {attempt_count} {label}: "
-                                  f"{exc}; retry with agr usage probe --agent {name}")
+                failures[name] = format_refresh_failure_reason(
+                    name,
+                    current_store()["agents"][name],
+                    _now_utc(now),
+                    f"{name} quota refresh infrastructure incident after {attempt_count} {label}: "
+                    f"{exc}; retry with agr usage probe --agent {name}",
+                )
             except AgRouteError as exc:
                 if contained and not probed:
                     # `probe_usage` recorded a scoped failure; the shared windows stay fresh and usable.
                     failures.pop(name, None)
                     continue
                 _record_probe_failure(config, name, exc, now, pending_refresh=pending_refresh)
-                failures[name] = (f"{name} quota refresh infrastructure incident after {REFRESH_ATTEMPTS} attempts: "
-                                  f"{exc}; retry with agr usage probe --agent {name}")
+                failures[name] = format_refresh_failure_reason(
+                    name,
+                    current_store()["agents"][name],
+                    _now_utc(now),
+                    f"{name} quota refresh infrastructure incident after {REFRESH_ATTEMPTS} attempts: "
+                    f"{exc}; retry with agr usage probe --agent {name}",
+                )
             else:
                 failures.pop(name, None)
         # Another provider's probe may cross this provider's reset or age
