@@ -1,8 +1,10 @@
 """Lightweight native quota and rate-limit tracking across Codex, Claude Code, and Antigravity."""
 
 from contextlib import contextmanager, nullcontext, suppress
+from contextvars import ContextVar
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
+import fcntl
 import hashlib
 import inspect
 import json
@@ -11,8 +13,11 @@ from pathlib import Path
 import re
 import selectors
 import shutil
+import stat
 import subprocess
+import sys
 import time
+import uuid
 
 from . import usage_process
 from .adapters import get_adapter
@@ -621,6 +626,248 @@ def _live_usage_cache_file() -> Path | None:
     if os.environ.get("AGROUTE_STATE_DIR") and not os.environ.get("AGROUTE_SPOOL_DIR"):
         return None
     return spool_root() / "live_usage_cache.json"
+
+
+_IN_REFRESH_LOOP: ContextVar[bool] = ContextVar("agroute_in_refresh_loop", default=False)
+
+CLAUDE_AUTH_CHECK_TIMEOUT_SECONDS = 5
+AGY_PLAN_PROBE_TIMEOUT_SECONDS = 6
+AGY_PLAN_STOP_TIMEOUT_SECONDS = 3
+CODEX_RPC_STOP_TIMEOUT_SECONDS = 4
+PROBE_WAIT_NOTICE_SECONDS = 2.0
+PROBE_WAIT_BUFFER_SECONDS = 10.0
+
+
+def _agent_login_key(config, agent_name: str) -> str:
+    from .discovery import _codex_home
+
+    if agent_name == "claude":
+        login = os.environ.get("CLAUDE_CONFIG_DIR") or str(Path.home() / ".claude")
+    elif agent_name == "codex":
+        login = str(_codex_home())
+    else:
+        login = agent_name
+    raw = f"{login}\0{config.state_root.resolve()}"
+    return hashlib.sha256(os.fsencode(raw)).hexdigest()[:12]
+
+
+def _usage_probe_lock_path(config, agent_name: str) -> Path | None:
+    try:
+        cache_path = _live_usage_cache_file()
+        if cache_path is None:
+            return None
+        return cache_path.parent / f"usage_probe_{agent_name}_{_agent_login_key(config, agent_name)}.lock"
+    except (OSError, RuntimeError, ValueError, AgRouteError):  # an unusable folder: check without the lock
+        return None
+
+
+def _probe_attempt_timeout_seconds(config, agent_name: str) -> float:
+    if config.agents[agent_name]["usage_probe_cmd"]:
+        return float(PROBE_TIMEOUT_SECONDS)
+    if agent_name == "claude":
+        from .adapters import CLAUDE_PROBE_TIMEOUT_SECONDS
+        # /usage + one-turn fallback + auth status (+ --text) + probe_plan_tier
+        return float(2 * CLAUDE_PROBE_TIMEOUT_SECONDS + 3 * CLAUDE_AUTH_CHECK_TIMEOUT_SECONDS)
+    if agent_name == "agy":
+        return float(PROBE_TIMEOUT_SECONDS + AGY_PLAN_PROBE_TIMEOUT_SECONDS + AGY_PLAN_STOP_TIMEOUT_SECONDS)
+    if agent_name == "codex":
+        return float(PROBE_TIMEOUT_SECONDS + CODEX_RPC_STOP_TIMEOUT_SECONDS)
+    return float(PROBE_TIMEOUT_SECONDS)
+
+
+def _probe_wait_seconds(config, agent_name: str) -> float:
+    return float(REFRESH_ATTEMPTS * _probe_attempt_timeout_seconds(config, agent_name))
+
+
+def _open_usage_probe_lock(lock_path: Path | None):
+    """Open a writable regular lock file (mode 0600) without blocking or following symlinks."""
+    if lock_path is None:
+        return None
+    with suppress(OSError):
+        lock_path.parent.mkdir(parents=True, exist_ok=True)
+    flags = os.O_CREAT | os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        fd = os.open(lock_path, flags, 0o600)
+    except OSError:
+        return None
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            os.close(fd)
+            return None
+        return os.fdopen(fd, "rb")
+    except OSError:
+        with suppress(OSError):
+            os.close(fd)
+        return None
+
+
+def _read_lock_record(handle) -> dict:
+    try:
+        fd = handle.fileno()
+        os.lseek(fd, 0, os.SEEK_SET)
+        data = os.read(fd, 65536)
+        obj = parse_json(data.decode("utf-8"))
+        return obj if isinstance(obj, dict) else {}
+    except (OSError, ValueError):
+        return {}
+
+
+def _write_lock_record(handle, failure: str | None, *, final: bool) -> None:
+    record = {"id": uuid.uuid4().hex, "failure": failure, "final": final}
+    payload = json.dumps(record).encode("utf-8")
+    if len(payload) > 65536:
+        record["failure"] = failure[:4096] if failure else None
+        payload = json.dumps(record).encode("utf-8")
+    with suppress(OSError):
+        fd = handle.fileno()
+        os.lseek(fd, 0, os.SEEK_SET)
+        os.ftruncate(fd, 0)
+        os.write(fd, payload)
+
+
+def _emit_wait_notice(agent_name: str) -> None:
+    with suppress(OSError, ValueError):
+        if sys.stderr is not None:
+            sys.stderr.write(f"agroute: waiting for another {agent_name} usage check\n")
+            sys.stderr.flush()
+
+
+class _UsageProbeLocks:
+    def __init__(self, handles: dict[str, object], shared_failures: dict[str, str]):
+        self._handles = handles
+        self.shared_failures = shared_failures
+
+    def is_locked(self, name: str) -> bool:
+        return name in self._handles
+
+    def reused_failure(self, name: str) -> str | None:
+        return self.shared_failures.get(name)
+
+    def write_result(self, name: str, failure: str | None, *, final: bool) -> None:
+        handle = self._handles.get(name)
+        if handle is not None:
+            _write_lock_record(handle, failure, final=final)
+
+
+def _unlock_and_remove(handles: dict[str, object], locked_names: list[str], name: str) -> None:
+    if name in locked_names:
+        with suppress(OSError):
+            fcntl.flock(handles[name], fcntl.LOCK_UN)
+        locked_names.remove(name)
+
+
+@contextmanager
+def _acquire_usage_probe_locks(
+    config,
+    agents,
+    *,
+    notify_wait: bool = True,
+    accept_results: bool = True,
+    final_only: bool = True,
+    host=None,
+    now=None,
+    pending_refresh=None,
+):
+    ordered = sorted(set(agents))
+    total_wait = sum(_probe_wait_seconds(config, name) for name in ordered) + PROBE_WAIT_BUFFER_SECONDS
+    start = time.monotonic()
+    give_up = start + total_wait
+    should_notify = notify_wait and os.environ.get("AGROUTE_IN_PRE_PLAN") != "1"
+    notified = False
+
+    # 1. Open every due agent's lock file and read its record id before any lock attempt.
+    handles: dict[str, object] = {}
+    before_ids: dict[str, str | None] = {}
+    for name in ordered:
+        handle = _open_usage_probe_lock(_usage_probe_lock_path(config, name))
+        if handle is not None:
+            handles[name] = handle
+            before_ids[name] = _read_lock_record(handle).get("id")
+
+    remaining = list(handles.keys())
+    locked_names: list[str] = []
+    shared_failures: dict[str, str] = {}
+    try:
+        # 2. Poll without holding locks while waiting, inspecting every remaining record each round.
+        while remaining:
+            taken: list[str] = []
+            busy = False
+            for name in list(remaining):
+                try:
+                    fcntl.flock(handles[name], fcntl.LOCK_EX | fcntl.LOCK_NB)
+                except BlockingIOError:
+                    busy = True
+                    break
+                except OSError:
+                    remaining.remove(name)
+                    with suppress(OSError):
+                        handles.pop(name).close()
+                    continue
+                taken.append(name)
+            if busy:
+                for name in reversed(taken):
+                    with suppress(OSError):
+                        fcntl.flock(handles[name], fcntl.LOCK_UN)
+            else:
+                locked_names = taken
+
+            if accept_results:
+                check_store = False
+                for name in list(remaining):
+                    rec = _read_lock_record(handles[name])
+                    rec_id = rec.get("id")
+                    if not isinstance(rec_id, str) or not rec_id or rec_id == before_ids[name]:
+                        continue
+                    failure = rec.get("failure")
+                    is_final = rec.get("final") is True
+                    if isinstance(failure, str) and failure:
+                        if not final_only or is_final:
+                            shared_failures[name] = failure
+                            _unlock_and_remove(handles, locked_names, name)
+                            remaining.remove(name)
+                        continue
+                    if failure is None and is_final:
+                        before_ids[name] = rec_id
+                        check_store = True
+                if check_store:
+                    now_dt = _now_utc(now)
+                    if pending_refresh is not None:
+                        pending_refresh.reload_if_unmodified(config, now_dt)
+                    store = read_store(config, now_dt) if pending_refresh is None else pending_refresh.store
+                    for name in list(remaining):
+                        cfg, state = config.agents[name], store["agents"][name]
+                        still_due = (
+                            cfg["enabled"]
+                            and not _fresh_global_block(state, cfg, now_dt, agent_name=name)
+                            and _refresh_trigger(name, state, cfg, now_dt, is_host=(name == host))[0] is not None
+                        )
+                        if not still_due:
+                            _unlock_and_remove(handles, locked_names, name)
+                            remaining.remove(name)
+
+            if not remaining or (not busy and all(name in locked_names for name in remaining)):
+                break
+            now_mono = time.monotonic()
+            if should_notify and not notified and now_mono - start >= PROBE_WAIT_NOTICE_SECONDS:
+                notified = True
+                _emit_wait_notice(remaining[0])
+            if now_mono > give_up:
+                for name in reversed(locked_names):
+                    with suppress(OSError):
+                        fcntl.flock(handles[name], fcntl.LOCK_UN)
+                locked_names = []
+                break
+            time.sleep(0.05)
+
+        held = {name: handles[name] for name in locked_names}
+        yield _UsageProbeLocks(held, shared_failures)
+    finally:
+        for name in reversed(locked_names):
+            with suppress(OSError):
+                fcntl.flock(handles[name], fcntl.LOCK_UN)
+        for handle in handles.values():
+            with suppress(OSError):
+                handle.close()
 
 
 def _read_shared_probe_cache(agent_name: str) -> dict:
@@ -1681,6 +1928,15 @@ class PendingUsageRefresh:
         self.probes = []
         self.cache_agents = set()
         self.targets = []
+        self.has_updates = False
+
+    def reload_if_unmodified(self, config, now_dt=None):
+        """Adopt what another process wrote while waiting, as long as we hold no updates of our own."""
+        if self.has_updates:
+            return
+        self.baseline = _read_raw_store(config)
+        self.store, self.dirty = _read_reconciled_store(config, self.baseline, now_dt=now_dt)
+        self.reservations = read_reservations(config)
 
     def commit_locked(self, config, now_dt):
         from .calibration import record_usage_calibration_snapshot
@@ -1709,15 +1965,11 @@ def _usage_update(config, now_dt, pending_refresh, *, probed=None):
         yield store
 
 
-def ensure_fresh_usage(config, targets, *, host=None, now=None, pending_refresh=None):
-    """Refresh routing inputs with one retry, isolating per-bucket and infrastructure failures."""
+def _run_ensure_fresh_usage(config, names, *, host, now, pending_refresh, attempts, failures):
     def current_store():
         return read_store(config, _now_utc(now)) if pending_refresh is None else pending_refresh.store
 
     store = current_store()
-    names = list(dict.fromkeys(targets))
-    attempts = dict.fromkeys(names, 0)
-    failures = {}
     scoped_only = set()
     while True:
         now_dt = _now_utc(now)
@@ -1828,6 +2080,50 @@ def ensure_fresh_usage(config, targets, *, host=None, now=None, pending_refresh=
             for name in names:
                 record_usage_calibration_snapshot(config, name, final_store["agents"][name], now_cal)
     return final_store, failures
+
+
+def ensure_fresh_usage(config, targets, *, host=None, now=None, pending_refresh=None):
+    """Refresh routing inputs with one retry, isolating per-bucket and infrastructure failures."""
+    names = list(dict.fromkeys(targets))
+    now_dt = _now_utc(now)
+    store = read_store(config, now_dt) if pending_refresh is None else pending_refresh.store
+    due = sorted(
+        name for name in names
+        if config.agents[name]["enabled"]
+        and not _fresh_global_block(store["agents"][name], config.agents[name], now_dt, agent_name=name)
+        and _refresh_trigger(name, store["agents"][name], config.agents[name], now_dt, is_host=(name == host))[0] is not None
+    )
+    if not due:
+        return _run_ensure_fresh_usage(
+            config, names, host=host, now=now, pending_refresh=pending_refresh,
+            attempts=dict.fromkeys(names, 0), failures={},
+        )
+    with _acquire_usage_probe_locks(
+        config, due, final_only=True, host=host, now=now, pending_refresh=pending_refresh
+    ) as locks:
+        if pending_refresh is not None:
+            pending_refresh.reload_if_unmodified(config, _now_utc(now))
+        attempts = dict.fromkeys(names, 0)
+        failures = {}
+        reused = set()
+        for name in due:
+            shared = locks.reused_failure(name)
+            if shared is not None:
+                attempts[name] = REFRESH_ATTEMPTS
+                failures[name] = shared
+                reused.add(name)
+        token = _IN_REFRESH_LOOP.set(True)
+        try:
+            final_store, failures = _run_ensure_fresh_usage(
+                config, names, host=host, now=now, pending_refresh=pending_refresh,
+                attempts=attempts, failures=failures,
+            )
+        finally:
+            _IN_REFRESH_LOOP.reset(token)
+        for name in due:
+            if name not in reused and locks.is_locked(name):
+                locks.write_result(name, failures.get(name), final=True)
+        return final_store, failures
 
 
 def effective_agent_state(agent_state, now_dt, *, project_rejections=True):
@@ -3808,6 +4104,7 @@ def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pendin
         store["agents"][agent] = current
         if pending_refresh is not None:
             pending_refresh.dirty = True
+            pending_refresh.has_updates = True
             pending_refresh.probes.append((agent, patch))
             pending_refresh.cache_agents.add(agent)
             return state_for_output(effective_agent_state(current, now_dt))
@@ -3935,6 +4232,7 @@ def _record_probe_failure(config, name, exc, now, *, pending_refresh=None, conta
             probe["warnings"] = [*(w for w in probe.get("warnings", []) if not w.startswith(prefix)), warning]
             if pending_refresh is not None:
                 pending_refresh.dirty = True
+                pending_refresh.has_updates = True
             else:
                 write_store(config, store)
                 if share:
@@ -3956,80 +4254,102 @@ def _record_probe_failure(config, name, exc, now, *, pending_refresh=None, conta
             ag["auth"] = auth_entry
         if pending_refresh is not None:
             pending_refresh.dirty = True
+            pending_refresh.has_updates = True
             return
         write_store(config, store)
         if share:
             _write_shared_probe_cache(name, ag)
 
 
-def probe_usage(config, agent=None, *, now=None, pending_refresh=None, contained=False, host=None):
+def probe_usage(
+    config, agent=None, *, now=None, pending_refresh=None, contained=False, host=None, _probe_locked=False,
+):
     targets = [agent_id(agent, "agent")] if agent is not None else [
         name for name in registered_agents() if config.agents[name]["enabled"]
     ]
     results = {}
+    skip_lock = _probe_locked or _IN_REFRESH_LOOP.get()
     for name in targets:
-        if config.agents[name]["usage_probe_cmd"]:
-            require_approval(config, f"agents.{name}.usage_probe_cmd")
-        try:
-            # Capture already-visible event identities before the current report.
-            # Untimestamped old transcript lines cannot regain authority if their
-            # file is touched after a plan upgrade.
-            observed = _discover_claude_live_patch(_now_utc(now)) if name == "claude" else {}
-            cmd = config.agents[name]["usage_probe_cmd"]
-            if not cmd:
-                patch = _builtin_probe_patch(name, config.capture_root, now=now)
-                if not patch:
-                    raise AgRouteError(f"usage probe: agents.{name}.usage_probe_cmd is not configured and no live telemetry found")
-            else:
-                try:
-                    proc = usage_process.run(cmd, cwd=config.capture_root, timeout=PROBE_TIMEOUT_SECONDS)
-                except (OSError, subprocess.TimeoutExpired) as exc:
-                    raise AgRouteError(f"usage probe: failed to run probe command for '{name}': {exc}") from exc
-                combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
-                if proc.returncode != 0 and not combined:
-                    raise AgRouteError(f"usage probe: command for '{name}' exited with status {proc.returncode} and no output")
-                patch = parse_native_usage(name, combined, now=now)
-            if patch and isinstance(patch.get("auth"), dict) and patch["auth"].get("status"):
-                auth = patch["auth"]
-                raise AgRouteAuthError(
-                    f"usage probe: {auth['error']}",
-                    auth_status=auth["status"],
-                    auth_reason=auth["error"],
-                )
-            if not _current_probe_evidence(patch, config.agents[name], _now_utc(now)):
-                exc = AgRouteError(f"usage probe: no current recognized quota or availability evidence for '{name}'")
-                exc.plan_report = patch
-                raise exc
-            if name == "claude":
-                for key, win in _patch_windows(patch):
-                    old = _get_window(observed, key)
-                    if old.get("event_id") and win.get("event_id") != old["event_id"]:
-                        win.setdefault("superseded_events", []).extend(old.get("superseded_events", []) + [old["event_id"]])
-                if isinstance(observed.get("auth"), dict):
-                    obs_auth = observed["auth"]
-                    superseded_auth = list(obs_auth.get("superseded_events", []))
-                    if obs_auth.get("event_id"):
-                        superseded_auth.append(obs_auth["event_id"])
-                    if superseded_auth:
-                        patch["_superseded_auth_events"] = list(dict.fromkeys(superseded_auth))
-            timeout_fallback = patch.pop("_usage_timeout_fallback", None) if isinstance(patch, dict) else None
-            results[name] = apply_usage_patch(config, name, patch, source="probe", now=now, pending_refresh=pending_refresh)
-            if timeout_fallback:
-                effective_host = host if host is not None else config.default_host
-                reason = routing_freshness_reason(
-                    results[name], config.agents[name], _now_utc(now), agent_name=name,
-                    is_host=(name == effective_host),
-                )
-                if reason is not None:
-                    results.pop(name, None)
-                    raise AgRouteProbeTimeoutError(f"{timeout_fallback}; {reason} after partial report")
-        except (AgRouteError, OSError, subprocess.TimeoutExpired) as exc:
-            if not isinstance(exc, AgRouteError):
-                exc = AgRouteError(f"usage probe: provider '{name}' failed: {exc}")
-            _record_probe_failure(
-                config, name, exc, now, pending_refresh=pending_refresh,
-                contained=contained and not isinstance(exc, AgRouteAuthError),
+        if skip_lock:
+            _probe_one_agent(
+                config, name, results, now=now, pending_refresh=pending_refresh,
+                contained=contained, host=host, single_agent=(agent is not None),
             )
-            if agent is not None or config.agents[name]["usage_probe_cmd"]:
-                raise exc
+            continue
+        with _acquire_usage_probe_locks(config, [name], accept_results=False) as locks:
+            try:
+                _probe_one_agent(
+                    config, name, results, now=now, pending_refresh=pending_refresh,
+                    contained=contained, host=host, single_agent=(agent is not None),
+                )
+            finally:
+                if locks.is_locked(name):
+                    locks.write_result(name, None, final=True)
     return results
+
+
+def _probe_one_agent(config, name, results, *, now=None, pending_refresh=None, contained=False, host=None, single_agent=False):
+    if config.agents[name]["usage_probe_cmd"]:
+        require_approval(config, f"agents.{name}.usage_probe_cmd")
+    try:
+        # Capture already-visible event identities before the current report.
+        # Untimestamped old transcript lines cannot regain authority if their
+        # file is touched after a plan upgrade.
+        observed = _discover_claude_live_patch(_now_utc(now)) if name == "claude" else {}
+        cmd = config.agents[name]["usage_probe_cmd"]
+        if not cmd:
+            patch = _builtin_probe_patch(name, config.capture_root, now=now)
+            if not patch:
+                raise AgRouteError(f"usage probe: agents.{name}.usage_probe_cmd is not configured and no live telemetry found")
+        else:
+            try:
+                proc = usage_process.run(cmd, cwd=config.capture_root, timeout=PROBE_TIMEOUT_SECONDS)
+            except (OSError, subprocess.TimeoutExpired) as exc:
+                raise AgRouteError(f"usage probe: failed to run probe command for '{name}': {exc}") from exc
+            combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
+            if proc.returncode != 0 and not combined:
+                raise AgRouteError(f"usage probe: command for '{name}' exited with status {proc.returncode} and no output")
+            patch = parse_native_usage(name, combined, now=now)
+        if patch and isinstance(patch.get("auth"), dict) and patch["auth"].get("status"):
+            auth = patch["auth"]
+            raise AgRouteAuthError(
+                f"usage probe: {auth['error']}",
+                auth_status=auth["status"],
+                auth_reason=auth["error"],
+            )
+        if not _current_probe_evidence(patch, config.agents[name], _now_utc(now)):
+            exc = AgRouteError(f"usage probe: no current recognized quota or availability evidence for '{name}'")
+            exc.plan_report = patch
+            raise exc
+        if name == "claude":
+            for key, win in _patch_windows(patch):
+                old = _get_window(observed, key)
+                if old.get("event_id") and win.get("event_id") != old["event_id"]:
+                    win.setdefault("superseded_events", []).extend(old.get("superseded_events", []) + [old["event_id"]])
+            if isinstance(observed.get("auth"), dict):
+                obs_auth = observed["auth"]
+                superseded_auth = list(obs_auth.get("superseded_events", []))
+                if obs_auth.get("event_id"):
+                    superseded_auth.append(obs_auth["event_id"])
+                if superseded_auth:
+                    patch["_superseded_auth_events"] = list(dict.fromkeys(superseded_auth))
+        timeout_fallback = patch.pop("_usage_timeout_fallback", None) if isinstance(patch, dict) else None
+        results[name] = apply_usage_patch(config, name, patch, source="probe", now=now, pending_refresh=pending_refresh)
+        if timeout_fallback:
+            effective_host = host if host is not None else config.default_host
+            reason = routing_freshness_reason(
+                results[name], config.agents[name], _now_utc(now), agent_name=name,
+                is_host=(name == effective_host),
+            )
+            if reason is not None:
+                results.pop(name, None)
+                raise AgRouteProbeTimeoutError(f"{timeout_fallback}; {reason} after partial report")
+    except (AgRouteError, OSError, subprocess.TimeoutExpired) as exc:
+        if not isinstance(exc, AgRouteError):
+            exc = AgRouteError(f"usage probe: provider '{name}' failed: {exc}")
+        _record_probe_failure(
+            config, name, exc, now, pending_refresh=pending_refresh,
+            contained=contained and not isinstance(exc, AgRouteAuthError),
+        )
+        if single_agent or config.agents[name]["usage_probe_cmd"]:
+            raise exc

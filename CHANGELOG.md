@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Share one usage check across concurrent `agr` processes (#361).**
+  Concurrent `agr` commands for the same agent, login, and project now share one usage check and
+  reuse its final result or failure reason.
+  After waiting longer than two seconds, `agr` prints one short line on stderr (never on stdout,
+  and not from hooks or `agr tui`).
+  If the other command is killed, hangs past the wait limit, or no lock file can be used, the
+  waiter checks for itself, and explicit `agr usage probe` always runs a new check after any
+  in-flight one finishes.
+  `agr tui` now counts its 60-second automatic check interval from the end of the last check so
+  a slow check cannot starve waiting commands.
 - **Start a hanging or failing `agy models` once per command, not up to four times (#388).**
   `agr models --refresh` waited 60 seconds for a hanging `agy models`, and `agr candidates`,
   `agr plan` and `agr inventory` 30 seconds; now each waits 15 seconds at most. A failed answer is

@@ -819,6 +819,18 @@ partial or failed report keeps existing valid tiers. `agr usage clear` (with `--
 or across all agents) also removes the cleared agent entries from the shared live usage cache
 (`$XDG_DATA_HOME/agroute/live_usage_cache.json`).
 
+Concurrent `agr` commands for the same agent, login, and project share one usage check using
+mode `0600` `flock` lock files next to `live_usage_cache.json`. Waiters poll without holding
+any lock and reuse fresh evidence or a final failure record as soon as a holder finishes, printing
+one short notice on stderr after waiting longer than two seconds (never on stdout, and not from
+hooks or `agr tui`). A failure caused by the settings of the other command is shared too. If the
+holder is killed, fails before finishing, or hangs past the wait limit (the sum of the needed
+agents' probe bounds plus 10 seconds), waiters make their own check. Without a shared cache or
+when a lock file cannot be opened for writing or is not a regular file, each command checks
+without locking. Explicit `agr usage probe` waits for any in-flight check and always runs a new
+one afterward, and separate projects do not wait for each other. The small lock files stay after
+commands finish.
+
 A refresh has at most two attempts, each bounded to 15 seconds for a custom `usage_probe_cmd`,
 Codex RPC, or Antigravity `/usage` probe; the built-in Claude `/usage` probe and the Claude
 one-turn quota probe described below are each bounded to 60 seconds. See
@@ -2051,7 +2063,8 @@ and target directory) that correct it (`--status done` if the route actually ran
     and resets, and eligible/total pool models), and pressing `Enter` opens the full `Agent Usage &
     Eligibility` per-model breakdown modal.
   Enabled providers with missing, stale, failed, or expired usage are probed off the UI loop
-  automatically, with a 60-second retry cooldown and one probe in flight. `P` probes all
+  automatically, with a 60-second retry cooldown counted from the end of the last check and one
+  probe in flight. `P` probes all
   enabled providers immediately outside that cooldown; `p` remains the repository filter.
   The display refreshes after a probe finishes. `--no-probe` disables these probes.
 - `agr list [--all] [--repo NAME] [--agent AGENT] [--model MODEL] [--state STATE] [--limit N] [--json]`:
