@@ -3916,7 +3916,7 @@ def _record_probe_failure(config, name, exc, now, *, pending_refresh=None, conta
     """
     from .config import FREE_PLAN
 
-    if usage_process.ended():  # the screen that asked for the check is closed: its end is no failure of the store (#375)
+    if usage_process.screen_closed():  # the screen of this check is closed: its end is no failure of the store (#375)
         return
     now_dt = _now_utc(now)
     now_iso = format_timestamp(now_dt)

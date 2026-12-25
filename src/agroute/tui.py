@@ -1697,6 +1697,7 @@ def build_app(
 
         def __init__(self) -> None:
             super().__init__()
+            self.usage_screen = usage_process.Screen()  # the checks of this screen end when it closes (#375)
             self.theme = "textual-light"
             self._snapshot_factory = snapshot_factory
             self._view: str = "routes"
@@ -1918,7 +1919,7 @@ def build_app(
             async def work() -> None:
                 try:
                     with usage_process.terminate_guard():  # SIGTERM ends the check too (#375)
-                        await _off_loop(lambda: probe_factory(manual))
+                        await _off_loop(lambda: self.usage_screen.run(lambda: probe_factory(manual)))
                 except Exception:
                     # A provider failure must not terminate the interface.
                     pass
@@ -2662,5 +2663,5 @@ def run(
     try:
         app.run()
     finally:
-        usage_process.end_all()  # the checks of a closed screen end with their children (#375)
+        app.usage_screen.close()  # the checks of a closed screen end with their children (#375)
     return 0

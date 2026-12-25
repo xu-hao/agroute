@@ -9,15 +9,17 @@ import re
 import shlex
 import signal
 import subprocess
+import sys
 import threading
 import time
 
 import pytest
 
-from agroute import AgRouteError, adapters, usage, usage_process
+from agroute import AgRouteError, adapters, tui, usage, usage_process
 from agroute.usage import read_store
 from test_usage_command_children import (
     MODELS,
+    QUOTA,
     T0,
     _Terminal,
     _agr,
@@ -27,6 +29,7 @@ from test_usage_command_children import (
     _install,
     _recorded_pids,
     _restore_builtin,
+    _router,
     _wait_children,
 )
 from conftest import trusted_router
@@ -107,15 +110,35 @@ def _config(tmp_path, agents):
     return cfg
 
 
+def _enter(screen, argv):
+    """A usage command started on the screen, as a check of its thread does."""
+    return screen.run(lambda: usage_process.Command(
+        argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True).__enter__())
+
+
+def _stub_tui(monkeypatch, body):
+    """tui.run with a loop that does nothing but call body with its screen and return: the close is tui.run's own."""
+
+    class Loop:
+        def __init__(self):
+            self.usage_screen = usage_process.Screen()
+
+        def run(self):
+            body(self.usage_screen)
+
+    monkeypatch.setattr(tui, "build_app", lambda *args, **kwargs: Loop())
+
+
 @pytest.fixture
 def in_process(tmp_path, monkeypatch):
-    """The flag that a closed screen sets for the process is reset after the test."""
-    monkeypatch.setattr(usage_process, "_ENDED", False, raising=False)
     for key, value in _isolated_env(tmp_path).items():
-        if key in ("HOME", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "AGROUTE_SPOOL_DIR", "CODEX_HOME", "CLAUDE_CONFIG_DIR"):
+        # not XDG_CONFIG_HOME: conftest keeps it outside the project, where an approval file may live (#312)
+        if key in ("HOME", "XDG_DATA_HOME", "AGROUTE_SPOOL_DIR", "CODEX_HOME", "CLAUDE_CONFIG_DIR"):
             monkeypatch.setenv(key, value)
-    _repository(tmp_path)
-    monkeypatch.chdir(tmp_path)
+    repo = tmp_path / "repo"  # the approvals of the configs stay outside the repository that agr runs in
+    repo.mkdir()
+    _repository(repo)
+    monkeypatch.chdir(repo)
     # a check must not reach its own limit before the close: that would end it, or record its failure, by itself
     monkeypatch.setattr(usage, "PROBE_TIMEOUT_SECONDS", 120)
     monkeypatch.setattr(adapters, "CLAUDE_PROBE_TIMEOUT_SECONDS", 120)
@@ -177,11 +200,12 @@ def test_two_checks_in_threads_end_together_and_fast(request, tmp_path, monkeypa
     _restore_builtin(monkeypatch, "codex")
     _restore_builtin(monkeypatch, "agy")
     router = trusted_router(_config(tmp_path, ("codex", "agy")), project=tmp_path)
+    screen = usage_process.Screen()
     failures = {}
 
     def check(agent):
         try:
-            router.usage_probe(agent, now=T0)
+            screen.run(lambda: router.usage_probe(agent, now=T0))
         except BaseException as exc:  # the thread ends; the screen does not read its result
             failures[agent] = exc
 
@@ -190,7 +214,7 @@ def test_two_checks_in_threads_end_together_and_fast(request, tmp_path, monkeypa
         thread.start()
     _wait_for(lambda: len(_children(work)) >= 2, "both checks did not start their child")
     started = time.monotonic()
-    usage_process.end_all()
+    screen.close()
     elapsed = time.monotonic() - started
     for thread in threads:
         thread.join(WAIT)
@@ -200,14 +224,23 @@ def test_two_checks_in_threads_end_together_and_fast(request, tmp_path, monkeypa
     _assert_ended(work, timeout=WAIT)
 
 
+def _quietly(call):
+    try:
+        call()
+    except Exception:
+        pass
+
+
 def test_no_failure_is_stored_once_the_screen_is_closed(request, tmp_path, monkeypatch, in_process):
     _, work = _install(request, tmp_path, monkeypatch, "exits")
     _restore_builtin(monkeypatch, "codex")
     router = trusted_router(_config(tmp_path, ("codex",)), project=tmp_path)
-    thread = threading.Thread(target=lambda: _quietly(router.usage_probe, "codex"), daemon=True)
+    screen = usage_process.Screen()
+    thread = threading.Thread(target=lambda: _quietly(lambda: screen.run(lambda: router.usage_probe("codex"))),
+                              daemon=True)
     thread.start()
     _wait_children(work)
-    usage_process.end_all()
+    screen.close()
     thread.join(WAIT)
     assert not thread.is_alive()
     probe = read_store(router.config)["agents"]["codex"].get("probe", {})
@@ -215,43 +248,51 @@ def test_no_failure_is_stored_once_the_screen_is_closed(request, tmp_path, monke
     _assert_ended(work, timeout=WAIT)
 
 
-def _quietly(call, *args):
-    try:
-        call(*args)
-    except Exception:
-        pass
-
-
 def test_the_check_in_progress_starts_no_other_command_after_the_close(request, tmp_path, monkeypatch, in_process):
     _, work = _install(request, tmp_path, monkeypatch, "exits")
     _restore_builtin(monkeypatch, "codex")
     _restore_builtin(monkeypatch, "agy")
     router = trusted_router(_config(tmp_path, ("codex", "agy")), project=tmp_path)
-    thread = threading.Thread(target=lambda: _quietly(router.usage_probe), daemon=True)  # every enabled agent
+    screen = usage_process.Screen()
+    thread = threading.Thread(target=lambda: _quietly(lambda: screen.run(router.usage_probe)), daemon=True)
     thread.start()
     _wait_children(work)  # the fake records its pid and its child's, so count after the child has started
     started = len(_recorded_pids(work))
-    usage_process.end_all()
+    screen.close()
     thread.join(WAIT)
     assert not thread.is_alive()
     assert len(_recorded_pids(work)) == started
     with pytest.raises(AgRouteError, match="agr tui was closed"):
-        router.usage_probe("agy", now=T0)
+        screen.run(lambda: router.usage_probe("agy", now=T0))
     assert len(_recorded_pids(work)) == started
 
 
-def test_a_check_that_has_answered_is_not_ended_by_the_close(request, tmp_path, monkeypatch, in_process):
+def test_a_check_that_has_answered_is_not_ended_by_the_close(request, in_process):
     """The answer came and the check is still in its block (its thread stops the leader): the close leaves it alone."""
     ended = []
     real_end = usage_process.end_tree
-    monkeypatch.setattr(usage_process, "end_tree", lambda proc: (ended.append(proc.pid), real_end(proc)))
+    usage_process.end_tree = lambda proc: (ended.append(proc.pid), real_end(proc))
+    request.addfinalizer(lambda: setattr(usage_process, "end_tree", real_end))
+    screen = usage_process.Screen()
+    cmd = _enter(screen, ["sh", "-c", "sleep 300 & echo $!; wait"])
+    request.addfinalizer(lambda: cmd.proc.poll() is None and cmd.proc.kill())
+    child = int(cmd.proc.stdout.readline())
+    request.addfinalizer(lambda: _kill_quietly(child))
+    cmd.settle()
+    screen.close()
+    assert cmd.proc.pid not in ended
+    assert _alive(child)
+    cmd.__exit__(None, None, None)
+
+
+def test_a_command_outside_every_screen_is_not_ended_by_a_close(request, in_process):
+    screen = usage_process.Screen()
     with usage_process.Command(["sh", "-c", "sleep 300 & echo $!; wait"], stdin=subprocess.DEVNULL,
                                stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as cmd:
         child = int(cmd.proc.stdout.readline())
         request.addfinalizer(lambda: _kill_quietly(child))
         cmd.settle()
-        usage_process.end_all()
-        assert cmd.proc.pid not in ended
+        screen.close()
         assert _alive(child)
 
 
@@ -262,12 +303,69 @@ def _kill_quietly(pid):
         pass
 
 
-def test_closing_the_screen_during_a_hung_command_is_not_waited_for(in_process):
-    with usage_process.Command(["sh", "-c", "sleep 300 & echo $!; wait"], stdin=subprocess.DEVNULL,
-                               stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, text=True) as cmd:
-        child = int(cmd.proc.stdout.readline())
-        started = time.monotonic()
-        usage_process.end_all()
-        elapsed = time.monotonic() - started
-        assert elapsed < 0.5, elapsed
-        _wait_for(lambda: not _alive(child), "the child of the hung command is still running")
+def test_closing_the_screen_during_a_hung_command_is_not_waited_for(request, in_process):
+    screen = usage_process.Screen()
+    cmd = _enter(screen, ["sh", "-c", "sleep 300 & echo $!; wait"])
+    request.addfinalizer(lambda: cmd.proc.poll() is None and cmd.proc.kill())
+    child = int(cmd.proc.stdout.readline())
+    started = time.monotonic()
+    screen.close()
+    elapsed = time.monotonic() - started
+    assert elapsed < 0.5, elapsed
+    _wait_for(lambda: not _alive(child), "the child of the hung command is still running")
+    cmd.__exit__(None, None, None)
+
+
+def test_a_check_after_the_screen_returned_stores_its_result_and_its_failure(request, tmp_path, monkeypatch, in_process):
+    """tui.run closes its screen while a check hangs; the same process then checks as usual."""
+    bindir, work = _install(request, tmp_path, monkeypatch, "exits", AGR359_QUOTA=QUOTA)
+    _restore_builtin(monkeypatch, "codex")
+    hung = []
+
+    def hang_on_the_screen(screen):
+        router = trusted_router(_config(tmp_path, ("codex",)), project=tmp_path)
+        thread = threading.Thread(target=lambda: _quietly(lambda: screen.run(lambda: router.usage_probe("codex"))),
+                                  daemon=True)
+        thread.start()
+        hung.append(thread)
+        _wait_children(work)
+
+    _stub_tui(monkeypatch, hang_on_the_screen)
+    assert tui.run(lambda: {}) == 0
+    hung[0].join(WAIT)
+    assert not hung[0].is_alive()
+    _assert_ended(work, timeout=WAIT)
+
+    probed = _router(tmp_path, "codex", probe=[sys.executable, str(bindir / "probe")]).usage_probe(
+        "codex", now="2026-11-08T17:00:00Z")
+    assert probed["probed"]["codex"]["session_5h"]["used_pct"] == 33.0
+    failing = _router(tmp_path, "codex", probe=[sys.executable, "-c", "import sys; sys.exit(3)"])
+    with pytest.raises(AgRouteError):
+        failing.usage_probe("codex", now="2026-11-08T17:00:00Z")
+    probe = read_store(failing.config, usage._now_utc("2026-11-08T17:00:00Z"))["agents"]["codex"]["probe"]
+    assert "failed_at" in probe and "error" in probe
+
+
+def test_a_second_screen_in_the_same_process_checks_normally(request, tmp_path, monkeypatch, in_process):
+    bindir, _ = _install(request, tmp_path, monkeypatch, "exits", AGR359_QUOTA=QUOTA)
+    answered, failed = [], []
+    good = _router(tmp_path, "codex", probe=[sys.executable, str(bindir / "probe")])
+    bad = _router(tmp_path, "codex", probe=[sys.executable, "-c", "import sys; sys.exit(3)"])
+
+    _stub_tui(monkeypatch, lambda screen: answered.append(
+        screen.run(lambda: good.usage_probe("codex", now="2026-11-08T17:00:00Z"))))
+    assert tui.run(lambda: {}) == 0
+    assert answered[0]["probed"]["codex"]["session_5h"]["used_pct"] == 33.0
+
+    def failing_check(screen):
+        with pytest.raises(AgRouteError):
+            screen.run(lambda: bad.usage_probe("codex", now="2026-11-08T17:00:00Z"))
+        failed.append(True)
+
+    _stub_tui(monkeypatch, failing_check)
+    assert tui.run(lambda: {}) == 0
+    assert failed == [True]
+    probe = read_store(bad.config, usage._now_utc("2026-11-08T17:00:00Z"))["agents"]["codex"]["probe"]
+    assert "failed_at" in probe
+
+

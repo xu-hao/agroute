@@ -16,6 +16,7 @@ from __future__ import annotations
 
 from collections import namedtuple
 from contextlib import ExitStack, contextmanager, suppress
+import contextvars
 import os
 import signal
 import subprocess
@@ -28,30 +29,40 @@ READ_AFTER_KILL_SECONDS = 0.5  # the output of a pipe that a process outside the
 STOP_WAIT_SECONDS = 0.5  # the time for every thread of a process to show as stopped after SIGSTOP
 _PIDFD = hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")
 _Stat = namedtuple("_Stat", "ppid state start")
-_LOCK = threading.RLock()  # guards _LIVE and _ENDED; reentrant, as a signal handler can run inside it
-_LIVE: set = set()  # the commands that run now (a settled one has left)
-_ENDED = False  # set when the screen closes: no command starts after that
+_LOCK = threading.RLock()  # guards _LIVE and the closed flags; reentrant, as a signal handler can run inside it
+_LIVE: set = set()  # every command that runs now, for SIGTERM and SIGHUP (a settled one has left)
+_SCREEN: contextvars.ContextVar = contextvars.ContextVar("usage_screen", default=None)
 
 
-def ended() -> bool:
-    return _ENDED
+class Screen:
+    """The screen of agr tui: close() ends the commands its checks started and lets none of them start another."""
+
+    closed = False
+
+    def run(self, call):
+        """Call on this thread: the commands it starts belong to this screen."""
+        token = _SCREEN.set(self)
+        try:
+            return call()
+        finally:
+            _SCREEN.reset(token)
+
+    def close(self) -> None:
+        with _LOCK:
+            self.closed = True
+            running = [cmd for cmd in _LIVE if cmd._screen is self]
+        for cmd in running:
+            cmd.end()
 
 
-def end_all() -> None:
-    """End every command that runs now, with its descendants (end_tree), once each; none starts after this.
-    A thread still in communicate or a read is not waited for: its pipes close once the tree is gone."""
-    global _ENDED
-    with _LOCK:
-        _ENDED = True
-        running = list(_LIVE)
-    for cmd in running:
-        cmd.end()
+def screen_closed() -> bool:
+    screen = _SCREEN.get()
+    return screen is not None and screen.closed
 
 
 @contextmanager
 def terminate_guard():
-    """On the main thread, while a command runs: SIGTERM and SIGHUP end the commands, then take their default action.
-    Installed only where the present handler is the default one, and restored after."""
+    """On the main thread, while a command runs: SIGTERM and SIGHUP end every command, then exit by the signal."""
     installed = []
     if threading.current_thread() is threading.main_thread():
         for signum in (signal.SIGTERM, signal.SIGHUP):
@@ -66,7 +77,10 @@ def terminate_guard():
 
 
 def _on_terminate(signum, frame) -> None:
-    end_all()
+    with _LOCK:
+        running = list(_LIVE)
+    for cmd in running:
+        cmd.end()
     signal.signal(signum, signal.SIG_DFL)
     os.kill(os.getpid(), signum)
 
@@ -134,13 +148,14 @@ class Command:
         self._settled_wait: float | None = None
         self._stack = ExitStack()
         self._guard = None
+        self._screen = _SCREEN.get()
 
     def __enter__(self) -> Command:
         try:
             self._guard = self._stack.enter_context(_interrupt_guard())
             self._stack.enter_context(terminate_guard())
-            with _LOCK:  # the start and the registration are one step, so that end_all cannot miss the command
-                if _ENDED:
+            with _LOCK:  # the check and the start are one step, so that a close cannot miss the command
+                if self._screen is not None and self._screen.closed:
                     raise AgRouteError("usage probe: agr tui was closed, so the check does not start")
                 self.proc = subprocess.Popen(self.argv, **self.popen_kwargs)
                 _LIVE.add(self)

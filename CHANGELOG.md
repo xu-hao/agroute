@@ -2,11 +2,7 @@
 
 ## Unreleased
 
-- **End a usage check with its children when agr tui closes or agr gets SIGTERM or SIGHUP (#375).** Closing
-  the screen of `agr tui` (`q`, Ctrl-Q, or an error) ends every usage command that still runs, with its
-  descendants, at once, and no check starts a command or records a failure after that. While a command runs, SIGTERM
-  and SIGHUP to agr do the same and then agr ends by the signal, as before. SIGKILL cannot be handled and still leaves
-  the command running. Builds on #359.
+- **End a usage check when its agr tui screen closes, or when agr gets SIGTERM or SIGHUP (#375).** Closing the screen (`q`, Ctrl-Q, or an error) ends the usage commands that its checks run, with their descendants, and none of those checks starts another command or records a failure. While a command runs, SIGTERM and SIGHUP end every usage command and agr then exits by the signal, as before. SIGKILL cannot be handled, so the command keeps running.
 - **Start a hanging or failing `agy models` once per command, not up to four times (#388).**
   `agr models --refresh` waited 60 seconds for a hanging `agy models`, and `agr candidates`,
   `agr plan` and `agr inventory` 30 seconds; now each waits 15 seconds at most. A failed answer is
