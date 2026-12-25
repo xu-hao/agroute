@@ -26,6 +26,7 @@ from .validation import (
     AgRouteAuthError,
     AgRouteError,
     AgRouteNoQuotaWindowsError,
+    AgRouteProbeTimeoutError,
     agent_id,
     boolean,
     format_timestamp,
@@ -1733,6 +1734,16 @@ def ensure_fresh_usage(config, targets, *, host=None, now=None, pending_refresh=
                 _record_probe_failure(config, name, exc, now, pending_refresh=pending_refresh)
                 attempts[name] = REFRESH_ATTEMPTS
                 failures[name] = f"{name} authentication unavailable: {exc.auth_reason}"
+            except AgRouteProbeTimeoutError as exc:
+                if contained and not probed:
+                    failures.pop(name, None)
+                    continue
+                _record_probe_failure(config, name, exc, now, pending_refresh=pending_refresh)
+                attempt_count = attempts[name]
+                attempts[name] = REFRESH_ATTEMPTS
+                label = "attempt" if attempt_count == 1 else "attempts"
+                failures[name] = (f"{name} quota refresh infrastructure incident after {attempt_count} {label}: "
+                                  f"{exc}; retry with agr usage probe --agent {name}")
             except AgRouteError as exc:
                 if contained and not probed:
                     # `probe_usage` recorded a scoped failure; the shared windows stay fresh and usable.

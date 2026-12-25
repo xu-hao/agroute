@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Stop retrying a timed-out Claude usage probe (#349).**
+  When `claude -p /usage` times out after 60 seconds, automatic quota refresh now stops after the
+  first attempt instead of retrying and waiting two minutes before excluding Claude.
+
 ## 0.17.0 — 2026-12-25
 
 - **Keep the last known limit after a clock change until a probe has run (#345).**

@@ -331,7 +331,7 @@ def test_builtin_usage_probe_is_bounded_to_sixty_seconds_and_recovers(tmp_path, 
 
     with pytest.raises(AgRouteError) as exc_info:
         router.candidates("claude", include_agents=["claude"], now=T0)
-    assert bounds == [(True, 60), (True, 60)]
+    assert bounds == [(True, 60)]
     assert not fake.one_turn_calls()
     assert exc_info.value.details["candidates"] == []
     reason = next(e["reason"] for e in exc_info.value.details["excluded"] if e["agent"] == "claude")
@@ -342,7 +342,7 @@ def test_builtin_usage_probe_is_bounded_to_sixty_seconds_and_recovers(tmp_path, 
 
     should_timeout[0] = False
     result = router.candidates("claude", include_agents=["claude"], now=T1)
-    assert bounds == [(True, 60), (True, 60), (True, 60)]
+    assert bounds == [(True, 60), (True, 60)]
     assert not fake.one_turn_calls()
     assert candidate_models(result) == set(MODELS)
     recovered = router.usage_show("claude", now=T1)["agents"]["claude"]

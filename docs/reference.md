@@ -814,7 +814,9 @@ or across all agents) also removes the cleared agent entries from the shared liv
 
 A refresh has at most two attempts, each bounded to 15 seconds for a custom `usage_probe_cmd`,
 Codex RPC, or Antigravity `/usage` probe; the built-in Claude `/usage` probe and the Claude
-one-turn quota probe described below are each bounded to 60 seconds.
+one-turn quota probe described below are each bounded to 60 seconds. A timed-out Claude probe
+stops after that first attempt instead of spending a second timeout before reporting an
+infrastructure incident.
 Bucket-scoped failures do not disable an entire multi-pool provider: when at least one quota
 group on the agent has valid, fresh evidence (and no agent-wide failure is active), a sibling
 tier or bucket that failed to parse (`status = "invalid"`), remained stale, or reported an

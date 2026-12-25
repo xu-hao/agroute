@@ -1315,3 +1315,48 @@ def test_cleared_rejection_keeps_older_probe_time_and_passive_data_never_clears(
     assert not show["eligible_as_target"] and show["availability"]["observed_at"] == t_mid
     with pytest.raises(AgRouteError, match="claude access rejected"):
         router.candidates("claude", include_agents=["claude"], now=t_late)
+
+
+def test_claude_probe_timeout_does_not_retry_twice(tmp_path, monkeypatch):
+    """A timed-out Claude usage probe fails after one attempt instead of waiting for two timeouts (#349)."""
+    import subprocess
+    from types import MethodType
+
+    import agroute.adapters as adapters
+    from agroute.adapters import ClaudeAdapter, get_adapter
+
+    adapter = get_adapter("claude")
+    monkeypatch.setattr(adapter, "probe_usage", MethodType(ClaudeAdapter.probe_usage, adapter))
+    real_which = adapters.shutil.which
+    real_run = subprocess.run
+    monkeypatch.setattr(
+        adapters.shutil,
+        "which",
+        lambda executable: "/fixture/claude" if executable == "claude" else real_which(executable),
+    )
+    usage_calls = []
+
+    def run(cmd, **kwargs):
+        if cmd[0] != "claude":
+            return real_run(cmd, **kwargs)
+        if cmd[:2] == ["claude", "auth"]:
+            return subprocess.CompletedProcess(
+                cmd,
+                0,
+                stdout=json.dumps({"loggedIn": True, "authMethod": "claude.ai", "subscriptionType": "max"}),
+                stderr="",
+            )
+        if "-p" in cmd and "/usage" in cmd:
+            usage_calls.append(cmd)
+            raise subprocess.TimeoutExpired(cmd, kwargs["timeout"])
+        raise AssertionError(f"unexpected claude invocation: {cmd}")
+
+    monkeypatch.setattr(adapters.subprocess, "run", run)
+    router = Router(project=tmp_path)
+    with pytest.raises(AgRouteError) as exc_info:
+        router.candidates("claude", include_agents=["claude"], now=T0)
+    assert len(usage_calls) == 1
+    reason = next(e["reason"] for e in exc_info.value.details["excluded"] if e["agent"] == "claude")
+    assert "after 1 attempt" in reason
+    assert "timed out" in reason
+

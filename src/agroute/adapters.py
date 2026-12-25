@@ -13,7 +13,7 @@ import subprocess
 from typing import Any
 
 from .route_token import append_route_token, quote_route_tokens, route_token_line
-from .validation import AgRouteAuthError, AgRouteError, AgRouteNoQuotaWindowsError
+from .validation import AgRouteAuthError, AgRouteError, AgRouteNoQuotaWindowsError, AgRouteProbeTimeoutError
 
 _CODEX_EXEC_RE = re.compile(r"(?:^|[\s/\"'])codex\s+exec\b")
 _CLAUDE_PRINT_RE = re.compile(r"(?:^|[\s/\"'])claude\b[^\n;|&]*(?:\s(?:-p|--print)\b)")
@@ -1245,7 +1245,9 @@ class ClaudeAdapter(AgentAdapter):
             proc = subprocess.run(
                 argv, cwd=cwd, capture_output=True, text=True, encoding="utf-8", errors="replace", timeout=timeout, check=False, stdin=subprocess.DEVNULL,
             )
-        except (OSError, subprocess.TimeoutExpired) as exc:
+        except subprocess.TimeoutExpired as exc:
+            raise AgRouteProbeTimeoutError(f"usage probe: Claude command failed: {exc}") from exc
+        except OSError as exc:
             raise AgRouteError(f"usage probe: Claude command failed: {exc}") from exc
         combined = "\n".join(part for part in (proc.stdout, proc.stderr) if part).strip()
         logged_in = auth_info is not None and auth_info.get("logged_in") is True
