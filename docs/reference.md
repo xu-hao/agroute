@@ -40,9 +40,13 @@ from the locally installed agents at runtime:
   readable catalog with `runtime`, `agr candidates --json`, `agr inventory`, `agr plan`, and
   `agr prices pending` add one entry to `warnings` explaining how to refresh the catalog or
   configure explicit candidates (plain `agr candidates` emits only the candidate array).
-- **Antigravity (`agy`)**: queries `agy models` (cached in
-  `${AGROUTE_SPOOL_DIR:-~/.local/share/agroute}/agy_models_cache.json`, refreshable via
-  `agr models --refresh`) for both surfaces, retaining every listed model. Each listed slug
+- **Antigravity (`agy`)**: queries `agy models` (bounded to 15 seconds, ending its process
+  tree on timeout or interruption like a usage command; successful answers are cached in
+  `${AGROUTE_SPOOL_DIR:-~/.local/share/agroute}/agy_models_cache.json` for 1 hour, while a
+  failed, empty, or timed-out answer is remembered only in memory for 60 seconds so one
+  `agr` command waits at most once while the next command and later `agr tui` refreshes try
+  again; refreshable once per call via `agr models --refresh`) for both surfaces, retaining
+  every listed model. Each listed slug
   names one `(model, effort)` cell, for example `gemini-4-carbon-high` at effort `high`. The
   native `swarm` tool runs any listed slug, so `native_candidates` and `cli_candidates` hold
   the same discovered cells. Antigravity's `invoke_subagent` tool accepts only the abstract
@@ -821,7 +825,7 @@ one-turn quota probe described below are each bounded to 60 seconds. See
 {ref}`One-turn quota probe for Claude subscriptions <claude-one-turn-quota-probe>` for when a
 Claude `/usage` timeout falls back instead of retrying.
 
-A usage command runs in the process group and session of agr and keeps agr's stdin and terminal, so a signal that
+A usage or `agy models` command runs in the process group and session of agr and keeps agr's stdin and terminal, so a signal that
 the terminal or a caller sends to the group reaches it as it reaches any other program agr starts.
 
 When a command runs past its time limit, fails, or agr is interrupted while it runs, or `agr tui` closes, or agr gets

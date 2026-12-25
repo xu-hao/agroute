@@ -7,6 +7,16 @@
   descendants, at once, and no check starts a command or records a failure after that. While a command runs, SIGTERM
   and SIGHUP to agr do the same and then agr ends by the signal, as before. SIGKILL cannot be handled and still leaves
   the command running. Builds on #359.
+- **Start a hanging or failing `agy models` once per command, not up to four times (#388).**
+  `agr models --refresh` waited 60 seconds for a hanging `agy models`, and `agr candidates`,
+  `agr plan` and `agr inventory` 30 seconds; now each waits 15 seconds at most. A failed answer is
+  remembered for 60 seconds in memory only, so the next command tries again.
+- **Do not refuse a route store whose journal disappears while agr checks it (#386).**
+  A command could stop with "routes.sqlite3-journal is not a regular file" when another agr command
+  finished a write at the same moment. agr now looks at each file of the store once.
+- **End the programs that a timed-out `agy models` command started (#376).**
+  When `agy models` runs past its 15 seconds or agr is interrupted, agr ends it together with every
+  program that it started, as it does for usage checks.
 - **End the programs that a timed-out usage check started (#359).** A usage command (the built-in
   codex, Antigravity and Claude probes, the Claude login checks, and a custom `usage_probe_cmd`) runs in
   agr's own process group and session with agr's stdin and terminal, as before. When it runs past its time
