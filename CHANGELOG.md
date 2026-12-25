@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- **The last correction of a grade counts (#381).** When a grade was corrected twice, `agr` showed the
+  first correction. Now the last one counts for the grade, tokens, seconds and cost in `agr list`,
+  `agr show`, `agr tui` and the calibration.
 - **One state for every agent, and a states screen (#353).** Every route that `agr` planned now has exactly
   one of 19 states, such as `working`, `finished`, `clean`, `abandoned` or `expired`, and is counted once.
   Records that contradict each other read `conflict` and are counted apart.
