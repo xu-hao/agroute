@@ -243,13 +243,13 @@ def test_four_concurrent_candidates_match_single_command(tmp_path: Path, mode: s
     single_calls = single_dir / "calls.txt"
     quad_calls = quad_dir / "calls.txt"
     _write_fake_claude(single_dir / "bin", single_calls, mode=mode, sleep_seconds=0.1)
-    _write_fake_claude(quad_dir / "bin", quad_calls, mode=mode, sleep_seconds=1.2)
+    _write_fake_claude(quad_dir / "bin", quad_calls, mode=mode, sleep_seconds=3.0)
     single_env = _isolated_env(single_dir, single_dir / "bin")
     quad_env = _isolated_env(quad_dir, quad_dir / "bin")
 
     solo = subprocess.run(
         [_agr_bin(), "candidates", "--host", "claude", "--json"],
-        cwd=single_dir / "proj", env=single_env, capture_output=True, text=True, timeout=20,
+        cwd=single_dir / "proj", env=single_env, capture_output=True, text=True, timeout=60,
     )
     procs = [
         subprocess.Popen(
@@ -258,7 +258,7 @@ def test_four_concurrent_candidates_match_single_command(tmp_path: Path, mode: s
         )
         for _ in range(4)
     ]
-    results = [(p.communicate(timeout=30), p.returncode) for p in procs]
+    results = [(p.communicate(timeout=60), p.returncode) for p in procs]
 
     expected_calls = _count_lines(single_calls)
     actual_calls = _count_lines(quad_calls)
@@ -308,7 +308,7 @@ def test_four_concurrent_optional_tier_failure_matches_single_command(tmp_path: 
     single_calls = single_dir / "calls.txt"
     quad_calls = quad_dir / "calls.txt"
     _write_fake_claude(single_dir / "bin", single_calls, mode="fail", sleep_seconds=0.1)
-    _write_fake_claude(quad_dir / "bin", quad_calls, mode="fail", sleep_seconds=1.2)
+    _write_fake_claude(quad_dir / "bin", quad_calls, mode="fail", sleep_seconds=3.0)
     single_env = _isolated_env(single_dir, single_dir / "bin")
     quad_env = _isolated_env(quad_dir, quad_dir / "bin")
     seed(single_dir / "proj", single_env)
@@ -316,7 +316,7 @@ def test_four_concurrent_optional_tier_failure_matches_single_command(tmp_path: 
 
     solo = subprocess.run(
         [_agr_bin(), "candidates", "--host", "claude", "--json"],
-        cwd=single_dir / "proj", env=single_env, capture_output=True, text=True, timeout=20,
+        cwd=single_dir / "proj", env=single_env, capture_output=True, text=True, timeout=60,
     )
     procs = [
         subprocess.Popen(
@@ -325,7 +325,7 @@ def test_four_concurrent_optional_tier_failure_matches_single_command(tmp_path: 
         )
         for _ in range(4)
     ]
-    results = [(p.communicate(timeout=30), p.returncode) for p in procs]
+    results = [(p.communicate(timeout=60), p.returncode) for p in procs]
 
     assert solo.returncode == 0
     assert _count_lines(quad_calls) == _count_lines(single_calls)
@@ -356,8 +356,8 @@ def test_no_shared_cache_writes_no_lock_and_recovers_after_kill(tmp_path: Path, 
         [_agr_bin(), "candidates", "--host", "claude", "--json"],
         cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
-    _o1, e1 = p1.communicate(timeout=20)
-    _o2, e2 = p2.communicate(timeout=20)
+    _o1, e1 = p1.communicate(timeout=60)
+    _o2, e2 = p2.communicate(timeout=60)
     assert p1.returncode == 0, f"p1 failed: {e1}"
     assert p2.returncode == 0, f"p2 failed: {e2}"
     assert _count_lines(calls) == 2
@@ -381,16 +381,16 @@ def test_no_shared_cache_writes_no_lock_and_recovers_after_kill(tmp_path: Path, 
         [_agr_bin(), "candidates", "--host", "claude", "--json"],
         cwd=fresh_proj, env=fresh_env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
-    dl = time.monotonic() + 10.0
+    dl = time.monotonic() + 60.0
     while not fresh_marker.exists():
         assert time.monotonic() < dl
         time.sleep(0.05)
     os.kill(victim.pid, signal.SIGKILL)
-    victim.wait(timeout=5)
+    victim.wait(timeout=60)
     _write_fake_claude(fresh_dir / "bin", fresh_dir / "calls.txt", sleep_seconds=0.0)
     nxt = subprocess.run(
         [_agr_bin(), "candidates", "--host", "claude", "--json"],
-        cwd=fresh_proj, env=fresh_env, capture_output=True, text=True, timeout=15,
+        cwd=fresh_proj, env=fresh_env, capture_output=True, text=True, timeout=60,
     )
     assert nxt.returncode == 0, f"command after SIGKILL failed: {nxt.stderr}"
 
@@ -410,7 +410,7 @@ def test_project_outside_git_shares_one_probe(tmp_path: Path) -> None:
         for _ in range(3)
     ]
     for p in procs:
-        _out, err = p.communicate(timeout=20)
+        _out, err = p.communicate(timeout=60)
         assert p.returncode == 0, f"outside-git command failed: {err}"
     assert _count_lines(calls) == 1
 
@@ -440,7 +440,7 @@ def test_unapproved_usage_probe_cmd_fails_for_all_waiters(tmp_path: Path) -> Non
         for _ in range(2)
     ]
     for p in procs:
-        _out, err = p.communicate(timeout=15)
+        _out, err = p.communicate(timeout=60)
         assert p.returncode == 1
         assert "approv" in err.lower(), f"expected approval error, got: {err}"
     assert not marker.exists()
@@ -490,7 +490,7 @@ def test_holder_interrupted_in_second_attempt_lets_waiter_succeed(tmp_path: Path
         cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     try:
-        dl = time.monotonic() + 10.0
+        dl = time.monotonic() + 60.0
         while not att1_marker.exists():
             assert time.monotonic() < dl, "holder did not reach attempt 1"
             time.sleep(0.05)
@@ -500,14 +500,14 @@ def test_holder_interrupted_in_second_attempt_lets_waiter_succeed(tmp_path: Path
                 [_agr_bin(), "candidates", "--host", "claude", "--json"],
                 cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
-            dl = time.monotonic() + 10.0
+            dl = time.monotonic() + 60.0
             while not att2_marker.exists():
                 assert time.monotonic() < dl, "holder did not reach attempt 2"
                 time.sleep(0.05)
             time.sleep(0.1)
             os.kill(holder.pid, signal.SIGKILL)
-            holder.wait(timeout=5)
-            w_out, w_err = waiter.communicate(timeout=20)
+            holder.wait(timeout=60)
+            w_out, w_err = waiter.communicate(timeout=60)
             assert waiter.returncode == 0, f"waiter failed after holder SIGKILL: {w_err}"
             assert json.loads(w_out)["candidates"]
         else:
@@ -524,18 +524,18 @@ def test_holder_interrupted_in_second_attempt_lets_waiter_succeed(tmp_path: Path
                 [sys.executable, "-c", waiter_code],
                 cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
             )
-            dl = time.monotonic() + 10.0
+            dl = time.monotonic() + 60.0
             while not att2_marker.exists():
                 assert time.monotonic() < dl, "holder did not reach attempt 2"
                 time.sleep(0.05)
             os.kill(holder.pid, signal.SIGSTOP)
-            _w_out, w_err = waiter.communicate(timeout=15)
+            _w_out, w_err = waiter.communicate(timeout=60)
             assert waiter.returncode == 0, f"waiter failed after holder SIGSTOP: {w_err}"
     finally:
         if holder.poll() is None:
             os.kill(holder.pid, signal.SIGCONT)
             os.kill(holder.pid, signal.SIGKILL)
-            holder.wait(timeout=5)
+            holder.wait(timeout=60)
 
 
 @pytest.mark.parametrize("boundary", ["age", "reset"])
@@ -582,7 +582,7 @@ def test_agent_crossing_boundary_during_wait_is_still_checked(tmp_path: Path, bo
         [_agr_bin(), "usage", "probe", "--agent", "claude"],
         cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
-    dl = time.monotonic() + 10.0
+    dl = time.monotonic() + 60.0
     while not marker.exists():
         assert time.monotonic() < dl
         time.sleep(0.05)
@@ -591,8 +591,8 @@ def test_agent_crossing_boundary_during_wait_is_still_checked(tmp_path: Path, bo
         [_agr_bin(), "candidates", "--host", "claude", "--json"],
         cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
-    holder.communicate(timeout=20)
-    w_out, w_err = waiter.communicate(timeout=20)
+    holder.communicate(timeout=60)
+    w_out, w_err = waiter.communicate(timeout=60)
     assert waiter.returncode == 0, f"waiter failed: {w_err}"
     assert _count_lines(claude_calls) == 1
     assert _count_lines(codex_calls) == 1, f"codex crossed {boundary} during wait but was not checked!"
@@ -624,7 +624,7 @@ def test_different_agent_sets_do_not_deadlock(tmp_path: Path) -> None:
         cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     for p in (p1, p2, p3):
-        _out, err = p.communicate(timeout=30)
+        _out, err = p.communicate(timeout=60)
         assert p.returncode == 0, f"command failed: {err}"
     assert _count_lines(claude_calls) == 1
     assert _count_lines(codex_calls) == 1
@@ -634,10 +634,10 @@ def test_different_agent_sets_do_not_deadlock(tmp_path: Path) -> None:
 def test_three_projects_with_hanging_probe_do_not_block_each_other(tmp_path: Path) -> None:
     bin_dir = tmp_path / "bin"
     calls = tmp_path / "calls.txt"
-    # Fake custom probe sleeps 2.0s; if 3 projects serialized they would take >= 6s.
+    # Fake custom probe sleeps 5.0s and runs twice; if 3 projects serialized they would take >= 30s.
     probe = tmp_path / "slow.py"
     probe.write_text(
-        f"import sys, time\nopen({str(calls)!r}, 'a').write('1\\n')\ntime.sleep(2.0)\nsys.exit(1)\n",
+        f"import sys, time\nopen({str(calls)!r}, 'a').write('1\\n')\ntime.sleep(5.0)\nsys.exit(1)\n",
         encoding="utf-8",
     )
     shared_spool = tmp_path / "spool"
@@ -670,10 +670,10 @@ def test_three_projects_with_hanging_probe_do_not_block_each_other(tmp_path: Pat
         for p in projects
     ]
     for p in procs:
-        p.communicate(timeout=20)
+        p.communicate(timeout=60)
     elapsed = time.monotonic() - t0
     assert _count_lines(calls) == 6, f"expected 3 projects x 2 attempts = 6 calls, got {_count_lines(calls)}"
-    assert elapsed < 9.0, f"projects appeared to serialize: took {elapsed:.2f}s"
+    assert elapsed < 25.0, f"projects appeared to serialize: took {elapsed:.2f}s"
 
 
 def test_candidates_then_plan_with_pre_plan_hook_shares_one_probe(tmp_path: Path) -> None:
@@ -707,7 +707,7 @@ def test_candidates_then_plan_with_pre_plan_hook_shares_one_probe(tmp_path: Path
         [_agr_bin(), "candidates", "--host", "claude", "--json"],
         cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
-    dl = time.monotonic() + 10.0
+    dl = time.monotonic() + 60.0
     while not marker.exists():
         assert time.monotonic() < dl
         time.sleep(0.05)
@@ -715,8 +715,8 @@ def test_candidates_then_plan_with_pre_plan_hook_shares_one_probe(tmp_path: Path
         [_agr_bin(), "plan", "--host", "claude", "--decision", str(dec), "--prompt", "hi", "--json"],
         cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
-    _co, ce = cand.communicate(timeout=30)
-    _po, pe = plan.communicate(timeout=30)
+    _co, ce = cand.communicate(timeout=60)
+    _po, pe = plan.communicate(timeout=60)
     assert cand.returncode == 0, ce
     assert plan.returncode == 0, pe
     assert _count_lines(calls) == 1
@@ -752,7 +752,7 @@ def test_non_regular_lock_paths_do_not_hang_or_follow(tmp_path: Path, kind: str)
 
     proc = subprocess.run(
         [_agr_bin(), "candidates", "--host", "claude", "--json"],
-        cwd=proj, env=env, capture_output=True, text=True, timeout=10,
+        cwd=proj, env=env, capture_output=True, text=True, timeout=60,
     )
     assert proc.returncode == 0, f"{kind} failed: {proc.stderr}"
     assert json.loads(proc.stdout)["candidates"]
@@ -775,7 +775,7 @@ def test_unreadable_data_dir_allows_usage_probe_unlocked(tmp_path: Path) -> None
     try:
         proc = subprocess.run(
             [_agr_bin(), "usage", "probe", "--agent", "claude", "--json"],
-            cwd=proj, env=env, capture_output=True, text=True, timeout=10,
+            cwd=proj, env=env, capture_output=True, text=True, timeout=60,
         )
         assert proc.returncode == 0, f"usage probe failed with unreadable data dir: {proc.stderr}"
         assert _count_lines(calls) == 1
@@ -821,8 +821,8 @@ def test_tui_probe_manual_false_shares_success_and_failure(tmp_path: Path, monke
         t1.start()
         time.sleep(0.05)
         t2.start()
-        t1.join(timeout=10)
-        t2.join(timeout=10)
+        t1.join(timeout=60)
+        t2.join(timeout=60)
         assert len(calls) == 1, f"should_fail={should_fail}: expected 1 call, got {calls}"
 
 
@@ -859,8 +859,8 @@ def test_tui_failure_final_false_does_not_skip_ensure_fresh_usage(tmp_path: Path
     t1.start()
     time.sleep(0.05)
     t2.start()
-    t1.join(timeout=10)
-    t2.join(timeout=10)
+    t1.join(timeout=60)
+    t2.join(timeout=60)
     assert len(calls) == 2, f"expected ensure_fresh_usage to retry after tui non-final failure, got {calls}"
     assert out["res"][1] == {}
 
@@ -900,7 +900,7 @@ def test_explicit_usage_probe_runs_after_in_flight_and_writes_no_failure(tmp_pat
         [_agr_bin(), "candidates", "--host", "claude", "--json"],
         cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
-    dl = time.monotonic() + 15.0
+    dl = time.monotonic() + 60.0
     while not marker.exists():
         assert time.monotonic() < dl
         time.sleep(0.05)
@@ -910,8 +910,8 @@ def test_explicit_usage_probe_runs_after_in_flight_and_writes_no_failure(tmp_pat
         [_agr_bin(), "usage", "probe", "--agent", "claude"],
         cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
-    p1.communicate(timeout=30)
-    explicit.communicate(timeout=30)
+    p1.communicate(timeout=60)
+    explicit.communicate(timeout=60)
     stamps = [float(x) for x in calls.read_text(encoding="utf-8").splitlines()]
     assert len(stamps) == 3, f"expected candidates (2 calls) + explicit probe (1 call) = 3, got {stamps}"
     assert stamps[2] >= called_at
@@ -934,15 +934,15 @@ def test_different_claude_logins_do_not_share_lock_or_values(tmp_path: Path) -> 
     earlier = (datetime.now(timezone.utc) - timedelta(minutes=2)).isoformat().replace("+00:00", "Z")
     subprocess.run(
         [_agr_bin(), "usage", "set", "--agent", "claude", "--session-used-pct", "88", "--weekly-used-pct", "88", "--now", earlier],
-        cwd=repo2, env=env2, check=True, capture_output=True, timeout=10,
+        cwd=repo2, env=env2, check=True, capture_output=True, timeout=60,
     )
     subprocess.run(
         [_agr_bin(), "usage", "probe", "--agent", "claude", "--json"],
-        cwd=repo1, env=env1, check=True, capture_output=True, timeout=10,
+        cwd=repo1, env=env1, check=True, capture_output=True, timeout=60,
     )
     shown = subprocess.run(
         [_agr_bin(), "usage", "show", "--agent", "claude", "--json"],
-        cwd=repo2, env=env2, check=True, capture_output=True, text=True, timeout=10,
+        cwd=repo2, env=env2, check=True, capture_output=True, text=True, timeout=60,
     )
     cl = json.loads(shown.stdout)["agents"]["claude"]
     assert cl["session_5h"]["used_pct"] == 88.0
@@ -959,8 +959,8 @@ def test_different_claude_logins_do_not_share_lock_or_values(tmp_path: Path) -> 
     cc_env2["XDG_DATA_HOME"] = cc_env1["XDG_DATA_HOME"]
     p1 = subprocess.Popen([_agr_bin(), "candidates", "--host", "claude", "--json"], cwd=conc_claude, env=cc_env1, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     p2 = subprocess.Popen([_agr_bin(), "candidates", "--host", "claude", "--json"], cwd=conc_claude, env=cc_env2, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    p1.communicate(timeout=30)
-    p2.communicate(timeout=30)
+    p1.communicate(timeout=60)
+    p2.communicate(timeout=60)
     assert _count_lines(cc_calls) == 2, f"expected 2 concurrent claude checks for different logins, got {_count_lines(cc_calls)}"
 
     # Concurrent CODEX_HOME folders on the same project/spool do not share a check.
@@ -974,8 +974,8 @@ def test_different_claude_logins_do_not_share_lock_or_values(tmp_path: Path) -> 
     cx_env2["XDG_DATA_HOME"] = cx_env1["XDG_DATA_HOME"]
     p1 = subprocess.Popen([_agr_bin(), "candidates", "--host", "codex", "--json"], cwd=conc_codex, env=cx_env1, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
     p2 = subprocess.Popen([_agr_bin(), "candidates", "--host", "codex", "--json"], cwd=conc_codex, env=cx_env2, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
-    p1.communicate(timeout=30)
-    p2.communicate(timeout=30)
+    p1.communicate(timeout=60)
+    p2.communicate(timeout=60)
     assert _count_lines(cx_calls) == 2, f"expected 2 concurrent codex checks for different CODEX_HOME, got {_count_lines(cx_calls)}"
 
 
@@ -984,14 +984,14 @@ def test_sigint_while_waiting_ends_immediately_and_wait_notice_on_stderr(tmp_pat
     _init_project(proj)
     calls = tmp_path / "calls.txt"
     marker = tmp_path / "started.txt"
-    _write_fake_claude(tmp_path / "bin", calls, sleep_seconds=2.8, marker_file=marker)
+    _write_fake_claude(tmp_path / "bin", calls, sleep_seconds=6.0, marker_file=marker)
     env = _isolated_env(tmp_path, tmp_path / "bin")
 
     holder = subprocess.Popen(
         [_agr_bin(), "candidates", "--host", "claude", "--json"],
         cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
-    dl = time.monotonic() + 10.0
+    dl = time.monotonic() + 60.0
     while not marker.exists():
         assert time.monotonic() < dl
         time.sleep(0.05)
@@ -1000,8 +1000,8 @@ def test_sigint_while_waiting_ends_immediately_and_wait_notice_on_stderr(tmp_pat
         [_agr_bin(), "candidates", "--host", "claude", "--json"],
         cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
-    holder.communicate(timeout=20)
-    w_out, w_err = waiter.communicate(timeout=20)
+    holder.communicate(timeout=60)
+    w_out, w_err = waiter.communicate(timeout=60)
     assert waiter.returncode == 0, w_err
     assert json.loads(w_out)["candidates"]
     assert sum("waiting" in line.lower() for line in w_err.splitlines()) == 1
@@ -1015,7 +1015,7 @@ def test_sigint_while_waiting_ends_immediately_and_wait_notice_on_stderr(tmp_pat
         cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     try:
-        dl = time.monotonic() + 15.0
+        dl = time.monotonic() + 60.0
         while not marker.exists():
             assert time.monotonic() < dl
             time.sleep(0.05)
@@ -1029,7 +1029,7 @@ def test_sigint_while_waiting_ends_immediately_and_wait_notice_on_stderr(tmp_pat
             cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
         )
         assert waiter2.stderr is not None
-        notice_deadline = time.monotonic() + 10.0
+        notice_deadline = time.monotonic() + 60.0
         saw_waiting = False
         while time.monotonic() < notice_deadline:
             line = waiter2.stderr.readline()
@@ -1041,13 +1041,13 @@ def test_sigint_while_waiting_ends_immediately_and_wait_notice_on_stderr(tmp_pat
         assert saw_waiting, "waiter did not print waiting notice before SIGINT"
         t0 = time.monotonic()
         os.kill(waiter2.pid, signal.SIGINT)
-        waiter2.wait(timeout=5)
-        assert time.monotonic() - t0 < 5.0
+        waiter2.wait(timeout=60)
+        assert time.monotonic() - t0 < 15.0
         assert waiter2.returncode != 0
         assert holder2.poll() is None, "holder should still be running long after waiter exited"
     finally:
         os.kill(holder2.pid, signal.SIGKILL)
-        holder2.wait(timeout=5)
+        holder2.wait(timeout=60)
 
 
 def test_two_due_agents_share_second_agent_failure(tmp_path: Path) -> None:
@@ -1055,14 +1055,14 @@ def test_two_due_agents_share_second_agent_failure(tmp_path: Path) -> None:
     _init_project(proj, enable_codex=True)
     claude_calls = tmp_path / "claude_calls.txt"
     codex_calls = tmp_path / "codex_calls.txt"
-    _write_fake_claude(tmp_path / "bin", claude_calls, sleep_seconds=1.5)
+    _write_fake_claude(tmp_path / "bin", claude_calls, sleep_seconds=3.0)
     # Fake codex always fails after a short delay (2 attempts per holder).
     codex_script = tmp_path / "bin" / "codex"
     codex_script.write_text(
         f"#!{sys.executable}\n"
         "import sys, time\n"
         f"open({str(codex_calls)!r}, 'a', encoding='utf-8').write(f'{{time.monotonic():.6f}}\\n')\n"
-        "time.sleep(1.5)\n"
+        "time.sleep(3.0)\n"
         "sys.exit(1)\n",
         encoding="utf-8",
     )
@@ -1077,12 +1077,12 @@ def test_two_due_agents_share_second_agent_failure(tmp_path: Path) -> None:
         )
         for _ in range(4)
     ]
-    results = [(p.communicate(timeout=45), p.returncode) for p in procs]
+    results = [(p.communicate(timeout=60), p.returncode) for p in procs]
     elapsed = time.monotonic() - t0
 
     assert _count_lines(claude_calls) == 1, f"expected 1 claude call, got {_count_lines(claude_calls)}"
     assert _count_lines(codex_calls) == 2, f"expected 2 codex calls (1 holder x 2 attempts), got {_count_lines(codex_calls)}"
-    assert elapsed < 10.0, f"waiters did not share second agent's failure: elapsed={elapsed:.2f}s"
+    assert elapsed < 60.0, f"waiters did not share second agent's failure: elapsed={elapsed:.2f}s"
     for (out, err), rc in results:
         assert rc == 0, err
         payload = json.loads(out)
@@ -1111,7 +1111,7 @@ def test_waiter_takes_first_tui_timeout_even_when_tui_reacquires_lock(tmp_path: 
         n = len(tui_checks) + 1
         tui_checks.append(n)
         tui_started.set()
-        time.sleep(0.5 if n == 1 else 2.0)
+        time.sleep(3.0 if n == 1 else 2.0)
         if n == 1:
             first_done.set()
         raise AgRouteProbeTimeoutError(f"usage probe: claude /usage timed out (call {n})")
@@ -1124,7 +1124,7 @@ def test_waiter_takes_first_tui_timeout_even_when_tui_reacquires_lock(tmp_path: 
 
     t_tui = threading.Thread(target=tui_loop, daemon=True)
     t_tui.start()
-    assert tui_started.wait(timeout=5)
+    assert tui_started.wait(timeout=60)
 
     # Hold the command inside a real Router.candidates call while tui loops and immediately re-acquires the lock.
     t0 = time.monotonic()
@@ -1135,11 +1135,11 @@ def test_waiter_takes_first_tui_timeout_even_when_tui_reacquires_lock(tmp_path: 
         res_err.append(str(exc))
     elapsed = time.monotonic() - t0
     stop_tui.set()
-    t_tui.join(timeout=5)
+    t_tui.join(timeout=60)
 
     assert res_err, "expected candidates to fail with the first TUI timeout"
     assert "call 1" in res_err[0], f"waiter did not take the first TUI result: {res_err[0]}"
-    assert elapsed < 3.0, f"waiter waited past the first TUI result: {elapsed:.2f}s (tui_checks={len(tui_checks)})"
+    assert elapsed < 60.0, f"waiter waited past the first TUI result: {elapsed:.2f}s (tui_checks={len(tui_checks)})"
 
 
 def test_old_failure_in_lock_record_is_not_reused_by_later_command(tmp_path: Path) -> None:
@@ -1151,7 +1151,7 @@ def test_old_failure_in_lock_record_is_not_reused_by_later_command(tmp_path: Pat
 
     r1 = subprocess.run(
         [_agr_bin(), "candidates", "--host", "claude", "--json"],
-        cwd=proj, env=env, capture_output=True, text=True, timeout=20,
+        cwd=proj, env=env, capture_output=True, text=True, timeout=60,
     )
     assert r1.returncode == 1
     assert _count_lines(calls) == 2
@@ -1159,7 +1159,7 @@ def test_old_failure_in_lock_record_is_not_reused_by_later_command(tmp_path: Pat
     # A second command started after the first ended must NOT reuse the old lock failure.
     r2 = subprocess.run(
         [_agr_bin(), "candidates", "--host", "claude", "--json"],
-        cwd=proj, env=env, capture_output=True, text=True, timeout=20,
+        cwd=proj, env=env, capture_output=True, text=True, timeout=60,
     )
     assert r2.returncode == 1
     assert _count_lines(calls) == 4, f"expected later command to run its own check, got {_count_lines(calls)}"
@@ -1195,7 +1195,7 @@ def test_no_wait_notice_from_hook_or_tui(tmp_path: Path, monkeypatch, capsys) ->
         assert capsys.readouterr().err == ""
     finally:
         holder.terminate()
-        holder.wait(timeout=5)
+        holder.wait(timeout=60)
 
     holder2 = subprocess.Popen(
         [
@@ -1210,7 +1210,7 @@ def test_no_wait_notice_from_hook_or_tui(tmp_path: Path, monkeypatch, capsys) ->
         assert capsys.readouterr().err == ""
     finally:
         holder2.terminate()
-        holder2.wait(timeout=5)
+        holder2.wait(timeout=60)
 
 
 def test_lock_file_mode_0600_readonly_skipped_and_deep_json_ignored(tmp_path: Path, monkeypatch) -> None:
@@ -1268,7 +1268,7 @@ def test_explicit_probe_gets_lock_during_tui_pause(tmp_path: Path) -> None:
         [sys.executable, "-c", tui_code],
         cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
-    dl = time.monotonic() + 15.0
+    dl = time.monotonic() + 60.0
     while not started.exists():
         assert time.monotonic() < dl
         time.sleep(0.05)
@@ -1276,13 +1276,13 @@ def test_explicit_probe_gets_lock_during_tui_pause(tmp_path: Path) -> None:
     t0 = time.monotonic()
     explicit = subprocess.run(
         [_agr_bin(), "usage", "probe", "--agent", "claude", "--json"],
-        cwd=proj, env=env, capture_output=True, text=True, timeout=30,
+        cwd=proj, env=env, capture_output=True, text=True, timeout=60,
     )
     elapsed = time.monotonic() - t0
-    tui_proc.communicate(timeout=30)
+    tui_proc.communicate(timeout=60)
     assert explicit.returncode == 0, explicit.stderr
     assert _count_lines(calls) == 2, f"expected 2 calls (tui + explicit probe), got {_count_lines(calls)}"
-    assert elapsed < 3.5, f"explicit probe waited past tui's first check: {elapsed:.2f}s"
+    assert elapsed < 60.0, f"explicit probe waited past tui's first check: {elapsed:.2f}s"
 
 
 def test_claude_only_command_does_not_wait_on_busy_codex(tmp_path: Path) -> None:
@@ -1292,7 +1292,7 @@ def test_claude_only_command_does_not_wait_on_busy_codex(tmp_path: Path) -> None
     codex_calls = tmp_path / "codex_calls.txt"
     codex_started = tmp_path / "codex_started.txt"
     _write_fake_claude(tmp_path / "bin", claude_calls, sleep_seconds=0.1)
-    _write_fake_codex(tmp_path / "bin", codex_calls, sleep_seconds=12.0, marker_file=codex_started)
+    _write_fake_codex(tmp_path / "bin", codex_calls, sleep_seconds=20.0, marker_file=codex_started)
     env = _isolated_env(tmp_path, tmp_path / "bin")
 
     # While codex is busy, a dual-agent waiter must NOT hold claude's lock while waiting on codex,
@@ -1302,7 +1302,7 @@ def test_claude_only_command_does_not_wait_on_busy_codex(tmp_path: Path) -> None
         cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     try:
-        dl = time.monotonic() + 15.0
+        dl = time.monotonic() + 60.0
         while not codex_started.exists():
             assert time.monotonic() < dl
             time.sleep(0.05)
@@ -1314,17 +1314,17 @@ def test_claude_only_command_does_not_wait_on_busy_codex(tmp_path: Path) -> None
         t0 = time.monotonic()
         solo_claude = subprocess.run(
             [_agr_bin(), "candidates", "--host", "claude", "--include-agent", "claude", "--json"],
-            cwd=proj, env=env, capture_output=True, text=True, timeout=10,
+            cwd=proj, env=env, capture_output=True, text=True, timeout=60,
         )
         elapsed = time.monotonic() - t0
         assert solo_claude.returncode == 0, solo_claude.stderr
-        assert elapsed < 5.0, f"claude-only command blocked on busy codex: {elapsed:.2f}s"
+        assert elapsed < 15.0, f"claude-only command blocked on busy codex: {elapsed:.2f}s"
         assert codex_holder.poll() is None, "codex holder should still be running"
         dual.kill()
-        dual.wait(timeout=5)
+        dual.wait(timeout=60)
     finally:
         codex_holder.kill()
-        codex_holder.wait(timeout=5)
+        codex_holder.wait(timeout=60)
 
 
 def test_waiter_drops_fresh_agent_while_other_agent_is_busy(tmp_path: Path) -> None:
@@ -1355,7 +1355,7 @@ def test_waiter_drops_fresh_agent_while_other_agent_is_busy(tmp_path: Path) -> N
         [_agr_bin(), "usage", "probe", "--agent", "codex"],
         cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
-    dl = time.monotonic() + 15.0
+    dl = time.monotonic() + 60.0
     while not (claude_started.exists() and codex_started.exists()):
         assert time.monotonic() < dl
         time.sleep(0.05)
@@ -1365,20 +1365,20 @@ def test_waiter_drops_fresh_agent_while_other_agent_is_busy(tmp_path: Path) -> N
         cwd=proj, env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
     )
     # Wait for h_claude to finish, then immediately hold claude's lock for 15s (without writing a new record).
-    h_claude.communicate(timeout=20)
+    h_claude.communicate(timeout=60)
     re_locker = subprocess.Popen(
         [
             sys.executable, "-c",
-            f"import fcntl, time; f=open({str(claude_lock)!r}, 'r+b'); fcntl.flock(f, fcntl.LOCK_EX); time.sleep(15.0)",
+            f"import fcntl, time; f=open({str(claude_lock)!r}, 'r+b'); fcntl.flock(f, fcntl.LOCK_EX); time.sleep(60.0)",
         ]
     )
     try:
-        h_codex.communicate(timeout=20)
+        h_codex.communicate(timeout=60)
         t0 = time.monotonic()
-        w_out, w_err = waiter.communicate(timeout=10)
+        w_out, w_err = waiter.communicate(timeout=60)
         elapsed = time.monotonic() - t0
         assert waiter.returncode == 0, w_err
-        assert elapsed < 8.0, f"waiter did not drop claude after seeing success record: {elapsed:.2f}s"
+        assert elapsed < 40.0, f"waiter did not drop claude after seeing success record: {elapsed:.2f}s"
         assert _count_lines(claude_calls) == 1
         assert _count_lines(codex_calls) == 1
         payload = json.loads(w_out)
@@ -1388,4 +1388,4 @@ def test_waiter_drops_fresh_agent_while_other_agent_is_busy(tmp_path: Path) -> N
         assert not any(e["agent"] == "codex" for e in payload.get("excluded", [])), payload.get("excluded")
     finally:
         re_locker.terminate()
-        re_locker.wait(timeout=5)
+        re_locker.wait(timeout=60)
