@@ -1604,6 +1604,31 @@ class _Records(NamedTuple):
     stale_by_route: dict[str, dict]
 
 
+def _wrong_async_ended_keys(records) -> set[tuple[str, str]]:
+    """Return `(route_id, at)` pairs where a `hook:PostToolUse:Agent` call recorded only `started`."""
+    hook_started: set[tuple[str, str]] = set()
+    hook_ended: set[tuple[str, str]] = set()
+    for item in records:
+        if item.get("format") == AGENT_EVENT_FORMAT and item.get("source") == "hook:PostToolUse:Agent":
+            rid, at = item.get("route_id"), item.get("at")
+            if isinstance(rid, str) and rid and isinstance(at, str) and at:
+                if item.get("event") == "started":
+                    hook_started.add((rid, at))
+                elif item.get("event") == "ended":
+                    hook_ended.add((rid, at))
+    return hook_started - hook_ended
+
+
+def _is_wrong_async_ended(item: dict, wrong_ended: set[tuple[str, str]]) -> bool:
+    rid = item.get("route_id")
+    return (
+        isinstance(rid, str)
+        and bool(rid)
+        and item.get("reason") == "completed"
+        and (rid, item.get("ended_at")) in wrong_ended
+    )
+
+
 def _sort_route_records(raw_route_records: list[dict]) -> _Records:
     plan_records: list[dict] = []
     close_by_route: dict[str, dict] = {}
@@ -1614,6 +1639,7 @@ def _sort_route_records(raw_route_records: list[dict]) -> _Records:
     ended_by_route: dict[str, dict] = {}
     session_by_route: dict[str, dict] = {}
     stale_by_route: dict[str, dict] = {}
+    wrong_ended = _wrong_async_ended_keys(raw_route_records)
     for item in raw_route_records:
         fmt = item.get("format")
         if fmt == ROUTE_CLOSE_FORMAT:
@@ -1646,6 +1672,8 @@ def _sort_route_records(raw_route_records: list[dict]) -> _Records:
         elif fmt == ROUTE_ENDED_FORMAT:
             rid = item.get("route_id")
             if isinstance(rid, str) and rid:
+                if _is_wrong_async_ended(item, wrong_ended):
+                    continue
                 ended_by_route[rid] = item
         elif fmt == ROUTE_STALE_FORMAT:
             rid = item.get("route_id")
@@ -2514,6 +2542,31 @@ class _Repository:
         self.reopenable: set[str] = set()
         linked: set[str] = set()
         stale, ended = store.over["stale"], store.over["ended"]
+        ended_candidates = [
+            route_id for route_id, _, decision_id in store.plans.values()
+            if route_id in ended
+            and route_id not in store.closed
+            and route_id not in stale
+            and any(host == "claude" for host, _ in store.route_agents.get(route_id, ()))
+            and not (
+                decision_id
+                and (obs := self.obs_by_decision.get(decision_id)) is not None
+                and obs.get("outcome") in OBSERVED_STATUSES
+            )
+        ]
+        real_ended: set[str] = set()
+        if ended_candidates:
+            check_seqs: list[int] = []
+            for route_id in ended_candidates:
+                check_seqs.extend(store.events.get(route_id, ()))
+                for ag_key in store.route_agents.get(route_id, ()):
+                    check_seqs.extend(store.agents.get(ag_key, ()))
+            real_ended = set(_sort_route_records(store.load_summaries(check_seqs)).ended_by_route)
+        non_claude_ended = {
+            route_id for route_id in ended
+            if not any(host == "claude" for host, _ in store.route_agents.get(route_id, ()))
+        }
+        real_ended.update(non_claude_ended)
         for sequence, (route_id, _, decision_id) in store.plans.items():
             obs = self.obs_by_decision.get(decision_id) if decision_id else None
             if route_id in store.closed:
@@ -2525,7 +2578,7 @@ class _Repository:
                 self.finished.append(sequence)
             elif route_id in stale or (obs is not None and obs.get("outcome") in OBSERVED_STATUSES):
                 self.finished.append(sequence)
-            elif route_id in ended:
+            elif route_id in real_ended:
                 self.finished.append(sequence)
                 self.reopenable.add(route_id)
             else:
@@ -2597,7 +2650,10 @@ class _Repository:
         store = self.store
         wanted = set(self.selected)
         for sequence in self.selected:
-            wanted.update(store.events.get(store.plans[sequence][0], ()))
+            route_id = store.plans[sequence][0]
+            wanted.update(store.events.get(route_id, ()))
+            for ag_key in store.route_agents.get(route_id, ()):
+                wanted.update(store.agents.get(ag_key, ()))
         loaded = store.load_events(wanted) if detail else store.load_summaries(wanted)
         return _sort_route_records(loaded)
 

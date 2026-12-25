@@ -2381,10 +2381,12 @@ A synchronous `Agent` call is its own launch and completion, so the hook cannot 
 earlier linked launch. Without a token it ends a route only when the call reports a model and
 exactly one open route in the session has that model and launch tool; a call that reports no
 model leaves every route open. Even then an unrelated synchronous `Agent` of the same model
-ends a planned route that was never launched, so such an end is model-reported. A background
-`Agent` launch (`run_in_background`) is never linked or ended by the hook: it returns before
-the agent runs, and tracking it needs the Claude Code tracker (#197). Its route shows `no
-linked launch` until then.
+ends a planned route that was never launched, so such an end is model-reported. A background `Agent` launch (`run_in_background` or
+`tool_response.status == "async_launched"`) is never ended by the hook: it returns before
+the agent runs, and tracking it uses the Claude Code tracker. Its route stays open until
+the agent finishes and an outcome is recorded. Wrong `completed` records from a launch
+without a route token cannot be filtered without guessing by session and timestamp, so
+only records linked by `route_id` are filtered.
 
 **Stop reconciliation.** `agr hook stop` (a `block` on Claude Code and Codex when
 `stop_hook_active` is false, a `continue` on Antigravity when idle) lists the coordinator's open
@@ -2403,7 +2405,7 @@ Failure modes and how they show (`agr list`, `agr tui`, snapshots):
 | Failure | What it looks like | What to do |
 | --- | --- | --- |
 | The model plans but never launches | `run_state = planned`, `run_evidence = model`; the Stop reminder says `no linked launch` | `agr close ROUTE_ID --status cancelled` |
-| The agent runs in the background (`run_in_background`) | The hook links nothing, so the route stays `planned` and the Stop reminder says `no linked launch` although the agent runs (the reminder names this case) | `howhard observe` or `agr close` when it finishes; runtime tracking is #197 |
+| The agent runs in the background (`run_in_background` or `async_launched`) | The hook records `started` and never `ended`; the route stays open until an outcome is recorded. Without a hook record the route stays `planned`. | `howhard observe` or `agr close` when it finishes |
 | The token was copied from another open route | The launch links to that other route, not the planned one | Launch once per route, with that route's own call |
 | The launch call was retyped, so the token is gone, and several routes match | The route stays unlinked (`planned`); the launch is not counted against any route | Launch once per route with the plan's call unchanged; close the stray route |
 | The launch used a different model than planned | No match by model; the route stays `planned` | Re-plan (`agr plan --replaces ROUTE_ID`) or close the route with `--status cancelled` |
