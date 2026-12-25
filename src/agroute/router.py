@@ -14,9 +14,9 @@ from .adapters import get_adapter
 from .calibration import build_agent_calibration_summary, read_calibration_store
 from .config import (
     load_config,
+    resolve_config_selection,
     resolve_effective_plan_credit,
     resolve_plan_monthly_cost,
-    resolve_user_config_path,
     set_agent_plan_in_config,
 )
 from .discovery import discover_agent_candidates
@@ -65,6 +65,8 @@ from .usage import (
     ensure_fresh_usage,
     evaluate_agent_quota,
     evaluate_candidate_tier,
+    format_refresh_failure_reason,
+    format_stored_refusal_status_reason,
     parse_native_usage,
     probe_usage,
     read_store,
@@ -398,17 +400,9 @@ class Router:
         include_user_config=True,
     ):
         # What this router was built for, as absolute paths, so that a reload reads the same project.
-        if config_path is not None and not expand_path(config_path, "config").is_absolute():
-            resolve_path(".", "config", denied_ok=True)  # an error of its own when the working directory is gone
-        self._selection = {
-            "path": None if config_path is None else expand_path(config_path, "config").absolute(),
-            "project": None if project is None and config_path is not None else resolve_path(project or ".", "project", denied_ok=True),
-        }
-        try:
-            self._selection["user_config_file"] = resolve_user_config_path()
-        except AgRouteError:
-            if include_user_config:
-                raise
+        self._selection = resolve_config_selection(
+            config_path, project=project, include_user_config=include_user_config
+        )
         self.config = load_config(
             **self._selection,
             state_directory=state_directory,
@@ -541,6 +535,10 @@ class Router:
             )
             monthly_cost = resolve_plan_monthly_cost(name, cfg, eff.get("detected_plan"))
             ok_target, reason_target = evaluate_agent_quota(name, cfg, eff, is_host=False)
+            if not ok_target and eff.get("availability", {}).get("status") == "rejected":
+                combined = format_stored_refusal_status_reason(name, eff, now_dt)
+                if combined is not None:
+                    reason_target = combined
             ok_host, reason_host = evaluate_agent_quota(name, cfg, eff, is_host=True)
             cal_target = build_agent_calibration_summary(
                 name,
@@ -818,8 +816,13 @@ class Router:
                 store["agents"][name], cfg, now_dt, agent_name=name, is_host=is_host
             )
             if cfg["enabled"] and freshness and name not in refresh_failures:
-                refresh_failures[name] = (f"{name} quota refresh infrastructure incident at admission: {freshness}; "
-                                          f"retry with agr usage probe --agent {name}")
+                refresh_failures[name] = format_refresh_failure_reason(
+                    name,
+                    store["agents"][name],
+                    now_dt,
+                    f"{name} quota refresh infrastructure incident at admission: {freshness}; "
+                    f"retry with agr usage probe --agent {name}",
+                )
             if name in refresh_failures:
                 ok_agent, reason_agent = False, refresh_failures[name]
                 warnings.append(reason_agent)

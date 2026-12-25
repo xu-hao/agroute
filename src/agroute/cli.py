@@ -1,24 +1,31 @@
 """Command-line interface for agroute."""
 
 import argparse
+import importlib
 import json
 import os
 from pathlib import Path
 import sys
 
 from . import __version__
-from .config import set_agent_plan_in_config
 from .files import atomic_write, read_stdin
-from .price_store import (
-    format_pending_report,
-    format_resolve_report,
-    format_show_report,
-)
-from .router import Router
-from . import tui
-from .routes import stores_without_record
-from .trust import require_approval, shown_path, unreadable_stores_note, waiting_stores_note
 from .validation import AgRouteError, displayable
+
+_LAZY_ATTRS = {
+    "Router": (".router", "Router"),
+    "tui": (".tui", None),
+}
+
+
+def __getattr__(name: str):
+    target = _LAZY_ATTRS.get(name)
+    if target is None:
+        raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
+    mod_name, attr = target
+    mod = importlib.import_module(mod_name, __package__)
+    value = mod if attr is None else getattr(mod, attr)
+    globals()[name] = value
+    return value
 
 
 def _add_common_flags(parser, *, default=argparse.SUPPRESS, flag=argparse.SUPPRESS):
@@ -395,6 +402,9 @@ def _parse_plan_meta(items):
 def _note_waiting_stores(router, args) -> None:
     """Say on standard error which stores of other repositories the list leaves out."""
     if not args.current_repo:
+        from .routes import stores_without_record
+        from .trust import waiting_stores_note
+
         router.stores_without_record = stores_without_record(router.config)
         waiting = sorted(path for path, fault in router.stores_without_record.items() if fault is None)
         if waiting:
@@ -404,6 +414,8 @@ def _note_waiting_stores(router, args) -> None:
 def _note_unreadable_stores(stores) -> None:
     """Say on standard error which stores of other repositories the last list could not read."""
     if stores:
+        from .trust import unreadable_stores_note
+
         print(unreadable_stores_note(stores), file=sys.stderr)
 
 
@@ -420,6 +432,8 @@ def _encodable(text, encoding):
         return text
     except UnicodeEncodeError:
         pass
+    from . import tui
+
     plain = "".join(ch if ch.encode(encoding, "ignore") else tui.plain_char(ch) or ch for ch in text)
     return plain.encode(encoding, "backslashreplace").decode(encoding)
 
@@ -493,22 +507,29 @@ def main(argv=None):
 
     try:
         if args.command == "hook":
-            from .hooks import run_hook
-
             if hasattr(sys.stdin, "reconfigure"):
                 sys.stdin.reconfigure(errors="surrogateescape")  # a payload can hold a path that is not UTF-8
             raw_in = sys.stdin.read()
             try:
-                router = Router(
+                from .config import load_cli_config
+                from .hooks import run_hook
+
+                cfg = load_cli_config(
                     args.config,
                     state_directory=args.state_dir,
                     include_user_config=not args.no_user_config,
                 )
-                out = run_hook(router.config, args.hook_event, raw_in, host=args.host, now=args.now)
+                out = run_hook(cfg, args.hook_event, raw_in, host=args.host, now=args.now)
             except Exception:
                 out = {}
             _emit(out, as_json=True)
             return 0
+
+        tui = globals().get("tui") or __getattr__("tui")
+        from .config import set_agent_plan_in_config
+        from .price_store import format_pending_report, format_resolve_report, format_show_report
+        Router = globals().get("Router") or __getattr__("Router")
+        from .trust import require_approval, shown_path
 
         if args.command == "config" and args.config_command == "set-plan":
             scope = "project" if args.project else "user"

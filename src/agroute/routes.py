@@ -36,7 +36,6 @@ from .liveness import (
 )
 from . import observations
 from .observations import first_line as _first_line, label_hint, resolve_label
-from .price_store import planned_cell_price
 from .route_store import (
     RouteStoreError,
     AGENT_EVENT_FORMAT,
@@ -272,8 +271,6 @@ def register_repository(config) -> None:
     if spool is None:
         return
     try:
-        spool.mkdir(parents=True, exist_ok=True)
-        lock_path = spool / "repositories.lock"
         reg_path = spool / "repositories.json"
         repo_id = config.project_identity or config.capture_root.name
         entry = {
@@ -281,6 +278,15 @@ def register_repository(config) -> None:
             "state_root": str(config.state_root),
             "repository_id": repo_id,
         }
+        cached = _read_cached_json(reg_path)
+        if cached and isinstance(cached.get("repositories"), list):
+            if any(
+                isinstance(r, dict) and r.get("state_root") == entry["state_root"] and r == entry
+                for r in cached["repositories"]
+            ):
+                return
+        spool.mkdir(parents=True, exist_ok=True)
+        lock_path = spool / "repositories.lock"
         with lock_path.open("a+b") as handle, locked(handle, lock_path):
             existing: list[dict] = []
             if reg_path.exists():
@@ -1388,6 +1394,8 @@ def close_plan_route(
             ),
             {"model": cont_model, "effort": cont_effort},
         )
+        from .price_store import planned_cell_price
+
         price_fields, price_warning = planned_cell_price(
             config, cont_agent, configured_cell, cont_mode, qualified_cont, now_dt
         )
@@ -2783,6 +2791,7 @@ class _Store:
         self.top = 0
         self.count = 0
         self.plans: dict[int, tuple[str, str | None, str | None]] = {}
+        self.plan_meta: dict[int, tuple[str, str, str, str | None]] = {}
         self.plan_at: dict[str, list[int]] = {}
         self.hosts: dict[str, str] = {}
         self.closed: dict[str, str | None] = {}
@@ -2834,6 +2843,7 @@ class _Store:
                 if "owner" in fact:
                     self.facts.setdefault(route_id, {})["plan_owner"] = fact["owner"]
                 self.plans[sequence] = (route_id, at, decision_id)
+                self.plan_meta[sequence] = (host, _target or host, _model or "unknown", session)
                 self.plan_at.setdefault(route_id, []).append(sequence)
                 self.hosts[route_id] = host
                 if decision_id:
@@ -3644,3 +3654,380 @@ def find_route(snapshot: dict, identifier: str) -> dict:
     if len(prefix) > 1:
         raise AgRouteError(f"show: prefix '{needle}' is ambiguous ({len(prefix)} matches)")
     raise AgRouteError(f"show: unknown route '{needle}'")
+
+
+class _NullSummaries:
+    """No-op receipt summary provider for hook lookups that never read decision text or forecasts."""
+
+    def get(self, decision_id: str | None) -> dict | None:
+        return None
+
+
+def _needs_hook_tracker(records: _Records, plans: list[dict], alive) -> bool:
+    for rec in plans:
+        rid = str(rec.get("route_id") or "")
+        if rid in records.ended_by_route:
+            return True
+        owner_proc = records.attach_by_route.get(rid, rec.get("owner_process"))
+        if isinstance(owner_proc, dict) and alive(owner_proc) is False:
+            return True
+        worker_proc = records.worker_by_route.get(rid)
+        if isinstance(worker_proc, dict) and alive(worker_proc) is False:
+            return True
+    return False
+
+
+def _filter_hook_plans(
+    records: _Records,
+    plans: list[dict],
+    *,
+    host: str | None,
+    target_agent: str | None,
+    execution_mode: str | None,
+    model_matcher,
+    session_id: str | None,
+    include_unowned: bool,
+    open_only: bool,
+    obs_by_decision: dict[str, dict],
+) -> list[dict]:
+    kept_plans: list[dict] = []
+    for rec in plans:
+        rid = str(rec.get("route_id") or "")
+        if not rid:
+            continue
+        host_agent = str(rec.get("host_agent") or "agy")
+        resolved = rec.get("resolved_target") if isinstance(rec.get("resolved_target"), dict) else {}
+        rec_target = str(rec.get("target_agent") or resolved.get("agent") or host_agent)
+        rec_model = str(resolved.get("model") or "unknown")
+        mode = str(rec.get("execution_mode") or ("native" if host_agent == rec_target else "cli"))
+        if host is not None and host_agent != host:
+            continue
+        if target_agent is not None and rec_target != target_agent:
+            continue
+        if model_matcher is not None and not model_matcher(rec_model):
+            continue
+        if execution_mode is not None and mode != execution_mode:
+            continue
+        if session_id is not None:
+            owner_sess = records.session_by_route.get(rid, rec.get("owner_session"))
+            owner_sid = owner_sess.get("session_id") if isinstance(owner_sess, dict) else None
+            if include_unowned:
+                if owner_sid not in (None, session_id):
+                    continue
+            elif owner_sid != session_id:
+                continue
+        if open_only:
+            if rid in records.close_by_route or rid in records.stale_by_route:
+                continue
+            dec_id = rec.get("decision_id")
+            obs = obs_by_decision.get(dec_id) if isinstance(dec_id, str) and dec_id else None
+            if isinstance(obs, dict) and obs.get("outcome") in OBSERVED_STATUSES:
+                continue
+        kept_plans.append(rec)
+    return kept_plans
+
+
+def _hook_tracked_sessions(records: _Records, plans: list[dict]) -> dict[str, list[dict]]:
+    tracked: dict[str, list[dict]] = {}
+    seen: set[tuple[str, str]] = set()
+    for rec in plans:
+        rid = str(rec.get("route_id") or "")
+        sess = records.session_by_route.get(rid, rec.get("owner_session"))
+        if isinstance(sess, dict) and isinstance(sess.get("session_id"), str) and sess["session_id"]:
+            host = str(rec.get("host_agent") or "agy")
+            key = (host, sess["session_id"])
+            if key not in seen:
+                seen.add(key)
+                tracked.setdefault(host, []).append({"host": host, "session_id": sess["session_id"]})
+    for rec in records.raw:
+        if rec.get("format") == AGENT_EVENT_FORMAT:
+            host = rec.get("host")
+            owner_sid = rec.get("owner_session_id")
+            if isinstance(host, str) and host and isinstance(owner_sid, str) and owner_sid:
+                key = (host, owner_sid)
+                if key not in seen:
+                    seen.add(key)
+                    tracked.setdefault(host, []).append({"host": host, "session_id": owner_sid})
+    return tracked
+
+
+def live_bound_worker_pids(state_root: Path) -> set[int]:
+    """Return PIDs of currently live `worker_process` attachments in `state_root` via `route_index`."""
+    db_path = state_root / DATABASE
+    if db_path.is_symlink() or not db_path.is_file():
+        return set()
+    with indexed_store(state_root) as db:
+        if db is None:
+            return set()
+        seqs = [
+            row[0]
+            for row in db.execute("SELECT sequence FROM indexed WHERE kind='attach' AND extra='process' ORDER BY sequence")
+        ]
+        if not seqs:
+            return set()
+        attaches = read_event_summaries(db, seqs)
+    worker_by_route: dict[str, dict] = {}
+    for seq in seqs:
+        rec = attaches.get(seq)
+        if rec is None:
+            continue
+        rid = rec.get("route_id")
+        if not isinstance(rid, str) or not rid:
+            continue
+        wp = rec.get("worker_process")
+        if isinstance(wp, dict):
+            worker_by_route[rid] = wp
+        elif isinstance(rec.get("owner_process"), dict):
+            worker_by_route.pop(rid, None)
+    return {
+        wp["pid"]
+        for wp in worker_by_route.values()
+        if isinstance(wp.get("pid"), int) and is_process_alive(wp) is True
+    }
+
+
+def _select_hook_records_by_ids(
+    state_root: Path,
+    route_ids,
+    *,
+    host: str | None,
+    target_agent: str | None,
+    open_only: bool,
+    model_matcher,
+    detail: bool,
+) -> tuple[_Records | None, set[int]]:
+    wanted_ids = sorted({rid for rid in route_ids if isinstance(rid, str) and rid})
+    if not wanted_ids:
+        return None, set()
+    with indexed_store(state_root) as db:
+        if db is None:
+            return None, set()
+        marks = ",".join("?" for _ in wanted_ids)
+        ix_rows = db.execute(
+            f"SELECT sequence, kind, route_id, host, target_agent, model FROM indexed "
+            f"WHERE route_id IN ({marks}) ORDER BY sequence",
+            wanted_ids,
+        ).fetchall()
+        seqs_by_rid: dict[str, list[int]] = {}
+        matched_rids: set[str] = set()
+        closed_or_stale: set[str] = set()
+        for seq, kind, rid, p_host, p_target, p_model in ix_rows:
+            if not isinstance(rid, str) or not rid:
+                continue
+            seqs_by_rid.setdefault(rid, []).append(seq)
+            if kind in ("close", "stale"):
+                closed_or_stale.add(rid)
+            elif kind == "plan":
+                if host is not None and (p_host or "agy") != host:
+                    continue
+                if target_agent is not None and (p_target or p_host or "agy") != target_agent:
+                    continue
+                if model_matcher is not None and not model_matcher(p_model or "unknown"):
+                    continue
+                matched_rids.add(rid)
+        if open_only:
+            matched_rids -= closed_or_stale
+        if not matched_rids:
+            return None, set()
+        wanted_seqs = [seq for rid in matched_rids for seq in seqs_by_rid.get(rid, ())]
+        loaded_map = read_events(db, wanted_seqs) if detail else read_event_summaries(db, wanted_seqs)
+        agent_ids = {
+            (rec.get("host"), rec.get("agent_id"))
+            for rec in loaded_map.values()
+            if rec.get("format") == AGENT_EVENT_FORMAT
+            and isinstance(rec.get("host"), str)
+            and isinstance(rec.get("agent_id"), str)
+        }
+        if agent_ids:
+            extra_agent_seqs: list[int] = []
+            for ag_host, ag_id in sorted(agent_ids):
+                for (seq,) in db.execute(
+                    "SELECT sequence FROM indexed WHERE kind='agent' AND host=? AND agent=?",
+                    (ag_host, ag_id),
+                ):
+                    if seq not in loaded_map:
+                        extra_agent_seqs.append(seq)
+            if extra_agent_seqs:
+                loaded_map.update(read_event_summaries(db, extra_agent_seqs))
+    return _sort_route_records([loaded_map[seq] for seq in sorted(loaded_map)]), set(loaded_map)
+
+
+def _select_hook_records_from_store(
+    store: _Store,
+    *,
+    session_id: str | None,
+    include_unowned: bool,
+    host: str | None,
+    target_agent: str | None,
+    open_only: bool,
+    model_matcher,
+    detail: bool,
+    obs_loader,
+) -> tuple[_Records | None, set[int]]:
+    store.sync()
+    attached_sessions: dict[str, set[str]] = {}
+    for rid, sess in store.attached:
+        attached_sessions.setdefault(rid, set()).add(sess)
+
+    candidate_seqs: list[int] = []
+    candidate_rids: set[str] = set()
+    for seq, (rid, _, _) in store.plans.items():
+        if open_only and (rid in store.closed or rid in store.over["stale"]):
+            continue
+        p_host, p_target, p_model, p_sess = store.plan_meta[seq]
+        if host is not None and p_host != host:
+            continue
+        if target_agent is not None and p_target != target_agent:
+            continue
+        if model_matcher is not None and not model_matcher(p_model):
+            continue
+        if session_id is not None:
+            att = attached_sessions.get(rid, ())
+            if include_unowned:
+                if p_sess not in (None, session_id) and session_id not in att:
+                    continue
+            elif p_sess != session_id and session_id not in att:
+                continue
+        candidate_seqs.append(seq)
+        candidate_rids.add(rid)
+    if not candidate_seqs:
+        return None, set()
+
+    obs_by_decision, _ = obs_loader()
+    if open_only and obs_by_decision:
+        filtered_seqs: list[int] = []
+        filtered_rids: set[str] = set()
+        for seq in candidate_seqs:
+            rid, _, dec_id = store.plans[seq]
+            obs = obs_by_decision.get(dec_id) if dec_id else None
+            if rid not in store.closed and isinstance(obs, dict) and obs.get("outcome") in OBSERVED_STATUSES:
+                continue
+            filtered_seqs.append(seq)
+            filtered_rids.add(rid)
+        candidate_seqs, candidate_rids = filtered_seqs, filtered_rids
+        if not candidate_seqs:
+            return None, set()
+
+    wanted_seqs = set(candidate_seqs)
+    for rid in candidate_rids:
+        wanted_seqs.update(store.events.get(rid, ()))
+        for ag_key in store.route_agents.get(rid, ()):
+            wanted_seqs.update(store.agents.get(ag_key, ()))
+    loaded = store.load_events(wanted_seqs) if detail else store.load_summaries(wanted_seqs)
+    return _sort_route_records(loaded), wanted_seqs
+
+
+def load_hook_routes(
+    capture_root: Path,
+    state_root: Path,
+    repository_id: str,
+    *,
+    route_ids=None,
+    session_id: str | None = None,
+    include_unowned: bool = False,
+    host: str | None = None,
+    target_agent: str | None = None,
+    execution_mode: str | None = None,
+    open_only: bool = True,
+    model_matcher=None,
+    detail: bool = False,
+    need_observations: bool = True,
+    run_trackers: bool = True,
+    skip_trackers_unless_ended: bool = False,
+) -> list[dict]:
+    """Load only matching planned routes from `state_root` via `route_index`, skipping unrelated history."""
+    db_path = state_root / DATABASE
+    if db_path.is_symlink() or not db_path.is_file():
+        return []
+
+    reads = SourceReads()
+
+    def alive(process: dict) -> bool:
+        key = ("alive", process.get("pid"), process.get("boot_id"), process.get("start_token"))
+        return reads.once(key, lambda: is_process_alive(process))
+
+    hh_root = _resolve_howhard_root(capture_root, state_root)
+    journal = _observation_root(capture_root, hh_root)
+    obs_cache: tuple[dict[str, dict], dict[str, dict]] | None = None
+
+    def load_obs() -> tuple[dict[str, dict], dict[str, dict]]:
+        nonlocal obs_cache
+        if obs_cache is None:
+            if need_observations and journal is not None:
+                _, by_dec, _, by_id = _load_howhard_observations(journal, None)
+                obs_cache = (by_dec, by_id)
+            else:
+                obs_cache = ({}, {})
+        return obs_cache
+
+    store: _Store | None = None
+    if route_ids is not None:
+        records, wanted_seqs = _select_hook_records_by_ids(
+            state_root,
+            route_ids,
+            host=host,
+            target_agent=target_agent,
+            open_only=open_only,
+            model_matcher=model_matcher,
+            detail=detail,
+        )
+    else:
+        store = _STORES.setdefault(str(state_root), _Store(state_root))
+        records, wanted_seqs = _select_hook_records_from_store(
+            store,
+            session_id=session_id,
+            include_unowned=include_unowned,
+            host=host,
+            target_agent=target_agent,
+            open_only=open_only,
+            model_matcher=model_matcher,
+            detail=detail,
+            obs_loader=load_obs,
+        )
+    if records is None:
+        return []
+
+    obs_by_decision, observations_by_id = load_obs()
+    plans = _filter_hook_plans(
+        records,
+        records.plans,
+        host=host,
+        target_agent=target_agent,
+        execution_mode=execution_mode,
+        model_matcher=model_matcher,
+        session_id=session_id,
+        include_unowned=include_unowned,
+        open_only=open_only,
+        obs_by_decision=obs_by_decision,
+    )
+    if not plans:
+        return []
+
+    agent_records = [r for r in records.raw if r.get("format") == AGENT_EVENT_FORMAT]
+    if run_trackers and (not skip_trackers_unless_ended or _needs_hook_tracker(records, plans, alive)):
+        tracked = _hook_tracked_sessions(records, plans)
+        if tracked:
+            if store is not None:
+                extra_seqs: set[int] = set()
+                for t_host, sess_list in tracked.items():
+                    for sess_entry in sess_list:
+                        for ag_key in store.session_agents.get((t_host, sess_entry["session_id"]), ()):
+                            extra_seqs.update(store.agents.get(ag_key, ()))
+                extra_seqs -= wanted_seqs
+                if extra_seqs:
+                    agent_records.extend(store.load_summaries(extra_seqs))
+            has_codex = "codex" in tracked
+            scanned, _, _ = _bounded_tracker_events(
+                [(tracked, {}, capture_root if has_codex else None, has_codex)],
+                reads,
+                scan_all_named=False,
+            )
+            agent_records.extend(scanned[0])
+
+    agent_states = _agent_events_by_agent(agent_records)
+    _validate_agent_routes(agent_states, records)
+    c = _Correlation(
+        capture_root, state_root, repository_id, records, agent_states, hh_root, journal,
+        obs_by_decision, observations_by_id, _NullSummaries(), alive=alive, detail=detail,
+    )
+    return _plan_routes(c, plans)
