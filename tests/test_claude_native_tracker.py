@@ -1172,7 +1172,7 @@ def test_first_message_route_links_without_hook_and_enforces_strict_rules(
     assert by_route[r_quoted]["route_status"] == "routed"
     assert by_route[r_quoted]["run_state"] == "ended"
     assert by_route[r_taken]["route_status"] == "routed"
-    assert by_route[r_taken]["run_state"] == "ended"
+    assert by_route[r_taken]["run_state"] == "planned"
     assert snap["unrouted_agents"] == []
 
     # Also verify via build_snapshot and `agr list --json`

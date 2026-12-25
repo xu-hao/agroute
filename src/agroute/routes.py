@@ -1416,6 +1416,8 @@ def _agent_events_by_agent(records: list[dict]) -> dict[tuple[str, str], dict]:
         }
         if winner["resumable"]:
             state_entry["resumable"] = True
+        if bucket["route_from_first_message"]:
+            state_entry["route_from_first_message"] = True
         for field in ("owner_session_id", "model"):
             if bucket[field] is not None:
                 state_entry[field] = bucket[field]
@@ -2331,7 +2333,7 @@ def load_repository_routes(
     return routes
 
 
-def _validate_agent_routes(agent_states: dict[tuple[str, str], dict], records: _RouteRecords) -> None:
+def _validate_agent_routes(agent_states: dict[tuple[str, str], dict], records: _Records) -> None:
     """Apply strict linking rules only to first-message-only links; recorded links stay as-is."""
     plan_by_route = {
         rec["route_id"]: rec for rec in records.plans if isinstance(rec.get("route_id"), str)
