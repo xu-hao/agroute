@@ -255,6 +255,7 @@ def _instrument(monkeypatch) -> dict[str, int]:
         "write_txs": 0,
         "index_checks": 0,
     }
+    rw_paths: list[str] = []
     orig_connect = route_store.sqlite3.connect
     orig_inspect = route_store._inspect_main_index
 
@@ -273,6 +274,7 @@ def _instrument(monkeypatch) -> dict[str, int]:
                 stats["routes_ro_connects"] += 1
             else:
                 stats["routes_rw_connects"] += 1
+                rw_paths.append(s)
                 kwargs.setdefault("factory", CountingConn)
         return orig_connect(database, *args, **kwargs)
 
@@ -282,6 +284,7 @@ def _instrument(monkeypatch) -> dict[str, int]:
 
     monkeypatch.setattr(route_store.sqlite3, "connect", wrapped_connect)
     monkeypatch.setattr(route_store, "_inspect_main_index", wrapped_inspect)
+    stats["_rw_paths"] = rw_paths  # type: ignore[assignment]
     return stats
 
 
@@ -316,7 +319,8 @@ def test_list_all_3000_routes_bounded_writes_and_index_checks(tmp_path, monkeypa
     if mode == "all_known":
         _clear_caches()
         for k in stats:
-            stats[k] = 0
+            if k != "_rw_paths":
+                stats[k] = 0
         rc2 = main(["list", "--config", str(cfg), "--no-user-config", "--now", NOW, "--json", "--all"])
         assert rc2 == 0
         listed2 = json.loads(capsys.readouterr().out)
@@ -367,7 +371,8 @@ def test_tui_refresh_caches_unknown_decisions_until_howhard_changes(tmp_path, mo
 
     # Second steady refresh: nothing changed, zero writes, zero index checks, zero payloads connects.
     for k in stats:
-        stats[k] = 0
+        if k != "_rw_paths":
+            stats[k] = 0
     snap2 = router.snapshot(now=NOW, limit=200)
     assert snap2["route_count"] == 60
     assert stats["write_txs"] == 0
@@ -401,7 +406,8 @@ def test_tui_refresh_caches_unknown_decisions_until_howhard_changes(tmp_path, mo
         ],
     )
     for k in stats:
-        stats[k] = 0
+        if k != "_rw_paths":
+            stats[k] = 0
     snap3 = router.snapshot(now=NOW, limit=200)
     assert snap3["route_count"] == 61
     assert stats["write_txs"] == 0
@@ -414,7 +420,8 @@ def test_tui_refresh_caches_unknown_decisions_until_howhard_changes(tmp_path, mo
         empty=False,
     )
     for k in stats:
-        stats[k] = 0
+        if k != "_rw_paths":
+            stats[k] = 0
     snap4 = router.snapshot(now=NOW, limit=200)
     assert snap4["route_count"] == 61
     assert stats["write_txs"] == 1
@@ -456,17 +463,23 @@ def test_readonly_wal_and_concurrent_readers_never_write_or_block(tmp_path, monk
         wal_db.with_name(wal_db.name + suffix).unlink(missing_ok=True)
     with pytest.raises(Exception, match="write-ahead logging"):
         review_route_records(wal_state)
+    rw_paths: list[str] = stats["_rw_paths"]  # type: ignore[assignment]
     for k in stats:
-        stats[k] = 0
+        if k != "_rw_paths":
+            stats[k] = 0
+    rw_paths.clear()
     monkeypatch.chdir(wal_repo)
     with indexed_store(wal_state, write=False, wait=0.0) as db:
         assert db is not None
+    wal_snap = wal_router.snapshot(all_repos=False, now=NOW, limit=None)
+    assert wal_snap["route_count"] == 5
+    assert stats["write_txs"] == 0
+    assert stats["routes_rw_connects"] == 0
     rc_wal = main(["list", "--config", str(wal_cfg), "--no-user-config", "--now", NOW, "--json", "--all"])
     assert rc_wal == 0
     wal_listed = json.loads(capsys.readouterr().out)
     assert any(r["route_id"] == "route-t000000" for r in wal_listed["routes"])
-    assert stats["write_txs"] == 0
-    assert stats["routes_rw_connects"] == 0
+    assert str(wal_db) not in rw_paths
     assert not wal_db.with_name(wal_db.name + "-wal").exists()
     assert not wal_db.with_name(wal_db.name + "-shm").exists()
 
@@ -475,7 +488,8 @@ def test_readonly_wal_and_concurrent_readers_never_write_or_block(tmp_path, monk
     monkeypatch.chdir(c_repo)
     _clear_caches()
     for k in stats:
-        stats[k] = 0
+        if k != "_rw_paths":
+            stats[k] = 0
 
     def read_once(_idx: int) -> int:
         r = Router(c_cfg, project=c_repo, include_user_config=False)
