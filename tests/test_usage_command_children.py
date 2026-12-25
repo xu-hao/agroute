@@ -112,6 +112,8 @@ def main():
         handle.write("%d\\n" % os.getpid())
     if ARGS[:1] == ["--child"]:
         return child_main(ARGS[1], ARGS[2])
+    if os.environ.get("AGR359_IGNORE_INT"):  # the command does not end from the same Ctrl-C that agr gets
+        signal.signal(signal.SIGINT, signal.SIG_IGN)
     if ARGS[:1] == ["--bystander"]:
         time.sleep(300)
         return
@@ -197,12 +199,19 @@ def _children(work):
 
 
 def _alive(pid):
+    """Whether any thread of pid runs: a process whose main thread ended shows Z itself."""
     try:
-        with open(f"/proc/{pid}/stat", encoding="utf-8") as stat:
-            state = stat.read().rsplit(")", 1)[1].split()[0]
+        tids = os.listdir(f"/proc/{pid}/task")
     except OSError:
         return False
-    return state not in ("Z", "X", "x")
+    for tid in tids:
+        try:
+            with open(f"/proc/{pid}/task/{tid}/stat", encoding="utf-8") as stat:
+                if stat.read().rsplit(")", 1)[1].split()[0] not in ("Z", "X", "x"):
+                    return True
+        except OSError:
+            continue
+    return False
 
 
 def _leftovers(work):
@@ -417,7 +426,8 @@ def test_child_with_its_own_session_or_forking_children_is_ended(request, tmp_pa
 
 @pytest.mark.parametrize("signum", [signal.SIGINT, signal.SIGQUIT])
 def test_ctrl_c_and_ctrl_backslash_in_a_terminal_end_the_command(request, tmp_path, monkeypatch, signum):
-    _, work = _install(request, tmp_path, monkeypatch, "ignores" if signum == signal.SIGINT else "exits")
+    _, work = _install(request, tmp_path, monkeypatch, "ignores" if signum == signal.SIGINT else "exits",
+                      **({"AGR359_IGNORE_INT": "1"} if signum == signal.SIGINT else {}))
     term = _Terminal(_agr("usage", "probe", "--agent", "codex"), _env(tmp_path), tmp_path)
     request.addfinalizer(term.reap)
     _wait_children(work)
@@ -427,7 +437,7 @@ def test_ctrl_c_and_ctrl_backslash_in_a_terminal_end_the_command(request, tmp_pa
 
 
 def test_second_ctrl_c_still_ends_the_command(request, tmp_path, monkeypatch):
-    _, work = _install(request, tmp_path, monkeypatch, "ignores")
+    _, work = _install(request, tmp_path, monkeypatch, "ignores", AGR359_IGNORE_INT="1")
     term = _Terminal(_agr("usage", "probe", "--agent", "codex"), _env(tmp_path), tmp_path)
     request.addfinalizer(term.reap)
     _wait_children(work)
