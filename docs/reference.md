@@ -663,7 +663,8 @@ leaves both the previous route and effective reservation intact. After a snapsho
 it is authoritative even when empty. Usage updates, clearing, and route close operations
 update the same snapshot; the old JSON file is left in place without migration or scanning.
 Use one `agr` version per store: older versions read only `reservations.json` and can see
-stale reservations after a newer version commits a SQLite snapshot.
+stale reservations after a newer version commits a SQLite snapshot. Version 0.17.0 and older
+stop with an error while a reservation of a login that is not the default one is stored.
 
 The nominal percentage reserve `rho = max(0, 100 - eff_lim)` holds back the configured base
 cutoff reserve on target agents (`eff_lim = target_base_lim` on `shared` else
