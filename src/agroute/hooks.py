@@ -417,10 +417,11 @@ def _record_agents_gone(config, payload: dict, session_id: str, now_iso: str) ->
     by_sr: dict[Path, tuple[Path, list[dict]]] = {}
     for repo in _candidate_repositories(config, payload):
         cr, sr = Path(repo["capture_root"]), Path(repo["state_root"])
-        events = [
-            claude_agent_event(agent_id=agent_id, owner_session_id=session_id, event="ended", reason="owner_gone",
-                               source=SESSION_END_SOURCE, at=now_iso, route_id=route_id)
-            for agent_id, route_id in open_session_agents(sr, "claude", session_id)
+        events = [  # the plugin's hooks say "claude" for Codex sessions too: take each agent's own host
+            claude_agent_event(agent_id=agent["agent_id"], owner_session_id=session_id, event="ended",
+                               reason="owner_gone", source=SESSION_END_SOURCE, at=now_iso,
+                               route_id=agent["route_id"], host=agent["host"])
+            for agent in open_session_agents(sr, session_id)
         ]
         if events:
             by_sr[sr] = (cr, events)

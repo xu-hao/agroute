@@ -590,6 +590,14 @@ def test_a_graded_agent_that_works_again_returns_to_its_grade(world):
     assert (row()["state"], row()["end_not_recorded"]) == ("loud", False)
 
 
+def test_the_end_of_a_session_ends_its_agents_of_every_host(world):
+    world.plan(session="other")
+    world.record({**world.event(None, "codex-1", "started", session="t1"), "host": "codex"})
+    assert world.outside_agents() == (1, 0)
+    world.session_end("t1")  # the plugin's hooks name one host for the sessions of Claude Code and Codex
+    assert world.outside_agents() == (0, 0)
+
+
 @pytest.mark.parametrize("amendment", [
     {"outcome": "loud"},
     {"outcome": "clean", "tokens": 100, "measurement_corrections": {"execution_usage": {"execution_id": "x"}}},

@@ -1968,19 +1968,19 @@ def latest_session_process(state_root: Path, session_id: str) -> dict | None:
     return process if isinstance(process, dict) else None
 
 
-def open_session_agents(state_root: Path, host: str, session_id: str) -> list[tuple[str, str | None]]:
-    """`(agent id, route id)` of the agents of a session that its records still show working or waiting."""
+def open_session_agents(state_root: Path, session_id: str) -> list[dict]:
+    """The agents of a session, of any host, that its records still show working or waiting."""
     with indexed_store(state_root) as db:
         if db is None:
             return []
         seqs = [row[0] for row in db.execute(
-            "SELECT sequence FROM indexed WHERE kind = 'agent' AND host = ?1 AND agent IN "
-            "(SELECT agent FROM indexed WHERE kind = 'agent' AND host = ?1 AND session = ?2)", (host, session_id),
+            "SELECT sequence FROM indexed WHERE kind = 'agent' AND (host, agent) IN "
+            "(SELECT host, agent FROM indexed WHERE kind = 'agent' AND session = ?)", (session_id,),
         )]
         found = read_event_summaries(db, seqs)
     states = _agent_events_by_agent([found[seq] for seq in sorted(found)])
     return [
-        (state["agent_id"], state["route_id"]) for state in states.values()
+        state for state in states.values()
         if (state["state"] == "running" or state.get("resumable")) and state.get("owner_session_id") == session_id
     ]
 
