@@ -12,6 +12,41 @@
   in-flight one finishes.
   `agr tui` now counts its 60-second automatic check interval from the end of the last check so
   a slow check cannot starve waiting commands.
+- **Start a hanging or failing `agy models` once per command, not up to four times (#388).**
+  `agr models --refresh` waited 60 seconds for a hanging `agy models`, and `agr candidates`,
+  `agr plan` and `agr inventory` 30 seconds; now each waits 15 seconds at most. A failed answer is
+  remembered for 60 seconds in memory only, so the next command tries again.
+- **Do not refuse a route store whose journal disappears while agr checks it (#386).**
+  A command could stop with "routes.sqlite3-journal is not a regular file" when another agr command
+  finished a write at the same moment. agr now looks at each file of the store once.
+- **End the programs that a timed-out `agy models` command started (#376).**
+  When `agy models` runs past its 15 seconds or agr is interrupted, agr ends it together with every
+  program that it started, as it does for usage checks.
+- **End the programs that a timed-out usage check started (#359).** A usage command (the built-in
+  codex, Antigravity and Claude probes, the Claude login checks, and a custom `usage_probe_cmd`) runs in
+  agr's own process group and session with agr's stdin and terminal, as before. When it runs past its time
+  limit, fails (agr gets an error while it reads the answer; a nonzero exit code does not count), or agr is
+  interrupted while it runs, agr ends the command and every process below it that it finds through `/proc`,
+  at once and without a grace period. The command itself is always ended. A Ctrl-C during the end is kept and
+  takes effect once the end is complete. A Ctrl-C typed in the terminal reaches the command directly, so if the
+  command ends first, a child that ignores Ctrl-C can stay, as before. A command that answered is stopped with
+  its direct process only, and a command that ends in time is not touched.
+- **Read WAL-mode route stores without creating sidecar files (#368).**
+  Read-only commands now read cleanly closed WAL-mode route stores and live WAL stores that have
+  both `-wal` and `-shm` without adding sidecars or writing cached indexes. WAL stores with only
+  one sidecar or concurrent writes during a sidecar-free read are reported as unreadable rather than
+  creating files or showing stale data.
+- **Read Antigravity `PostToolUse` tool output from `result` (#379).**
+  `agr hook post-tool` now reads the documented `result` field (as well as legacy `toolResult` and
+  `tool_response`) through one shared helper across `invoke_subagent` and `swarm`, extracting
+  launched conversation IDs only from structured JSON objects rather than arbitrary text.
+- **Keep `agr hook` within the 10-second host hook timeout (#356).**
+  `agr hook` now loads configuration without importing the TUI or planning/routing modules, checks
+  the repository registry before taking `repositories.lock`, opens only the hook's own repositories
+  when a Claude `Agent` token matches locally or on `SubagentStart`, checks `SubagentStop`/
+  `TaskStop` launch state and Stop-reminder link status via `route_index` instead of reading all
+  stored events, reads only matching open or token-named routes without decision-summary writes in
+  `link_native_launch`, `_launch_model_warning`, and `stop`, and returns early on `stop_hook_active`.
 - **Name a stale subscription refusal together with the failed refresh (#360).**
   When a stored subscription refusal becomes stale and the next refresh fails with a time-out or
   bad exit, `agr candidates`, `agr candidates --json`, `agr usage show`, `agr plan`, and `agr tui`

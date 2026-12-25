@@ -14,9 +14,9 @@ from .adapters import get_adapter
 from .calibration import build_agent_calibration_summary, read_calibration_store
 from .config import (
     load_config,
+    resolve_config_selection,
     resolve_effective_plan_credit,
     resolve_plan_monthly_cost,
-    resolve_user_config_path,
     set_agent_plan_in_config,
 )
 from .discovery import discover_agent_candidates
@@ -399,17 +399,9 @@ class Router:
         include_user_config=True,
     ):
         # What this router was built for, as absolute paths, so that a reload reads the same project.
-        if config_path is not None and not expand_path(config_path, "config").is_absolute():
-            resolve_path(".", "config", denied_ok=True)  # an error of its own when the working directory is gone
-        self._selection = {
-            "path": None if config_path is None else expand_path(config_path, "config").absolute(),
-            "project": None if project is None and config_path is not None else resolve_path(project or ".", "project", denied_ok=True),
-        }
-        try:
-            self._selection["user_config_file"] = resolve_user_config_path()
-        except AgRouteError:
-            if include_user_config:
-                raise
+        self._selection = resolve_config_selection(
+            config_path, project=project, include_user_config=include_user_config
+        )
         self.config = load_config(
             **self._selection,
             state_directory=state_directory,
@@ -1910,15 +1902,21 @@ class Router:
             )
             nat_cfg = cfg["native_candidates"]
             cli_cfg = cfg["cli_candidates"]
+            nat_cands = deepcopy(nat_cfg) if nat_cfg else discover_agent_candidates(name, "native", refresh=refresh)
+            cli_cands = (
+                deepcopy(cli_cfg)
+                if cli_cfg
+                else discover_agent_candidates(name, "cli", refresh=refresh and bool(nat_cfg))
+            )
             out[name] = {
                 "enabled": cfg["enabled"],
                 "plan": cfg["plan"],
                 "detected_plan": eff.get("detected_plan"),
                 "effective_plan": effective_plan,
                 "native_source": "configured" if nat_cfg else "discovered",
-                "native_candidates": deepcopy(nat_cfg) if nat_cfg else discover_agent_candidates(name, "native", refresh=refresh),
+                "native_candidates": nat_cands,
                 "cli_source": "configured" if cli_cfg else "discovered",
-                "cli_candidates": deepcopy(cli_cfg) if cli_cfg else discover_agent_candidates(name, "cli", refresh=refresh),
+                "cli_candidates": cli_cands,
                 "models": self._agent_model_quotas(
                     name,
                     cfg,

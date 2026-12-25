@@ -40,9 +40,13 @@ from the locally installed agents at runtime:
   readable catalog with `runtime`, `agr candidates --json`, `agr inventory`, `agr plan`, and
   `agr prices pending` add one entry to `warnings` explaining how to refresh the catalog or
   configure explicit candidates (plain `agr candidates` emits only the candidate array).
-- **Antigravity (`agy`)**: queries `agy models` (cached in
-  `${AGROUTE_SPOOL_DIR:-~/.local/share/agroute}/agy_models_cache.json`, refreshable via
-  `agr models --refresh`) for both surfaces, retaining every listed model. Each listed slug
+- **Antigravity (`agy`)**: queries `agy models` (bounded to 15 seconds, ending its process
+  tree on timeout or interruption like a usage command; successful answers are cached in
+  `${AGROUTE_SPOOL_DIR:-~/.local/share/agroute}/agy_models_cache.json` for 1 hour, while a
+  failed, empty, or timed-out answer is remembered only in memory for 60 seconds so one
+  `agr` command waits at most once while the next command and later `agr tui` refreshes try
+  again; refreshable once per call via `agr models --refresh`) for both surfaces, retaining
+  every listed model. Each listed slug
   names one `(model, effort)` cell, for example `gemini-4-carbon-high` at effort `high`. The
   native `swarm` tool runs any listed slug, so `native_candidates` and `cli_candidates` hold
   the same discovered cells. Antigravity's `invoke_subagent` tool accepts only the abstract
@@ -832,6 +836,32 @@ Codex RPC, or Antigravity `/usage` probe; the built-in Claude `/usage` probe and
 one-turn quota probe described below are each bounded to 60 seconds. See
 {ref}`One-turn quota probe for Claude subscriptions <claude-one-turn-quota-probe>` for when a
 Claude `/usage` timeout falls back instead of retrying.
+
+A usage or `agy models` command runs in the process group and session of agr and keeps agr's stdin and terminal, so a signal that
+the terminal or a caller sends to the group reaches it as it reaches any other program agr starts.
+
+When a command runs past its time limit, fails, or agr is interrupted while it runs, agr ends the command and every
+process below it that it can find through `/proc`, at once and without a grace period. "Fails" means that agr gets
+an error while it reads the answer; a nonzero exit code does not end anything. Each process is stopped (all its
+threads, for up to half a second) before its children are read, so none can start a process that is not seen, and
+then all of them are killed. The command itself is killed in any case. A process that the command started in its
+own session or group is found as well, as long as its parent is alive. Output written before the end is kept; a
+pipe that a process outside that tree still holds is given up after half a second.
+
+A Ctrl-C that arrives while the end runs, or while a Codex or Antigravity answer is being stopped, is not lost: the
+end completes first, and then the interrupt takes effect, once. A Ctrl-C typed in the terminal reaches the command
+directly, as it reaches its group. So if the command ends by itself first, a child that ignores Ctrl-C can stay, as
+before. If the calling program set its own SIGINT handler, agr calls that handler after the end, so the handler
+decides what the Ctrl-C does; if it returns without raising, the interrupted operation still stops with
+`KeyboardInterrupt`. An ignored SIGINT stays ignored, for agr and for the command it runs, and a handler that was
+not set from Python is left alone. Off the main thread agr does not change SIGINT.
+
+When a Codex quota answer or an Antigravity plan answer has arrived, only the direct process of that command is
+stopped, as before, and anything it started keeps running. A command that ends within its limit is not touched, and
+a child it leaves behind keeps running. If such a command has ended but a child still holds its output pipe, the
+check waits until the limit as before and then reports the timeout; that child is no longer below a running process,
+so it is not ended and keeps the pipe.
+
 Bucket-scoped failures do not disable an entire multi-pool provider: when at least one quota
 group on the agent has valid, fresh evidence (and no agent-wide failure is active), a sibling
 tier or bucket that failed to parse (`status = "invalid"`), remained stale, or reported an
@@ -2162,9 +2192,11 @@ verified and model-reported counts:
     `agr exec` writes its own exact CLI lifecycle events; the command-string hook remains a
     fallback for direct worker CLI calls.
   - `stop` requires explicit `fullyIdle == true` on Antigravity (ignoring `protojson`-omitted
-    `fullyIdle` when background subagents or tasks are still running). When `fullyIdle == true`
-    (or on Claude/Codex `Stop` with `stop_hook_active == false`) and unsettled routes exist for
-    that conversation across any registered repository, `stop` nudges once
+    `fullyIdle` when background subagents or tasks are still running). On Claude/Codex `Stop` with
+    `stop_hook_active == true`, it returns `{}` immediately without opening any route store. When
+    `fullyIdle == true` (or on Claude/Codex `Stop` with `stop_hook_active == false`) and unsettled
+    routes exist for that conversation across any registered repository (queried via `route_index`
+    without reading unrelated history or writing decision caches), `stop` nudges once
     (`{"decision": "continue", ...}` on Antigravity `NO_TOOL_CALL` with
     `not continuationActive` and `executionNum == 0`, `{"decision": "block", ...}` on
     Claude/Codex) so forgotten observations/closures complete cleanly. The reminder lists the
@@ -2237,9 +2269,10 @@ subagent (see the table below). Every signal becomes an `agroute-agent-event-v1`
 = `completed`, `killed`, `failed` or `owner_gone`, `source`, `at`, `route_id`, `model`) in
 the owning repository's `<state_root>/routes.sqlite3` (the repository holding the `route_id`
 route, else the hook's configured or `cwd` repository; never other registered repositories).
-The hook finds the repository holding a `route_id` from stored plan records only (continuations
-included); it runs no tracker scan, transcript read or howhard join, so the lookup fits within the
-hook timeout.
+The hook checks the configured and `cwd` repositories first, opening other registered
+repositories only when `route_id` is absent there, and finds the repository holding a `route_id`
+from stored plan records only (continuations included); it and the launch-model warning check run
+no tracker scan, transcript read or howhard join, so the lookup fits within the hook timeout.
 Events are idempotent and carry the time the host state changed in `at`. Agent event records
 are never loaded as planned routes. The `Agent` hook no longer ends the newest
 route that matches the requested model; routes are linked only through the optional
@@ -2304,7 +2337,7 @@ fails or is interrupted reports no model to it, so that route keeps `actual_mode
 is not compared.
 Codex and Antigravity routes are not compared and keep `actual_model = null`.
 
-`SubagentStop` and `TaskStop` carry no route token, so `ended` goes to each candidate repository whose store recorded `started` for that agent id. A `started` with no route token (for example `SubagentStart`) goes to the hook's configured repository and to the one resolved from `cwd`, which can be two stores when they differ. Hooks ignore `SubagentStop` and `TaskStop` for agent ids never seen launched in the store and
+`SubagentStop` and `TaskStop` carry no route token, so `ended` goes to each candidate repository whose store recorded `started` for that agent id (checked via `route_index` rather than reading all stored events). A `started` with no route token (for example `SubagentStart`) goes to the hook's configured repository and to the one resolved from `cwd` (without opening other registered repositories), which can be two stores when they differ. Hooks ignore `SubagentStop` and `TaskStop` for agent ids never seen launched in the store and
 ignore `SubagentStop` with an empty `agent_type`. A Claude subagent seen by several of these
 signals counts once. Earlier releases stored `hook:SubagentStart` and `hook:SubagentStop` records
 with `host = "agy"`; reading the route store treats those as `host = "claude"`, so the Claude
@@ -2382,7 +2415,10 @@ contradict each other and name no route.
 **Linking a launch to a route** (`agroute.hooks.link_native_launch(config, payload, *, host,
 tool, model=None, launch_input=None, session_id=None, include_linked=False)`, returning a
 `LaunchLink` with `route_id`, `method`, `candidates`, `state_root` and `capture_root`). The
-`post-tool` hook calls it; it only reads the route store. No host tracker calls it yet: trackers
+`post-tool` hook calls it; it only reads the route store via `route_index` (looking up only the
+named route and checking the hook's own repositories first when a single route token is given,
+and reading only matching open routes for `session_id` otherwise, skipping tracker scans unless
+an `ended` record or dead owner/worker process could reopen the route). No host tracker calls it yet: trackers
 that read runtime state arrive with the per-host tracking work (#197 for Claude Code, #198 for
 Codex and #199 for Antigravity).
 
@@ -2563,6 +2599,7 @@ child's launch prompt, or from a route ID embedded in the swarm roster name. Oth
 `null`.
 
 **Hook events.** `agr hook post-tool --host agy` appends the same records as they happen.
+The hook reads the documented `result` field, and `toolResult` or `tool_response` from older versions.
 The `source` is `hook:PostToolUse:<tool>` and `at` is the hook time:
 
 - `invoke_subagent` → `started` for each returned child `conversationId`. If the call
@@ -2715,6 +2752,12 @@ piping or updated runtime hooks; `hooks/hooks.json` registers `Bash|Agent|spawn_
 serialize concurrent writers safely; the rollback journal permits read-only readers
 without writable WAL sidecars. The database and its `-wal`, `-shm`, and `-journal` sidecars
 are recognized store entries; an unclaimed database is refused by identity validation.
+If a database was switched to WAL mode without sidecars, readers open it with `?mode=ro&immutable=1`
+and verify its change stamp before and after without writing caches or sidecars; if both `-wal` and
+`-shm` already exist (for instance while another program holds it open), readers open it with
+`?mode=ro` to see current `-wal` data without adding files (SQLite may update read marks inside
+`-shm`). A WAL database with only one sidecar or concurrent writes during an immutable read cannot
+be read safely without writing and is named as unreadable.
 
 Pre-0.6 stores migrate `plans.jsonl` and `routes.jsonl` offline via standalone
 `scripts/migrate-routes.py` (included in the source repository and `.tar.gz` source
@@ -2829,7 +2872,7 @@ Alternatively, link separately planned routes with `--from` and `--superseded-by
 with `agr plan --replaces ROUTE_ID`. Abandoned plans whose `decision_id` will not be reused use
 `--status cancelled`; `agr plan` (without `--replaces`) refuses to reuse a `decision_id` that
 already belongs to a `cancelled` route in the store or (checked before taking the usage lock via a
-zero-wait, non-writing read-only probe that skips busy, WAL-mode, damaged, missing, or unreadable
+zero-wait, non-writing read-only probe that skips busy, damaged, missing, or unreadable
 stores) another registered store, and inside the usage lock checks only the own store.
 `agr close --status cancelled` warns when a graded observation already exists (including a
 previously linked raw observation) or a launch is linked.
