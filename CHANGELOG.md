@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Name a stale subscription refusal together with the failed refresh (#360).**
+  When a stored subscription refusal becomes stale and the next refresh fails (time-out or bad exit),
+  `agr candidates`, `agr candidates --json`, `agr usage show`, `agr plan`, and `agr tui` now name
+  both the last known refusal with its age in plain words first and the failed refresh detail after,
+  built in one shared helper (`format_refresh_failure_reason`). Refusals cleared by a later
+  successful check, login change, or `agr usage clear`, as well as past rate-limit resets, are not named.
+
 - **Flag cancelled routes that carry a graded observation and block reusing a cancelled route's decision (#352).**
   `agr plan` without `--replaces` now refuses to reuse a `decision_id` from a `cancelled` route
   (checking other registered stores read-only without waiting before taking the usage lock, and
