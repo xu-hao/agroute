@@ -195,7 +195,9 @@ def test_list_text_names_unrouted_agents_without_routes(setup, capsys):
     assert main(["list", "--config", str(cfg), "--no-user-config", "--current-repo",
                  "--state-dir", str(router.config.state_root)]) == 0
     out = capsys.readouterr().out
-    assert "unrouted agent: claude lone-1 running (verified via hook:SubagentStart)" in out
+    assert "outside agr: 1 working · 0 waiting (agr list --json names them)" in out
+    assert "unrouted agent:" not in out
+    assert "lone-1" not in out
     assert "running: 1 verified, 0 model-reported" in out
 
 
@@ -337,7 +339,7 @@ def test_unrouted_agents_are_deduplicated_across_repositories(setup, tmp_path):
             table = app.query_one("#routes", DataTable)
             await pilot.press("s")
             await pilot.pause()
-            app.screen.query_one("#filter-query", Input).value = "Working"
+            app.screen.query_one("#filter-query", Input).value = "Started outside agr"
             await pilot.pause()
             await pilot.press("enter")
             await pilot.pause()
@@ -593,12 +595,23 @@ def test_working_lists_exactly_the_agents_the_header_counts(counted_world, histo
             await pilot.press("enter")
             await pilot.pause()
             table = app.query_one("#routes", DataTable)
-            return (str(app.query_one("#route-subject", Static).render()),
-                    [str(row.key.value) for row in table.ordered_rows], table.row_count)
+            header = str(app.query_one("#route-subject", Static).render())
+            keys = [str(row.key.value) for row in table.ordered_rows]
+            row_count = table.row_count
+            await pilot.press("s")
+            await pilot.pause()
+            app.screen.query_one("#filter-query", Input).value = "Started outside agr"
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+            outside_keys = [str(row.key.value) for row in table.ordered_rows]
+            return header, keys, row_count, outside_keys
 
-    header, keys, row_count = asyncio.run(run())
+    header, keys, row_count, outside_keys = asyncio.run(run())
     counted = int(re.search(r"(\d+) working", header).group(1))
-    assert counted == len(COUNTED) + 1
+    assert counted == len(COUNTED)
+    assert "outside agr: 1 working · 0 waiting" in header
     assert row_count == counted and len(keys) == counted
     assert {ids[name] for name in COUNTED} <= set(keys)
-    assert [key for key in keys if key.startswith("agent:")] == [f"agent:claude:a-lone:{router.config.project_identity}"]
+    assert [key for key in keys if key.startswith("agent:")] == []
+    assert outside_keys == [f"agent:claude:a-lone:{router.config.project_identity}"]

@@ -914,8 +914,9 @@ def test_agents_started_outside_agr_are_counted_apart(world):
     assert [(a["agent_id"], a["state"]) for a in snap["unrouted_agents"]] == [("outside-1", "working")]
     assert [(a["agent_id"], a["state"]) for a in snap["waiting_unrouted_agents"]] == [("outside-2", "waiting")]
     text = world.cli("list")
-    assert "unrouted agent: claude outside-1 running (verified via hook:SubagentStart) · started outside agr" in text
-    assert "unrouted agent: claude outside-2 waiting (verified via state:conversation) · started outside agr" in text
+    assert "outside agr: 1 working · 1 waiting (agr list --json names them)" in text
+    assert "unrouted agent:" not in text
+    assert "outside-1" not in text and "outside-2" not in text
     world.record(world.event(None, "outside-1", "ended"))
     assert world.snapshot()["state_counts"]["outside_agr"] == {"working": 0, "waiting": 1}
 
@@ -1132,7 +1133,8 @@ def test_top_line_shows_the_main_numbers(world, width):
 
     async def quiet(pilot):
         line = words(app.query_one("#route-subject", Static))
-        assert "[ROUTES] · quotas (u) │ 2 working · 1 waiting · 1 finished · 1 exited · all repos" in line
+        assert ("[ROUTES] · quotas (u) │ 1 working · 1 waiting · 1 finished · 1 exited · "
+                "outside agr: 1 working · 0 waiting · all repos") in line
         for gone in ("routed", "reported", "need outcome", "observed", "failed", "killed", "unknown", "check"):
             assert gone not in line
         assert "history shown · h hide" in line
@@ -1146,8 +1148,8 @@ def test_top_line_shows_the_main_numbers(world, width):
 
     async def loud(pilot):
         line = words(app.query_one("#route-subject", Static))
-        assert ("2 working · 1 waiting · 1 finished · 1 exited · 1 failed · 1 killed · 1 unknown · "
-                "! check records (S) · all repos") in line
+        assert ("1 working · 1 waiting · 1 finished · 1 exited · 1 failed · 1 killed · 1 unknown · "
+                "outside agr: 1 working · 0 waiting · ! check records (S) · all repos") in line
 
     _drive(app, (width, 30), loud)
 
@@ -1214,13 +1216,163 @@ def test_state_filter_offers_the_names_of_the_states_screen(world):
         await pilot.pause()
         await pilot.press("enter")
         await settle(app, pilot)
-        assert table.row_count == 2  # the route and the agent started outside agr
+        assert table.row_count == 1  # only the route planned by agr
         await pilot.press("question_mark")
         await pilot.pause()
         keys = str(app.screen.query_one("#show-body", Static).render())
         assert "states screen" in keys and "outside agr" in keys
 
     _drive(app, (110, 40), body)
+
+
+@pytest.mark.parametrize("width", [80, 160])
+def test_outside_agents_stay_apart_on_the_main_screen(world, width):
+    r_working = working_by_a_start_record(world)
+    r_waiting = waiting(world)
+    r_finished = finished(world)
+    r_exited = exited_with_status_zero(world)
+    planned_all = {r_working, r_waiting, r_finished, r_exited}
+    # finished() keeps route_status="routed" (no close or route-ended record), so h hides only r_exited.
+    planned_when_hidden = {r_working, r_waiting, r_finished}
+    working_outside = ("out-w1", "out-w2")
+    waiting_outside = ("out-idle-1", "out-idle-2", "out-idle-3")
+    for agent_id in working_outside:
+        world.record({**world.event(None, agent_id, "started"), "model": "outside-model-w"})
+    for agent_id in waiting_outside:
+        world.see({
+            **world.event(None, agent_id, "ended", reason="completed", resumable=True, source="state:conversation"),
+            "model": "outside-model-i",
+        })
+
+    text = world.cli("list")
+    assert "outside agr: 2 working · 3 waiting (agr list --json names them)" in text
+    assert "unrouted agent:" not in text
+    for agent_id in (*working_outside, *waiting_outside):
+        assert agent_id not in text
+    doc = json.loads(world.cli("list", "--json"))
+    assert doc["state_counts"]["outside_agr"] == {"working": 2, "waiting": 3}
+    assert {a["agent_id"] for a in doc["unrouted_agents"]} == set(working_outside)
+    assert {a["agent_id"] for a in doc["waiting_unrouted_agents"]} == set(waiting_outside)
+
+    app = build_app(lambda: world.snapshot(), refresh_interval=3600, probe_factory=None)
+
+    async def body(pilot):
+        table = app.query_one("#routes", DataTable)
+
+        def row_keys() -> set[str]:
+            return {str(row.key.value) for row in table.ordered_rows}
+
+        def outside_ids(ids: tuple[str, ...]) -> set[str]:
+            return {k for k in row_keys() if any(f":{aid}:" in k for aid in ids)}
+
+        async def pick_state(query: str) -> None:
+            await pilot.press("s")
+            await settle(app, pilot)
+            app.screen.query_one("#filter-query", Input).value = query
+            await pilot.pause()
+            await pilot.press("enter")
+            await settle(app, pilot)
+
+        async def offered_models() -> list[str]:
+            await pilot.press("m")
+            await settle(app, pilot)
+            options = app.screen.query_one("#filter-options", OptionList)
+            models = [str(options.get_option_at_index(i).prompt) for i in range(options.option_count)]
+            await pilot.press("escape")
+            await pilot.pause()
+            return models
+
+        # Default (no filter), history shown then hidden.
+        line = words(app.query_one("#route-subject", Static))
+        assert "1 working · 1 waiting · 1 finished · 1 exited · outside agr: 2 working · 3 waiting · all repos" in line
+        assert row_keys() == planned_all
+        assert "showing 4/4 routes" in words(app.query_one("#route-status", Static))
+        models = await offered_models()
+        assert "claude-opus-5-5" in models
+        assert "outside-model-w" not in models and "outside-model-i" not in models
+
+        await pilot.press("h")
+        await settle(app, pilot)
+        assert "outside agr: 2 working · 3 waiting" in words(app.query_one("#route-subject", Static))
+        assert row_keys() == planned_when_hidden
+        assert "showing 3/4 routes" in words(app.query_one("#route-status", Static))
+
+        # State filters Working and Waiting select only planned routes (history hidden and shown).
+        await pick_state("Working")
+        assert row_keys() == {r_working}
+        assert "showing 1/4 routes" in words(app.query_one("#route-status", Static))
+        await pilot.press("h")
+        await settle(app, pilot)
+        assert row_keys() == {r_working}
+        assert "showing 1/4 routes" in words(app.query_one("#route-status", Static))
+
+        await pick_state("Waiting")
+        assert row_keys() == {r_waiting}
+        assert "showing 1/4 routes" in words(app.query_one("#route-status", Static))
+        await pilot.press("h")
+        await settle(app, pilot)
+        assert row_keys() == {r_waiting}
+        assert "showing 1/4 routes" in words(app.query_one("#route-status", Static))
+
+        # Started outside agr via s (history hidden and shown), and model picker offers only outside models.
+        await pick_state("Started outside agr")
+        assert table.row_count == 5
+        assert outside_ids((*working_outside, *waiting_outside)) == row_keys()
+        assert "showing 5/5 routes" in words(app.query_one("#route-status", Static))
+        models = await offered_models()
+        assert {"outside-model-w", "outside-model-i"} <= set(models)
+        assert "claude-opus-5-5" not in models
+        await pilot.press("h")
+        await settle(app, pilot)
+        assert table.row_count == 5
+        assert outside_ids((*working_outside, *waiting_outside)) == row_keys()
+        assert "showing 5/5 routes" in words(app.query_one("#route-status", Static))
+
+        # Each outside line on the states screen (S), history shown and hidden.
+        for option_id, expected in (("outside:working", working_outside), ("outside:waiting", waiting_outside)):
+            await pilot.press("S")
+            await settle(app, pilot)
+            options = app.screen.query_one(OptionList)
+            options.highlighted = options.get_option_index(option_id)
+            await pilot.press("enter")
+            await settle(app, pilot)
+            assert table.row_count == len(expected)
+            assert outside_ids(expected) == row_keys()
+            assert f"showing {len(expected)}/5 routes" in words(app.query_one("#route-status", Static))
+            await pilot.press("h")
+            await settle(app, pilot)
+            assert table.row_count == len(expected)
+            assert outside_ids(expected) == row_keys()
+            assert f"showing {len(expected)}/5 routes" in words(app.query_one("#route-status", Static))
+
+    _drive(app, (width, 40), body)
+
+
+@pytest.mark.parametrize("width", [80, 160])
+def test_no_outside_agents_shows_no_outside_part(world, width):
+    working_by_a_start_record(world)
+    assert "outside agr" not in world.cli("list")
+    doc = json.loads(world.cli("list", "--json"))
+    assert doc["state_counts"]["outside_agr"] == {"working": 0, "waiting": 0}
+    assert doc["unrouted_agents"] == [] and doc["waiting_unrouted_agents"] == []
+    app = _app(world)
+
+    async def body(pilot):
+        line = words(app.query_one("#route-subject", Static))
+        assert "1 working · 0 waiting · 0 finished · 0 exited · all repos" in line
+        assert "outside agr" not in line
+        assert "showing 1/1 routes" in words(app.query_one("#route-status", Static))
+        await pilot.press("s")
+        await settle(app, pilot)
+        app.screen.query_one("#filter-query", Input).value = "Started outside agr"
+        await pilot.pause()
+        await pilot.press("enter")
+        await settle(app, pilot)
+        assert app.query_one("#routes", DataTable).row_count == 0
+        assert "showing 0/0 routes" in words(app.query_one("#route-status", Static))
+        assert "no matching routes" in words(app.query_one("#route-detail", Static))
+
+    _drive(app, (width, 30), body)
 
 
 def _finish(world, count: int) -> None:

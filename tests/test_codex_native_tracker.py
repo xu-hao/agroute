@@ -1426,10 +1426,9 @@ async def test_tui_active_agents_and_strict_no_write_runtime_contract(codex_stat
         await pilot.pause()
         await pilot.press("enter")
         await pilot.pause()
-        assert table.row_count == 2
+        assert table.row_count == 1
         row_keys = [str(r.key.value) for r in table.ordered_rows]
-        assert rid in row_keys
-        assert any(UNLINKED_LIVE in k for k in row_keys)
+        assert row_keys == [rid]
 
         # Open bound message log modal via `g` on the selected live Codex worker.
         await pilot.press("g")
@@ -1437,18 +1436,25 @@ async def test_tui_active_agents_and_strict_no_write_runtime_contract(codex_stat
         first_modal = str(app.screen.query_one("#show-body", Static).render())
         await pilot.press("escape")
         await pilot.pause()
-        await pilot.press("down")
+        assert "ROUTED_TUI_LOG_BODY" in first_modal
+
+        # Outside agents appear under Started outside agr.
+        await pilot.press("s")
         await pilot.pause()
+        app.screen.query_one("#filter-query", Input).value = "Started outside agr"
+        await pilot.pause()
+        await pilot.press("enter")
+        await pilot.pause()
+        assert table.row_count == 1
+        assert any(UNLINKED_LIVE in str(r.key.value) for r in table.ordered_rows)
         await pilot.press("g")
         await settle(app, pilot)
         second_modal = str(app.screen.query_one("#show-body", Static).render())
         await pilot.press("escape")
         await pilot.pause()
-        combined_modals = first_modal + "\n" + second_modal
-        assert "ROUTED_TUI_LOG_BODY" in combined_modals
-        assert "UNLINKED_TUI_LOG_BODY" in combined_modals
+        assert "UNLINKED_TUI_LOG_BODY" in second_modal
 
-        # Close the route and complete LIVE: with zero open plans left, UNLINKED_LIVE still shows as working.
+        # Close the route and complete LIVE: with zero open plans left, UNLINKED_LIVE still shows under Started outside agr.
         router.close_route(rid, status="done", now="2026-12-13T00:10:00Z")
         codex_state.add_turn(LIVE, turn_id="t1", ordinal=2, status="completed", started_at=1797120060, completed_at=1797120600)
         before_writable = _snapshot_tree_state(codex_state.root)

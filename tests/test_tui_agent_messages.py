@@ -49,9 +49,15 @@ async def test_active_agent_picker_scope_and_bound_live_log():
         await pilot.pause()
         await pilot.press("enter")
         await pilot.pause()
-        assert table.row_count == 3
+        assert table.row_count == 1
         assert "· Working ·" in str(app.query_one("#route-subject", Static).render())
-        assert "route-beta0000002" not in [str(r.key.value) for r in table.ordered_rows]
+        assert [str(r.key.value) for r in table.ordered_rows] == [running["route_id"]]
+        await pilot.press("p")
+        await pilot.pause()
+        offered_repos = [str(opt.prompt) for opt in app.screen.query_one("#filter-options", OptionList).options]
+        assert not any("other-project" in label for label in offered_repos)
+        await pilot.press("escape")
+        await pilot.pause()
         await pilot.press("g")
         await settle(app, pilot)
         assert "ASSISTANT\nfirst" in str(app.screen.query_one("#show-body", Static).render())
@@ -65,14 +71,14 @@ async def test_active_agent_picker_scope_and_bound_live_log():
         assert seen == ["worker-1", "worker-1"]
         await pilot.press("escape")
         await pilot.pause()
-        assert table.row_count == 2
+        assert table.row_count == 0
         await pilot.press("s")
         await pilot.pause()
-        app.screen.query_one("#filter-query", Input).value = "Working"
+        app.screen.query_one("#filter-query", Input).value = "Started outside agr"
         await pilot.pause()
-        assert app.screen.query_one("#filter-options", OptionList).option_count == 2
-        await pilot.press("escape")
+        await pilot.press("enter")
         await pilot.pause()
+        assert table.row_count == 2
         await pilot.press("p")
         await pilot.pause()
         app.screen.query_one("#filter-query", Input).value = "example-project"
