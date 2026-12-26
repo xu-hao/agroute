@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from .trust import ConfigApprovalError
     from .validation import AgRouteAuthError, AgRouteError
 
-__version__ = "0.17.0"
+__version__ = "0.18.0"
 
 _EXPORTS = {
     "AgRouteAuthError": (".validation", "AgRouteAuthError"),
