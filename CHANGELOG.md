@@ -2,11 +2,10 @@
 
 ## Unreleased
 
-- **Agents started outside `agr` stay apart on the main screen (#411).** The top line of `agr tui` now
-  counts only planned routes in its main numbers and adds `outside agr: W working · N waiting` when any
-  outside agent is active; the list shows outside agents only under `Started outside agr` (`s` or `S`),
-  and state filters like `Working` select only planned routes. `agr list` prints that one summary line
-  instead of one line per agent (`agr list --json` still names them all).
+- **Agents started outside `agr` have their own numbers (#411).** The top line of `agr tui` counted them as
+  working and waiting, so a few open Antigravity sessions could show hundreds of waiting agents. The main
+  numbers and the list now show only the agents that `agr` planned, and `outside agr: 0 working · 276 waiting`
+  follows when there are others. Open them with `s` or `S`. `agr list` prints one such line, not one for each agent.
 
 ## 0.18.0 — 2026-12-26
 
