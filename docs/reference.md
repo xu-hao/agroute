@@ -1997,18 +1997,21 @@ and target directory) that correct it (`--status done` if the route actually ran
     text. Only a receipt from before 7.1.0, which records no description, shows the captured
     project text with its section dividers (six lines in the summary, all of it with `c`).
     There is no toggle for the raw snapshot.
-    The top line gives the main numbers, such as `19 working · 0 waiting · 8 finished · 9 exited`,
-    then `failed`, `killed` and `unknown` when they are not zero, then `! check records (S)` when
-    records contradict each other; the filters follow. `working` and `waiting` include the agents
-    started outside agr. `S` opens the states screen: every state with its count and meaning, zeros
-    too, then the graded routes whose end is not recorded, by grade, then each kind of
-    contradiction with its count, then the agents started outside agr. Every route that `agr`
-    planned is counted exactly once there. `Enter` on a line shows the agents that it counts.
-    The `s` filter offers the same names, `Cancelled and graded` and `Started outside agr`. A route
-    with several running agents is one row and counts once in its state. `running_verified_count`
-    counts agents, so it can differ from the `working` numbers, usually for such a route and for a
-    route whose records contradict each other, which is marked. The agents started outside agr are
-    listed while they work or wait, marked `outside agr` in the `OUTCOME` column.
+    The top line gives the main numbers for the routes that `agr` planned, such as
+    `19 working · 0 waiting · 8 finished · 9 exited`, then `failed`, `killed` and `unknown` when they
+    are not zero, then `outside agr: W working · N waiting` when any agent started outside agr works
+    or waits, then `! check records (S)` when records contradict each other; the filters follow. `S`
+    opens the states screen: every state with its count and meaning, zeros too, then the graded routes
+    whose end is not recorded, by grade, then each kind of contradiction with its count, then the
+    agents started outside agr. Every route that `agr` planned is counted exactly once there. `Enter`
+    on a line shows the agents that it counts. The `s` filter offers the same names, `Cancelled and
+    graded` and `Started outside agr`. A state filter such as `Working` selects only routes that `agr`
+    planned. A route with several running agents is one row and counts once in its state.
+    `running_verified_count` counts agents, so it can differ from the `working` numbers, usually for
+    such a route and for a route whose records contradict each other, which is marked. The list shows
+    the routes that `agr` planned; the agents started outside agr are listed only under `Started
+    outside agr` in the `s` filter or their lines on the states screen, marked `outside agr` in the
+    `OUTCOME` column while they work or wait.
     When the terminal is narrow, `#routes` shortens `MODEL` (dropping a leading `claude-`,
     `gemini-`, or `gpt-` prefix first and then cutting the middle, so that the end of a name in
     plain ASCII letters stays visible) and `LABEL` (cut at the end), uses one-unit `AGE` when the
@@ -2018,9 +2021,10 @@ and target directory) that correct it (`--status done` if the route actually ran
     `AGENT`, `EFFORT`, `LABEL`, `OUTCOME` as needed, always keeping `STATE`, `MODEL`, and `AGE`) so
     every shown header and `STATE`, `OUTCOME`, `EFFORT`, and `AGE` value stays whole; the detail
     pane and `Enter` modal always show the whole model name and label.
-    Repository, agent, and model filters apply to both kinds of row, including repositories and
-    models represented only by unlinked workers. The same unlinked worker seen in multiple
-    repository stores appears once and remains visible when either repository is selected.
+    Repository, agent, and model filters apply to the rows that the current list can show (routes
+    that `agr` planned, or agents started outside agr when their filter is chosen, including
+    repositories and models represented only by unlinked workers). The same unlinked worker seen in
+    multiple repository stores appears once and remains visible when either repository is selected.
     `g` opens the selected worker's scrollable
     message log; `r` refreshes it, and it refreshes at the dashboard interval while open. The
     log stays bound to that worker if the table selection, filters, or worker state changes.
@@ -2147,7 +2151,8 @@ ends it at once. A successful check writes a record
 Every route that `agr` planned has exactly one state, derived from the stored records and a live
 check (`state` in `agr list --json`, the `STATE` column of `agr list` and `agr tui`, `State:` in
 `agr show`, and the `--state` and `s` filters). An agent started outside agr enters at `working`,
-can wait and continue, is marked as started outside agr, and leaves the list when it ends.
+can wait and continue, is marked as started outside agr, and leaves the `Started outside agr` list
+when it ends.
 
 ![Agent states in agr: Planned leads to Working. Working can wait, be lost from sight (Unknown), or end as Finished, Exited, Failed or Killed. An ended agent is graded Clean, Loud, Silent or Interrupted, or closed as Ungraded, Switched, Abandoned or Called off. A planned agent that never starts is Cancelled, Replaced or Expired. More work returns an ended, graded or closed agent to Working. An agent started outside agr enters at Working.](assets/agent-states.svg)
 
@@ -2272,8 +2277,11 @@ a recorded kill without a runtime timestamp preserves the recorded kill time. Re
 a usable `at` sort oldest. `agr list` shows model-reported activity as `running?` and verified
 activity as `running`. The route detail prints `run_state · verified|model-reported · via
 <source>`. `agr list --state` also accepts `running` and `ended`, and `agr list` prints the running
-and waiting counts and each agent started outside agr below the table. The top line of `agr tui`
-counts states instead ({ref}`agent-states`): `working` also counts a graded agent that works again.
+and waiting counts and, when any agent started outside agr works or waits, one
+`outside agr: W working · N waiting (agr list --json names them)` line below the table. The top line
+of `agr tui` counts states of planned routes instead ({ref}`agent-states`): `working` also counts a
+graded agent that works again, and agents started outside agr appear as their own two numbers when
+present.
 
 (codex-claude-not-waiting)=
 **Why Codex and Claude Code workers are not shown as `waiting`.** Nothing `agroute` reads for these
@@ -2892,7 +2900,7 @@ of the rollout (before any assistant response, reasoning, or tool call), else `r
 the trailing `_<12 hex>` suffix on the leaf segment of `agent_path` (`threads.agent_path` or
 `source.subagent.thread_spawn.agent_path`, matching `CodexAdapter.tag_native_invocation` when Codex
 encrypts the `spawn_agent` message payload), else `null` (so unlinked live Codex workers appear in
-`running_verified_count`, `unrouted_agents`, and the TUI's working rows).
+`running_verified_count`, `unrouted_agents`, and the TUI's outside-agr rows).
 
 **Launch calls, hook backstop, and closure.** For a supplied brief, pass the plan's
 `invocation.parameters` unchanged to `spawn_agent`. Without a brief, including a native
@@ -3012,8 +3020,9 @@ older releases read and append the store cleanly; missing, behind, or corrupted 
 rebuild automatically from the authoritative records (or in SQLite `TEMP` tables when the store
 is read-only).
 
-The TUI defaults to loading and displaying all active `routed` / `review` rows (plus any working
-route and the agents started outside agr) and the newest 200 completed or closed rows.
+The TUI defaults to displaying all active `routed` / `review` rows (plus any working route) and the
+newest 200 completed or closed rows, while loading agents started outside agr for their counts and
+filter.
 `--limit N` changes the completed-history allowance (`0` loads and shows only active rows);
 `--all` removes the bound. Repository, agent, model, and state filters search all history
 before applying the display limit. The state numbers and the displayed/total row count cover all

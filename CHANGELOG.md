@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Agents started outside `agr` stay apart on the main screen (#411).** The top line of `agr tui` now
+  counts only planned routes in its main numbers and adds `outside agr: W working · N waiting` when any
+  outside agent is active; the list shows outside agents only under `Started outside agr` (`s` or `S`),
+  and state filters like `Working` select only planned routes. `agr list` prints that one summary line
+  instead of one line per agent (`agr list --json` still names them all).
+
 ## 0.18.0 — 2026-12-26
 
 - **Each login keeps its own reserved credit (#407).** With two logins of one agent in one project, a plan's

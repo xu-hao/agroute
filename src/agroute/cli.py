@@ -812,11 +812,10 @@ def main(argv=None):
                     )
                 if any(tui._row_state_label(r).endswith("*") for r in routes):
                     lines.append("state*: the route needs review")
-                for agent in [*unrouted, *waiting_unrouted]:
-                    doing = "waiting" if agent.get("state") == "waiting" else "running"
+                if unrouted or waiting_unrouted:
                     lines.append(
-                        f"unrouted agent: {agent['host']} {agent['agent_id']} {doing} "
-                        f"(verified via {agent.get('source') or 'host'}) · started outside agr"
+                        f"outside agr: {len(unrouted)} working · {len(waiting_unrouted)} waiting "
+                        "(agr list --json names them)"
                     )
                 _emit("\n".join(lines), as_json=False)
             return 0

@@ -347,7 +347,8 @@ def _gated_codex_binary(world):
 
 
 async def _tui(world, *, routed, running, waiting=None, active_ids=(), log_text=(), observed=False,
-               initial_routes=None, hidden_routes=None, active_routes=None, exact_active_agents=None):
+               initial_routes=None, hidden_routes=None, active_routes=None, exact_active_agents=None,
+               outside=None, outside_ids=(), outside_log_text=()):
     app = build_app(lambda: world.snapshot(), refresh_interval=60, probe_factory=None)
     async with app.run_test(size=(150, 32)) as pilot:
         await pilot.pause()
@@ -358,6 +359,8 @@ async def _tui(world, *, routed, running, waiting=None, active_ids=(), log_text=
         assert f"{running} working" in subject
         if waiting is not None:
             assert f"{waiting} waiting" in subject
+        if outside is not None:
+            assert f"outside agr: {outside[0]} working · {outside[1]} waiting" in subject
         table = app.query_one("#routes", DataTable)
         initial = table.row_count
         if initial_routes is not None:
@@ -395,6 +398,27 @@ async def _tui(world, *, routed, running, waiting=None, active_ids=(), log_text=
             await pilot.pause()
         for phrase in log_text:
             assert phrase in "\n".join(modals)
+        if outside_ids or outside_log_text:
+            await pilot.press("s")
+            await pilot.pause()
+            app.screen.query_one("#filter-query", Input).value = "Started outside agr"
+            await pilot.pause()
+            await pilot.press("enter")
+            await pilot.pause()
+            outside_keys = [str(row.key.value) for row in table.ordered_rows]
+            for agent in outside_ids:
+                assert any(str(app._rows[key].get("agent_id") or "").endswith(agent) for key in outside_keys), (agent, outside_keys)
+            outside_modals = []
+            for i in range(table.row_count):
+                table.move_cursor(row=i)
+                await pilot.pause()
+                await pilot.press("g")
+                await settle(app, pilot)
+                outside_modals.append(str(app.screen.query_one("#show-body", Static).render()))
+                await pilot.press("escape")
+                await pilot.pause()
+            for phrase in outside_log_text:
+                assert phrase in "\n".join(outside_modals)
         return keys
 
 
@@ -408,7 +432,7 @@ async def test_tui_waits_for_slow_snapshot(world, monkeypatch):
         return snapshot
 
     monkeypatch.setattr(world, "snapshot", slow_snapshot)
-    await _tui(world, routed=0, running=1)
+    await _tui(world, routed=0, running=0, outside=(1, 0))
 
 
 @pytest.mark.asyncio
@@ -552,9 +576,12 @@ async def test_codex_restart_orphan_resume_guardian_and_zero_write(world):
     assert done_id not in str(snap["unrouted_agents"])
     assert guardian_id not in str(snap)
     assert world.row(live["route_id"])["run_state"] == "running"
-    assert "unrouted agent: codex" in world.cli("list")
-    await _tui(world, routed=3, running=2, active_ids=(live_id, unlinked_id),
-               log_text=("CODEX_E2E_LOG", "UNLINKED_E2E_LOG"))
+    list_text = world.cli("list")
+    assert "outside agr: 1 working · 0 waiting (agr list --json names them)" in list_text
+    assert "unrouted agent:" not in list_text
+    await _tui(world, routed=3, running=1, active_ids=(live_id,),
+               log_text=("CODEX_E2E_LOG",), outside=(1, 0),
+               outside_ids=(unlinked_id,), outside_log_text=("UNLINKED_E2E_LOG",))
 
     # Terminal turn wins over an idle daemon's still-held lock, then a same-second
     # second turn reopens the child even after a persisted terminal event.
@@ -568,7 +595,8 @@ async def test_codex_restart_orphan_resume_guardian_and_zero_write(world):
     zero = world.snapshot()
     assert zero["routed_count"] == 0
     assert {a["agent_id"] for a in zero["unrouted_agents"]} == {unlinked_id}
-    await _tui(world, routed=0, running=2, active_ids=(unlinked_id,))
+    await _tui(world, routed=0, running=1, active_ids=(live_id,),
+               outside=(1, 0), outside_ids=(unlinked_id,))
 
 
 @pytest.mark.asyncio
@@ -1113,8 +1141,8 @@ async def test_wal_mode_codex_list_and_tui_are_strictly_read_only(world):
         listing = world.cli("list", "--json")
         assert listing["running_verified_count"] == 2
         assert {a["agent_id"] for a in listing["unrouted_agents"]} == {wal_child}
-        await _tui(world, routed=1, running=2, active_ids=(child, wal_child),
-                   log_text=("WAL_ONLY_E2E_LOG",))
+        await _tui(world, routed=1, running=1, active_ids=(child,),
+                   outside=(1, 0), outside_ids=(wal_child,), outside_log_text=("WAL_ONLY_E2E_LOG",))
         after_entries = _tree_entries(world.codex)
         after_fp = _tree_fingerprint(world.codex)
         assert after_entries == before_entries
@@ -1136,8 +1164,8 @@ async def test_wal_mode_codex_list_and_tui_are_strictly_read_only(world):
             ro_listing = world.cli("list", "--json")
             assert ro_listing["running_verified_count"] == 2
             assert {a["agent_id"] for a in ro_listing["unrouted_agents"]} == {wal_child}
-            await _tui(world, routed=1, running=2, active_ids=(child, wal_child),
-                       log_text=("WAL_ONLY_E2E_LOG",))
+            await _tui(world, routed=1, running=1, active_ids=(child,),
+                       outside=(1, 0), outside_ids=(wal_child,), outside_log_text=("WAL_ONLY_E2E_LOG",))
             assert (_tree_entries(world.codex), _tree_fingerprint(world.codex)) == before_ro_live
         finally:
             world.codex.chmod(0o755)
@@ -1155,8 +1183,11 @@ async def test_unlinked_codex_worker_is_visible_with_zero_plans(world):
     assert snap["running_verified_count"] == 1
     assert [a["agent_id"] for a in snap["unrouted_agents"]] == [child]
     assert world.cli("list", "--json")["unrouted_agents"][0]["agent_id"] == child
-    assert child in world.cli("list")
-    await _tui(world, routed=0, running=1, active_ids=(child,), log_text=("ZERO_PLAN_E2E_LOG",))
+    list_text = world.cli("list")
+    assert "outside agr: 1 working · 0 waiting (agr list --json names them)" in list_text
+    assert child not in list_text
+    await _tui(world, routed=0, running=0, outside=(1, 0),
+               outside_ids=(child,), outside_log_text=("ZERO_PLAN_E2E_LOG",))
 
 
 def _wait_until(predicate, *, timeout=15):
@@ -1202,7 +1233,7 @@ async def test_real_agr_exec_resume_transitions_and_logs(world, monkeypatch):
     assert world.snapshot()["running_verified_count"] == 2
     assert world.cli("list", "--json")["running_verified_count"] == 2
     assert "running: 2 verified" in world.cli("list")
-    await _tui(world, routed=1, running=2, active_ids=(unlinked,))
+    await _tui(world, routed=1, running=1, outside=(1, 0), outside_ids=(unlinked,))
     assert first.poll() is None
     (gate / "release-turn-1").touch()
     assert first.wait(timeout=20) == 0, first.stderr.read()
@@ -1210,7 +1241,7 @@ async def test_real_agr_exec_resume_transitions_and_logs(world, monkeypatch):
     assert world.snapshot()["running_verified_count"] == 1
     assert world.cli("list", "--json")["running_verified_count"] == 1
     assert "Do the task" in output.read_text()
-    await _tui(world, routed=0, running=1, active_ids=(unlinked,), observed=True)
+    await _tui(world, routed=0, running=0, outside=(1, 0), outside_ids=(unlinked,), observed=True)
     second = start(2, "--resume", input_text="Follow up")
     _wait_until(lambda: (gate / "turn-2-started").exists())
     def resumed_running():
@@ -1222,7 +1253,7 @@ async def test_real_agr_exec_resume_transitions_and_logs(world, monkeypatch):
     assert world.snapshot()["running_verified_count"] == 2
     assert world.cli("list", "--json")["running_verified_count"] == 2
     assert "running: 2 verified" in world.cli("list")
-    await _tui(world, routed=1, running=2, active_ids=(unlinked,))
+    await _tui(world, routed=1, running=1, outside=(1, 0), outside_ids=(unlinked,))
     assert second.poll() is None
     (gate / "release-turn-2").touch()
     assert second.wait(timeout=20) == 0, second.stderr.read()
@@ -1233,5 +1264,5 @@ async def test_real_agr_exec_resume_transitions_and_logs(world, monkeypatch):
     assert [e["value"]["method"] for e in log if e["kind"] == "stdin" and e["value"].get("method") in
             ("thread/start", "thread/resume")] == ["thread/start", "thread/resume"]
     assert "Follow up" in output.read_text()
-    await _tui(world, routed=0, running=1, active_ids=(unlinked,), log_text=("RESUME_BASELINE_LOG",),
-               observed=True)
+    await _tui(world, routed=0, running=0, outside=(1, 0), outside_ids=(unlinked,),
+               outside_log_text=("RESUME_BASELINE_LOG",), observed=True)

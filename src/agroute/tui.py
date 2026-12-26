@@ -397,6 +397,8 @@ def _row_matches_state(row: dict, needle: str) -> bool:
         return planned and row.get("state") == name and bool(row.get("end_not_recorded")) == (scope == "end")
     if scope == "outside" or name == "outside":
         return bool(row.get("unrouted_agent")) and name in ("outside", row.get("state"))
+    if row.get("unrouted_agent"):
+        return False
     if name in CONTRADICTION_MEANINGS:
         return name in (row.get("contradictions") or ())
     if name in GRADES and not planned:
@@ -530,13 +532,16 @@ def _as_listed(full: dict, row: dict) -> dict:
 
 
 def _main_numbers(counts: dict) -> str:
-    """The numbers on the top line. Agents started outside agr count as working or waiting, as listed."""
+    """The numbers on the top line; agents started outside agr follow apart when there are any."""
     states, outside = counts.get("states") or {}, counts.get("outside_agr") or {}
     shown = []
     for name in ("working", "waiting", "finished", "exited", "failed", "killed", "unknown"):
-        count = states.get(name, 0) + outside.get(name, 0)
+        count = states.get(name, 0)
         if count or name not in ("failed", "killed", "unknown"):
             shown.append(f"{count} {name}")
+    working_out, waiting_out = outside.get("working", 0), outside.get("waiting", 0)
+    if working_out or waiting_out:
+        shown.append(f"outside agr: {working_out} working · {waiting_out} waiting")
     if any((counts.get("contradictions") or {}).values()):
         shown.append("! check records (S)")
     return " · ".join(shown)
@@ -2195,11 +2200,12 @@ def build_app(
             viewport = (table.scroll_x, table.scroll_y)
             all_rows = list(snapshot.get("routes") or [])
             outside = self._unrouted_rows(snapshot)
-            ordered = list(all_rows)
-            for row in outside:  # listed by their start, among the routes, which are newest first
-                started = str(row.get("created_at") or "")
-                at = next((i for i, other in enumerate(ordered) if str(other.get("created_at") or "") < started), None)
-                ordered.insert(len(ordered) if at is None else at, row)
+            show_outside = self._state_filter == "outside" or (self._state_filter or "").startswith("outside:")
+            ordered = (
+                sorted(outside, key=lambda row: str(row.get("created_at") or ""), reverse=True)
+                if show_outside
+                else list(all_rows)
+            )
             if self._state_filter is None and not self._show_history:
                 ordered = [row for row in ordered if _is_active_row(row) or _is_live_row(row)]
             if self._repository_filter is not None:
@@ -2230,7 +2236,7 @@ def build_app(
             self._left_out = matching - len(ordered) if self._state_filter is not None else 0
 
             self._visible_route_count = len(ordered)
-            self._total_route_count = snapshot.get("route_count", len(all_rows)) + len(outside)
+            self._total_route_count = len(outside) if show_outside else snapshot.get("route_count", len(all_rows))
             self._rows = {row["route_id"]: row for row in ordered}
             r_width = _table_width(table, len(ordered))
             wanted = _route_columns(r_width)
@@ -2617,7 +2623,9 @@ def build_app(
         def _filter_rows(self) -> list[dict]:
             if self._snapshot is None:
                 return []
-            rows = list(self._snapshot.get("routes") or []) + self._unrouted_rows(self._snapshot)
+            if self._state_filter == "outside" or (self._state_filter or "").startswith("outside:"):
+                return self._unrouted_rows(self._snapshot)
+            rows = list(self._snapshot.get("routes") or [])
             if not self._show_history:
                 rows = [r for r in rows if _is_active_row(r) or _is_live_row(r)]
             return rows
@@ -2799,7 +2807,7 @@ def build_app(
                     + "\n  conflict     records that contradict each other; counted apart from the states"
                     + "\n  —            a howhard receipt or raw observation that agr did not plan"
                     + "\n  *            the route needs review (needs_review or cap_met=false)"
-                    + "\n  outside agr  an agent started outside agr, listed while it works or waits"
+                    + "\n  outside agr  an agent started outside agr, listed under its filter (s or S) while it works or waits"
                     + "\n\nROUTE STATUS (in the details; agroute's lifecycle): routed, review, stale, done,"
                     + "\n  switched or cancelled. The run state there also says how it is known."
                     + "\n\nOUTCOME (howhard observation):"
