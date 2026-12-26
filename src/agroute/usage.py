@@ -2348,7 +2348,7 @@ def _validate_reservation_entry(raw: dict, where: str) -> dict:
     keys(
         raw,
         ["route_id", "agent", "model", "reserved_credit_usd", "created_at", "pools"],
-        ["decision_id"],
+        ["decision_id", "login_key"],
         where=where,
     )
     route_id = text(raw["route_id"], f"{where}.route_id", max_length=128)
@@ -2359,6 +2359,9 @@ def _validate_reservation_entry(raw: dict, where: str) -> dict:
     decision_id = raw.get("decision_id")
     if decision_id is not None:
         decision_id = text(decision_id, f"{where}.decision_id", max_length=128)
+    login_key = raw.get("login_key")
+    if login_key is not None:
+        login_key = text(login_key, f"{where}.login_key", label=True, max_length=64)
     pools_raw = raw["pools"]
     if not isinstance(pools_raw, list):
         raise AgRouteError(f"{where}.pools: expected a list")
@@ -2385,6 +2388,8 @@ def _validate_reservation_entry(raw: dict, where: str) -> dict:
     }
     if decision_id is not None:
         out["decision_id"] = decision_id
+    if login_key is not None:
+        out["login_key"] = login_key
     return out
 
 
@@ -2461,7 +2466,7 @@ def prepare_plan_reservation_snapshot_locked(
     current = [entry for entry in original if entry["route_id"] != replaced_route_id]
     if pools and reserved_credit_usd is not None and reserved_credit_usd > 0.0:
         current = _active_reservations(current, now_dt)
-        current.append({
+        entry = {
             "route_id": route_id,
             "decision_id": decision_id,
             "agent": agent,
@@ -2469,10 +2474,17 @@ def prepare_plan_reservation_snapshot_locked(
             "reserved_credit_usd": round(float(reserved_credit_usd), 6),
             "created_at": created_at,
             "pools": deepcopy(pools),
-        })
+        }
+        if (login_key := _agent_login_key(agent)) is not None:
+            entry["login_key"] = login_key
+        current.append(entry)
     if current != original:
         return _reservation_payload(current)
     return None
+
+
+def _reservation_matches_login(entry: dict, agent: str) -> bool:
+    return entry["agent"] == agent and entry.get("login_key") == _agent_login_key(agent)
 
 
 def _pool_matches_tier_key(pool_group: str, tier_base: str) -> bool:
@@ -2482,10 +2494,10 @@ def _pool_matches_tier_key(pool_group: str, tier_base: str) -> bool:
 def _release_reservations_for_patch(config, agent: str, patch: dict) -> None:
     """Release reservations covered by fresh percentage measurements in `patch` (caller holds `_usage_locked`)."""
     current = read_reservations(config)
-    if not any(entry["agent"] == agent for entry in current):
+    if not any(_reservation_matches_login(entry, agent) for entry in current):
         return
     if patch.get(COMPLETE_REPORT):
-        kept = [entry for entry in current if entry["agent"] != agent]
+        kept = [entry for entry in current if not _reservation_matches_login(entry, agent)]
         if len(kept) != len(current):
             _write_reservations(config, kept)
         return
@@ -2517,7 +2529,7 @@ def _release_reservations_for_patch(config, agent: str, patch: dict) -> None:
     changed = False
     kept = []
     for entry in current:
-        if entry["agent"] != agent:
+        if not _reservation_matches_login(entry, agent):
             kept.append(entry)
             continue
         rem_pools = []
@@ -2545,7 +2557,11 @@ def _clear_reservations(config, targets: list[str]) -> None:
     """Drop all reservations for cleared agents (caller holds `_usage_locked`)."""
     current = read_reservations(config)
     target_set = set(targets)
-    kept = [entry for entry in current if entry["agent"] not in target_set]
+    kept = [
+        entry
+        for entry in current
+        if not (entry["agent"] in target_set and _reservation_matches_login(entry, entry["agent"]))
+    ]
     if len(kept) != len(current):
         _write_reservations(config, kept)
 
@@ -2626,7 +2642,7 @@ def active_reserved_credit_by_pool(
     entries = [
         e
         for e in read_reservations(config)
-        if e["agent"] == agent_name and e.get("route_id") not in excluded_ids
+        if _reservation_matches_login(e, agent_name) and e.get("route_id") not in excluded_ids
     ]
     if not entries:
         return {}
