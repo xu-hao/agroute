@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Agents started outside `agr` have their own numbers (#411).** The top line of `agr tui` counted them as
+  working and waiting, so a few open Antigravity sessions could show hundreds of waiting agents. The main
+  numbers and the list now show only the agents that `agr` planned, and `outside agr: 0 working · 276 waiting`
+  follows when there are others. Open them with `s` or `S`. `agr list` prints one such line, not one for each agent.
+
 ## 0.18.0 — 2026-12-26
 
 - **Each login keeps its own reserved credit (#407).** With two logins of one agent in one project, a plan's
