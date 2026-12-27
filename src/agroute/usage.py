@@ -22,6 +22,7 @@ import uuid
 from . import usage_process
 from .adapters import get_adapter
 from .files import atomic_write, locked, parse_json, read_regular, spool_root
+from .quota_history import QuotaReading, QuotaReport, quota_plan_label, record_quota_history
 from .source_reads import file_stamp, kept
 from .route_store import append_route_records, read_reservation_snapshot
 from .state import StoreWriteError, _is_writable_dir, check, claim, identity_locked, store_write_error
@@ -53,6 +54,8 @@ AUTOMATIC_CHECK_SECONDS = 60.0
 AUTOMATIC_CHECK_MAX_SECONDS = 1800.0
 # Patch marker: the report covers every quota window the agent currently has.
 COMPLETE_REPORT = "complete_report"
+_HISTORY_COMPLETE = "_history_complete"
+_HISTORY_WINDOW_FIELDS = ("window_minutes", "_history_source")
 # `plan_reported_at` is stored as this scope without evidence, because an older release refuses a new key.
 PLAN_REPORT = "plan-report"
 # `seen_until` is stored in the same way: evidence dated up to this future time was known to the last good probe.
@@ -144,6 +147,10 @@ def _validate_window(win, where):
             raise AgRouteError(f"{where}.superseded_events: expected event identities")
         result["superseded_events"] = list(dict.fromkeys(ids))
     return result
+
+
+def _without_history_fields(win):
+    return {key: value for key, value in win.items() if key not in _HISTORY_WINDOW_FIELDS}
 
 
 def _validate_probe(raw, where):
@@ -432,7 +439,8 @@ def _discover_codex_live_patch(now_dt=None) -> dict:
     def newest(items):
         return max(items, key=lambda item: parse_timestamp(item[0]))[1] if items else {}
 
-    return {**newest(found), **({"_late": newest(late_found)} if late_found else {})}
+    return {**newest(found), **({"_history_transcript": True} if found else {}),
+            **({"_late": newest(late_found)} if late_found else {})}
 
 
 def _is_valid_claude_assistant_turn(obj: dict) -> bool:
@@ -1056,8 +1064,11 @@ def _read_raw_store(config):
 
 
 def read_store(config, now_dt=None):
-    store, recovered = _read_reconciled_store(config, now_dt=now_dt)
-    if recovered and os.environ.get("AGROUTE_IN_PRE_PLAN") != "1" and _is_writable_dir(config.identity_path.parent):
+    now_dt = now_dt or _now_utc()
+    history = []
+    store, recovered = _read_reconciled_store(config, now_dt=now_dt, history=history)
+    in_hook = os.environ.get("AGROUTE_IN_PRE_PLAN") == "1"
+    if recovered and not in_hook and _is_writable_dir(config.identity_path.parent):
         try:
             with _usage_locked(config):
                 # Re-read after locking so concurrent updates cannot be overwritten.
@@ -1065,14 +1076,20 @@ def read_store(config, now_dt=None):
         except (OSError, StoreWriteError):
             # Passive reads still work when recovery cannot be made durable.
             pass
+    if not in_hook:
+        record_quota_history(config, history, now_dt)
     return store
 
 
 def _read_store_locked(config, now_dt=None):
     """Reconcile passive evidence and retain recovery identities under the usage lock."""
-    store, recovered = _read_reconciled_store(config, now_dt=now_dt)
+    now_dt = now_dt or _now_utc()
+    history = []
+    store, recovered = _read_reconciled_store(config, now_dt=now_dt, history=history)
     if recovered:
         write_store(config, store)
+    if os.environ.get("AGROUTE_IN_PRE_PLAN") != "1":
+        record_quota_history(config, history, now_dt)
     return store
 
 
@@ -1155,7 +1172,7 @@ def _keep_late_limits(name, state, patch, cfg, now_dt):
         known = _get_window(state, key)
         if (_at_limit(win, cfg, now_dt) and counts(win.get("observed_at"), win.get("event_id"), known)
                 and not _at_limit(known, cfg, now_dt)):
-            win = _validate_window(win, f"late.{name}.{key}")
+            win = _validate_window(_without_history_fields(win), f"late.{name}.{key}")
             win["observed_at"] = EPOCH_TIMESTAMP
             if win.get("used_pct") is not None:
                 win["measured_at"] = EPOCH_TIMESTAMP
@@ -1188,8 +1205,12 @@ def _without_future(patch, now_dt):
     """Passive evidence without the parts that are dated later than now. They count when their time has come."""
     result = deepcopy(patch)
     late = _future_keys(result, now_dt)
+    if late or any(_future_keys(win, now_dt) for _, win in _patch_windows(patch)):
+        result.pop(_HISTORY_COMPLETE, None)
+        result.pop(COMPLETE_REPORT, None)
     if "plan_reported_at" in late:
         result.pop("detected_plan", None)
+        result.pop("_history_plan", None)
     for key in late:
         del result[key]
     for key in ("probe", "auth", "session_5h", "weekly_7d", "availability"):
@@ -1207,6 +1228,76 @@ def _latest(*times):
 
 def _window_time(patch):
     return _latest(*(win.get("observed_at") for _, win in _patch_windows(patch)))
+
+
+def _accepted_history_window(previous, incoming):
+    """The evidence accepted by _merge_window, before it inherits any old counters."""
+    old, seen = previous.get("observed_at"), incoming.get("observed_at")
+    event = incoming.get("event_id")
+    return (
+        event not in previous.get("superseded_events", ())
+        and (not old or not seen or parse_timestamp(seen) >= parse_timestamp(old))
+    )
+
+
+def _quota_history_report(config, name, state, patch, accepted, source, now_dt):
+    from .config import FREE_PLAN, normalize_plan_slug, reported_plan_slug
+
+    plan_at = patch.get("plan_reported_at")
+    reported = patch.get("_history_plan") or reported_plan_slug(name, patch.get("detected_plan"))
+    plan_unusable = plan_at and (plan_at == EPOCH_TIMESTAMP or parse_timestamp(plan_at) > now_dt)
+    if plan_unusable:
+        reported = None
+    configured = config.agents[name].get("plan")
+    detected = state.get("detected_plan")
+    if plan_unusable or state.get("plan_reported_at") and (
+        state["plan_reported_at"] == EPOCH_TIMESTAMP or parse_timestamp(state["plan_reported_at"]) > now_dt
+    ):
+        detected = None
+    used = FREE_PLAN if detected == FREE_PLAN else normalize_plan_slug(name, detected if configured == "auto" else configured)
+    readings = {}
+    for key, win in accepted.items():
+        if key in ("session_5h", "weekly_7d"):
+            pool, window = ("gemini" if name == "agy" else "shared"), key
+        elif key.startswith("tiers."):
+            pool = key.removeprefix("tiers.")
+            if pool.endswith("-5h"):
+                pool, window = pool[:-3], "session_5h"
+            elif pool.endswith("-weekly"):
+                pool, window = pool[:-7], "weekly_7d"
+            elif any(accepted.get(f"{key}-{suffix}") == win for suffix in ("5h", "weekly")):
+                continue  # Adapters also expose a bare alias of a named window.
+            else:
+                window = "session_5h" if win.get("window_minutes", 361) <= 360 else "weekly_7d"
+        else:
+            continue
+        if win.get("status") == "invalid" or (
+            win.get("used_pct") is None and win.get("reset_at") is None and win.get("window_minutes") is None
+        ):
+            continue
+        clock = (win.get("measured_at") if win.get("used_pct") is not None else None) or win.get("observed_at")
+        if not clock or clock == EPOCH_TIMESTAMP or _future_keys(win, now_dt):
+            continue
+        measured = parse_timestamp(clock)
+        readings[pool, window] = QuotaReading(
+            pool, window, measured, win.get("window_minutes"), win.get("used_pct"), win.get("reset_at"),
+            source=win.get("_history_source") if source == "ingest" else None,
+        )
+    report_clock = _latest(patch.get("updated_at"), plan_at, _window_time(patch))
+    measured = parse_timestamp(report_clock) if report_clock else now_dt
+    complete = (
+        (patch.get(COMPLETE_REPORT) or patch.get(_HISTORY_COMPLETE))
+        and measured <= now_dt
+        and not any(_future_keys(win, now_dt) or win.get("status") == "invalid" for _, win in _patch_windows(patch))
+    )
+    if not readings and reported is not None and parse_timestamp(EPOCH_TIMESTAMP) < measured <= now_dt:
+        readings[None, None] = QuotaReading(None, None, measured, present=None)
+    if readings or complete:
+        return QuotaReport(
+            name, _agent_login_key(name), reported, used, source, min(measured, now_dt),
+            tuple(readings.values()), bool(complete),
+            complete_pool="shared" if patch.get(_HISTORY_COMPLETE) == "shared" and not patch.get(COMPLETE_REPORT) else None,
+        )
 
 
 def _take_plan_report(state, plan, reported_at, *, passive=False, probed=False):
@@ -1243,8 +1334,8 @@ def _take_passive_plan(state, patch):
     _take_plan_report(state, plan, reported_at or _window_time(patch), passive=True)
 
 
-def _read_reconciled_store(config, raw_store=None, *, now_dt=None):
-    """Read passive evidence without writes and report newly retired refusal identities."""
+def _read_reconciled_store(config, raw_store=None, *, now_dt=None, history):
+    """Reconcile passive evidence and stage accepted transcript readings."""
     now_dt = now_dt or _now_utc()
     store = _read_raw_store(config) if raw_store is None else deepcopy(raw_store)
     stored_claude = deepcopy(store["agents"]["claude"])
@@ -1285,8 +1376,12 @@ def _read_reconciled_store(config, raw_store=None, *, now_dt=None):
                         )
                     ):
                         ag["auth"] = cached_auth
+            accepted = {}
             for key, win in _patch_windows(patch):
-                _put_window(ag, key, _merge_window(_get_window(ag, key), win))
+                previous = _get_window(ag, key)
+                if _accepted_history_window(previous, win):
+                    accepted[key] = win
+                _put_window(ag, key, _merge_window(previous, _without_history_fields(win)))
             _reconcile_claude_access(ag)
             if isinstance(patch.get("auth"), dict) and patch["auth"].get("status"):
                 t_auth = _validate_auth(patch["auth"], "discovered.claude.auth")
@@ -1309,6 +1404,8 @@ def _read_reconciled_store(config, raw_store=None, *, now_dt=None):
                         )[-256:]
                     ag["auth"] = merged_auth
             _take_passive_plan(ag, cached)
+            if report := _quota_history_report(config, name, ag, patch, accepted, "transcript", now_dt):
+                history.append(report)
             times = [win["observed_at"] for _, win in _patch_windows(ag) if win.get("observed_at")]
             if times:
                 ag["updated_at"] = max(times + ([ag["updated_at"]] if ag["updated_at"] else []), key=parse_timestamp)
@@ -1329,8 +1426,9 @@ def _read_reconciled_store(config, raw_store=None, *, now_dt=None):
             if name == "codex":
                 _migrate_codex_limit(patch)
             patch = _without_replaced(ag, patch, cfg, now_dt)
+            accepted = {}
             for key, win in _patch_windows(patch):
-                validated = _validate_window(win, f"discovered.{name}.{key}")
+                validated = _validate_window(_without_history_fields(win), f"discovered.{name}.{key}")
                 previous = _get_window(ag, key)
                 prev_obs = previous.get("observed_at")
                 new_obs = validated.get("observed_at")
@@ -1338,6 +1436,8 @@ def _read_reconciled_store(config, raw_store=None, *, now_dt=None):
                     continue
                 if prev_obs and new_obs and parse_timestamp(new_obs) <= parse_timestamp(prev_obs):
                     continue
+                if _accepted_history_window(previous, validated):
+                    accepted[key] = win
                 _put_window(ag, key, _merge_window(previous, validated))
                 if ag["source"] is None:
                     ag["source"] = "discovered"
@@ -1347,6 +1447,9 @@ def _read_reconciled_store(config, raw_store=None, *, now_dt=None):
                 if "cooldown_until" in patch and ag["cooldown_until"] is None:
                     ag["cooldown_until"] = patch["cooldown_until"]
             _take_passive_plan(ag, patch)
+            if patch.get("_history_transcript"):
+                if report := _quota_history_report(config, name, ag, patch, accepted, "transcript", now_dt):
+                    history.append(report)
         for patch in late:
             _keep_late_limits(name, ag, patch, cfg, now_dt)
         times = [win["observed_at"] for _, win in _patch_windows(ag) if win.get("observed_at")]
@@ -1465,6 +1568,12 @@ def _merge_window(previous, incoming):
             or (incoming.get("used_pct") is not None and float(incoming["used_pct"]) > 0.0)
         ):
             result["status"] = "reported"
+        if any(incoming.get(key) is not None for key in ("used_pct", "reset_at", "window_minutes")):
+            for key in _HISTORY_WINDOW_FIELDS:
+                if key in incoming:
+                    result[key] = incoming[key]
+                else:
+                    result.pop(key, None)
     superseded = list(dict.fromkeys(ignored + incoming.get("superseded_events", [])))
     if previous.get("event_id") and previous.get("event_id") != incoming.get("event_id"):
         superseded.append(previous["event_id"])
@@ -2031,7 +2140,8 @@ class PendingUsageRefresh:
 
     def __init__(self, config, now_dt=None):
         self.baseline = _read_raw_store(config)
-        self.store, self.dirty = _read_reconciled_store(config, self.baseline, now_dt=now_dt)
+        self.history = []
+        self.store, self.dirty = _read_reconciled_store(config, self.baseline, now_dt=now_dt, history=self.history)
         self.reservations = read_reservations(config)
         self.probes = []
         self.cache_agents = set()
@@ -2043,7 +2153,8 @@ class PendingUsageRefresh:
         if self.has_updates:
             return
         self.baseline = _read_raw_store(config)
-        self.store, self.dirty = _read_reconciled_store(config, self.baseline, now_dt=now_dt)
+        self.history.clear()
+        self.store, self.dirty = _read_reconciled_store(config, self.baseline, now_dt=now_dt, history=self.history)
         self.reservations = read_reservations(config)
 
     def commit_locked(self, config, now_dt):
@@ -2059,6 +2170,7 @@ class PendingUsageRefresh:
                 _release_reservations_for_patch(config, name, patch)
             for name in self.cache_agents:
                 _write_shared_probe_cache(name, self.store["agents"][name])
+        record_quota_history(config, self.history, now_dt)
         for name in self.targets:
             record_usage_calibration_snapshot(config, name, self.store["agents"][name], now_dt)
 
@@ -2866,6 +2978,11 @@ def resolve_model_quota(
     return _result(True, None)
 
 
+def _extract_window_minutes(obj, where):
+    raw = obj.get("window_minutes", obj.get("windowDurationMins"))
+    return None if raw is None else number(raw, f"{where}.window_minutes", positive=True)
+
+
 def _extract_window_dict(obj, where):
     table(obj, where)
     used = obj.get("used_pct", obj.get("used_percent", obj.get("usedPercent", obj.get("percent"))))
@@ -2891,6 +3008,8 @@ def _extract_window_dict(obj, where):
     reset_raw = obj.get("reset_at", obj.get("resets_at", obj.get("resetsAt", obj.get("reset_time"))))
     reset_at = format_timestamp(parse_timestamp(reset_raw, f"{where}.reset_at")) if reset_raw is not None else None
     result = {"used_pct": used, "reset_at": reset_at}
+    if (minutes := _extract_window_minutes(obj, where)) is not None:
+        result["window_minutes"] = minutes
     for key in ("observed_at", "measured_at"):
         if obj.get(key) is not None:
             result[key] = format_timestamp(parse_timestamp(obj[key], f"{where}.{key}"))
@@ -2906,20 +3025,22 @@ def _apply_rate_limits_dict(rl_obj, patch, where="rate_limits"):
         canonical = reported_plan_slug("codex", raw_plan_type)
         if canonical is not None:
             patch["detected_plan"] = newer_plan(patch.get("detected_plan"), canonical)
+            patch["_history_plan"] = quota_plan_label("codex", raw_plan_type)
             changed = canonical == FREE_PLAN  # evidence also without any quota window
     for slot in ("primary", "secondary", "session_5h", "weekly_7d"):
         if slot in rl_obj and isinstance(rl_obj[slot], dict):
             sub = rl_obj[slot]
             win = _extract_window_dict(sub, f"{where}.{slot}")
-            win_mins = sub.get("window_minutes", sub.get("windowDurationMins"))
-            if win_mins is not None:
-                win_mins = number(win_mins, f"{where}.{slot}.window_minutes", positive=True)
+            win_mins = win.get("window_minutes")
             if slot == "session_5h" or (slot == "primary" and (win_mins is None or win_mins <= 360)):
                 patch["session_5h"] = win
                 changed = True
             elif slot == "weekly_7d" or slot == "secondary" or (win_mins is not None and win_mins > 360):
                 patch["weekly_7d"] = win
                 changed = True
+    if any(slot in rl_obj for slot in ("primary", "secondary")):
+        if changed and all(rl_obj.get(slot) is None or isinstance(rl_obj[slot], dict) for slot in ("primary", "secondary")):
+            patch[_HISTORY_COMPLETE] = "shared"
     if "rate_limited" in rl_obj and rl_obj["rate_limited"] is not None:
         patch["rate_limited"] = boolean(rl_obj["rate_limited"], f"{where}.rate_limited")
         changed = True
@@ -2958,7 +3079,7 @@ def _normalize_agy_window(win: dict, where: str) -> dict:
     if win.get("reset_at") == EPOCH_TIMESTAMP:
         if win.get("used_pct") is not None and abs(float(win["used_pct"])) <= 1e-9:
             out = {"used_pct": 0.0, "reset_at": None, "status": "not_started"}
-            for key in ("observed_at", "measured_at"):
+            for key in ("observed_at", "measured_at", "window_minutes"):
                 if key in win:
                     out[key] = win[key]
             return out
@@ -3245,6 +3366,8 @@ def _apply_claude_usage_report(report, patch, timestamp=None):
             changed = True
         except (AgRouteError, TypeError, ValueError) as exc:
             _warn(patch, f"claude limits[{index}] skipped: {exc}")
+    if changed and not patch.get("warnings"):
+        patch[_HISTORY_COMPLETE] = "all"
     return changed
 
 
@@ -3297,6 +3420,7 @@ def _apply_agy_status_line(obj: dict, patch: dict) -> bool:
         canonical = reported_plan_slug("agy", raw_plan)
         if canonical is not None:
             patch["detected_plan"] = canonical
+            patch["_history_plan"] = quota_plan_label("agy", raw_plan)
     quota_obj = obj.get("quota")
     if not isinstance(quota_obj, dict) or not quota_obj:
         return False
@@ -3331,6 +3455,8 @@ def _apply_agy_status_line(obj: dict, patch: dict) -> bool:
                     else None
                 )
                 win = {"used_pct": used_pct, "reset_at": reset_at}
+                if (minutes := _extract_window_minutes(bkt, f"agy.quota.{bid}")) is not None:
+                    win["window_minutes"] = minutes
                 for key in ("observed_at", "measured_at"):
                     if bkt.get(key) is not None:
                         win[key] = format_timestamp(parse_timestamp(bkt[key], f"agy.quota.{bid}.{key}"))
@@ -3348,6 +3474,7 @@ def _apply_agy_status_line(obj: dict, patch: dict) -> bool:
             continue
         changed = True
         saw_valid = True
+        win["_history_source"] = "status_line"
         tiers[bid] = win
         if bid == "gemini-5h":
             patch["session_5h"] = win
@@ -3595,6 +3722,7 @@ def _parse_json_events(raw_text, patch, *, agent=None, now_dt=None, claude_logge
             from .config import newer_plan
             patch["detected_plan"] = newer_plan(patch.get("detected_plan"), event_patch["detected_plan"])
             patch["plan_reported_at"] = observed
+            patch["_history_plan"] = event_patch.get("_history_plan")
         if observed is not None:
             if recognized:
                 for _, win in _patch_windows(event_patch):
@@ -3653,8 +3781,9 @@ def _parse_json_events(raw_text, patch, *, agent=None, now_dt=None, claude_logge
                 patch.pop("updated_at", None)
         if event_patch.get("warnings"):
             patch.setdefault("warnings", []).extend(event_patch["warnings"])
-        if event_patch.get(COMPLETE_REPORT):
-            patch[COMPLETE_REPORT] = True
+        for marker in (COMPLETE_REPORT, _HISTORY_COMPLETE):
+            if event_patch.get(marker):
+                patch[marker] = event_patch[marker]
 
     if agent == "claude" and not patch.get("availability", {}).get("error"):
         refusal = _claude_billing_refusal("\n".join(plain_lines))
@@ -3765,6 +3894,12 @@ def _parse_json_object(obj, patch, *, agent=None, now_dt=None):
     claude_plan = _extract_claude_detected_plan(obj) if agent == "claude" else None
     if claude_plan is not None:
         patch["detected_plan"] = claude_plan
+        from .config import reported_plan_slug
+
+        for key in ("planTier", "subscriptionType"):
+            if reported_plan_slug("claude", obj.get(key)) == claude_plan:
+                patch["_history_plan"] = quota_plan_label("claude", obj[key])
+                break
     usage_rep = obj.get("usage_report")
     if isinstance(usage_rep, dict):
         if _apply_claude_usage_report(usage_rep, patch, obj.get("timestamp")):
@@ -4122,8 +4257,9 @@ def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pendin
             _normalize_codex_limit(patch)
         if source == "ingest":
             patch = _without_replaced(current, patch, config.agents[agent], now_dt)
+        accepted = {}
         for key, win in _patch_windows(patch):
-            incoming = _validate_window(win, key)
+            incoming = _validate_window(_without_history_fields(win), key)
             if source in ("ingest", "probe", "set"):
                 if incoming.get("used_pct") is not None:
                     if source != "set":
@@ -4131,7 +4267,10 @@ def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pendin
                 incoming.setdefault("observed_at", format_timestamp(now_dt))
                 if incoming.get("used_pct") is not None:
                     incoming.setdefault("measured_at", incoming["observed_at"])
-            _put_window(current, key, _merge_window(_get_window(current, key), incoming))
+            previous = _get_window(current, key)
+            if _accepted_history_window(previous, incoming):
+                accepted[key] = {**incoming, **{k: win[k] for k in _HISTORY_WINDOW_FIELDS if k in win}}
+            _put_window(current, key, _merge_window(previous, incoming))
         if agent == "claude":
             probed = {} if source == "probe" else None
             if probed is not None:
@@ -4230,13 +4369,21 @@ def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pendin
             current["seen_until"] = seen_until if seen_until and parse_timestamp(seen_until) > now_dt else None
         _clear_superseded_scoped_refresh_warning(agent, current)
         store["agents"][agent] = current
+        history_source = source
+        if source == "ingest" and accepted and all(win.get("_history_source") == "status_line" for win in accepted.values()):
+            history_source = "status_line"
+        history = _quota_history_report(config, agent, current, patch, accepted, history_source, now_dt)
         if pending_refresh is not None:
             pending_refresh.dirty = True
             pending_refresh.has_updates = True
             pending_refresh.probes.append((agent, patch))
             pending_refresh.cache_agents.add(agent)
+            if history is not None:
+                pending_refresh.history.append(history)
             return state_for_output(effective_agent_state(current, now_dt))
         write_store(config, store)
+        if history is not None:
+            record_quota_history(config, (history,), now_dt)
         if source in ("probe", "ingest", "set"):
             _release_reservations_for_patch(config, agent, patch)
             from .calibration import record_usage_calibration_snapshot
@@ -4256,6 +4403,10 @@ def clear_usage(config, agent=None):
         for name in targets:
             store["agents"][name] = _empty_agent_state()
         write_store(config, store)
+        now_dt = _now_utc()
+        record_quota_history(config, [
+            QuotaReport(name, _agent_login_key(name), None, None, "clear", now_dt) for name in targets
+        ], now_dt)
         _clear_reservations(config, targets)
         from .calibration import reset_calibration_snapshots
 
