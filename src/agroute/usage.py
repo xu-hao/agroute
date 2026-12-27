@@ -589,6 +589,12 @@ def _claude_live_patch(files: list[Path], now_dt=None) -> tuple[dict, datetime |
                         win["event_id"] = ev_id
                         previous = _get_window(patch, key)
                         _put_window(patch, key, _merge_window(previous, win))
+                    _take_history_completeness(patch, event_patch, format_timestamp(line_time))
+                    if event_patch.get("_history_plan") and (
+                        not patch.get("plan_reported_at") or line_time >= parse_timestamp(patch["plan_reported_at"])
+                    ):
+                        patch["_history_plan"] = event_patch["_history_plan"]
+                        patch["plan_reported_at"] = format_timestamp(line_time)
                     patch.setdefault("warnings", []).extend(event_patch.get("warnings", []))
                     has_allowed = any(win.get("status") == "allowed" for _, win in _patch_windows(event_patch))
                     has_rejected = any(win.get("status") == "rejected" for _, win in _patch_windows(event_patch))
@@ -1240,6 +1246,35 @@ def _accepted_history_window(previous, incoming):
     )
 
 
+def _quota_history_windows(name, windows):
+    for key, win in windows.items():
+        minutes = win.get("window_minutes")
+        if minutes is not None:
+            try:
+                minutes = number(minutes, "window_minutes", positive=True)
+            except AgRouteError:
+                minutes = None
+        if key in ("session_5h", "weekly_7d"):
+            pool, window = ("gemini" if name == "agy" else "shared"), key
+        elif key.startswith("tiers."):
+            pool = key.removeprefix("tiers.")
+            if pool.endswith("-5h"):
+                pool, window = pool[:-3], "session_5h"
+            elif pool.endswith("-weekly"):
+                pool, window = pool[:-7], "weekly_7d"
+            elif any(windows.get(f"{key}-{suffix}") == win for suffix in ("5h", "weekly")):
+                continue  # Adapters also expose a bare alias of a named window.
+            else:
+                window = "session_5h" if minutes is not None and minutes <= 360 else "weekly_7d"
+        else:
+            continue
+        if win.get("status") == "invalid" or (
+            win.get("used_pct") is None and win.get("reset_at") is None and minutes is None
+        ):
+            continue
+        yield pool, window, win, minutes
+
+
 def _quota_history_report(config, name, state, patch, accepted, source, now_dt):
     from .config import FREE_PLAN, normalize_plan_slug, reported_plan_slug
 
@@ -1256,48 +1291,62 @@ def _quota_history_report(config, name, state, patch, accepted, source, now_dt):
         detected = None
     used = FREE_PLAN if detected == FREE_PLAN else normalize_plan_slug(name, detected if configured == "auto" else configured)
     readings = {}
-    for key, win in accepted.items():
-        if key in ("session_5h", "weekly_7d"):
-            pool, window = ("gemini" if name == "agy" else "shared"), key
-        elif key.startswith("tiers."):
-            pool = key.removeprefix("tiers.")
-            if pool.endswith("-5h"):
-                pool, window = pool[:-3], "session_5h"
-            elif pool.endswith("-weekly"):
-                pool, window = pool[:-7], "weekly_7d"
-            elif any(accepted.get(f"{key}-{suffix}") == win for suffix in ("5h", "weekly")):
-                continue  # Adapters also expose a bare alias of a named window.
-            else:
-                window = "session_5h" if win.get("window_minutes", 361) <= 360 else "weekly_7d"
-        else:
-            continue
-        if win.get("status") == "invalid" or (
-            win.get("used_pct") is None and win.get("reset_at") is None and win.get("window_minutes") is None
-        ):
-            continue
+    for pool, window, win, minutes in _quota_history_windows(name, accepted):
         clock = (win.get("measured_at") if win.get("used_pct") is not None else None) or win.get("observed_at")
         if not clock or clock == EPOCH_TIMESTAMP or _future_keys(win, now_dt):
             continue
         measured = parse_timestamp(clock)
         readings[pool, window] = QuotaReading(
-            pool, window, measured, win.get("window_minutes"), win.get("used_pct"), win.get("reset_at"),
-            source=win.get("_history_source") if source == "ingest" else None,
+            pool, window, measured, minutes, win.get("used_pct"), win.get("reset_at"),
+            source="status_line" if source == "ingest" and win.get("_history_source") == "status_line" else None,
         )
     report_clock = _latest(patch.get("updated_at"), plan_at, _window_time(patch))
     measured = parse_timestamp(report_clock) if report_clock else now_dt
+    complete_clock = patch.get("_history_complete_at")
+    complete_at = parse_timestamp(complete_clock) if complete_clock else measured
     complete = (
         (patch.get(COMPLETE_REPORT) or patch.get(_HISTORY_COMPLETE))
-        and measured <= now_dt
+        and complete_at <= now_dt
         and not any(_future_keys(win, now_dt) or win.get("status") == "invalid" for _, win in _patch_windows(patch))
     )
-    if not readings and reported is not None and parse_timestamp(EPOCH_TIMESTAMP) < measured <= now_dt:
+    reported_windows = dict(_patch_windows(patch))
+    if reported is not None and not any(_quota_history_windows(name, reported_windows)) and (
+        parse_timestamp(EPOCH_TIMESTAMP) < measured <= now_dt
+    ):
         readings[None, None] = QuotaReading(None, None, measured, present=None)
+    if source == "set":
+        if "availability" in accepted:
+            win = accepted["availability"]
+            readings[None, None] = QuotaReading(
+                None, None, now_dt, reset_at=win["reset_at"], present=None, rate_limited=win["status"] == "rejected",
+            )
+        elif "rate_limited" in patch or "cooldown_until" in patch:
+            readings[None, None] = QuotaReading(
+                None, None, now_dt, reset_at=state["cooldown_until"], present=None, rate_limited=state["rate_limited"],
+            )
     if readings or complete:
+        if complete_clock:
+            # A combined transcript can retain windows from before its last full
+            # report. Only that report and later evidence describe its current set.
+            reported_windows = {
+                key: win for key, win in reported_windows.items()
+                if win.get("observed_at") and parse_timestamp(win["observed_at"]) >= complete_at
+            }
+        reported_series = tuple((pool, window) for pool, window, _, _ in _quota_history_windows(name, reported_windows))
         return QuotaReport(
-            name, _agent_login_key(name), reported, used, source, min(measured, now_dt),
+            name, _agent_login_key(name), reported, used, source, min(complete_at if complete else measured, now_dt),
             tuple(readings.values()), bool(complete),
             complete_pool="shared" if patch.get(_HISTORY_COMPLETE) == "shared" and not patch.get(COMPLETE_REPORT) else None,
+            reported_series=reported_series,
         )
+
+
+def _take_history_completeness(patch, event, observed):
+    if marker := event.get(_HISTORY_COMPLETE):
+        known = patch.get("_history_complete_at")
+        if not (observed and known and parse_timestamp(observed) < parse_timestamp(known)):
+            patch[_HISTORY_COMPLETE] = marker
+            patch["_history_complete_at"] = observed
 
 
 def _take_plan_report(state, plan, reported_at, *, passive=False, probed=False):
@@ -2978,12 +3027,18 @@ def resolve_model_quota(
     return _result(True, None)
 
 
-def _extract_window_minutes(obj, where):
+def _extract_window_minutes(obj, where, *, strict=False):
     raw = obj.get("window_minutes", obj.get("windowDurationMins"))
-    return None if raw is None else number(raw, f"{where}.window_minutes", positive=True)
+    if raw is not None:
+        try:
+            return number(raw, f"{where}.window_minutes", positive=True)
+        except AgRouteError:
+            if strict:
+                raise
+    return None
 
 
-def _extract_window_dict(obj, where):
+def _extract_window_dict(obj, where, *, strict_duration=False):
     table(obj, where)
     used = obj.get("used_pct", obj.get("used_percent", obj.get("usedPercent", obj.get("percent"))))
     if used is None and "remaining_pct" in obj and obj["remaining_pct"] is not None:
@@ -3008,7 +3063,7 @@ def _extract_window_dict(obj, where):
     reset_raw = obj.get("reset_at", obj.get("resets_at", obj.get("resetsAt", obj.get("reset_time"))))
     reset_at = format_timestamp(parse_timestamp(reset_raw, f"{where}.reset_at")) if reset_raw is not None else None
     result = {"used_pct": used, "reset_at": reset_at}
-    if (minutes := _extract_window_minutes(obj, where)) is not None:
+    if (minutes := _extract_window_minutes(obj, where, strict=strict_duration)) is not None:
         result["window_minutes"] = minutes
     for key in ("observed_at", "measured_at"):
         if obj.get(key) is not None:
@@ -3030,7 +3085,7 @@ def _apply_rate_limits_dict(rl_obj, patch, where="rate_limits"):
     for slot in ("primary", "secondary", "session_5h", "weekly_7d"):
         if slot in rl_obj and isinstance(rl_obj[slot], dict):
             sub = rl_obj[slot]
-            win = _extract_window_dict(sub, f"{where}.{slot}")
+            win = _extract_window_dict(sub, f"{where}.{slot}", strict_duration=True)
             win_mins = win.get("window_minutes")
             if slot == "session_5h" or (slot == "primary" and (win_mins is None or win_mins <= 360)):
                 patch["session_5h"] = win
@@ -3781,9 +3836,9 @@ def _parse_json_events(raw_text, patch, *, agent=None, now_dt=None, claude_logge
                 patch.pop("updated_at", None)
         if event_patch.get("warnings"):
             patch.setdefault("warnings", []).extend(event_patch["warnings"])
-        for marker in (COMPLETE_REPORT, _HISTORY_COMPLETE):
-            if event_patch.get(marker):
-                patch[marker] = event_patch[marker]
+        if event_patch.get(COMPLETE_REPORT):
+            patch[COMPLETE_REPORT] = True
+        _take_history_completeness(patch, event_patch, observed)
 
     if agent == "claude" and not patch.get("availability", {}).get("error"):
         refusal = _claude_billing_refusal("\n".join(plain_lines))
@@ -4502,7 +4557,15 @@ def _record_probe_failure(config, name, exc, now, *, pending_refresh=None, conta
         # A login can name its plan although its quota cannot be read.
         was_free = ag["detected_plan"] == FREE_PLAN
         report = getattr(exc, "plan_report", None) or {}
-        _take_plan_report(ag, report.get("detected_plan"), report.get("plan_reported_at") or now_iso, probed=True)
+        plan_at = report.get("plan_reported_at") or now_iso
+        _take_plan_report(ag, report.get("detected_plan"), plan_at, probed=True)
+        history = None
+        if report.get("detected_plan") and ag["plan_reported_at"] == plan_at:
+            plan_patch = {key: report[key] for key in ("detected_plan", "_history_plan") if key in report}
+            plan_patch["plan_reported_at"] = plan_at
+            history = _quota_history_report(config, name, ag, plan_patch, {}, "probe", now_dt)
+        if history is not None and pending_refresh is not None:
+            pending_refresh.history.append(history)
         share = isinstance(exc, AgRouteAuthError) or (was_free and ag["detected_plan"] != FREE_PLAN)
         if share and pending_refresh is not None:
             pending_refresh.cache_agents.add(name)
@@ -4516,6 +4579,8 @@ def _record_probe_failure(config, name, exc, now, *, pending_refresh=None, conta
                 pending_refresh.has_updates = True
             else:
                 write_store(config, store)
+                if history is not None:
+                    record_quota_history(config, (history,), now_dt)
                 if share:
                     _write_shared_probe_cache(name, ag)
             return
@@ -4538,6 +4603,8 @@ def _record_probe_failure(config, name, exc, now, *, pending_refresh=None, conta
             pending_refresh.has_updates = True
             return
         write_store(config, store)
+        if history is not None:
+            record_quota_history(config, (history,), now_dt)
         if share:
             _write_shared_probe_cache(name, ag)
 

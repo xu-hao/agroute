@@ -71,6 +71,13 @@ def test_repeat_reset_boundary_length_plan_and_window_changes(router):
     assert read_quota_history(router.config, pool="sonnet") == []
 
 
+def test_partial_report_leaves_the_unreported_window_alone(router):
+    ingest(router, 0)
+    router.usage_ingest("codex", '{"session_5h":{"used_pct":25}}', now=at(1))
+    (weekly,) = read_quota_history(router.config, window=WEEK)
+    assert weekly["present"] and weekly["last_measured_at"] == at(0)
+
+
 def test_unpreset_free_and_unpriced_readings_keep_reported_and_used_plan(router):
     # Credit and preset selection do not control which provider readings survive.
     secret = "account@example.invalid"
@@ -197,6 +204,19 @@ def test_history_uses_calibration_location_and_has_a_schema_version(router, tmp_
     assert [r["used_pct"] for r in read_quota_history(router.config, window=SESSION)] == [10]
 
 
+def test_unknown_schema_version_leaves_database_intact(router):
+    ingest(router, 0)
+    path = quota_history_path(router.config)
+    with sqlite3.connect(path) as db:
+        db.execute("PRAGMA user_version = 99")
+    router.usage_set("codex", session_used_pct=12, now=at(1))
+    assert read_quota_history(router.config) == []
+    with sqlite3.connect(path) as db:
+        assert db.execute("PRAGMA user_version").fetchone() == (99,)
+        db.execute("PRAGMA user_version = 1")
+    assert [r["used_pct"] for r in read_quota_history(router.config, window=SESSION)] == [10]
+
+
 @pytest.mark.parametrize("fault", ["damaged", "directory", "fifo"])
 def test_bad_history_store_does_not_break_usage(router, fault):
     path = quota_history_path(router.config)
@@ -231,3 +251,66 @@ def test_locked_history_skips_record_and_resumes_after_release(router):
     assert [r["used_pct"] for r in read_quota_history(router.config, window=SESSION)] == [10]
     ingest(router, 2, pct=15)
     assert [r["used_pct"] for r in read_quota_history(router.config, window=SESSION)] == [10, 15]
+
+
+def test_read_while_writing_keeps_sqlite_lock(router):
+    from agroute.source_reads import connect_db
+
+    ingest(router, 0)
+    path = quota_history_path(router.config)
+    with connect_db(path, isolation_level=None) as db:
+        db.execute("BEGIN IMMEDIATE")
+        assert len(read_quota_history(router.config)) == 2
+        competing_writer = subprocess.run(
+            [sys.executable, "-c",
+             "import sqlite3, sys; db = sqlite3.connect(sys.argv[1], timeout=0); db.execute('BEGIN IMMEDIATE')", str(path)],
+            capture_output=True, text=True, timeout=5,
+        )
+        assert competing_writer.returncode == 1
+        assert "database is locked" in competing_writer.stderr
+
+
+def test_manual_cooldown_is_an_account_level_fact(router):
+    router.usage_set("codex", rate_limited=True, cooldown_until=at(300), now=at(0))
+    router.usage_set("codex", rate_limited=False, now=at(1))
+    rows = read_quota_history(router.config)
+    assert [(row["source"], row["window"], row["rate_limited"], row["reset_at"]) for row in rows] == [
+        ("set", None, True, at(300)), ("set", None, False, None),
+    ]
+
+
+def test_pre_plan_admission_controls_when_probe_readings_are_written(router, monkeypatch):
+    from agroute import AgRouteError
+    from test_pre_plan_hook_and_meta import plan, setup_router
+
+    # The real admission hook is a local program. It must see no history file
+    # from the pending probes, including when the hook refuses the plan.
+    root = Path.cwd()
+    script = "from pathlib import Path\nassert not Path('state/quota_history.sqlite3').exists()\n"
+    rejected = setup_router(root, script + "raise SystemExit(1)")
+    with pytest.raises(AgRouteError, match="refused admission"):
+        plan(rejected)
+    assert read_quota_history(rejected.config) == []
+    admitted = setup_router(root, script + "print('{}')")
+    assert plan(admitted)["route_id"]
+    assert {row["source"] for row in read_quota_history(admitted.config)} == {"probe"}
+
+
+def test_full_claude_transcript_reports_a_window_disappearing(router, tmp_path):
+    project = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / "session"
+    project.mkdir(parents=True)
+    transcript = project / "session.jsonl"
+
+    def line(minutes, limits):
+        return json.dumps({"timestamp": at(minutes), "usage_report": {"rate_limits": {"limits": limits}}}) + "\n"
+
+    weekly = {"kind": "weekly", "used_pct": 20}
+    both = line(0, [{"kind": "five_hour", "used_pct": 10}, weekly])
+    transcript.write_text(both)
+    router.usage_show("claude", now=at(1))
+    transcript.write_text(both + line(2, [weekly]))
+    router.usage_show("claude", now=at(3))
+    rows = read_quota_history(router.config, agent="claude", window=SESSION)
+    assert [(row["first_measured_at"], row["present"], row["source"]) for row in rows] == [
+        (at(0), True, "transcript"), (at(2), False, "transcript"),
+    ]

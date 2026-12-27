@@ -1,0 +1,70 @@
+# Subscription quota history
+
+The history keeps enough measurements to see a change in quota evidence while
+keeping storage and command latency low. The rule is to use the fewest rows that
+preserve each consecutive change the store can distinguish. Storing each sample
+would preserve every exact measurement time. Coalescing equal consecutive
+samples keeps the first and last times and gives up the intermediate times.
+
+A series combines the agent, login, pool, and window. For example, shared
+Codex usage for the default login has separate series for the session and
+weekly windows. The percentage measures how much of the window was used.
+The reported plan comes from the input, while the effective plan reflects
+agroute's settings and its accepted plan evidence. For example, a Codex Pro
+report can accompany Plus settings, so the row carries `pro-200` and `plus-20`.
+
+## Worked cases
+
+The table follows the session series unless it names the weekly window.
+Times in the first column are minutes since the first measurement. The initial
+report gives 10% used, a 300-minute session window, a reset 290 minutes after
+the first measurement, and the Plus plan.
+
+| Minute | Evidence | Stored change |
+| --- | --- | --- |
+| 0 | The first report arrives in an empty store | Start a row with first and last measurement both at minute 0 |
+| 1 | The same quota with the reset 599 seconds later | Extend the row to minute 1 and keep its original reset time |
+| 2 | The same quota with the reset 600 seconds earlier than the original | Start a row with the earlier reset |
+| 3 | The session window reports 270 minutes, and the full report omits the weekly window | Start a session row with the new length and a weekly row for the omission |
+| 4 | A full report names Pro and includes the weekly window again | Start session and weekly rows with the new plan |
+| 5 | Session usage drops from 10% to 9% | Start a session row with the new percentage |
+
+A reset shift of 599 seconds falls below the calibration tolerance of 600
+seconds. A shift of exactly 600 seconds starts a new row. Each comparison
+uses the reset time stored in the row. A series of small shifts can eventually
+differ enough from that anchor to start a row.
+
+A partial report leaves sibling windows alone. A manual set or clear records
+its own source, even when a provider had reported the same values. Reports from
+other logins use separate series. Evidence dated after the command's clock
+cannot become a measurement. When a compressed run spans a clock rollback,
+only its first measurement is known to have happened before the new clock
+time.
+
+## Limits
+
+History reflects what agroute accepts from quota checks, ingests, and its
+bounded scan of live transcripts. A reported change may have happened between
+observations. These records supply no estimate of capacity or reason for a
+change. The first value and the last-seen time in a compressed row cannot tell
+when intermediate observations arrived. Unrecognized plan and pool labels use
+opaque identifiers to keep their distinctions without storing arbitrary input.
+
+The writer uses one short SQLite transaction for a batch. Concurrent writers
+can add distinct readings without replacing one another's rows. If SQLite
+cannot get a lock within its 10 ms busy timeout, that write may be lost.
+A damaged or unwritable database can leave a longer gap. The timeout bounds
+SQLite lock waits. Filesystem latency depends on the host.
+
+One session series used 12 KiB after its first reading and 76 KiB after
+1,000 distinct readings. A further 1,000 equal readings kept the file at
+76 KiB. To reproduce, start with a fresh isolated store, call
+`Router.usage_set("codex", session_used_pct=i / 10, now=...)` for each
+integer `i` from 0 through 999 at one-second intervals, then advance the
+clock in one-second intervals for another 1,000 calls with `99.9`. Measure
+the file returned by `quota_history_path` after each block. Row lengths,
+number of series, and SQLite page size affect the result.
+
+Run `python -m pytest tests/test_quota_history.py` to verify the worked
+cases and the public boundaries. The [reference](reference.md#quota-history-store)
+describes location, row fields, and the read filters.

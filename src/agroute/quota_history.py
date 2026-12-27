@@ -32,6 +32,7 @@ CREATE TABLE quota_readings (
     last_measured_at REAL NOT NULL,
     source TEXT NOT NULL,
     present INTEGER,
+    rate_limited INTEGER,
     latest INTEGER NOT NULL
 )
 """
@@ -51,6 +52,7 @@ class QuotaReading:
     reset_at: str | None = None
     present: bool | None = True
     source: str | None = None
+    rate_limited: bool | None = None
 
 
 @dataclass(frozen=True)
@@ -64,6 +66,7 @@ class QuotaReport:
     readings: tuple[QuotaReading, ...] = ()
     complete: bool = False
     complete_pool: str | None = None
+    reported_series: tuple[tuple[str, str], ...] = ()
 
 
 def quota_history_path(config):
@@ -115,6 +118,7 @@ def _record(db, report, reading, previous, now):
             and previous["present"] == reading.present
             and previous["window_minutes"] == reading.window_minutes
             and previous["used_pct"] == reading.used_pct
+            and previous["rate_limited"] == reading.rate_limited
             and previous["plan_reported"] == report.plan_reported
             and previous["plan_used"] == report.plan_used
             and _same_reset(previous["reset_at"], _epoch(reading.reset_at))
@@ -128,40 +132,50 @@ def _record(db, report, reading, previous, now):
     db.execute(
         """INSERT INTO quota_readings (
             agent, login, plan_reported, plan_used, pool, window, window_minutes, used_pct,
-            reset_at, first_measured_at, last_measured_at, source, present, latest
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)""",
+            reset_at, first_measured_at, last_measured_at, source, present, rate_limited, latest
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)""",
         (
             report.agent, report.login, report.plan_reported, report.plan_used, _pool_key(reading.pool),
             reading.window, reading.window_minutes, reading.used_pct, _epoch(reading.reset_at),
-            measured, measured, source, reading.present,
+            measured, measured, source, reading.present, reading.rate_limited,
         ),
     )
 
 
-def _record_report(db, report, now):
-    if report.measured_at.timestamp() > now:
-        return
-    latest = {
+def _latest_rows(db, report):
+    return {
         (row["pool"], row["window"]): row
         for row in db.execute(
             "SELECT * FROM quota_readings WHERE latest = 1 AND agent = ? AND login IS ?",
             (report.agent, report.login),
         )
     }
+
+
+def _record_report(db, report, now):
+    if report.measured_at.timestamp() > now:
+        return
+    latest = _latest_rows(db, report)
     series = {(_pool_key(reading.pool), reading.window): reading for reading in report.readings}
+    for key, reading in series.items():
+        _record(db, report, reading, latest.get(key), now)
     if report.complete or report.source == "clear":
+        if series:
+            latest = _latest_rows(db, report)
+        reported_series = {(_pool_key(pool), window) for pool, window in report.reported_series}
+        removed = False
         for key, row in latest.items():
             if (
                 row["present"]
                 and (report.complete_pool is None or key[0] == report.complete_pool)
                 and row["last_measured_at"] <= report.measured_at.timestamp()
-                and key not in series
+                and key not in reported_series
             ):
-                series[key] = QuotaReading(*key, report.measured_at, present=False)
-    if not series and report.source == "clear":
-        series[None, None] = QuotaReading(None, None, report.measured_at, present=None)
-    for key, reading in series.items():
-        _record(db, report, reading, latest.get(key), now)
+                _record(db, report, QuotaReading(*key, report.measured_at, present=False), row, now)
+                removed = True
+        account = latest.get((None, None))
+        if report.source == "clear" and (not removed or account is not None and account["rate_limited"] is not None):
+            _record(db, report, QuotaReading(None, None, report.measured_at, present=None), account, now)
 
 
 def record_quota_history(config, reports, now_dt):
@@ -178,6 +192,8 @@ def record_quota_history(config, reports, now_dt):
             db.execute("BEGIN IMMEDIATE")
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version == 0:
+                if db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone() is not None:
+                    return
                 db.execute(_SCHEMA)
                 db.execute(_LATEST_INDEX)
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
@@ -233,7 +249,8 @@ def read_quota_history(config, *, agent=None, login=..., pool=None, window=None,
         for key in ("reset_at", "first_measured_at", "last_measured_at"):
             if item[key] is not None:
                 item[key] = format_timestamp(datetime.fromtimestamp(item[key], timezone.utc))
-        if item["present"] is not None:
-            item["present"] = bool(item["present"])
+        for key in ("present", "rate_limited"):
+            if item[key] is not None:
+                item[key] = bool(item[key])
         result.append(item)
     return result

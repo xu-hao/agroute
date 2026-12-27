@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **`agr` keeps a history of subscription limits (#416).** Changes to a reading, its reset time,
+  its window, or the plan stay in a small local store. Repeated readings extend the time seen,
+  and manual changes are marked separately.
+
 ## 0.18.1 — 2026-12-26
 
 - **Agents started outside `agr` have their own numbers (#411).** The top line of `agr tui` counted them as

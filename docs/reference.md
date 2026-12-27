@@ -639,6 +639,48 @@ Subscription quotas belong to the account, so the store's location follows state
 - `agr usage clear` resets `last_snapshot` anchors for cleared agents while preserving
   learned credit statistics.
 
+#### Subscription quota history
+
+(quota-history-store)=
+`quota_history.sqlite3` sits beside `credit_calibration.json`. The user spool shares it
+across repositories by default. Explicit state selection and `AGROUTE_DISABLE_SPOOL`
+put it in `state_root`. SQLite's `user_version` is 1.
+
+Each row records the agent, a short login hash (null for the default login), the
+reported and effective plan, the pool and window, any reported length in minutes,
+percent used, reset time, first and last measurement times, and source. Sources
+are `probe`, `transcript`, `status_line`, `ingest`, `set`, and `clear`. Known plan
+and pool identifiers use their normalized names. Unrecognized plan and pool labels
+use stable opaque identifiers. The store carries no account names, addresses, paths,
+or free-form text. It also accepts free plans, plans without presets, and pools
+without credit amounts.
+
+The series is the agent, login, pool, and window (`session_5h` or `weekly_7d`).
+`present = false` records an omission from a complete report or a manual clear.
+Account-level facts, such as a free-plan report with no windows or a manual cooldown,
+have a null pool, window, and presence flag. A repeat in the same series extends only
+the last measurement time. Percent, presence, window length, both plans, and manual
+provenance must match. Reset times less than 600 seconds apart match, as in calibration.
+The row keeps the first reading's reset time and source. A partial report supplies no
+evidence that a window disappeared.
+
+`agroute.quota_history.read_quota_history(config, *, agent, login, pool, window, since)`
+supports optional filters. Omit `login` for all logins and pass `login=None` for the
+default login. `since` is inclusive and selects rows seen on or after the timestamp,
+including rows first seen earlier. Times are returned as UTC ISO 8601 strings.
+The reader hides measurements from the future. With a backwards clock change, if a
+row starts before the current time and ends after it, the reader exposes the first
+measurement as the last confirmed time.
+
+Writes are best effort. A transaction uses a 10 ms SQLite busy timeout and skips an
+unavailable, locked, or damaged database. Rows are never deleted automatically.
+In a measurement with one agent, default login, and pool, the database used
+12 KiB for one reading, 76 KiB for 1,000 distinct readings, and stayed at 76 KiB
+after another 1,000 repeats. Rows with longer identifiers can use more space.
+See [the quota history technical report](quota-history.md) for worked cases.
+
+#### Remaining credit and reservations
+
 For a known credit ceiling `C_credit` and usage percentage `u`, remaining credit is
 `round(max(0, C_credit * (100 - u) / 100 - max(C_credit * rho / 100, kappa) - R_inflight), 6)`,
 where `R_inflight` is the sum of active in-flight credit reservations on that pool and window

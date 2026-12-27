@@ -331,6 +331,8 @@ Explicit state selection enforces project/store identity checks. This lets paral
 worktrees share availability and history without making a sibling checkout a
 required application dependency.
 
+The [quota history store](quota-history.md) keeps accepted limit readings and window changes for later inspection.
+
 | State | Purpose |
 | --- | --- |
 | `usage.json` | Native usage, reset and availability evidence |
