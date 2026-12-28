@@ -200,6 +200,7 @@ def _scan(db, config, agent, roots, stop, now):
     unread = durable_unread()
     progress(True)
     pending = []
+    inventory_version = db.execute("PRAGMA data_version").fetchone()
     for root in roots:
         for path, st in _files(root, failed):
             if stop.is_set():
@@ -207,8 +208,29 @@ def _scan(db, config, agent, roots, stop, now):
             key = digest(agent, login, path, st.st_dev, st.st_ino)
             row = _cursor(db, key)
             offset, state, bad = row or (0, "{}", 0)
+            if st.st_size < offset and db.execute("PRAGMA data_version").fetchone() != inventory_version:
+                # A different connection may have checkpointed a refill
+                # between the directory stat and our first cursor lookup.
+                try:
+                    fresh = os.stat(path, follow_symlinks=False)
+                except OSError as exc:
+                    failed(exc)
+                    continue
+                if not os.path.samestat(st, fresh):
+                    errors += 1
+                    continue
+                st = fresh
             if st.st_size < offset:
-                offset, state = 0, "{}"
+                # A complete line may never arrive before the file regrows
+                # past its old cursor. Checkpoint the new generation now.
+                db.execute("BEGIN IMMEDIATE")
+                if _cursor(db, key) != row:
+                    db.rollback()
+                    return
+                offset, state = 0, json.dumps({"series": os.urandom(16).hex()})
+                row = (offset, state, bad)
+                db.execute("UPDATE token_files SET position=?,context=? WHERE file=?", (offset, state, key))
+                db.commit()
             done += offset
             total += st.st_size
             if offset < st.st_size:
