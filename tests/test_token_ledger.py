@@ -274,3 +274,80 @@ def test_codex_live_and_background_import_same_reading_once(files, background_fi
         assert list(scan_tokens(config))
     rows = read_quota_history(config, agent="codex")
     assert [(r["first_measured_at"], r["used_pct"]) for r in rows] == [(at(3), 4)]
+
+
+@pytest.mark.parametrize("custom", [False, True])
+def test_backfill_then_live_then_clear(files, custom):
+    config, _, path = files
+    router = Router(state_directory=config.state_root)
+    event = codex(3, 100, 4)
+    if custom:
+        event["payload"]["rate_limits"]["limit_id"] = "custom"
+    append(path, event)
+    assert list(scan_tokens(config))
+    router.usage_show("codex", now=at(6))
+    router.usage_clear("codex")
+    rows = read_quota_history(config, window="session_5h")
+    assert [(r["pool"], r["used_pct"], r["present"]) for r in rows] == [
+        ("shared", 4, True), ("shared", None, False)]
+
+
+def test_replay_retired_compressed_quota(files):
+    config, _, path = files
+    router = Router(state_directory=config.state_root)
+    for minute, pct in enumerate((4, 4, 5), 3):
+        append(path, codex(minute, 100, pct))
+        router.usage_show("codex", now=at(minute))
+    before = read_quota_history(config, window="session_5h")
+    assert [(r["used_pct"], r["last_measured_at"]) for r in before] == [(4, at(4)), (5, at(5))]
+    assert list(scan_tokens(config))
+    assert read_quota_history(config, window="session_5h") == before
+
+
+def test_sweep_retries_post_watermark_event(files):
+    config, _, path = files
+    append(path, TURN, codex(3, 100, 4), codex(4, 120, 5))
+    assert list(scan_tokens(config, now=datetime.fromisoformat(at(3))))
+    assert [r["used_pct"] for r in read_quota_history(config)] == [4]
+    assert token_progress(config, agent="codex")["status"] == "incomplete"
+    assert list(scan_tokens(config, now=datetime.fromisoformat(at(4))))
+    assert [r["used_pct"] for r in read_quota_history(config)] == [4, 5]
+    assert read_token_slices(config)[0]["input"] == 100
+
+
+@pytest.mark.parametrize("rich_first", [True, False])
+def test_codex_session_tier_and_replay_metadata(files, rich_first):
+    config, _, path = files
+    rich = [{"type": "session_meta", "payload": {"service_tier": "priority"}},
+            {"type": "turn_context", "payload": {"model": "gpt-5.4"}}]
+    for index, context in enumerate((rich, [], rich) if rich_first else ([], rich, rich)):
+        append(path.with_name(f"{index}.jsonl"), *context, codex(3, 100, 4))
+        assert list(scan_tokens(config))
+    row, = read_token_slices(config)
+    assert (row["model"], row["service_tier"], row["input"]) == ("gpt-5.4", "priority", 80)
+
+
+def test_routing_and_hooks_do_not_start_token_scan(files, tmp_path, monkeypatch):
+    import io
+    from agroute import token_ledger
+
+    config, path, _ = files
+    append(path, claude())
+    scans = []
+
+    def spy(*args, **kwargs):
+        scans.append(True)
+        return iter(())
+
+    monkeypatch.setattr(token_ledger, "scan_tokens", spy)
+    decision = tmp_path / "decision.json"
+    decision.write_text(json.dumps({"decision_id": "a" * 64,
+                                    "chosen": {"model": "codex/gpt-5.4", "effort": "high"}}))
+    hooks = ("session-start", "post-tool", "subagent-start", "subagent-stop", "stop", "session-end")
+    for command in (["candidates", "--host", "codex"], ["list"],
+                    ["plan", "--host", "codex", "--decision", str(decision), "--prompt", "test"],
+                    *(["hook", hook, "--host", "codex"] for hook in hooks)):
+        monkeypatch.setattr("sys.stdin", io.StringIO("{}"))
+        assert cli.main(["--state-dir", str(config.state_root), *command]) == 0
+    assert not scans
+    assert token_progress(config, agent="claude") == {"status": "not measured"}

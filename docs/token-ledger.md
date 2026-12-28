@@ -65,6 +65,12 @@ own time, including the 5% and 7% rows. In the test a live 80% reading at
 12:50 already exists. The earlier observations become history without moving
 the live series or changing calibration.
 
+A session tier such as `priority` still applies when a turn specifies only
+the model. A turn can override the session default. If a fork with missing
+labels arrives first, a labeled copy moves its contribution to the matching
+slice. In either order the 12:03 response contributes 80 fresh input tokens
+once. When labels conflict, the first nonempty value for each field wins.
+
 ## Interruption and recovery
 
 The scanner records a byte offset per file. It reads up to 64 records per
@@ -82,6 +88,12 @@ old cursor again under the lock, then commits counts, quota imports, progress
 and cursor together. Another screen advancing the same file causes a retry
 on a later sweep. A failed commit leaves the previous cursor usable. Deleted
 files leave their counts and unread history in place.
+
+A sweep starting at 12:03 can see a Codex file that already contains a
+12:04 reading. The scanner commits through 12:03, leaves coverage incomplete
+and retries the newer event in a later sweep. At 12:04 it can import both
+the new count and its quota reading. A timestamp far ahead of the local
+clock can delay all later records in that file until the clock catches up.
 
 ## Limits
 

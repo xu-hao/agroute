@@ -13,7 +13,7 @@ from .quota_history import (
     _BUSY_SECONDS, _LOGIN, SCHEMA_VERSION, _epoch, backfill_transcript, history_writer, quota_history_path,
 )
 from .route_store import open_sqlite_readonly
-from .token_events import digest, label, parse_line
+from .token_events import AfterSweep, digest, label, parse_line
 from .usage import _agent_login_key
 from .validation import AgRouteError, format_timestamp
 
@@ -38,6 +38,8 @@ _SCHEMA = (
         {_COUNTS}, UNIQUE(start, agent, login, model, speed, service_tier)
     )""",
     "CREATE INDEX IF NOT EXISTS token_by_login ON token_slices(agent,login,start)",
+    """CREATE INDEX IF NOT EXISTS quota_backfill_end ON quota_readings
+       (agent, login, pool, window, last_measured_at)""",
     """CREATE INDEX IF NOT EXISTS quota_backfill ON quota_readings
        (agent, login, pool, window, first_measured_at)""",
 )
@@ -53,16 +55,18 @@ def _add(db, agent, login, response):
     if not any(counts):
         return
     if previous:
-        if agent == "codex":
-            return
-        # Claude can split one message into several records with growing counters.
         _, at, old_id, *old = previous
         old_meta = db.execute("SELECT model,speed,service_tier FROM token_slices WHERE id=?", (old_id,)).fetchone()
         metadata = tuple(a or b for a, b in zip(old_meta, metadata))
-        # A later record may break down an earlier generic cache total.
-        merged = list(map(max, old, counts))
-        merged[3] = max(0, max(sum(old[3:]), sum(counts[3:])) - sum(merged[4:]))
-        counts = tuple(merged)
+        if agent == "codex":
+            # A fork may supply missing labels but no additional tokens.
+            counts = tuple(old)
+        else:
+            # Claude can split a message into records with growing counts.
+            # A later record may break down an earlier generic cache total.
+            merged = list(map(max, old, counts))
+            merged[3] = max(0, max(sum(old[3:]), sum(counts[3:])) - sum(merged[4:]))
+            counts = tuple(merged)
         if at <= response.at and counts == tuple(old) and metadata == old_meta:
             return
         start = min(start, int(at // 600) * 600)
@@ -115,7 +119,11 @@ def _read_batch(stream, config, agent, end, context, now):
             # The writer may still be appending this record.
             stream.seek(at)
             break
-        response, report, bad = parse_line(config, agent, raw, context, now)
+        try:
+            response, report, bad = parse_line(config, agent, raw, context, now)
+        except AfterSweep:
+            stream.seek(at)
+            break
         unread += bad
         if response and response.at > 0:
             responses.append(response)
