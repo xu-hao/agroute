@@ -9,6 +9,7 @@ from conftest import trusted_router
 
 from agroute import AgRouteError, Router, usage_process
 from agroute.adapters import get_adapter
+from agroute.quota_history import read_quota_history
 
 T0 = "2026-11-09T12:00:00Z"
 T1 = "2026-11-09T12:10:00Z"
@@ -516,6 +517,9 @@ def test_codex_weekly_only_probe_retires_old_session(tmp_path, monkeypatch, boun
     assert state["session_5h"]["reset_at"] is None
     assert state["weekly_7d"]["used_pct"] == 2
     assert state["probe"].get("failed_at") is None
+    if boundary == "candidates":
+        rows = read_quota_history(router.config, agent="codex", pool="shared", window="session_5h")
+        assert [(r["source"], r["first_measured_at"]) for r in rows if not r["present"]] == [("probe", STALE)]
 
 
 @pytest.mark.parametrize("limits", [
@@ -536,6 +540,8 @@ def test_codex_partial_or_two_window_probe_preserves_session_limit(tmp_path, lim
     state = router.usage_show("codex", now=T1)["agents"]["codex"]
     assert state["session_5h"]["used_pct"] == 100
     assert not state["eligible_as_target"]
+    rows = read_quota_history(router.config, agent="codex", pool="shared", window="session_5h")
+    assert rows and all(r["present"] for r in rows)
 
 
 @pytest.mark.parametrize("allowed, weekly", [(False, 2), (True, 100)])
@@ -576,3 +582,5 @@ def test_codex_account_reports_must_agree_before_retiring_a_session(tmp_path):
     state = router.usage_show("codex", now=T1)["agents"]["codex"]
     assert state["session_5h"]["used_pct"] == 100
     assert not state["eligible_as_target"]
+    rows = read_quota_history(router.config, agent="codex", pool="shared", window="session_5h")
+    assert rows and all(r["present"] for r in rows)

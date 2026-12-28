@@ -27,6 +27,7 @@ from .adapters import get_adapter
 from .config import resolve_plan_credit_sources, resolve_plan_monthly_cost
 from .files import (
     atomic_write, expand_path, locked, parse_json, read_regular, repository_is_open, resolve_path, same_name_in_utf8,
+    shared_spool_dir as _shared_spool_dir,
 )
 from . import observations
 from .source_reads import appended_rows, file_stamp, kept
@@ -81,15 +82,6 @@ _SPOOL_THREAD_LOCK = threading.RLock()
 _HELD_SPOOL_LOCKS: set[Path] = set()
 
 _OBS_CACHE: dict[str, tuple[tuple[int, int] | None, tuple[int, int] | None, tuple[dict[str, dict], list[dict]]]] = {}
-
-
-def _shared_spool_dir(config) -> Path | None:
-    """Return the spool holding the account-wide store, or None for a `state_root` store."""
-    if getattr(config, "explicit_state", False):
-        return None
-    from .routes import _spool_dir
-
-    return _spool_dir()
 
 
 def calibration_path(config) -> Path:

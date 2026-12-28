@@ -186,6 +186,13 @@ def spool_root() -> Path:
     return resolve_path(base / "agroute", "shared data directory", denied_ok=True)
 
 
+def shared_spool_dir(config=None) -> Path | None:
+    """Return the shared spool when the selected state can use it."""
+    if getattr(config, "explicit_state", False) or os.environ.get("AGROUTE_DISABLE_SPOOL"):
+        return None
+    return spool_root()
+
+
 def names_are_utf8() -> bool:
     return sys.getfilesystemencoding().lower().replace("-", "") == "utf8"
 

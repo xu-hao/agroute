@@ -34,6 +34,8 @@ skills
 
 - [Technical report](technical-report.md) — the complete routing pipeline, overlapping
   quota pools, price provenance, credit calibration and feedback ownership.
+- [Subscription quota history](quota-history.md) — how readings, repeated measurements,
+  and changes to windows are stored.
 - [Evaluating routing and credit estimates](evaluation.md) — measure quota decisions,
   budget estimates, execution fidelity and total cost on genuine work.
 
@@ -42,6 +44,7 @@ skills
 :caption: Technical deep dive
 
 technical-report
+quota-history
 evaluation
 ```
 

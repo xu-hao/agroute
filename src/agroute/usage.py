@@ -5,6 +5,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import fcntl
+from fractions import Fraction
 import hashlib
 import inspect
 import json
@@ -22,6 +23,7 @@ import uuid
 from . import usage_process
 from .adapters import get_adapter
 from .files import atomic_write, locked, parse_json, read_regular, spool_root
+from .quota_history import QuotaCoverage, QuotaReading, QuotaReport, quota_history_label, record_quota_history
 from .source_reads import file_stamp, kept
 from .route_store import append_route_records, read_reservation_snapshot
 from .state import StoreWriteError, _is_writable_dir, check, claim, identity_locked, store_write_error
@@ -53,6 +55,11 @@ AUTOMATIC_CHECK_SECONDS = 60.0
 AUTOMATIC_CHECK_MAX_SECONDS = 1800.0
 # Patch marker: the report covers every quota window the agent currently has.
 COMPLETE_REPORT = "complete_report"
+_HISTORY_COMPLETE = "_history_complete"
+_HISTORY_WINDOW_FIELDS = (
+    "window_minutes", "_history_source", "_history_alias", "_history_route", "_history_window",
+    "_history_status_reset_at", "_history_used_pct",
+)
 # `plan_reported_at` is stored as this scope without evidence, because an older release refuses a new key.
 PLAN_REPORT = "plan-report"
 # `seen_until` is stored in the same way: evidence dated up to this future time was known to the last good probe.
@@ -144,6 +151,10 @@ def _validate_window(win, where):
             raise AgRouteError(f"{where}.superseded_events: expected event identities")
         result["superseded_events"] = list(dict.fromkeys(ids))
     return result
+
+
+def _without_history_fields(win):
+    return {key: value for key, value in win.items() if key not in _HISTORY_WINDOW_FIELDS}
 
 
 def _validate_probe(raw, where):
@@ -432,7 +443,8 @@ def _discover_codex_live_patch(now_dt=None) -> dict:
     def newest(items):
         return max(items, key=lambda item: parse_timestamp(item[0]))[1] if items else {}
 
-    return {**newest(found), **({"_late": newest(late_found)} if late_found else {})}
+    return {**newest(found), **({"_history_transcript": True} if found else {}),
+            **({"_late": newest(late_found)} if late_found else {})}
 
 
 def _is_valid_claude_assistant_turn(obj: dict) -> bool:
@@ -574,13 +586,19 @@ def _claude_live_patch(files: list[Path], now_dt=None) -> tuple[dict, datetime |
                         patch["auth"] = auth_entry
                         auth_explicit_ts = explicit_ts is not None
                 else:
-                    for key, win in _patch_windows(event_patch):
+                    for key, win in _patch_windows(event_patch, include_history=True):
                         win.setdefault("observed_at", fallback_time)
                         if win.get("used_pct") is not None:
                             win.setdefault("measured_at", win["observed_at"])
                         win["event_id"] = ev_id
                         previous = _get_window(patch, key)
                         _put_window(patch, key, _merge_window(previous, win))
+                    _take_history_completeness(patch, event_patch, format_timestamp(line_time))
+                    if "_history_plan" in event_patch and (
+                        not patch.get("plan_reported_at") or line_time >= parse_timestamp(patch["plan_reported_at"])
+                    ):
+                        patch["_history_plan"] = event_patch["_history_plan"]
+                        patch["plan_reported_at"] = format_timestamp(line_time)
                     patch.setdefault("warnings", []).extend(event_patch.get("warnings", []))
                     has_allowed = any(win.get("status") == "allowed" for _, win in _patch_windows(event_patch))
                     has_rejected = any(win.get("status") == "rejected" for _, win in _patch_windows(event_patch))
@@ -1056,8 +1074,11 @@ def _read_raw_store(config):
 
 
 def read_store(config, now_dt=None):
-    store, recovered = _read_reconciled_store(config, now_dt=now_dt)
-    if recovered and os.environ.get("AGROUTE_IN_PRE_PLAN") != "1" and _is_writable_dir(config.identity_path.parent):
+    now_dt = now_dt or _now_utc()
+    history = []
+    store, recovered = _read_reconciled_store(config, now_dt=now_dt, history=history)
+    in_hook = os.environ.get("AGROUTE_IN_PRE_PLAN") == "1"
+    if recovered and not in_hook and _is_writable_dir(config.identity_path.parent):
         try:
             with _usage_locked(config):
                 # Re-read after locking so concurrent updates cannot be overwritten.
@@ -1065,14 +1086,20 @@ def read_store(config, now_dt=None):
         except (OSError, StoreWriteError):
             # Passive reads still work when recovery cannot be made durable.
             pass
+    if not in_hook:
+        record_quota_history(config, history, now_dt)
     return store
 
 
 def _read_store_locked(config, now_dt=None):
     """Reconcile passive evidence and retain recovery identities under the usage lock."""
-    store, recovered = _read_reconciled_store(config, now_dt=now_dt)
+    now_dt = now_dt or _now_utc()
+    history = []
+    store, recovered = _read_reconciled_store(config, now_dt=now_dt, history=history)
     if recovered:
         write_store(config, store)
+    if os.environ.get("AGROUTE_IN_PRE_PLAN") != "1":
+        record_quota_history(config, history, now_dt)
     return store
 
 
@@ -1155,7 +1182,7 @@ def _keep_late_limits(name, state, patch, cfg, now_dt):
         known = _get_window(state, key)
         if (_at_limit(win, cfg, now_dt) and counts(win.get("observed_at"), win.get("event_id"), known)
                 and not _at_limit(known, cfg, now_dt)):
-            win = _validate_window(win, f"late.{name}.{key}")
+            win = _validate_window(_without_history_fields(win), f"late.{name}.{key}")
             win["observed_at"] = EPOCH_TIMESTAMP
             if win.get("used_pct") is not None:
                 win["measured_at"] = EPOCH_TIMESTAMP
@@ -1188,8 +1215,12 @@ def _without_future(patch, now_dt):
     """Passive evidence without the parts that are dated later than now. They count when their time has come."""
     result = deepcopy(patch)
     late = _future_keys(result, now_dt)
+    if late or any(_future_keys(win, now_dt) for _, win in _patch_windows(patch)):
+        result.pop(_HISTORY_COMPLETE, None)
+        result.pop(COMPLETE_REPORT, None)
     if "plan_reported_at" in late:
         result.pop("detected_plan", None)
+        result.pop("_history_plan", None)
     for key in late:
         del result[key]
     for key in ("probe", "auth", "session_5h", "weekly_7d", "availability"):
@@ -1209,12 +1240,153 @@ def _window_time(patch):
     return _latest(*(win.get("observed_at") for _, win in _patch_windows(patch)))
 
 
+def _accepted_history_window(previous, incoming):
+    """The evidence accepted by _merge_window, before it inherits any old counters."""
+    old, seen = previous.get("observed_at"), incoming.get("observed_at")
+    event = incoming.get("event_id")
+    return (
+        event not in previous.get("superseded_events", ())
+        and (not old or not seen or parse_timestamp(seen) >= parse_timestamp(old))
+    )
+
+
+def _quota_history_windows(name, windows):
+    for key, win in windows.items():
+        minutes = win.get("window_minutes")
+        if minutes is not None:
+            try:
+                minutes = number(minutes, "window_minutes", positive=True)
+            except AgRouteError:
+                minutes = None
+        if key in ("session_5h", "weekly_7d"):
+            pool, window = ("gemini" if name == "agy" else "shared"), key
+        elif key.startswith("_history_tiers."):
+            _, window, pool = key.split(".", 2)
+        elif key.startswith("tiers."):
+            pool = key.removeprefix("tiers.")
+            pool, window = _bucket_identity(pool)
+            if not window and any(windows.get(f"{key}-{suffix}") == win for suffix in ("5h", "weekly")):
+                continue  # Adapters also expose a bare alias of a named window.
+        else:
+            continue
+        if not window:
+            # Resolve an unstated duration against the login's history inside the write transaction.
+            window = None if minutes is None else ("session_5h" if minutes <= 360 else "weekly_7d")
+        if win.get("_history_alias") or quota_history_label(pool) is None:
+            continue
+        if win.get("status") == "invalid" or (not _window_has_evidence(win) and minutes is None):
+            continue
+        yield pool, window, win, minutes
+
+
+def _quota_history_report(config, name, state, patch, accepted, source, now_dt, *, plan_accepted=True):
+    from .config import FREE_PLAN, normalize_plan_slug
+
+    plan_at = patch.get("plan_reported_at")
+    reported = quota_history_label(patch.get("_history_plan", patch.get("detected_plan")))
+    names_plan = "_history_plan" in patch or patch.get("detected_plan") is not None
+    state_plan_at = state.get("plan_reported_at")
+    older_than_state_plan = (
+        plan_at and state_plan_at and state_plan_at != EPOCH_TIMESTAMP
+        and parse_timestamp(state_plan_at) <= now_dt
+        and parse_timestamp(plan_at) < parse_timestamp(state_plan_at)
+    )
+    plan_unusable = not plan_accepted or older_than_state_plan or (
+        plan_at and (plan_at == EPOCH_TIMESTAMP or parse_timestamp(plan_at) > now_dt)
+    )
+    if plan_unusable:
+        reported = None
+        names_plan = False
+    configured = config.agents[name].get("plan")
+    detected = state.get("detected_plan")
+    if plan_unusable or state.get("plan_reported_at") and (
+        state["plan_reported_at"] == EPOCH_TIMESTAMP or parse_timestamp(state["plan_reported_at"]) > now_dt
+    ):
+        detected = None
+    used = quota_history_label(
+        FREE_PLAN if detected == FREE_PLAN else normalize_plan_slug(name, detected if configured == "auto" else configured)
+    )
+    readings = {}
+    for pool, window, win, minutes in _quota_history_windows(name, accepted):
+        # A Claude allowance can carry forward the old counter for routing.
+        # The new reading only reports availability and an optional reset.
+        used_pct = None if "_history_status_reset_at" in win else win.get("_history_used_pct", win.get("used_pct"))
+        reset_at = win.get("_history_status_reset_at", win.get("reset_at"))
+        status = win.get("status")
+        clock = (win.get("measured_at") if used_pct is not None else None) or win.get("observed_at")
+        if not clock or clock == EPOCH_TIMESTAMP or _future_keys(win, now_dt):
+            continue
+        measured = parse_timestamp(clock)
+        readings[pool, window] = QuotaReading(
+            pool, window, measured, minutes, used_pct, reset_at,
+            source="status_line" if source == "ingest" and win.get("_history_source") == "status_line" else None,
+            rate_limited=(status == "rejected") if status in ("rejected", "allowed") else None,
+            window_reported=quota_history_label(win.get("_history_window")),
+        )
+    report_clock = _latest(patch.get("updated_at"), plan_at, _window_time(patch))
+    measured = parse_timestamp(report_clock) if report_clock else now_dt
+    complete_clock = patch.get("_history_complete_at")
+    complete_at = parse_timestamp(complete_clock) if complete_clock else measured
+    reported_windows = dict(_patch_windows(patch, include_history=True))
+    coverage = QuotaCoverage() if patch.get(COMPLETE_REPORT) else patch.get(_HISTORY_COMPLETE)
+    complete = (
+        coverage
+        and complete_at <= now_dt
+        and not any(
+            _future_keys(win, now_dt) or win.get("status") == "invalid"
+            for win in reported_windows.values()
+        )
+    )
+    if names_plan and not plan_unusable and not any(_quota_history_windows(name, reported_windows)) and (
+        parse_timestamp(EPOCH_TIMESTAMP) < measured <= now_dt
+    ):
+        readings[None, None] = QuotaReading(None, None, measured, present=None)
+    availability = accepted.get("availability", {})
+    if (name == "codex" or source == "set") and availability.get("status") in ("allowed", "rejected"):
+        observed = availability.get("observed_at")
+        if observed and observed != EPOCH_TIMESTAMP and not _future_keys(availability, now_dt):
+            readings[None, None] = QuotaReading(
+                None, None, parse_timestamp(observed), reset_at=availability.get("reset_at"), present=None,
+                rate_limited=availability["status"] == "rejected",
+            )
+    elif source == "set" and ("rate_limited" in patch or "cooldown_until" in patch):
+        readings[None, None] = QuotaReading(
+            None, None, now_dt, reset_at=state["cooldown_until"], present=None, rate_limited=state["rate_limited"],
+        )
+    if readings or complete:
+        if complete_clock:
+            # A combined transcript can retain windows from before its last full
+            # report. Only that report and later evidence describe its current set.
+            reported_windows = {
+                key: win for key, win in reported_windows.items()
+                if win.get("observed_at") and parse_timestamp(win["observed_at"]) >= complete_at
+            }
+        reported_series = tuple((pool, window) for pool, window, _, _ in _quota_history_windows(name, reported_windows))
+        if name == "codex" and "session_5h" in reported_windows and "session_5h" not in accepted:
+            # A dated removal refused by the live session clock must not
+            # retire a history row, even if a previous history write was lost.
+            reported_series += (("shared", "session_5h"),)
+        return QuotaReport(
+            name, _agent_login_key(name), reported, used, source, min(complete_at if complete else measured, now_dt),
+            tuple(readings.values()), coverage if complete else None,
+            reported_series=reported_series,
+        )
+
+
+def _take_history_completeness(patch, event, observed):
+    if marker := event.get(_HISTORY_COMPLETE):
+        known = patch.get("_history_complete_at")
+        if not (observed and known and parse_timestamp(observed) < parse_timestamp(known)):
+            patch[_HISTORY_COMPLETE] = marker
+            patch["_history_complete_at"] = observed
+
+
 def _take_plan_report(state, plan, reported_at, *, passive=False, probed=False):
     """Take over the plan of a report, unless the state already has a newer one. `passive` also leaves an equal one."""
     from .config import FREE_PLAN, stored_plan
 
     if plan is None:
-        return
+        return True
     # A state of an older release has no time for its plan. The plan is then as old as the last evidence.
     known = state.get("plan_reported_at")
     if known is None and (state["detected_plan"] is not None or plan == FREE_PLAN):
@@ -1223,12 +1395,13 @@ def _take_plan_report(state, plan, reported_at, *, passive=False, probed=False):
         known = _order_time(state, known)
     if known is not None:
         if reported_at is None or parse_timestamp(reported_at) < parse_timestamp(known):
-            return
+            return False
         if passive and parse_timestamp(reported_at) == parse_timestamp(known):
-            return
+            return False
     state["detected_plan"], state["plan_reported_at"] = stored_plan(state["detected_plan"], plan), reported_at
     if plan == FREE_PLAN:  # it can come without a window
         state["updated_at"] = _latest(state["updated_at"], reported_at)
+    return True
 
 
 def _take_passive_plan(state, patch):
@@ -1237,14 +1410,14 @@ def _take_passive_plan(state, patch):
 
     plan, reported_at = patch.get("detected_plan"), patch.get("plan_reported_at")
     if reported_at is None and plan == FREE_PLAN:
-        return
+        return False
     if plan is None and reported_at is not None:
         plan = OTHER_PLAN
-    _take_plan_report(state, plan, reported_at or _window_time(patch), passive=True)
+    return _take_plan_report(state, plan, reported_at or _window_time(patch), passive=True)
 
 
-def _read_reconciled_store(config, raw_store=None, *, now_dt=None):
-    """Read passive evidence without writes and report newly retired refusal identities."""
+def _read_reconciled_store(config, raw_store=None, *, now_dt=None, history):
+    """Reconcile passive evidence and stage accepted transcript readings."""
     now_dt = now_dt or _now_utc()
     store = _read_raw_store(config) if raw_store is None else deepcopy(raw_store)
     stored_claude = deepcopy(store["agents"]["claude"])
@@ -1285,8 +1458,18 @@ def _read_reconciled_store(config, raw_store=None, *, now_dt=None):
                         )
                     ):
                         ag["auth"] = cached_auth
-            for key, win in _patch_windows(patch):
-                _put_window(ag, key, _merge_window(_get_window(ag, key), win))
+            accepted = {}
+            for key, win in _patch_windows(patch, include_history=True):
+                previous = _get_window(ag, key)
+                if route := win.get("_history_route"):
+                    # A probe can retire a transcript line. Only the line ID is
+                    # shared with the route. History compares clocks per pool.
+                    if win.get("event_id") in _get_window(ag, route).get("superseded_events", ()):
+                        continue
+                if _accepted_history_window(previous, win):
+                    accepted[key] = win
+                if not key.startswith("_history_tiers."):
+                    _put_window(ag, key, _merge_window(previous, _without_history_fields(win)))
             _reconcile_claude_access(ag)
             if isinstance(patch.get("auth"), dict) and patch["auth"].get("status"):
                 t_auth = _validate_auth(patch["auth"], "discovered.claude.auth")
@@ -1309,6 +1492,8 @@ def _read_reconciled_store(config, raw_store=None, *, now_dt=None):
                         )[-256:]
                     ag["auth"] = merged_auth
             _take_passive_plan(ag, cached)
+            if report := _quota_history_report(config, name, ag, patch, accepted, "transcript", now_dt):
+                history.append(report)
             times = [win["observed_at"] for _, win in _patch_windows(ag) if win.get("observed_at")]
             if times:
                 ag["updated_at"] = max(times + ([ag["updated_at"]] if ag["updated_at"] else []), key=parse_timestamp)
@@ -1329,8 +1514,9 @@ def _read_reconciled_store(config, raw_store=None, *, now_dt=None):
             if name == "codex":
                 _migrate_codex_limit(patch)
             patch = _without_replaced(ag, patch, cfg, now_dt)
+            accepted = {}
             for key, win in _patch_windows(patch):
-                validated = _validate_window(win, f"discovered.{name}.{key}")
+                validated = _validate_window(_without_history_fields(win), f"discovered.{name}.{key}")
                 previous = _get_window(ag, key)
                 prev_obs = previous.get("observed_at")
                 new_obs = validated.get("observed_at")
@@ -1338,6 +1524,8 @@ def _read_reconciled_store(config, raw_store=None, *, now_dt=None):
                     continue
                 if prev_obs and new_obs and parse_timestamp(new_obs) <= parse_timestamp(prev_obs):
                     continue
+                if _accepted_history_window(previous, validated):
+                    accepted[key] = win
                 _put_window(ag, key, _merge_window(previous, validated))
                 if ag["source"] is None:
                     ag["source"] = "discovered"
@@ -1346,7 +1534,12 @@ def _read_reconciled_store(config, raw_store=None, *, now_dt=None):
                     ag["rate_limited"] = bool(patch["rate_limited"])
                 if "cooldown_until" in patch and ag["cooldown_until"] is None:
                     ag["cooldown_until"] = patch["cooldown_until"]
-            _take_passive_plan(ag, patch)
+            plan_accepted = _take_passive_plan(ag, patch)
+            if patch.get("_history_transcript"):
+                if report := _quota_history_report(
+                    config, name, ag, patch, accepted, "transcript", now_dt, plan_accepted=plan_accepted,
+                ):
+                    history.append(report)
         for patch in late:
             _keep_late_limits(name, ag, patch, cfg, now_dt)
         times = [win["observed_at"] for _, win in _patch_windows(ag) if win.get("observed_at")]
@@ -1397,10 +1590,15 @@ def write_store(config, store):
     return validated
 
 
-def _patch_windows(patch):
+def _patch_windows(patch, *, include_history=False):
     for key in ("session_5h", "weekly_7d", "availability"):
         if isinstance(patch.get(key), dict):
             yield key, patch[key]
+    # Check each original pool against the prior evidence before updating
+    # a routing alias that may be shared by several pools in this report.
+    if include_history:
+        for key, win in patch.get("_history_tiers", {}).items():
+            yield "_history_tiers." + key, win
     for container in ("tiers", "scope_availability"):
         for key, win in patch.get(container, {}).items():
             yield container + "." + key, win
@@ -1465,6 +1663,12 @@ def _merge_window(previous, incoming):
             or (incoming.get("used_pct") is not None and float(incoming["used_pct"]) > 0.0)
         ):
             result["status"] = "reported"
+        if any(incoming.get(key) is not None for key in ("used_pct", "reset_at", "window_minutes")):
+            for key in _HISTORY_WINDOW_FIELDS:
+                if key in incoming:
+                    result[key] = incoming[key]
+                else:
+                    result.pop(key, None)
     superseded = list(dict.fromkeys(ignored + incoming.get("superseded_events", [])))
     if previous.get("event_id") and previous.get("event_id") != incoming.get("event_id"):
         superseded.append(previous["event_id"])
@@ -2037,7 +2241,8 @@ class PendingUsageRefresh:
 
     def __init__(self, config, now_dt=None):
         self.baseline = _read_raw_store(config)
-        self.store, self.dirty = _read_reconciled_store(config, self.baseline, now_dt=now_dt)
+        self.history = []
+        self.store, self.dirty = _read_reconciled_store(config, self.baseline, now_dt=now_dt, history=self.history)
         self.reservations = read_reservations(config)
         self.probes = []
         self.cache_agents = set()
@@ -2049,7 +2254,8 @@ class PendingUsageRefresh:
         if self.has_updates:
             return
         self.baseline = _read_raw_store(config)
-        self.store, self.dirty = _read_reconciled_store(config, self.baseline, now_dt=now_dt)
+        self.history.clear()
+        self.store, self.dirty = _read_reconciled_store(config, self.baseline, now_dt=now_dt, history=self.history)
         self.reservations = read_reservations(config)
 
     def commit_locked(self, config, now_dt):
@@ -2065,6 +2271,7 @@ class PendingUsageRefresh:
                 _release_reservations_for_patch(config, name, patch)
             for name in self.cache_agents:
                 _write_shared_probe_cache(name, self.store["agents"][name])
+        record_quota_history(config, self.history, now_dt)
         for name in self.targets:
             record_usage_calibration_snapshot(config, name, self.store["agents"][name], now_dt)
 
@@ -2872,16 +3079,40 @@ def resolve_model_quota(
     return _result(True, None)
 
 
-def _extract_window_dict(obj, where):
+def _extract_window_minutes(obj, where, *, strict=False):
+    raw = obj.get("window_minutes", obj.get("windowDurationMins"))
+    if raw is not None:
+        try:
+            return number(raw, f"{where}.window_minutes", positive=True)
+        except AgRouteError:
+            if strict:
+                raise
+    return None
+
+
+def _history_used_pct(remaining, *, fraction=False):
+    # Subtract in decimal units before converting to a float. Subtracting
+    # nearly equal floats can lose most of the digits of a small counter.
+    return float(100 - Fraction(str(remaining)) * (100 if fraction else 1))
+
+
+def _extract_window_dict(obj, where, *, strict_duration=False):
     table(obj, where)
+    result = {}
     used = obj.get("used_pct", obj.get("used_percent", obj.get("usedPercent", obj.get("percent"))))
     if used is None and "remaining_pct" in obj and obj["remaining_pct"] is not None:
-        used = 100.0 - percentage(obj["remaining_pct"], f"{where}.remaining_pct")
+        remaining = percentage(obj["remaining_pct"], f"{where}.remaining_pct")
+        used = 100.0 - remaining
+        result["_history_used_pct"] = _history_used_pct(remaining)
     elif used is None and "remaining_percent" in obj and obj["remaining_percent"] is not None:
-        used = 100.0 - percentage(obj["remaining_percent"], f"{where}.remaining_percent")
+        remaining = percentage(obj["remaining_percent"], f"{where}.remaining_percent")
+        used = 100.0 - remaining
+        result["_history_used_pct"] = _history_used_pct(remaining)
     elif used is None and "remaining_fraction" in obj and obj["remaining_fraction"] is not None:
-        rem_frac = percentage(float(obj["remaining_fraction"]) * 100.0, f"{where}.remaining_fraction")
-        used = round(100.0 - rem_frac, 2)
+        frac = float(obj["remaining_fraction"])
+        rem_pct = percentage(frac * 100.0, f"{where}.remaining_fraction")
+        used = round(100.0 - rem_pct, 2)
+        result["_history_used_pct"] = _history_used_pct(frac, fraction=True)
     elif used is None and "utilization" in obj and obj["utilization"] is not None:
         util = percentage(obj["utilization"], f"{where}.utilization")
         if util == 0:
@@ -2896,7 +3127,11 @@ def _extract_window_dict(obj, where):
         used = percentage(used, f"{where}.used_pct")
     reset_raw = obj.get("reset_at", obj.get("resets_at", obj.get("resetsAt", obj.get("reset_time"))))
     reset_at = format_timestamp(parse_timestamp(reset_raw, f"{where}.reset_at")) if reset_raw is not None else None
-    result = {"used_pct": used, "reset_at": reset_at}
+    result.update(used_pct=used, reset_at=reset_at)
+    if (minutes := _extract_window_minutes(obj, where, strict=strict_duration)) is not None:
+        result["window_minutes"] = minutes
+    if "window" in obj:
+        result["_history_window"] = quota_history_label(obj["window"])
     for key in ("observed_at", "measured_at"):
         if obj.get(key) is not None:
             result[key] = format_timestamp(parse_timestamp(obj[key], f"{where}.{key}"))
@@ -2931,20 +3166,24 @@ def _apply_rate_limits_dict(rl_obj, patch, where="rate_limits"):
         canonical = reported_plan_slug("codex", raw_plan_type)
         if canonical is not None:
             patch["detected_plan"] = newer_plan(patch.get("detected_plan"), canonical)
+            patch["_history_plan"] = quota_history_label(raw_plan_type)
             changed = canonical == FREE_PLAN  # evidence also without any quota window
     for slot in ("primary", "secondary", "session_5h", "weekly_7d"):
         if slot in rl_obj and isinstance(rl_obj[slot], dict):
             sub = rl_obj[slot]
-            win = _extract_window_dict(sub, f"{where}.{slot}")
-            win_mins = sub.get("window_minutes", sub.get("windowDurationMins"))
-            if win_mins is not None:
-                win_mins = number(win_mins, f"{where}.{slot}.window_minutes", positive=True)
+            win = _extract_window_dict(sub, f"{where}.{slot}", strict_duration=True)
+            win.setdefault("_history_window", slot)
+            win_mins = win.get("window_minutes")
             if slot == "session_5h" or (slot == "primary" and (win_mins is None or win_mins <= 360)):
                 patch["session_5h"] = win
                 changed = True
             elif slot == "weekly_7d" or slot == "secondary" or (win_mins is not None and win_mins > 360):
                 patch["weekly_7d"] = win
                 changed = True
+    # Only an explicit pair of shared slots can attest to a missing window.
+    # A complete account-wide RPC map has its own coverage rule.
+    if changed and "primary" in rl_obj and "secondary" in rl_obj and _complete_limit_slots(rl_obj, allow_empty=True):
+        patch[_HISTORY_COMPLETE] = QuotaCoverage(only=("shared",))
     if "rate_limited" in rl_obj and rl_obj["rate_limited"] is not None:
         patch["rate_limited"] = boolean(rl_obj["rate_limited"], f"{where}.rate_limited")
         changed = True
@@ -2978,12 +3217,25 @@ _WINDOW_RAW_KEYS = (
 )
 
 
+def _complete_limit_slots(limits, *, allow_empty=False):
+    """Only a recognized plan report can explicitly clear all shared slots."""
+    if not isinstance(limits, dict):
+        return False
+    slots = [limits[key] for key in ("primary", "secondary") if key in limits]
+    if not slots or (not allow_empty and all(slot is None for slot in slots)):
+        return False
+    return all(
+        slot is None or isinstance(slot, dict) and any(slot.get(key) is not None for key in _WINDOW_RAW_KEYS)
+        for slot in slots
+    )
+
+
 def _normalize_agy_window(win: dict, where: str) -> dict:
     """Translate Antigravity's epoch+100% sentinel to `status='not_started'`, refusing epoch+<100%."""
     if win.get("reset_at") == EPOCH_TIMESTAMP:
         if win.get("used_pct") is not None and abs(float(win["used_pct"])) <= 1e-9:
             out = {"used_pct": 0.0, "reset_at": None, "status": "not_started"}
-            for key in ("observed_at", "measured_at"):
+            for key in ("observed_at", "measured_at", "window_minutes"):
                 if key in win:
                     out[key] = win[key]
             return out
@@ -2998,21 +3250,45 @@ def _normalize_agy_window(win: dict, where: str) -> dict:
     return win
 
 
+def _routing_tier(key):
+    return re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", key) is not None
+
+
+def _history_tier(patch, pool, window, win, *, route=None):
+    """Keep a provider reading before routing aliases collide, and return its routing-only copy."""
+    if quota_history_label(pool) is not None:
+        tiers = patch.setdefault("_history_tiers", {})
+        key = f"{window or ''}.{pool}"
+        reading = {**win, "_history_route": route} if route else win
+        tiers[key] = _merge_window(tiers[key], reading) if key in tiers else reading
+    return {**win, "_history_alias": True}
+
+
+def _bucket_identity(value):
+    if isinstance(value, str):
+        for suffix, window in (("-5h", "session_5h"), ("-weekly", "weekly_7d")):
+            if value.lower().endswith(suffix):
+                return value[:-len(suffix)], window
+    return value, None
+
+
+def _agy_window_slot(window):
+    if window in ("5h", "session_5h", "five_hour", "five hour"):
+        return "session_5h"
+    if window in ("weekly", "7d", "weekly_7d", "7-day"):
+        return "weekly_7d"
+
+
 def _put_agy_group_window(patch: dict, grp_name: str, bid: str, window: str, win: dict) -> None:
     """Write a normalized or invalid Antigravity bucket window into its matching tier slots."""
     tiers = patch.setdefault("tiers", {})
     is_invalid = win.get("status") == "invalid"
-    if bid:
+    if _routing_tier(bid):
         tiers[bid] = win
     is_3p = bid.startswith("3p-") or "claude" in grp_name or "gpt" in grp_name
     is_argon = "argon" in bid or "argon" in grp_name
-    win_slots = (
-        ("5h",)
-        if window in ("5h", "session_5h", "five_hour", "five hour")
-        else ("weekly",)
-        if window in ("weekly", "7d", "weekly_7d", "7-day")
-        else ("5h", "weekly")
-    )
+    canonical = _agy_window_slot(window)
+    win_slots = ("5h",) if canonical == "session_5h" else ("weekly",) if canonical else ("5h", "weekly")
     if is_3p:
         for slot in win_slots:
             tiers[f"3p-{slot}"] = win
@@ -3035,10 +3311,9 @@ def _put_agy_group_window(patch: dict, grp_name: str, bid: str, window: str, win
         for tok in re.split(r"[-_.\s]+", grp_name):
             if len(tok) >= 3 and tok not in ("models", "model", "limit", "weekly", "hour", "five", "and"):
                 for slot in win_slots:
-                    if slot == "5h":
-                        tiers[f"{tok}-5h"] = win
-                    else:
-                        tiers[f"{tok}-weekly"] = win
+                    if _routing_tier(f"{tok}-{slot}"):
+                        tiers[f"{tok}-{slot}"] = win
+                    if slot == "weekly" and _routing_tier(tok):
                         tiers[tok] = win
 
 
@@ -3101,6 +3376,9 @@ def _apply_agy_usage_command(cmd_data: dict, patch: dict, *, successful: bool = 
                 continue
             changed = True
             saw_valid = True
+            pool, slot = _bucket_identity(bkt.get("id") or grp.get("name"))
+            win["_history_window"] = quota_history_label(bkt.get("window"))
+            win = _history_tier(patch, pool, _agy_window_slot(window) or slot, win)
             _put_agy_group_window(patch, grp_name, bid, window, win)
     if saw_valid:
         patch.setdefault("rate_limited", False)
@@ -3165,7 +3443,10 @@ def _apply_agy_usage_response(raw_text: str, patch: dict, *, successful: bool = 
             pct_val = percentage(float(pct_raw[:-1]), f"{where}.percentage")
             used_pct = round(100.0 - pct_val, 6) if direction == "remaining" else pct_val
             reset_iso = format_timestamp(parse_timestamp(reset_raw, f"{where}.reset_at"))
-            win = _normalize_agy_window({"used_pct": used_pct, "reset_at": reset_iso}, where)
+            win = {"used_pct": used_pct, "reset_at": reset_iso}
+            if direction == "remaining":
+                win["_history_used_pct"] = _history_used_pct(pct_val)
+            win = _normalize_agy_window(win, where)
         except (AgRouteError, TypeError, ValueError) as exc:
             complete = False
             _warn(patch, f"agy usage row skipped: {exc}")
@@ -3180,6 +3461,8 @@ def _apply_agy_usage_response(raw_text: str, patch: dict, *, successful: bool = 
             continue
         changed = True
         saw_valid = True
+        win["_history_window"] = quota_history_label(m.group("window"))
+        win = _history_tier(patch, m.group("group"), _agy_window_slot(window), win)
         _put_agy_group_window(patch, grp_name, "", window, win)
     if saw_valid:
         patch.setdefault("rate_limited", False)
@@ -3188,7 +3471,7 @@ def _apply_agy_usage_response(raw_text: str, patch: dict, *, successful: bool = 
     return changed
 
 
-def _claude_scope(scope):
+def _claude_scope_label(scope):
     if scope is None or scope == "":
         return None
     if isinstance(scope, dict):
@@ -3205,31 +3488,52 @@ def _claude_scope(scope):
         scope = model + ("-" + surface if surface and surface.strip() else "")
     if not isinstance(scope, str):
         raise AgRouteError("claude scope: expected a model name or structured scope")
-    slug = re.sub(r"[^a-z0-9_-]+", "-", scope.lower()).strip("-_")
+    return scope
+
+
+def _claude_scope(scope):
+    label = _claude_scope_label(scope)
+    if label is None:
+        return None
+    slug = re.sub(r"[^a-z0-9_-]+", "-", label.lower()).strip("-_")
     text(slug, "claude scope", label=True, max_length=57)
     return slug
 
 
 def _claude_window_type(kind, group=""):
-    kind, group = str(kind or "").lower(), str(group or "").lower()
+    raw_kind = str(kind or "")
+    kind, group = raw_kind.lower(), str(group or "").lower()
     if kind in ("session", "five_hour", "session_5h", "5h") or group == "session":
         return "session_5h", None
     if kind in ("weekly_all", "weekly", "seven_day", "weekly_7d", "7d") or group == "weekly":
         return "weekly_7d", None
     for prefix in ("weekly_", "seven_day_", "five_hour_"):
         if kind.startswith(prefix):
-            return ("session_5h" if prefix == "five_hour_" else "weekly_7d"), _claude_scope(kind[len(prefix):])
+            return ("session_5h" if prefix == "five_hour_" else "weekly_7d"), raw_kind[len(prefix):]
     raise AgRouteError(f"claude limit: unrecognized window {kind!r}")
 
 
 def _claude_put(patch, kind, scope, win, group=""):
     slot, inferred_scope = _claude_window_type(kind, group)
-    scope_key = _claude_scope(scope) or inferred_scope
-    if scope_key:
+    # Routing recognizes normalized aliases. History retains the provider's label
+    # only if the original text itself is a valid label.
+    scope_label = _claude_scope_label(scope) or inferred_scope
+    win["_history_window"] = quota_history_label(kind if kind is not None else group)
+    if scope_label:
+        try:
+            scope_key = _claude_scope(scope_label)
+        except AgRouteError:
+            if quota_history_label(scope_label) is None:
+                raise
+            _history_tier(patch, scope_label, slot, win)
+            return  # A valid label can exceed the routing scope limit.
         suffix = "5h" if slot == "session_5h" else "weekly"
+        scoped_slot = f"{scope_key}-{suffix}"
+        # The scoped routing window owns the transcript events retired by a probe.
+        win = _history_tier(patch, scope_label, slot, win, route="tiers." + scoped_slot)
         tiers = patch.setdefault("tiers", {})
         # Keep the legacy bare tier alias while reconciling availability by window.
-        for key in (scope_key, f"{scope_key}-{suffix}"):
+        for key in (scope_key, scoped_slot):
             tiers[key] = _merge_window(tiers.get(key, _empty_window()), win)
     else:
         patch[slot] = _merge_window(patch.get(slot, _empty_window()), win)
@@ -3242,6 +3546,8 @@ def _claude_evidence(item, timestamp=None, event_id=None):
         win["status"] = "rejected"
     elif status in ("allowed", "accepted"):
         win["status"] = "allowed"
+        if win["used_pct"] is None:
+            win["_history_status_reset_at"] = win["reset_at"]
     elif win["used_pct"] is not None:
         win["status"] = "reported"
     if timestamp is not None:
@@ -3270,6 +3576,8 @@ def _apply_claude_usage_report(report, patch, timestamp=None):
             changed = True
         except (AgRouteError, TypeError, ValueError) as exc:
             _warn(patch, f"claude limits[{index}] skipped: {exc}")
+    if changed and not patch.get("warnings"):
+        patch[_HISTORY_COMPLETE] = QuotaCoverage()
     return changed
 
 
@@ -3322,6 +3630,7 @@ def _apply_agy_status_line(obj: dict, patch: dict) -> bool:
         canonical = reported_plan_slug("agy", raw_plan)
         if canonical is not None:
             patch["detected_plan"] = canonical
+            patch["_history_plan"] = quota_history_label(raw_plan)
     quota_obj = obj.get("quota")
     if not isinstance(quota_obj, dict) or not quota_obj:
         return False
@@ -3338,7 +3647,8 @@ def _apply_agy_status_line(obj: dict, patch: dict) -> bool:
             complete = False
             err = f"agy.quota.{bid}: malformed bucket entry"
             _warn(patch, f"agy statusLine bucket {bid} skipped: {err}")
-            tiers[bid] = {"used_pct": None, "reset_at": None, "status": "invalid", "error": err}
+            if _routing_tier(bid):
+                tiers[bid] = {"used_pct": None, "reset_at": None, "status": "invalid", "error": err}
             changed = True
             continue
         if all(bkt.get(k) is None for k in _WINDOW_RAW_KEYS):
@@ -3356,6 +3666,9 @@ def _apply_agy_status_line(obj: dict, patch: dict) -> bool:
                     else None
                 )
                 win = {"used_pct": used_pct, "reset_at": reset_at}
+                win["_history_used_pct"] = _history_used_pct(frac, fraction=True)
+                if (minutes := _extract_window_minutes(bkt, f"agy.quota.{bid}")) is not None:
+                    win["window_minutes"] = minutes
                 for key in ("observed_at", "measured_at"):
                     if bkt.get(key) is not None:
                         win[key] = format_timestamp(parse_timestamp(bkt[key], f"agy.quota.{bid}.{key}"))
@@ -3365,7 +3678,8 @@ def _apply_agy_status_line(obj: dict, patch: dict) -> bool:
         except (AgRouteError, TypeError, ValueError) as exc:
             complete = False
             _warn(patch, f"agy statusLine bucket {bid} skipped: {exc}")
-            tiers[bid] = {"used_pct": None, "reset_at": None, "status": "invalid", "error": str(exc)}
+            if _routing_tier(bid):
+                tiers[bid] = {"used_pct": None, "reset_at": None, "status": "invalid", "error": str(exc)}
             changed = True
             continue
         if win["used_pct"] is None and win["reset_at"] is None and win.get("status") != "not_started":
@@ -3373,7 +3687,12 @@ def _apply_agy_status_line(obj: dict, patch: dict) -> bool:
             continue
         changed = True
         saw_valid = True
-        tiers[bid] = win
+        win["_history_source"] = "status_line"
+        pool, slot = _bucket_identity(raw_bid)
+        win["_history_window"] = quota_history_label(bkt.get("window"))
+        win = _history_tier(patch, pool, slot or _agy_window_slot(str(bkt.get("window")).lower()), win)
+        if _routing_tier(bid):
+            tiers[bid] = win
         if bid == "gemini-5h":
             patch["session_5h"] = win
         elif bid == "gemini-weekly":
@@ -3406,6 +3725,21 @@ def _extract_claude_detected_plan(obj: dict) -> str | None:
     if OTHER_PLAN in plans:
         return OTHER_PLAN
     return FREE_PLAN if plans and method == "claude.ai" else None
+
+
+def _claude_plan_report(obj):
+    from .config import reported_plan_slug
+
+    detected = _extract_claude_detected_plan(obj)
+    if detected is None:
+        return {}
+    report = {"detected_plan": detected}
+    for key in ("planTier", "subscriptionType"):
+        value = obj.get(key)
+        if reported_plan_slug("claude", value) == detected:
+            report["_history_plan"] = quota_history_label(value)
+            break
+    return report
 
 
 _AUTH_ERROR_PHRASES = (
@@ -3614,15 +3948,20 @@ def _parse_json_events(raw_text, patch, *, agent=None, now_dt=None, claude_logge
             observed = format_timestamp(parse_timestamp(observed, "usage event timestamp"))
             last_observed = observed
         known_at = patch.get("plan_reported_at")
-        if event_patch.get("detected_plan") and not (
+        if (event_patch.get("detected_plan") or "_history_plan" in event_patch) and not (
             observed and known_at and parse_timestamp(observed) < parse_timestamp(known_at)
         ):
             from .config import newer_plan
-            patch["detected_plan"] = newer_plan(patch.get("detected_plan"), event_patch["detected_plan"])
+            if event_patch.get("detected_plan"):
+                patch["detected_plan"] = newer_plan(patch.get("detected_plan"), event_patch["detected_plan"])
             patch["plan_reported_at"] = observed
+            if "_history_plan" in event_patch:
+                patch["_history_plan"] = event_patch["_history_plan"]
+            else:
+                patch.pop("_history_plan", None)
         if observed is not None:
             if recognized:
-                for _, win in _patch_windows(event_patch):
+                for _, win in _patch_windows(event_patch, include_history=True):
                     win.setdefault("observed_at", observed)
                     if win.get("used_pct") is not None:
                         win.setdefault("measured_at", win["observed_at"])
@@ -3638,7 +3977,7 @@ def _parse_json_events(raw_text, patch, *, agent=None, now_dt=None, claude_logge
                 null_time = parse_timestamp(observed)
                 if latest_timed_null is None or null_time > latest_timed_null:
                     latest_timed_null = null_time
-        for key, win in _patch_windows(event_patch):
+        for key, win in _patch_windows(event_patch, include_history=True):
             _put_window(patch, key, _merge_window(_get_window(patch, key), win))
         if "auth" in event_patch:
             auth_entry = deepcopy(event_patch["auth"])
@@ -3680,6 +4019,7 @@ def _parse_json_events(raw_text, patch, *, agent=None, now_dt=None, claude_logge
             patch.setdefault("warnings", []).extend(event_patch["warnings"])
         if event_patch.get(COMPLETE_REPORT):
             patch[COMPLETE_REPORT] = True
+        _take_history_completeness(patch, event_patch, observed)
 
     if agent == "claude" and not patch.get("availability", {}).get("error"):
         refusal = _claude_billing_refusal("\n".join(plain_lines))
@@ -3723,6 +4063,24 @@ def _parse_json_events(raw_text, patch, *, agent=None, now_dt=None, claude_logge
     return changed
 
 
+def _add_codex_pool(patch, tiers, raw_pool, lid, limits):
+    slug = re.sub(r"[^a-z0-9_-]+", "-", str(raw_pool).strip().lower()).strip("-_") or str(lid).strip().lower()
+    for window, suffix in (("session_5h", "-5h"), ("weekly_7d", "-weekly")):
+        if window not in limits:
+            continue
+        win = _history_tier(patch, raw_pool, window, limits[window])
+        if not _routing_tier(slug):
+            continue
+        # The aliases supply routing evidence only. Never truncate a slug
+        # to fit a suffix, since that could select a different pool.
+        if len(slug + suffix) <= 64:
+            tiers[slug + suffix] = win
+        if window == "weekly_7d":
+            tiers[slug] = win
+        else:
+            tiers.setdefault(slug, win)
+
+
 def _parse_json_object(obj, patch, *, agent=None, now_dt=None):
     """Normalize one external event before combining independent observations."""
     changed = False
@@ -3757,23 +4115,32 @@ def _parse_json_object(obj, patch, *, agent=None, now_dt=None):
         by_id = rpc_res.get("rateLimitsByLimitId")
         if isinstance(by_id, dict):
             tiers = patch.setdefault("tiers", {})
+            paired = set(patch[_HISTORY_COMPLETE].only or ()) if _HISTORY_COMPLETE in patch else set()
+            sparse = set()
             for lid, lobj in by_id.items():
                 if not isinstance(lobj, dict):
                     continue
+                raw_pool = "shared" if lid == "codex" else lobj.get("normalModelSlug") or lobj.get("limitName") or lid
+                if pool := quota_history_label(raw_pool):
+                    if "primary" in lobj and "secondary" in lobj and _complete_limit_slots(lobj, allow_empty=True):
+                        paired.add(pool)
+                    else:
+                        sparse.add(pool)
                 if lid == "codex":
                     if _apply_rate_limits_dict(lobj, patch, "result.rateLimitsByLimitId.codex"):
                         changed = True
                     continue
                 sub_patch: dict = {}
                 if _apply_rate_limits_dict(lobj, sub_patch, f"result.rateLimitsByLimitId.{lid}"):
-                    slug = str(lobj.get("normalModelSlug") or lobj.get("limitName") or lid).strip().lower()
-                    if "session_5h" in sub_patch:
-                        tiers[f"{slug}-5h"] = sub_patch["session_5h"]
-                        tiers.setdefault(slug, sub_patch["session_5h"])
-                    if "weekly_7d" in sub_patch:
-                        tiers[f"{slug}-weekly"] = sub_patch["weekly_7d"]
-                        tiers[slug] = sub_patch["weekly_7d"]
+                    _add_codex_pool(patch, tiers, raw_pool, lid, sub_patch)
                     changed = True
+            # An intact RPC lists all pools, but each pool may still omit a
+            # slot. Only an explicit pair can retire a present pool's window.
+            if agent == "codex":
+                if "codex" in by_id and all(_complete_limit_slots(item) for item in by_id.values()):
+                    patch[_HISTORY_COMPLETE] = QuotaCoverage(exclude=tuple(sparse - paired))
+                elif paired:
+                    patch[_HISTORY_COMPLETE] = QuotaCoverage(only=tuple(paired))
         if agent == "codex" and isinstance(allowed, bool) and isinstance(limits, dict):
             patch["availability"] = _codex_availability(not allowed)
             changed = True
@@ -3785,6 +4152,13 @@ def _parse_json_object(obj, patch, *, agent=None, now_dt=None):
                 # Date the explicit absence so an older rollout cannot put
                 # the retired session back after the account probe.
                 patch["session_5h"] = {**_empty_window(), "status": "reported"}
+            elif "session_5h" not in patch and any(
+                isinstance(account, dict) and isinstance(account.get("primary"), dict) for account in accounts
+            ):
+                # A weekly primary with ambiguous or conflicting evidence
+                # cannot prove a shared omission. Other pools still can.
+                if coverage := patch.get(_HISTORY_COMPLETE):
+                    patch[_HISTORY_COMPLETE] = QuotaCoverage(coverage.only, (*coverage.exclude, "shared"))
     cmd_obj = obj.get("command")
     handled_agy_cmd = False
     if isinstance(cmd_obj, dict) and cmd_obj.get("name") == "usage" and isinstance(cmd_obj.get("data"), dict):
@@ -3796,9 +4170,8 @@ def _parse_json_object(obj, patch, *, agent=None, now_dt=None):
             changed = True
     if _apply_agy_status_line(obj, patch):
         changed = True
-    claude_plan = _extract_claude_detected_plan(obj) if agent == "claude" else None
-    if claude_plan is not None:
-        patch["detected_plan"] = claude_plan
+    if agent == "claude":
+        patch.update(_claude_plan_report(obj))
     usage_rep = obj.get("usage_report")
     if isinstance(usage_rep, dict):
         if _apply_claude_usage_report(usage_rep, patch, obj.get("timestamp")):
@@ -3883,13 +4256,14 @@ _RESET_RE = re.compile(
 _CLAUDE_LIMIT_RE = re.compile(r"Claude AI usage limit reached\|(\d+)", re.IGNORECASE)
 _HIT_LIMIT_RE = re.compile(r"\bhit\s+your\b.{0,40}\blimit\b", re.IGNORECASE)
 _TIER_LINE_RE = re.compile(
-    r"(?:tier\s+([a-z0-9._-]+)|(?:current\s+week|weekly|limit|quota)\s*\(\s*([a-z0-9._-]+)\s*\)|^\s*([a-z0-9._-]+)\s*:\s*\d)",
+    r"(?:tier\s+([a-z0-9._+-]+)(?=\s|[:·|])|(?:current\s+week|weekly|limit|quota)\s*\(\s*([a-z0-9._+-]+)\s*\)"
+    r"|^\s*([a-z0-9._+-]+)\s*:\s*\d)",
     re.IGNORECASE,
 )
 _CLAUDE_QUOTA_LINE_RE = re.compile(
     r"^(?:(?:current\s+(?:session|week)|session(?:_5h| limit)|weekly(?:_7d)?|"
     r"5h|5-hour|7d|7-day|primary|secondary|limit|quota)"
-    r"(?:\s+(?:limit|usage))?(?:\s*\([^\n)]+\))?|tier\s+[a-z0-9._-]+|[a-z0-9._-]+(?=\s*:))"
+    r"(?:\s+(?:limit|usage))?(?:\s*\([^\n)]+\))?|tier\s+[a-z0-9._+-]+|[a-z0-9._+-]+(?=\s*:))"
     r"\s*[:·|]?\s*\d+(?:\.\d+)?\s*%(?:\s*(?:used|remaining)\b|(?=\s*(?:$|\(?resets?\b)))",
     re.IGNORECASE,
 )
@@ -3973,11 +4347,14 @@ def _parse_text_usage(raw_text, patch, *, agent=None):
         direction = (pct_match.group(2) or "used").lower()
         used_pct = 100.0 - val if direction == "remaining" else val
         win = {"used_pct": used_pct, "reset_at": reset_iso}
+        if direction == "remaining":
+            win["_history_used_pct"] = _history_used_pct(val)
 
         # Check model tier lines first (e.g. "Current week (Opus): 80% used", "tier pro: 75% used", or "pro: 97% used")
-        tier_match = _TIER_LINE_RE.search(lower)
+        tier_match = _TIER_LINE_RE.search(line)
         if tier_match:
-            tier_token = (tier_match.group(1) or tier_match.group(2) or tier_match.group(3) or "").strip()
+            reported_tier = tier_match.group(1) or tier_match.group(2) or tier_match.group(3)
+            tier_token = reported_tier.lower()
             if tier_token and tier_token not in (
                 "all",
                 "session",
@@ -3993,8 +4370,12 @@ def _parse_text_usage(raw_text, patch, *, agent=None):
                 "limit",
                 "quota",
             ):
-                tiers = patch.setdefault("tiers", {})
-                tiers[tier_token] = win
+                pool, slot = _bucket_identity(reported_tier)
+                if slot is None and ("current week" in lower or "weekly" in lower):
+                    slot = "weekly_7d"
+                win = _history_tier(patch, pool, slot, win)
+                if _routing_tier(tier_token):
+                    patch.setdefault("tiers", {})[tier_token] = win
                 changed = True
                 continue
 
@@ -4156,8 +4537,9 @@ def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pendin
             _normalize_codex_limit(patch)
         if source == "ingest":
             patch = _without_replaced(current, patch, config.agents[agent], now_dt)
-        for key, win in _patch_windows(patch):
-            incoming = _validate_window(win, key)
+        accepted = {}
+        for key, win in _patch_windows(patch, include_history=True):
+            incoming = _validate_window(_without_history_fields(win), key)
             if source in ("ingest", "probe", "set"):
                 if incoming.get("used_pct") is not None:
                     if source != "set":
@@ -4165,7 +4547,11 @@ def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pendin
                 incoming.setdefault("observed_at", format_timestamp(now_dt))
                 if incoming.get("used_pct") is not None:
                     incoming.setdefault("measured_at", incoming["observed_at"])
-            _put_window(current, key, _merge_window(_get_window(current, key), incoming))
+            previous = _get_window(current, key)
+            if _accepted_history_window(previous, incoming):
+                accepted[key] = {**incoming, **{k: win[k] for k in _HISTORY_WINDOW_FIELDS if k in win}}
+            if not key.startswith("_history_tiers."):
+                _put_window(current, key, _merge_window(previous, incoming))
         if agent == "claude":
             probed = {} if source == "probe" else None
             if probed is not None:
@@ -4186,10 +4572,11 @@ def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pendin
         from .config import FREE_PLAN, reported_plan_slug
 
         reported = reported_plan_slug(agent, patch.get("detected_plan"))
+        plan_accepted = True
         if reported is not None:
             seen = patch.get("plan_reported_at") or (_window_time(patch) if source == "ingest" else None)
             seen = min(parse_timestamp(seen), now_dt) if seen else now_dt
-            _take_plan_report(current, reported, format_timestamp(seen), probed=source == "probe")
+            plan_accepted = _take_plan_report(current, reported, format_timestamp(seen), probed=source == "probe")
         elif source == "probe" and current["detected_plan"] == FREE_PLAN and current["plan_reported_at"] is None:
             # The state of an older release: the free plan was known when the state was last updated.
             current["plan_reported_at"] = current["updated_at"] or format_timestamp(now_dt)
@@ -4264,13 +4651,23 @@ def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pendin
             current["seen_until"] = seen_until if seen_until and parse_timestamp(seen_until) > now_dt else None
         _clear_superseded_scoped_refresh_warning(agent, current)
         store["agents"][agent] = current
+        history_source = source
+        if source == "ingest" and accepted and all(win.get("_history_source") == "status_line" for win in accepted.values()):
+            history_source = "status_line"
+        history = _quota_history_report(
+            config, agent, current, patch, accepted, history_source, now_dt, plan_accepted=plan_accepted,
+        )
         if pending_refresh is not None:
             pending_refresh.dirty = True
             pending_refresh.has_updates = True
             pending_refresh.probes.append((agent, patch))
             pending_refresh.cache_agents.add(agent)
+            if history is not None:
+                pending_refresh.history.append(history)
             return state_for_output(effective_agent_state(current, now_dt))
         write_store(config, store)
+        if history is not None:
+            record_quota_history(config, (history,), now_dt)
         if source in ("probe", "ingest", "set"):
             _release_reservations_for_patch(config, agent, patch)
             from .calibration import record_usage_calibration_snapshot
@@ -4290,6 +4687,10 @@ def clear_usage(config, agent=None):
         for name in targets:
             store["agents"][name] = _empty_agent_state()
         write_store(config, store)
+        now_dt = _now_utc()
+        record_quota_history(config, [
+            QuotaReport(name, _agent_login_key(name), None, None, "clear", now_dt) for name in targets
+        ], now_dt)
         _clear_reservations(config, targets)
         from .calibration import reset_calibration_snapshots
 
@@ -4385,7 +4786,15 @@ def _record_probe_failure(config, name, exc, now, *, pending_refresh=None, conta
         # A login can name its plan although its quota cannot be read.
         was_free = ag["detected_plan"] == FREE_PLAN
         report = getattr(exc, "plan_report", None) or {}
-        _take_plan_report(ag, report.get("detected_plan"), report.get("plan_reported_at") or now_iso, probed=True)
+        plan_at = report.get("plan_reported_at") or now_iso
+        plan_accepted = _take_plan_report(ag, report.get("detected_plan"), plan_at, probed=True)
+        history = None
+        if report.get("detected_plan") and plan_accepted:
+            plan_patch = {key: report[key] for key in ("detected_plan", "_history_plan") if key in report}
+            plan_patch["plan_reported_at"] = plan_at
+            history = _quota_history_report(config, name, ag, plan_patch, {}, "probe", now_dt)
+        if history is not None and pending_refresh is not None:
+            pending_refresh.history.append(history)
         share = isinstance(exc, AgRouteAuthError) or (was_free and ag["detected_plan"] != FREE_PLAN)
         if share and pending_refresh is not None:
             pending_refresh.cache_agents.add(name)
@@ -4399,6 +4808,8 @@ def _record_probe_failure(config, name, exc, now, *, pending_refresh=None, conta
                 pending_refresh.has_updates = True
             else:
                 write_store(config, store)
+                if history is not None:
+                    record_quota_history(config, (history,), now_dt)
                 if share:
                     _write_shared_probe_cache(name, ag)
             return
@@ -4421,6 +4832,8 @@ def _record_probe_failure(config, name, exc, now, *, pending_refresh=None, conta
             pending_refresh.has_updates = True
             return
         write_store(config, store)
+        if history is not None:
+            record_quota_history(config, (history,), now_dt)
         if share:
             _write_shared_probe_cache(name, ag)
 

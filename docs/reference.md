@@ -639,6 +639,104 @@ Subscription quotas belong to the account, so the store's location follows state
 - `agr usage clear` resets `last_snapshot` anchors for cleared agents while preserving
   learned credit statistics.
 
+#### Subscription quota history
+
+(quota-history-store)=
+`quota_history.sqlite3` sits beside `credit_calibration.json`. The user spool shares it
+across repositories by default. Explicit state selection and `AGROUTE_DISABLE_SPOOL`
+put it in `state_root`. SQLite's `user_version` is 1.
+
+Each row records the agent, a short login hash (null for the default login), the
+reported and effective plan, the pool and window, any reported length in minutes,
+percent used, reset time, first and last measurement times, and source. Sources
+are `probe`, `transcript`, `status_line`, `ingest`, `set`, and `clear`. Plan
+and pool labels are kept as reported, including names without a preset. The
+`window_reported` field keeps the provider's window label when supplied. Labels
+must be 1 to 64 characters and use only letters, digits, spaces, dots, `_`, `+`,
+or `-` (for example `GPT-5.3-Spark` or `Google AI Ultra`). Invalid reported plan
+and window labels are omitted, and readings with invalid pool labels are skipped
+without marking sibling windows incomplete. The store carries no account names,
+addresses, paths, or free-form text. It also accepts free plans and pools without
+credit amounts.
+
+The series is the agent, login, pool, and window (`session_5h` or `weekly_7d`).
+`present = false` records an omission from a complete report or a manual clear.
+A named window with an allowed or rejected status is present even when it has no
+counter. The row records its `rate_limited` value, including a tier status set
+by hand.
+Account-level facts, such as a free-plan report with no windows, a manual cooldown,
+or an explicit Codex account allowance or refusal, have a null pool, window, and
+presence flag. Account status uses its own observation time.
+
+When a tier name has no window suffix and the duration is missing, history uses
+the sole known window for that pool and login across projects. If there is no
+known window or both are active, the default is weekly. History keeps distinct
+Codex pool names, Claude scope labels and Antigravity group or bucket names
+even when routing uses the same normalized tier name. A valid provider label
+can still identify a pool in history when its routing alias would be too long.
+Routing omits derived tier keys longer than 64 characters.
+
+Antigravity history matches `Gemini Models` to `gemini`, `Claude and GPT models` to `3p`, and
+`Gemini 4 Argon` to `gemini-argon-wtu`. Each row keeps the pool spelling
+from its first reading. The `pool` filter matches that spelling.
+
+A lone Codex `primary` or `secondary` slot leaves the other slot unchanged.
+A shared report with both slots can explicitly set one to null. Shared quota
+slots alone cannot establish that another pool disappeared. A Codex RPC can do so
+when `rateLimitsByLimitId` includes `codex` and every entry supplies a quota
+reading in at least one slot, with all other slots omitted, null or valid.
+Within each listed pool, a missing slot still means unchanged. A pair of slots
+with one set to null can retire a window in that pool even if another entry
+makes the map incomplete. An accepted weekly-only Codex account response
+marks the shared five-hour window absent. A conflicting weekly primary or
+a removal refused by the live session clock leaves its history alone.
+
+The newest row of a series tracks when the writer last saw evidence, whether a
+rejection is active, and a link to the other measurement when the percentage
+and status occupy separate rows. These fields are internal. A repeated status
+extends its status-only row even across percentage checks. A repeated counter
+extends its percentage row even across status events. An event without a
+percentage never moves that time or copies a percentage onto a new row.
+Unstated fields count as unchanged, and different provider words for the same
+plan or window are no change. For a repeat, presence, effective rate-limit
+status, effective plan, any stated percentage, window length, plan alias, and
+manual provenance must match. A check without a status leaves a rejection active
+unless it reports a lower percentage or a changed reset outside the tolerance.
+An explicit allowance or a window disappearing or reappearing also ends the
+rejection. A subsequent rejection is recorded again.
+
+History converts remaining fractions and percentages to usage before live
+rounding. Antigravity grouped checks and status lines can therefore share a
+row even when their live values have different precision.
+History treats two percentages as equal if they are identical or adjacent
+floating-point values. This accounts for rounding when a utilization fraction
+is converted to a percentage. The same rule applies when deciding whether a
+lower counter ends a rejection.
+
+Stated reset times match within 60 seconds inclusive, measured from the series's last
+stated reset time. Evidence older than the newest kept for the same series (and older
+plan reports refused by the live state) is not recorded, except after a clock rollback.
+The row keeps the first reading's reset time and source. A partial report supplies no
+evidence that a window disappeared.
+
+`agroute.quota_history.read_quota_history(config, *, agent, login, pool, window, since)`
+supports optional filters. Omit `login` for all logins and pass `login=None` for the
+default login. `since` is inclusive and selects rows seen on or after the timestamp,
+including rows first seen earlier. Times are returned as UTC ISO 8601 strings.
+The reader hides measurements from the future. With a backwards clock change, if a
+row starts before the current time and ends after it, the reader exposes the first
+measurement as the last confirmed time.
+
+Writes are best effort. A transaction uses a 10 ms SQLite busy timeout and skips an
+unavailable, locked, or damaged database. Damaged rows are ignored when reading
+and appending. Rows are never deleted automatically.
+In a measurement with one agent, default login, and pool, the database used
+16 KiB for one reading, 124 KiB for 1,000 distinct readings, and stayed at 124 KiB
+after another 1,000 repeats. Rows with longer identifiers can use more space.
+See [the quota history technical report](quota-history.md) for worked cases.
+
+#### Remaining credit and reservations
+
 For a known credit ceiling `C_credit` and usage percentage `u`, remaining credit is
 `round(max(0, C_credit * (100 - u) / 100 - max(C_credit * rho / 100, kappa) - R_inflight), 6)`,
 where `R_inflight` is the sum of active in-flight credit reservations on that pool and window

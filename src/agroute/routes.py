@@ -23,7 +23,8 @@ from typing import NamedTuple
 from .adapters import get_adapter
 from .config import load_config
 from .files import (
-    atomic_write, locked, parse_json, read_regular, read_stdin, repository_is_open, same_name_in_utf8, spool_root,
+    atomic_write, locked, parse_json, read_regular, read_stdin, repository_is_open, same_name_in_utf8,
+    shared_spool_dir as _spool_dir,
 )
 from .liveness import (
     capture_cli_attach_process,
@@ -259,12 +260,6 @@ def _normalized_time(raw: str) -> str:
 def _normalize_iso_utc(raw: str | None) -> str:
     """`raw` as a UTC timestamp; the time now for a record that has none."""
     return _normalized_time(raw) if raw and isinstance(raw, str) else normalize_iso_utc(raw)
-
-
-def _spool_dir() -> Path | None:
-    if os.environ.get("AGROUTE_DISABLE_SPOOL"):
-        return None
-    return spool_root()
 
 
 def register_repository(config) -> None:

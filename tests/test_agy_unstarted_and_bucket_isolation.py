@@ -12,6 +12,7 @@ from conftest import trusted_router
 
 from agroute import AgRouteError, Router
 from agroute.cli import main as cli_main
+from agroute.quota_history import read_quota_history
 
 NOW = "2026-11-29T10:06:49Z"
 LATER_FRESH = "2026-11-29T10:15:00Z"
@@ -91,6 +92,51 @@ def _agy_command_envelope(
             },
         }
     return json.dumps(payload)
+
+
+@pytest.mark.parametrize("table_first", [True, False])
+def test_agy_history_matches_display_names_to_bucket_ids(tmp_path: Path, table_first: bool):
+    router = Router(project=tmp_path, state_directory=tmp_path / "state", include_user_config=False)
+    table = _agy_command_envelope(include_command=False)
+    groups = json.loads(_agy_command_envelope())["command"]["data"]["groups"]
+    quota = {
+        bucket["id"]: {key: bucket[key] for key in ("remaining_fraction", "reset_time")}
+        for group in groups for bucket in group["buckets"]
+    }
+    status = json.dumps({"quota": quota})
+    for minute in range(6):
+        payload = table if (minute % 2 == 0) == table_first else status
+        router.usage_ingest("agy", payload, now=f"2026-11-29T10:0{minute}:00Z")
+
+    rows = read_quota_history(router.config, agent="agy", now=NOW)
+    pools = ("Gemini Models", "Claude and GPT models") if table_first else ("gemini", "3p")
+    assert len(rows) == 4
+    assert {(r["pool"], r["window"]) for r in rows} == {
+        (pool, window) for pool in pools for window in ("session_5h", "weekly_7d")
+    }
+    assert all(r["present"] and r["last_measured_at"] == "2026-11-29T10:05:00Z" for r in rows)
+
+
+def test_agy_history_only_matches_known_argon_pair(tmp_path: Path):
+    router = Router(project=tmp_path, state_directory=tmp_path / "state", include_user_config=False)
+    table = _agy_command_envelope(response_text=(
+        f"Gemini 4 Argon Weekly Limit Used 60% {REAL_3P_WEEK_RESET}\n"
+        f"Gemini 4 Argon Preview Weekly Limit Used 65% {REAL_3P_WEEK_RESET}"
+    ), include_command=False)
+    quota = {
+        "gemini-argon-wtu-weekly": {"used_pct": 60, "reset_time": REAL_3P_WEEK_RESET},
+        "Gemini 4 Argon Preview-weekly": {"used_pct": 65, "reset_time": REAL_3P_WEEK_RESET},
+    }
+    router.usage_ingest("agy", table, now=NOW)
+    router.usage_ingest("agy", json.dumps({"quota": quota}), now=LATER_FRESH)
+    quota["gemini-argon-wtu-weekly"]["used_pct"] = 61
+    router.usage_ingest("agy", json.dumps({"quota": quota}), now=AFTER_3P_USE)
+    rows = read_quota_history(router.config, agent="agy", now=AFTER_3P_USE)
+    assert [(r["pool"], r["used_pct"], r["last_measured_at"]) for r in rows] == [
+        ("Gemini 4 Argon", 60, LATER_FRESH),
+        ("Gemini 4 Argon Preview", 65, AFTER_3P_USE),
+        ("gemini-argon-wtu", 61, AFTER_3P_USE),
+    ]
 
 
 def _setup_agy_probe_fixture(tmp_path: Path, initial_output: str, *, exit_code: int = 0):
