@@ -313,7 +313,9 @@ def test_claude_input_stays_open_while_background_tasks_run(harness, monkeypatch
     assert "bg_followup" in kinds and kinds.index("bg_followup") < kinds.index("stdin_eof")
 
 
-def test_codex_exec_runs_on_app_server_and_takes_steer_and_interrupt(harness, monkeypatch):
+@pytest.mark.parametrize("order", ["", "last_only"])
+def test_codex_exec_runs_on_app_server_and_takes_steer_and_interrupt(harness, monkeypatch, order):
+    monkeypatch.setenv("FAKE_ORDER", order)
     monkeypatch.setenv("FAKE_STEPS", "40")
     rid = harness.plan("codex", "gpt-6.2-sol", "high")
     out = harness.tmp / "codex.out"
@@ -495,6 +497,27 @@ def test_claude_interrupt_ack_after_result_is_awaited(harness, monkeypatch):
     assert proc.wait(timeout=20) == 1
 
 
+def _assert_codex_turn_usage(out):
+    assert [e["usage"] for e in _events(out) if e["type"] == "turn.completed"] == [
+        {"input_tokens": 11, "cached_input_tokens": 2, "output_tokens": 5, "reasoning_output_tokens": 1},
+        {"input_tokens": 16, "cached_input_tokens": 8, "output_tokens": 12, "reasoning_output_tokens": 4},
+    ]
+
+
+def test_codex_turn_usage_after_steer_arrives_too_late(harness, monkeypatch):
+    monkeypatch.setenv("FAKE_STEPS", "40")
+    monkeypatch.setenv("FAKE_ORDER", "steer_too_late")
+    rid = harness.plan("codex", "gpt-6.2-sol", "high")
+    out = harness.tmp / "codex.out"
+    proc = harness.exec(rid, "--output-file", str(out))
+    _wait(lambda: harness.entries("turn_started"), what="codex turn")
+    rc, sent, err = harness.cli("send", rid, "follow-up question")
+    assert rc == 0, err
+    assert sent["delivery"] == "turn/start"
+    assert proc.wait(timeout=20) == 0
+    _assert_codex_turn_usage(out)
+
+
 def test_codex_send_resumes_finished_thread(harness, monkeypatch):
     monkeypatch.setenv("FAKE_STEPS", "1")
     rid = harness.plan("codex", "gpt-6.2-sol", "high")
@@ -510,6 +533,7 @@ def test_codex_send_resumes_finished_thread(harness, monkeypatch):
     assert opened[1]["params"]["threadId"] == thread_id
     texts = [e["item"]["text"] for e in _events(out) if e.get("type") == "item.completed"]
     assert texts == ["first task", "follow-up question"]
+    _assert_codex_turn_usage(out)
     assert harness.ended(rid) == [0, 0]
 
 

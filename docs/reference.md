@@ -1495,6 +1495,14 @@ a Codex turn fails or is interrupted, when `turn/start` is rejected, or when the
 executable, and `--no-channel` keep the previous behaviour: the argv runs unchanged with
 inherited stdin, and the route takes no messages.
 
+**Codex turn usage.** The app-server channel emits one `usage` per successful
+`turn.completed`. Each turn counts its own requests, including those after a tool call
+or steer. A resumed turn excludes earlier turns. The counts are `input_tokens`,
+`cached_input_tokens` (part of input), `output_tokens` and `reasoning_output_tokens`
+(part of output). A turn without usage updates retains zero counts. See
+{ref}`how the channel handles repeated counters and resume <codex-turn-usage>`.
+Direct commands run with `--no-channel` keep the worker's original output.
+
 **Control socket.** While the worker runs, `agr exec` serves an `AF_UNIX` socket at
 `<state_root>/exec/<route_id>.sock` (or `$XDG_RUNTIME_DIR/agroute/<hash>/<route_id>.sock`
 when that path is too long for `AF_UNIX`); the directory is `0700` and the socket `0600`. `agr send` and

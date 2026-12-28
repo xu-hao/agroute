@@ -172,6 +172,17 @@ def agy() -> int:
                                            "response": _text(msg)}})
 
 
+def codex_usage(thread_id, turn_id, last, total):
+    def counts(values):
+        inputs, cached, outputs, reasoning = values
+        return {"inputTokens": inputs, "cachedInputTokens": cached, "outputTokens": outputs,
+                "reasoningOutputTokens": reasoning, "totalTokens": inputs + outputs}
+
+    out({"method": "thread/tokenUsage/updated", "params": {
+        "threadId": thread_id, "turnId": turn_id,
+        "tokenUsage": {"last": counts(last), "total": counts(total) if total else {}}}})
+
+
 def codex() -> int:
     if sys.argv[1:2] != ["app-server"]:
         return 2
@@ -190,6 +201,8 @@ def codex() -> int:
         if method == "initialize":
             out({"id": rid, "result": {"userAgent": "fake"}})
         elif method in ("thread/start", "thread/resume"):
+            if method == "thread/resume":
+                turn_no = 1
             thread_id = params.get("threadId") or f"thread-{os.getpid()}"
             out({"id": rid, "result": {"thread": {"id": thread_id}, "model": params.get("model")}})
             out({"method": "thread/started", "params": {"thread": {"id": thread_id}}})
@@ -204,7 +217,7 @@ def codex() -> int:
             log("turn_params", params)
             texts = [params["input"][0]["text"]]
             status = "completed"
-            for _ in range(STEPS):
+            for _ in range(0 if ORDER == "steer_too_late" and turn_no > 1 else STEPS):
                 time.sleep(STEP_S)
                 try:
                     extra = inbox.get_nowait()
@@ -214,6 +227,9 @@ def codex() -> int:
                     eof = True
                     break
                 if extra.get("method") == "turn/steer":
+                    if ORDER == "steer_too_late":
+                        pending_reply = {"id": extra["id"], "error": {"code": -32600, "message": "no active turn"}}
+                        break
                     ok = extra["params"].get("expectedTurnId") == turn_id
                     reply = ({"id": extra["id"], "result": {"turnId": turn_id}} if ok else
                              {"id": extra["id"], "error": {"code": -32600, "message": "no active turn"}})
@@ -234,10 +250,17 @@ def codex() -> int:
                 item = {"id": "item-1", "type": "agentMessage", "text": " | ".join(texts)}
                 out({"method": "item/started", "params": {"item": {**item, "text": ""}}})
                 out({"method": "item/completed", "params": {"item": item}})
-                out({"method": "thread/tokenUsage/updated", "params": {
-                    "threadId": thread_id, "turnId": turn_id,
-                    "tokenUsage": {"last": {"inputTokens": 11, "cachedInputTokens": 2, "outputTokens": 5,
-                                            "reasoningOutputTokens": 1, "totalTokens": 16}, "total": {}}}})
+                if ORDER == "last_only":
+                    codex_usage(thread_id, turn_id, (7, 2, 3, 1), None)
+                    codex_usage(thread_id, turn_id, (4, 0, 2, 0), None)
+                elif turn_no == 1:
+                    codex_usage(thread_id, turn_id, (7, 2, 3, 1), (7, 2, 3, 1))
+                    codex_usage(thread_id, turn_id, (7, 2, 3, 1), (7, 2, 3, 1))  # repeated snapshot
+                    codex_usage(thread_id, turn_id, (4, 0, 2, 0), (11, 2, 5, 1))
+                else:
+                    codex_usage("other-thread", turn_id, (90, 0, 2, 1), (90, 0, 2, 1))
+                    codex_usage(thread_id, turn_id, (8, 4, 6, 2), (19, 6, 11, 3))
+                    codex_usage(thread_id, turn_id, (8, 4, 6, 2), (27, 10, 17, 5))
             out({"method": "turn/completed", "params": {"threadId": thread_id, "turn": {
                 "id": turn_id, "items": [], "status": status,
                 "error": {"message": "interrupted by agr"} if status != "completed" else None}}})
