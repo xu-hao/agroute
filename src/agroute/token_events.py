@@ -1,6 +1,7 @@
 """Project provider JSONL into counts. Never pass transcript text to SQLite."""
 
 from dataclasses import dataclass
+from datetime import datetime, timezone
 import hashlib
 import json
 import re
@@ -68,13 +69,18 @@ def _codex_counts(row):
     return fresh, _count(row, "output_tokens"), cached
 
 
-def _codex(payload, info, when, context):
+def _codex(payload, info, when, context, seen):
     total = info.get("total_token_usage")
     last = info.get("last_token_usage")
     current = _codex_counts(total) if total else None
     previous = context.get("total")
     if current and previous and list(current) == previous:
         return
+    # A fork can start with a known response and still needs its baseline.
+    # Only a counter decrease requires distinguishing replay from a reset.
+    if current and previous and any(a < b for a, b in zip(current, previous)):
+        if seen(digest(when.timestamp(), current)):
+            return
     if last:
         counts = _codex_counts(last)
     elif current:
@@ -102,7 +108,7 @@ class AfterSweep(Exception):
     """The cursor must stop before this event until the clock catches up."""
 
 
-def parse_line(config, agent, raw, context, now):
+def parse_line(config, agent, raw, context, now, seen):
     """Return (response, quota report, unread). Independent evidence survives a bad sibling."""
     report = response = None
     unread = 0
@@ -125,6 +131,9 @@ def parse_line(config, agent, raw, context, now):
             if limits or tokens:
                 when = parse_timestamp(event["timestamp"])
                 if when > now:
+                    # Local writers can append between sweep start and this read.
+                    if when > datetime.now(timezone.utc):
+                        raise ValueError("timestamp beyond read time")
                     raise AfterSweep
                 if limits:
                     try:
@@ -141,7 +150,7 @@ def parse_line(config, agent, raw, context, now):
                         report = None
                         unread = 1
                 if tokens:
-                    response = _codex(payload, info, when, context)
+                    response = _codex(payload, info, when, context, seen)
     except _INVALID:
         unread = 1
     return response, report, unread
