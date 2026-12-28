@@ -735,6 +735,53 @@ In a measurement with one agent, default login, and pool, the database used
 after another 1,000 repeats. Rows with longer identifiers can use more space.
 See [the quota history technical report](quota-history.md) for worked cases.
 
+(local-token-accounting)=
+#### Local token accounting
+
+While `agr tui` runs, including with `--no-probe`, a background worker scans
+JSONL under the current Codex home's `sessions` and `archived_sessions` and
+the Claude Code home's `projects`, including subagents. It waits 60 seconds
+between sweeps and stops on exit. The first screen does not await the scan.
+Candidates, plans, lists and hooks never launch it. It reads local files only.
+Antigravity has no supported all-session history source and reports
+`not measured`. See the [local token ledger report](token-ledger.md) for
+the evidence, category arithmetic and limitations.
+
+The ledger adds optional tables to the same version 1 quota history database,
+with the same spool selection, busy timeout and best-effort writes. It retains
+counts across deletion, digests of file and response identities, positions,
+validated model and tier labels, counter state and scan progress. It stores
+no prompt, response text, paths, project names or prices. Historical Codex
+measurements use the event time and `transcript` source. This import can add
+older rows without advancing live history, inferring removals or calibrating
+credit. Repeated files do not add the same observation again.
+
+The Python functions in `agroute.token_ledger` accept a router's `config`.
+
+- Iterate `scan_tokens(config)` for one sweep. Each yield is the committed
+  byte position in the current file. Closing the iterator interrupts the sweep.
+- `read_token_slices(config, *, agent=None, login=..., since=None, until=None)`
+  selects UTC slice starts from inclusive `since` to exclusive `until`.
+  Omit login for all logins or use `None` for the default. Each dictionary has
+  `start`, `first_at`, `last_at` (UTC ISO timestamps), `agent`, `login` (history
+  hash), `model`, `speed`, `service_tier`, `input`, `output`, `cache_read`,
+  `cache_write` (unspecified lifetime), `cache_write_5m` and `cache_write_1h`.
+  Missing labels are null. Look up prices at read time and flag missing prices
+  separately. For an interval that begins inside a slice, request that slice
+  too and check the actual observation bounds.
+- `token_progress(config, *, agent, login=...)` reports `status` as
+  `not measured`, `scanning`, `complete`, `incomplete` or `unavailable`.
+  Where available, `sweep_at` is the UTC time before inventory (the earliest
+  for multiple logins), `bytes_read` and `bytes_total` refer to surviving files,
+  `unread` counts unread lines, `files_unreadable` counts filesystem errors,
+  and `first_at` and `last_at` bound retained responses.
+- `read_token_snapshot(config, *, agent, login=None, since=None, until=None)`
+  returns progress and a list of slices in one SQLite read transaction.
+  A skipped invalid slice in that range marks coverage incomplete. Require
+  a complete sweep at least as recent as the desired endpoint before relying
+  on a total. Even then, unrecorded work and missing files cannot be excluded.
+
+
 #### Remaining credit and reservations
 
 For a known credit ceiling `C_credit` and usage percentage `u`, remaining credit is

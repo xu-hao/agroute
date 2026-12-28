@@ -1,0 +1,112 @@
+# Local token ledger
+
+The objective is to minimize the number of missing or double-counted tokens in
+each ten-minute slice of local work. A slice begins at a multiple of ten minutes
+UTC. The ledger keeps separate counts by agent, login, model, speed and service
+tier so a price correction can change a later calculation. It spends disk space
+on a small record per response to make replay safe. It trades freshness for
+bounded background work and does no counting during routing.
+
+The method assumes that
+
+1. each transcript grows by appending complete JSON lines,
+2. replay preserves Claude message identifiers and Codex event times and counters,
+3. provider counters describe the same categories across a response, and
+4. the selected login's surviving local files cover the work of interest.
+
+## From one message to a slice
+
+Claude can write several lines for one response. A response with output counts
+1 and then 7 has produced 7 output tokens. Summing the lines gives 8. A copy
+in a fork would add another 8. The ledger groups by the login and a digest
+(a fixed-size fingerprint) of the message ID, falling back to the request ID
+when necessary. For each category it keeps the largest count seen. When a
+larger observation arrives, the same transaction removes the old contribution,
+adds the replacement and updates the response record. The earliest response
+time determines the slice even when the copy arrived first.
+
+The cache write total includes writes with a reported lifetime. For 17 writes,
+5 short and 10 long, the unspecified remainder is 17 − 5 − 10 = 2. Charging all
+17 again would count the 15 specified tokens twice. When a later line supplies
+the split, the ledger recomputes that remainder. In this example each distinct
+response also uses 30 input tokens and 50 cached reads.
+
+| Evidence at UTC | Slice start | Input | Output | Read | Unspecified write | 5m write | 1h write |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| Message at 12:08, including its repeats | 12:00 | 30 | 7 | 50 | 2 | 5 | 10 |
+| Another message at 12:09, combined with the first | 12:00 | 60 | 14 | 100 | 4 | 10 | 20 |
+| Another message at exactly 12:10 | 12:10 | 30 | 7 | 50 | 2 | 5 | 10 |
+
+The first slice spans observations from 12:08 through 12:09. A measurement
+ending at 12:08 cannot take that whole slice. The public reader exposes both
+times so callers can decline ambiguous intervals.
+
+## Repeated Codex counters
+
+Codex includes cached reads in input and reasoning in output. A report with
+100 input, 20 cached and 10 output including 4 reasoning gives 80 fresh input,
+20 reads and 10 output. A cumulative counter sums many responses. If it has
+not changed since the last report in this file, the ledger adds nothing, even
+if the quota changed. Otherwise it uses the last response when available.
+When only cumulative counts exist it subtracts the prior counts for that file,
+starting from zero. A decrease without last-response counts is unread.
+
+| Time | Cumulative input | Last response | Added fresh input, reads, output | Quota used |
+| --- | --- | --- | --- | --- |
+| 12:03 | 100 | absent | 80, 20, 10 | 4% |
+| 12:04 | 100 | absent | none | 5% |
+| 12:11 | 127 | 27 input including 5 cached, 3 output | 22, 5, 3 | 6% |
+| 12:12 | 127 | absent | none | 7% |
+| 12:20 | 130 | absent | 3, 0, 0 | 8% |
+
+Across files, the same timestamp and cumulative counts identify a copy. Without
+a cumulative counter the key uses the last counts. Each quota reading has its
+own time, including the 5% and 7% rows. In the test a live 80% reading at
+12:50 already exists. The earlier observations become history without moving
+the live series or changing calibration.
+
+## Interruption and recovery
+
+The scanner records a byte offset per file. It reads up to 64 records per
+transaction and starts no new record after reading 1 MiB in that batch. A
+single record over 1 MiB is skipped in chunks and adds one unread line, even
+across interruptions. In the recovery test 130 valid responses precede bad
+UTF-8, malformed JSON, an oversized line and an invalid count. Another valid
+response brings output to 131 × 7 = 917. The unread count is 4. A partial
+final line is retried when the writer appends a newline, bringing output to
+132 × 7 = 924. Recovery preserves the unread count. An empty inventory and
+unsupported sources remain unmeasured.
+
+Parsing happens outside the SQLite write transaction. The scanner checks the
+old cursor again under the lock, then commits counts, quota imports, progress
+and cursor together. Another screen advancing the same file causes a retry
+on a later sweep. A failed commit leaves the previous cursor usable. Deleted
+files leave their counts and unread history in place.
+
+## Limits
+
+- File discovery walks the directory tree and remembers pending files. Memory
+  scales with their number and the largest accepted record. A shrink below
+  the offset restarts a file. An in-place rewrite at the same size or a reused
+  inode at the same path can escape detection. Filesystem operations can stall.
+- Changed IDs, re-timestamped copies, identical counters at identical times
+  in independent sessions, or missing context can defeat attribution. Missing
+  model information stays unknown. A cumulative-only transcript starting
+  partway through a session can put earlier work in its first visible slice.
+- A nonmonotone Claude correction can overstate a count. Cache writes without
+  lifetime details stay in the generic category. The ledger does not reconstruct
+  missing categories from a price or a limit reading.
+- Complete means that a sweep finished reading the available files. No local
+  sweep proves absence of deleted, remote or unrecorded work. Counts can lag
+  while the screen is closed. A missing slice alone cannot establish zero use.
+  Unread lines without a time prevent a clean coverage claim for that login.
+- Google's [CLI status line](https://antigravity.google/docs/cli/statusline/)
+  describes current conversation counters. Its [headless output](https://antigravity.google/docs/cli/headless/)
+  reports session totals. Neither specifies a historical stream with per-response
+  timestamps, model attribution and replay identity for arbitrary local work.
+  The existing planned-worker receipt uses a supplied model. Antigravity
+  therefore remains **not measured** in this ledger.
+
+Run `python -m pytest tests/test_token_ledger.py` through the
+[contributor checks](contributing.md) to verify the examples. The
+[storage reference](reference.md#local-token-accounting) lists the API fields.

@@ -36,6 +36,7 @@ skills
   quota pools, price provenance, credit calibration and feedback ownership.
 - [Subscription quota history](quota-history.md) — how readings, repeated measurements,
   and changes to windows are stored.
+- [Local token ledger](token-ledger.md) — counting responses once across replay and interruption.
 - [Evaluating routing and credit estimates](evaluation.md) — measure quota decisions,
   budget estimates, execution fidelity and total cost on genuine work.
 
@@ -45,6 +46,7 @@ skills
 
 technical-report
 quota-history
+token-ledger
 evaluation
 ```
 
