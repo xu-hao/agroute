@@ -232,6 +232,17 @@ the model. A turn can override the session default. If a fork with missing
 labels arrives first, a labeled copy moves its contribution to the matching
 slice. In either order the 12:03 response contributes 80 fresh input tokens
 once. When labels conflict, the first nonempty value for each field wins.
+The scanner keeps one indexed row of labels for each login and response digest.
+This costs a lookup per estimate but avoids reading every fork. The labels
+survive even when the contribution temporarily disappears.
+
+For example, two files show 100 input tokens at 12:03 and again at 12:21.
+Only the first records the model, speed and tier. The repeat adds zero, so
+there is no 12:21 slice. After the first file disappears, the second supplies
+a late reset to 50 at 12:11. The restored 12:21 contribution of 100 − 50 = 50
+fresh tokens recovers all three labels. The reset itself has a different
+digest and inherits none of them.
+
 A malformed label such as `priority/fast` leaves that field unknown and
 adds one unread line. Valid token counts survive, but coverage is incomplete.
 Only an absent label can inherit a default.

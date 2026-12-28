@@ -7,7 +7,8 @@
   work outside `agr`. It resumes from saved offsets, reports unread lines and imports
   earlier Codex quota readings with each window’s own timestamp. A longer
   transcript corrects provisional counts from a fork even when a reset shares
-  a timestamp with the previous total. A detected shrink restarts the file
+  a timestamp with the previous total. Restored counts keep model, speed and
+  tier labels from deleted forks. A detected shrink restarts the file
   even when it is temporarily empty. Late Codex responses split
   previously inferred counts even across one conflicting reading. Concurrent
   scans preserve unread lines. Skipped links

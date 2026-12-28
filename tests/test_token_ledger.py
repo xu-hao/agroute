@@ -1125,3 +1125,39 @@ def test_claude_zero_fragment_across_checkpoints(files, zero_first):
     assert rows == [dict(start=at(), first_at=at(9), last_at=at(9), agent="claude", model="claude-opus-4-6",
                          login=None, speed="fast", service_tier="standard", input=30, output=7, cache_read=0,
                          cache_write=0, cache_write_5m=0, cache_write_1h=0)]
+
+
+@pytest.mark.parametrize("labelled_first", [True, False])
+def test_codex_late_reset_recovers_fork_labels(files, labelled_first):
+    config, _, path = files
+    fork = path.with_name("fork.jsonl")
+    turn = dict(TURN, payload=dict(TURN["payload"], speed="fast"))
+    for labelled in (labelled_first, not labelled_first):
+        append(fork if labelled else path, *([turn] if labelled else []),
+               codex(3, 100, 4), codex(21, 100, 6))
+        assert list(scan_tokens(config))
+    assert [row["input"] for row in read_token_slices(config)] == [80]
+    fork.unlink()
+    append(path, codex(11, 50, 5, {"input_tokens": 20, "output_tokens": 0}))
+    assert list(scan_tokens(config))
+    assert not list(scan_tokens(config))
+    assert [(r["first_at"], r["input"], r["model"], r["speed"], r["service_tier"])
+            for r in read_token_slices(config)] == [
+        (at(3), 80, "gpt-5.4", "fast", "priority"),
+        (at(11), 20, None, None, None),
+        (at(21), 50, "gpt-5.4", "fast", "priority")]
+
+
+@pytest.mark.parametrize("model_first", [True, False])
+def test_codex_split_fork_labels_survive_repeated_total(files, model_first):
+    config, _, path = files
+    for model in (model_first, not model_first):
+        labels = {"model": "gpt-5.4"} if model else {"speed": "fast", "service_tier": "priority"}
+        append(path.with_name(f"{model}.jsonl"), dict(TURN, payload=labels),
+               codex(3, 100, 4), codex(21, 100, 6))
+        assert list(scan_tokens(config))
+    append(path, codex(3, 100, 4), codex(21, 100, 6),
+           codex(11, 50, 5, {"input_tokens": 20, "output_tokens": 0}))
+    assert list(scan_tokens(config))
+    assert [(r["input"], r["model"], r["speed"], r["service_tier"])
+            for r in read_token_slices(config, since=at(20))] == [(50, "gpt-5.4", "fast", "priority")]
