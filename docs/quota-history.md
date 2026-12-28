@@ -44,7 +44,21 @@ plan or window count as a match. A missing field leaves the last stated value
 unchanged. This assumes that the series still describes the same limit and
 that measurement times from different sources are comparable.
 
-For example, a 100% reading tells us how much was used. A rejection tells us
+Suppose one project reports 20% used on tier `beta` over 300 minutes.
+A second project reports 20% for the same login and tier without the duration.
+The writer finds the session window in the shared history and extends its row.
+A subsequent 21% reading starts a second session row. With no history or two
+active windows the duration is ambiguous, so a bare tier defaults to weekly.
+
+A Codex refusal at minute 0 and an allowance at minute 4 give two account
+rows. A repeated 20% counter at minutes 1, 3, 5 and 7 occupies a third row.
+Only the account events can change the account status. A shared counter also
+says nothing about another pool. If a complete Codex `rateLimitsByLimitId`
+map shows Spark at minute 0, omits it at minute 5 and restores it at minute 7,
+Spark has three rows. An empty map or a malformed entry cannot prove an
+omission.
+
+A 100% reading tells us how much was used. A rejection tells us
 whether the provider refused access. Either can arrive first. If the writer
 compared only the most recent row, the missing field would look like a change
 on every round. Instead it tracks these facts separately.

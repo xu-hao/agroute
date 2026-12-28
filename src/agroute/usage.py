@@ -1267,7 +1267,9 @@ def _quota_history_windows(name, windows):
             elif any(windows.get(f"{key}-{suffix}") == win for suffix in ("5h", "weekly")):
                 continue  # Adapters also expose a bare alias of a named window.
             else:
-                window = "session_5h" if minutes is not None and minutes <= 360 else "weekly_7d"
+                # Resolve an unstated duration against the login's history
+                # inside the write transaction.
+                window = None if minutes is None else ("session_5h" if minutes <= 360 else "weekly_7d")
         else:
             continue
         pool = quota_history_label(win.get("_history_pool", pool))
@@ -1339,16 +1341,18 @@ def _quota_history_report(config, name, state, patch, accepted, source, now_dt, 
         parse_timestamp(EPOCH_TIMESTAMP) < measured <= now_dt
     ):
         readings[None, None] = QuotaReading(None, None, measured, present=None)
-    if source == "set":
-        if "availability" in accepted:
-            win = accepted["availability"]
+    availability = accepted.get("availability", {})
+    if (name == "codex" or source == "set") and availability.get("status") in ("allowed", "rejected"):
+        observed = availability.get("observed_at")
+        if observed and observed != EPOCH_TIMESTAMP and not _future_keys(availability, now_dt):
             readings[None, None] = QuotaReading(
-                None, None, now_dt, reset_at=win["reset_at"], present=None, rate_limited=win["status"] == "rejected",
+                None, None, parse_timestamp(observed), reset_at=availability.get("reset_at"), present=None,
+                rate_limited=availability["status"] == "rejected",
             )
-        elif "rate_limited" in patch or "cooldown_until" in patch:
-            readings[None, None] = QuotaReading(
-                None, None, now_dt, reset_at=state["cooldown_until"], present=None, rate_limited=state["rate_limited"],
-            )
+    elif source == "set" and ("rate_limited" in patch or "cooldown_until" in patch):
+        readings[None, None] = QuotaReading(
+            None, None, now_dt, reset_at=state["cooldown_until"], present=None, rate_limited=state["rate_limited"],
+        )
     if readings or complete:
         if complete_clock:
             # A combined transcript can retain windows from before its last full
@@ -3124,9 +3128,8 @@ def _apply_rate_limits_dict(rl_obj, patch, where="rate_limits"):
             elif slot == "weekly_7d" or slot == "secondary" or (win_mins is not None and win_mins > 360):
                 patch["weekly_7d"] = win
                 changed = True
-    if any(slot in rl_obj for slot in ("primary", "secondary")):
-        if changed and all(rl_obj.get(slot) is None or isinstance(rl_obj[slot], dict) for slot in ("primary", "secondary")):
-            patch[_HISTORY_COMPLETE] = "shared"
+    if changed and _complete_limit_slots(rl_obj, allow_empty=True):
+        patch[_HISTORY_COMPLETE] = "shared"
     if "rate_limited" in rl_obj and rl_obj["rate_limited"] is not None:
         patch["rate_limited"] = boolean(rl_obj["rate_limited"], f"{where}.rate_limited")
         changed = True
@@ -3158,6 +3161,19 @@ _WINDOW_RAW_KEYS = (
     "resetsAt",
     "reset_time",
 )
+
+
+def _complete_limit_slots(limits, *, allow_empty=False):
+    """Only a recognized plan report can explicitly clear all shared slots."""
+    if not isinstance(limits, dict):
+        return False
+    slots = [limits[key] for key in ("primary", "secondary") if key in limits]
+    if not slots or (not allow_empty and all(slot is None for slot in slots)):
+        return False
+    return all(
+        slot is None or isinstance(slot, dict) and any(slot.get(key) is not None for key in _WINDOW_RAW_KEYS)
+        for slot in slots
+    )
 
 
 def _normalize_agy_window(win: dict, where: str) -> dict:
@@ -4018,6 +4034,10 @@ def _parse_json_object(obj, patch, *, agent=None, now_dt=None):
                         tiers[f"{slug}-weekly"] = sub_patch["weekly_7d"]
                         tiers[slug] = sub_patch["weekly_7d"]
                     changed = True
+            # Only an intact account-wide RPC can establish that another
+            # pool disappeared. Ordinary rateLimits covers shared slots only.
+            if agent == "codex" and "codex" in by_id and all(_complete_limit_slots(item) for item in by_id.values()):
+                patch[_HISTORY_COMPLETE] = "all"
     cmd_obj = obj.get("command")
     handled_agy_cmd = False
     if isinstance(cmd_obj, dict) and cmd_obj.get("name") == "usage" and isinstance(cmd_obj.get("data"), dict):

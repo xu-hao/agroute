@@ -1066,3 +1066,96 @@ def test_pre_plan_hook_usage_read_and_locked_read_do_not_write_history(router, m
     monkeypatch.delenv("AGROUTE_IN_PRE_PLAN")
     rejected.usage_show("codex", now=NOW)
     assert [r["used_pct"] for r in read_quota_history(rejected.config, agent="codex", window=SESSION)] == [33]
+
+
+@pytest.mark.parametrize("agent", ["claude", "codex"])
+def test_bare_tier_without_duration_repeats_known_series_across_projects(router, tmp_path, monkeypatch, agent):
+    def report(target, minute, pct, **extra):
+        limits = {"tiers": {"beta": {"used_pct": pct, **extra}}}
+        target.usage_ingest(agent, json.dumps({"rate_limits": limits}), now=at(minute))
+
+    report(router, 0, 20, window_minutes=300)
+    # The only evidence of the window length in this project is in shared history.
+    monkeypatch.setattr("agroute.usage._read_shared_probe_cache", lambda agent: {})
+    project = tmp_path / "other-project"
+    subprocess.run(["git", "init", "-q", project], check=True)
+    other = Router(project=project)
+    report(other, 1, 20)
+    report(other, 2, 21)
+    report(router, 3, 21, window_minutes=300)
+    rows = read_quota_history(router.config, agent=agent, pool="beta")
+    assert [(r["window"], r["used_pct"], r["first_measured_at"], r["last_measured_at"]) for r in rows] == [
+        (SESSION, 20, at(0), at(1)), (SESSION, 21, at(2), at(3)),
+    ]
+
+
+def test_native_codex_account_status_keeps_its_own_clock_and_no_percentage(router):
+    for minute, limited in [(0, True), (2, True), (4, False), (6, False)]:
+        status = {"timestamp": at(minute), "rate_limited": limited}
+        if limited:
+            status["cooldown_until"] = at(290)
+        counter = {"timestamp": at(minute + 1), "session_5h": {"used_pct": 20}}
+        result = router.usage_ingest("codex", json.dumps(status) + "\n" + json.dumps(counter), now=at(minute + 2))
+        assert result["usage"]["availability"]["observed_at"] == at(minute)
+    rows = read_quota_history(router.config, agent="codex")
+    assert [(r["pool"], r["window"], r["rate_limited"], r["reset_at"], r["used_pct"],
+             r["first_measured_at"], r["last_measured_at"], r["source"]) for r in rows] == [
+        (None, None, True, at(290), None, at(0), at(2), "ingest"),
+        ("shared", SESSION, None, None, 20, at(1), at(7), "ingest"),
+        (None, None, False, None, None, at(4), at(6), "ingest"),
+    ]
+
+
+def test_complete_codex_rpc_records_pool_disappearance_and_return(router):
+    shared = {"primary": {"usedPercent": 10, "windowDurationMins": 300}}
+    spark = {"normalModelSlug": "GPT-5.3-Spark", "primary": {"usedPercent": 15, "windowDurationMins": 300}}
+    both = {"codex": shared, "codex_bengalfox": spark}
+
+    def report(minute, by_id):
+        result = {"rateLimits": shared}
+        if by_id is not None:
+            result["rateLimitsByLimitId"] = by_id
+        router.usage_ingest("codex", json.dumps({"id": 2, "result": result}), now=at(minute))
+
+    report(0, both)
+    report(1, None)
+    report(2, {})
+    report(3, {"codex": shared, "codex_bengalfox": "invalid"})
+    report(4, {"codex": shared, "codex_bengalfox": {"primary": {}}})
+    report(5, {"codex": shared})
+    report(6, {"codex": shared})
+    report(7, both)
+    rows = read_quota_history(router.config, agent="codex", pool="GPT-5.3-Spark")
+    assert [(r["window"], r["present"], r["used_pct"], r["first_measured_at"], r["last_measured_at"])
+            for r in rows] == [
+        (SESSION, True, 15, at(0), at(0)),
+        (SESSION, False, None, at(5), at(5)),
+        (SESSION, True, 15, at(7), at(7)),
+    ]
+
+
+def test_codex_account_status_ignores_sparse_stale_and_future_checks(router):
+    def report(observed, allowed, now):
+        result = {"rateLimits": {"primary": {"usedPercent": 16}}, "ordinaryUsageAllowed": allowed}
+        router.usage_ingest("codex", json.dumps({"timestamp": at(observed), "result": result}), now=at(now))
+
+    report(1, False, 2)
+    report(3, None, 4)
+    report(0, True, 4)
+    report(5, True, 5)
+    router.usage_ingest("codex", json.dumps({"timestamp": at(9), "rate_limited": True}), now=at(6))
+    rows = read_quota_history(router.config, agent="codex", now=at(10))
+    assert [(r["rate_limited"], r["first_measured_at"], r["last_measured_at"]) for r in rows if r["pool"] is None] == [
+        (True, at(1), at(1)), (False, at(5), at(5)),
+    ]
+    assert [(r["used_pct"], r["last_measured_at"]) for r in rows if r["window"] == SESSION] == [(16, at(5))]
+
+
+def test_codex_explicit_null_shared_slots_still_remove_windows_on_free_plan(router):
+    ingest(router, 0)
+    limits = {"plan_type": "free", "primary": None, "secondary": None}
+    router.usage_ingest("codex", json.dumps({"rate_limits": limits}), now=at(1))
+    rows = read_quota_history(router.config, agent="codex", pool="shared")
+    assert {(r["window"], r["present"], r["plan_reported"]) for r in rows if r["first_measured_at"] == at(1)} == {
+        (SESSION, False, "free"), (WEEK, False, "free"),
+    }

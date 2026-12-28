@@ -664,8 +664,16 @@ The series is the agent, login, pool, and window (`session_5h` or `weekly_7d`).
 A named window with an allowed or rejected status is present even when it has no
 counter. The row records its `rate_limited` value, including a tier status set
 by hand.
-Account-level facts, such as a free-plan report with no windows or a manual cooldown,
-have a null pool, window, and presence flag.
+Account-level facts, such as a free-plan report with no windows, a manual cooldown,
+or an explicit Codex account allowance or refusal, have a null pool, window, and
+presence flag. Account status uses its own observation time.
+
+When a tier name has no window suffix and the duration is missing, history uses
+the sole known window for that pool and login across projects. If there is no
+known window or both are active, the default is weekly. Codex shared quota slots
+alone cannot establish that another pool disappeared. A Codex RPC can do so
+when `rateLimitsByLimitId` includes `codex` and every entry supplies a quota
+reading in at least one slot, with all other slots omitted, null or valid.
 
 The newest row of a series tracks when the writer last saw evidence, whether a
 rejection is active, and which row holds the most recent applicable percentage.

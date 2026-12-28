@@ -1,6 +1,6 @@
 """Best-effort history of accepted subscription quota readings."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import math
 import re
@@ -84,7 +84,7 @@ class QuotaReport:
     readings: tuple[QuotaReading, ...] = ()
     complete: bool = False
     complete_pool: str | None = None
-    reported_series: tuple[tuple[str, str], ...] = ()
+    reported_series: tuple[tuple[str, str | None], ...] = ()
 
 
 def quota_history_path(config):
@@ -279,17 +279,33 @@ def _latest_rows(db, report):
     }
 
 
+def _series_key(latest, pool, window, now):
+    if pool is not None and window is None:
+        # Bare tiers default to weekly unless history identifies a single
+        # session window. Never borrow evidence across logins or clock rollbacks.
+        session = latest.get((pool, "session_5h"))
+        weekly = latest.get((pool, "weekly_7d"))
+        window = "weekly_7d"
+        if session is not None and session["seen_at"] <= now and (
+            weekly is None or weekly["seen_at"] > now or (session["present"] and not weekly["present"])
+        ):
+            window = "session_5h"
+    return pool, window
+
+
 def _record_report(db, report, now):
     if report.measured_at.timestamp() > now:
         return
     latest = _latest_rows(db, report)
-    series = {(reading.pool, reading.window): reading for reading in report.readings}
+    series = {_series_key(latest, r.pool, r.window, now): r for r in report.readings}
+    reported_series = {_series_key(latest, pool, window, now) for pool, window in report.reported_series}
     for key, reading in series.items():
+        if key[1] != reading.window:
+            reading = replace(reading, window=key[1])
         _record(db, report, reading, latest.get(key), now)
     if report.complete or report.source == "clear":
         if series:
             latest = _latest_rows(db, report)
-        reported_series = set(report.reported_series)
         removed = False
         for key, row in latest.items():
             if (
