@@ -6,8 +6,8 @@
   its window, its rejection status, or the plan stay in a small local store with readable provider
   names. Repeated or partial readings extend the time seen without duplicating unchanged limits,
   and manual changes are marked separately. Codex account refusals and allowances have their own
-  timestamps, and a complete quota check records pools that disappear or return. Codex pools
-  keep their distinct names in history even when they share a routing key.
+  timestamps, and a complete quota check records pools that disappear or return. Codex, Claude
+  and Antigravity pools keep their distinct names even when they share a routing key.
 
 ## 0.18.1 — 2026-12-26
 

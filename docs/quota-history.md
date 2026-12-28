@@ -50,6 +50,15 @@ minutes 2, 4 and 6 both counters repeat. All seven reports fit in two
 rows. The missing secondary slot gives no evidence of a change. Setting
 that slot to null alongside the primary reading would record a disappearance.
 
+A Codex RPC can list every pool while giving only some of the windows in
+each pool. Repeat the seven reports above for both the shared pool and
+Spark. The two pools each keep two rows, for a total of four. At minute 7
+the shared pool repeats only its primary counter and Spark explicitly sets
+the secondary slot to null alongside the primary counter. Only Spark adds
+a disappearance row. At minute 8 the map lists only the shared pool with
+its primary counter. Spark's remaining window disappears. The shared weekly
+counter still has its last measurement at minute 6.
+
 Suppose one project reports 20% used on tier `beta` over 300 minutes.
 A second project reports 20% for the same login and tier without the duration.
 The writer finds the session window in the shared history and extends its row.
@@ -70,6 +79,14 @@ weekly reading per pool and one shared session reading, there are
 3 × 2 + 1 = 7 rows, even if all three pools have identical percentages.
 A 64-character pool name stays intact in history. A routing key that
 would exceed 64 characters with the `-5h` or `-weekly` suffix is skipped.
+
+Claude and Antigravity also keep the original labels before routing
+combines aliases. For example, a Claude report gives the three names above
+and a 64-character scope as four session limits at 10%, 11%, 12% and 13%.
+Repeating the report in reverse order leaves four rows and moves all four
+last measurement times forward. Likewise, the Antigravity groups `Alpha.A`
+and `Alpha-A` can both supply the routing key `alpha-5h` while keeping
+separate session measurements.
 
 A 100% reading tells us how much was used. A rejection tells us
 whether the provider refused access. Either can arrive first. If the writer

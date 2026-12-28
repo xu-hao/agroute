@@ -670,8 +670,10 @@ presence flag. Account status uses its own observation time.
 
 When a tier name has no window suffix and the duration is missing, history uses
 the sole known window for that pool and login across projects. If there is no
-known window or both are active, the default is weekly. Codex history keeps
-distinct pool labels even when routing uses the same normalized tier name.
+known window or both are active, the default is weekly. History keeps distinct
+Codex pool names, Claude scope labels and Antigravity group or bucket names
+even when routing uses the same normalized tier name. A valid provider label
+can still identify a pool in history when its routing alias would be too long.
 Routing omits derived tier keys longer than 64 characters.
 
 A lone Codex `primary` or `secondary` slot leaves the other slot unchanged.
@@ -679,6 +681,9 @@ A shared report with both slots can explicitly set one to null. Shared quota
 slots alone cannot establish that another pool disappeared. A Codex RPC can do so
 when `rateLimitsByLimitId` includes `codex` and every entry supplies a quota
 reading in at least one slot, with all other slots omitted, null or valid.
+Within each listed pool, a missing slot still means unchanged. A pair of slots
+with one set to null can retire a window in that pool even if another entry
+makes the map incomplete.
 
 The newest row of a series tracks when the writer last saw evidence, whether a
 rejection is active, and which row holds the most recent applicable percentage.

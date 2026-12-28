@@ -74,6 +74,16 @@ class QuotaReading:
 
 
 @dataclass(frozen=True)
+class QuotaCoverage:
+    """Pools whose missing windows this report can establish."""
+    only: tuple[str, ...] | None = None
+    exclude: tuple[str, ...] = ()
+
+    def covers(self, pool):
+        return (self.only is None or pool in self.only) and pool not in self.exclude
+
+
+@dataclass(frozen=True)
 class QuotaReport:
     agent: str
     login: str | None
@@ -82,8 +92,7 @@ class QuotaReport:
     source: str
     measured_at: datetime
     readings: tuple[QuotaReading, ...] = ()
-    complete: bool = False
-    complete_pool: str | None = None
+    coverage: QuotaCoverage | None = None
     reported_series: tuple[tuple[str, str | None], ...] = ()
 
 
@@ -303,14 +312,14 @@ def _record_report(db, report, now):
         if key[1] != reading.window:
             reading = replace(reading, window=key[1])
         _record(db, report, reading, latest.get(key), now)
-    if report.complete or report.source == "clear":
+    if report.coverage or report.source == "clear":
         if series:
             latest = _latest_rows(db, report)
         removed = False
         for key, row in latest.items():
             if (
                 row["present"]
-                and (report.complete_pool is None or key[0] == report.complete_pool)
+                and (report.coverage is None or report.coverage.covers(key[0]))
                 and row["seen_at"] <= report.measured_at.timestamp()
                 and key not in reported_series
             ):

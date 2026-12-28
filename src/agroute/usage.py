@@ -22,7 +22,7 @@ import uuid
 from . import usage_process
 from .adapters import get_adapter
 from .files import atomic_write, locked, parse_json, read_regular, spool_root
-from .quota_history import QuotaReading, QuotaReport, quota_history_label, record_quota_history
+from .quota_history import QuotaCoverage, QuotaReading, QuotaReport, quota_history_label, record_quota_history
 from .source_reads import file_stamp, kept
 from .route_store import append_route_records, read_reservation_snapshot
 from .state import StoreWriteError, _is_writable_dir, check, claim, identity_locked, store_write_error
@@ -56,7 +56,7 @@ AUTOMATIC_CHECK_MAX_SECONDS = 1800.0
 COMPLETE_REPORT = "complete_report"
 _HISTORY_COMPLETE = "_history_complete"
 _HISTORY_WINDOW_FIELDS = (
-    "window_minutes", "_history_source", "_history_pool", "_history_window", "_history_status_reset_at",
+    "window_minutes", "_history_source", "_history_alias", "_history_route", "_history_window", "_history_status_reset_at",
 )
 # `plan_reported_at` is stored as this scope without evidence, because an older release refuses a new key.
 PLAN_REPORT = "plan-report"
@@ -584,7 +584,7 @@ def _claude_live_patch(files: list[Path], now_dt=None) -> tuple[dict, datetime |
                         patch["auth"] = auth_entry
                         auth_explicit_ts = explicit_ts is not None
                 else:
-                    for key, win in _patch_windows(event_patch):
+                    for key, win in _patch_windows(event_patch, include_history=True):
                         win.setdefault("observed_at", fallback_time)
                         if win.get("used_pct") is not None:
                             win.setdefault("measured_at", win["observed_at"])
@@ -1262,20 +1262,15 @@ def _quota_history_windows(name, windows):
             _, window, pool = key.split(".", 2)
         elif key.startswith("tiers."):
             pool = key.removeprefix("tiers.")
-            if pool.endswith("-5h"):
-                pool, window = pool[:-3], "session_5h"
-            elif pool.endswith("-weekly"):
-                pool, window = pool[:-7], "weekly_7d"
-            elif any(windows.get(f"{key}-{suffix}") == win for suffix in ("5h", "weekly")):
+            pool, window = _bucket_identity(pool)
+            if not window and any(windows.get(f"{key}-{suffix}") == win for suffix in ("5h", "weekly")):
                 continue  # Adapters also expose a bare alias of a named window.
-            else:
-                # Resolve an unstated duration against the login's history
-                # inside the write transaction.
-                window = None if minutes is None else ("session_5h" if minutes <= 360 else "weekly_7d")
         else:
             continue
-        pool = quota_history_label(win.get("_history_pool", pool))
-        if pool is None:
+        if not window:
+            # Resolve an unstated duration against the login's history inside the write transaction.
+            window = None if minutes is None else ("session_5h" if minutes <= 360 else "weekly_7d")
+        if win.get("_history_alias") or quota_history_label(pool) is None:
             continue
         if win.get("status") == "invalid" or (not _window_has_evidence(win) and minutes is None):
             continue
@@ -1331,8 +1326,9 @@ def _quota_history_report(config, name, state, patch, accepted, source, now_dt, 
     complete_clock = patch.get("_history_complete_at")
     complete_at = parse_timestamp(complete_clock) if complete_clock else measured
     reported_windows = dict(_patch_windows(patch, include_history=True))
+    coverage = QuotaCoverage() if patch.get(COMPLETE_REPORT) else patch.get(_HISTORY_COMPLETE)
     complete = (
-        (patch.get(COMPLETE_REPORT) or patch.get(_HISTORY_COMPLETE))
+        coverage
         and complete_at <= now_dt
         and not any(
             _future_keys(win, now_dt) or win.get("status") == "invalid"
@@ -1366,8 +1362,7 @@ def _quota_history_report(config, name, state, patch, accepted, source, now_dt, 
         reported_series = tuple((pool, window) for pool, window, _, _ in _quota_history_windows(name, reported_windows))
         return QuotaReport(
             name, _agent_login_key(name), reported, used, source, min(complete_at if complete else measured, now_dt),
-            tuple(readings.values()), bool(complete),
-            complete_pool="shared" if patch.get(_HISTORY_COMPLETE) == "shared" and not patch.get(COMPLETE_REPORT) else None,
+            tuple(readings.values()), coverage if complete else None,
             reported_series=reported_series,
         )
 
@@ -1458,11 +1453,17 @@ def _read_reconciled_store(config, raw_store=None, *, now_dt=None, history):
                     ):
                         ag["auth"] = cached_auth
             accepted = {}
-            for key, win in _patch_windows(patch):
+            for key, win in _patch_windows(patch, include_history=True):
                 previous = _get_window(ag, key)
+                if route := win.get("_history_route"):
+                    # A probe can retire a transcript line. Only the line ID is
+                    # shared with the route. History compares clocks per pool.
+                    if win.get("event_id") in _get_window(ag, route).get("superseded_events", ()):
+                        continue
                 if _accepted_history_window(previous, win):
                     accepted[key] = win
-                _put_window(ag, key, _merge_window(previous, _without_history_fields(win)))
+                if not key.startswith("_history_tiers."):
+                    _put_window(ag, key, _merge_window(previous, _without_history_fields(win)))
             _reconcile_claude_access(ag)
             if isinstance(patch.get("auth"), dict) and patch["auth"].get("status"):
                 t_auth = _validate_auth(patch["auth"], "discovered.claude.auth")
@@ -1587,12 +1588,14 @@ def _patch_windows(patch, *, include_history=False):
     for key in ("session_5h", "weekly_7d", "availability"):
         if isinstance(patch.get(key), dict):
             yield key, patch[key]
-    for container in ("tiers", "scope_availability"):
-        for key, win in patch.get(container, {}).items():
-            yield container + "." + key, win
+    # Check each original pool against the prior evidence before updating
+    # a routing alias that may be shared by several pools in this report.
     if include_history:
         for key, win in patch.get("_history_tiers", {}).items():
             yield "_history_tiers." + key, win
+    for container in ("tiers", "scope_availability"):
+        for key, win in patch.get(container, {}).items():
+            yield container + "." + key, win
 
 
 def _get_window(state, key):
@@ -3136,7 +3139,7 @@ def _apply_rate_limits_dict(rl_obj, patch, where="rate_limits"):
     # Only an explicit pair of shared slots can attest to a missing window.
     # A complete account-wide RPC map has its own coverage rule.
     if changed and "primary" in rl_obj and "secondary" in rl_obj and _complete_limit_slots(rl_obj, allow_empty=True):
-        patch[_HISTORY_COMPLETE] = "shared"
+        patch[_HISTORY_COMPLETE] = QuotaCoverage(only=("shared",))
     if "rate_limited" in rl_obj and rl_obj["rate_limited"] is not None:
         patch["rate_limited"] = boolean(rl_obj["rate_limited"], f"{where}.rate_limited")
         changed = True
@@ -3203,21 +3206,45 @@ def _normalize_agy_window(win: dict, where: str) -> dict:
     return win
 
 
+def _routing_tier(key):
+    return re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", key) is not None
+
+
+def _history_tier(patch, pool, window, win, *, route=None):
+    """Keep a provider reading before routing aliases collide, and return its routing-only copy."""
+    if quota_history_label(pool) is not None:
+        tiers = patch.setdefault("_history_tiers", {})
+        key = f"{window or ''}.{pool}"
+        reading = {**win, "_history_route": route} if route else win
+        tiers[key] = _merge_window(tiers[key], reading) if key in tiers else reading
+    return {**win, "_history_alias": True}
+
+
+def _bucket_identity(value):
+    if isinstance(value, str):
+        for suffix, window in (("-5h", "session_5h"), ("-weekly", "weekly_7d")):
+            if value.lower().endswith(suffix):
+                return value[:-len(suffix)], window
+    return value, None
+
+
+def _agy_window_slot(window):
+    if window in ("5h", "session_5h", "five_hour", "five hour"):
+        return "session_5h"
+    if window in ("weekly", "7d", "weekly_7d", "7-day"):
+        return "weekly_7d"
+
+
 def _put_agy_group_window(patch: dict, grp_name: str, bid: str, window: str, win: dict) -> None:
     """Write a normalized or invalid Antigravity bucket window into its matching tier slots."""
     tiers = patch.setdefault("tiers", {})
     is_invalid = win.get("status") == "invalid"
-    if bid:
+    if _routing_tier(bid):
         tiers[bid] = win
     is_3p = bid.startswith("3p-") or "claude" in grp_name or "gpt" in grp_name
     is_argon = "argon" in bid or "argon" in grp_name
-    win_slots = (
-        ("5h",)
-        if window in ("5h", "session_5h", "five_hour", "five hour")
-        else ("weekly",)
-        if window in ("weekly", "7d", "weekly_7d", "7-day")
-        else ("5h", "weekly")
-    )
+    canonical = _agy_window_slot(window)
+    win_slots = ("5h",) if canonical == "session_5h" else ("weekly",) if canonical else ("5h", "weekly")
     if is_3p:
         for slot in win_slots:
             tiers[f"3p-{slot}"] = win
@@ -3240,20 +3267,10 @@ def _put_agy_group_window(patch: dict, grp_name: str, bid: str, window: str, win
         for tok in re.split(r"[-_.\s]+", grp_name):
             if len(tok) >= 3 and tok not in ("models", "model", "limit", "weekly", "hour", "five", "and"):
                 for slot in win_slots:
-                    if slot == "5h":
-                        tiers[f"{tok}-5h"] = win
-                    else:
-                        tiers[f"{tok}-weekly"] = win
+                    if _routing_tier(f"{tok}-{slot}"):
+                        tiers[f"{tok}-{slot}"] = win
+                    if slot == "weekly" and _routing_tier(tok):
                         tiers[tok] = win
-
-
-def _bucket_pool_label(value):
-    label = quota_history_label(value)
-    if label is not None:
-        for suffix in ("-5h", "-weekly"):
-            if label.lower().endswith(suffix):
-                return quota_history_label(label[:-len(suffix)])
-    return label
 
 
 def _apply_agy_usage_command(cmd_data: dict, patch: dict, *, successful: bool = False) -> bool:
@@ -3315,8 +3332,9 @@ def _apply_agy_usage_command(cmd_data: dict, patch: dict, *, successful: bool = 
                 continue
             changed = True
             saw_valid = True
-            win["_history_pool"] = _bucket_pool_label(bkt.get("id") or grp.get("name"))
+            pool, slot = _bucket_identity(bkt.get("id") or grp.get("name"))
             win["_history_window"] = quota_history_label(bkt.get("window"))
+            win = _history_tier(patch, pool, _agy_window_slot(window) or slot, win)
             _put_agy_group_window(patch, grp_name, bid, window, win)
     if saw_valid:
         patch.setdefault("rate_limited", False)
@@ -3396,8 +3414,8 @@ def _apply_agy_usage_response(raw_text: str, patch: dict, *, successful: bool = 
             continue
         changed = True
         saw_valid = True
-        win["_history_pool"] = quota_history_label(m.group("group"))
         win["_history_window"] = quota_history_label(m.group("window"))
+        win = _history_tier(patch, m.group("group"), _agy_window_slot(window), win)
         _put_agy_group_window(patch, grp_name, "", window, win)
     if saw_valid:
         patch.setdefault("rate_limited", False)
@@ -3452,15 +3470,23 @@ def _claude_put(patch, kind, scope, win, group=""):
     slot, inferred_scope = _claude_window_type(kind, group)
     # Routing recognizes normalized aliases. History retains the provider's label
     # only if the original text itself is a valid label.
-    scope_label = _claude_scope_label(scope)
-    scope_key = _claude_scope(scope_label) or _claude_scope(inferred_scope)
+    scope_label = _claude_scope_label(scope) or inferred_scope
     win["_history_window"] = quota_history_label(kind if kind is not None else group)
-    if scope_key:
-        win["_history_pool"] = quota_history_label(scope_label or inferred_scope)
+    if scope_label:
+        try:
+            scope_key = _claude_scope(scope_label)
+        except AgRouteError:
+            if quota_history_label(scope_label) is None:
+                raise
+            _history_tier(patch, scope_label, slot, win)
+            return  # A valid label can exceed the routing scope limit.
         suffix = "5h" if slot == "session_5h" else "weekly"
+        scoped_slot = f"{scope_key}-{suffix}"
+        # The scoped routing window owns the transcript events retired by a probe.
+        win = _history_tier(patch, scope_label, slot, win, route="tiers." + scoped_slot)
         tiers = patch.setdefault("tiers", {})
         # Keep the legacy bare tier alias while reconciling availability by window.
-        for key in (scope_key, f"{scope_key}-{suffix}"):
+        for key in (scope_key, scoped_slot):
             tiers[key] = _merge_window(tiers.get(key, _empty_window()), win)
     else:
         patch[slot] = _merge_window(patch.get(slot, _empty_window()), win)
@@ -3504,7 +3530,7 @@ def _apply_claude_usage_report(report, patch, timestamp=None):
         except (AgRouteError, TypeError, ValueError) as exc:
             _warn(patch, f"claude limits[{index}] skipped: {exc}")
     if changed and not patch.get("warnings"):
-        patch[_HISTORY_COMPLETE] = "all"
+        patch[_HISTORY_COMPLETE] = QuotaCoverage()
     return changed
 
 
@@ -3574,7 +3600,8 @@ def _apply_agy_status_line(obj: dict, patch: dict) -> bool:
             complete = False
             err = f"agy.quota.{bid}: malformed bucket entry"
             _warn(patch, f"agy statusLine bucket {bid} skipped: {err}")
-            tiers[bid] = {"used_pct": None, "reset_at": None, "status": "invalid", "error": err}
+            if _routing_tier(bid):
+                tiers[bid] = {"used_pct": None, "reset_at": None, "status": "invalid", "error": err}
             changed = True
             continue
         if all(bkt.get(k) is None for k in _WINDOW_RAW_KEYS):
@@ -3603,7 +3630,8 @@ def _apply_agy_status_line(obj: dict, patch: dict) -> bool:
         except (AgRouteError, TypeError, ValueError) as exc:
             complete = False
             _warn(patch, f"agy statusLine bucket {bid} skipped: {exc}")
-            tiers[bid] = {"used_pct": None, "reset_at": None, "status": "invalid", "error": str(exc)}
+            if _routing_tier(bid):
+                tiers[bid] = {"used_pct": None, "reset_at": None, "status": "invalid", "error": str(exc)}
             changed = True
             continue
         if win["used_pct"] is None and win["reset_at"] is None and win.get("status") != "not_started":
@@ -3612,9 +3640,11 @@ def _apply_agy_status_line(obj: dict, patch: dict) -> bool:
         changed = True
         saw_valid = True
         win["_history_source"] = "status_line"
-        win["_history_pool"] = _bucket_pool_label(raw_bid)
+        pool, slot = _bucket_identity(raw_bid)
         win["_history_window"] = quota_history_label(bkt.get("window"))
-        tiers[bid] = win
+        win = _history_tier(patch, pool, slot or _agy_window_slot(str(bkt.get("window")).lower()), win)
+        if _routing_tier(bid):
+            tiers[bid] = win
         if bid == "gemini-5h":
             patch["session_5h"] = win
         elif bid == "gemini-weekly":
@@ -3986,20 +4016,15 @@ def _parse_json_events(raw_text, patch, *, agent=None, now_dt=None, claude_logge
 
 
 def _add_codex_pool(patch, tiers, raw_pool, lid, limits):
-    # Distinct names can share a routing slug. Keep the original series in
-    # the transient patch before assigning the routing aliases.
-    pool = quota_history_label(raw_pool)
     slug = re.sub(r"[^a-z0-9_-]+", "-", str(raw_pool).strip().lower()).strip("-_") or str(lid).strip().lower()
     for window, suffix in (("session_5h", "-5h"), ("weekly_7d", "-weekly")):
         if window not in limits:
             continue
-        if pool is not None:
-            patch.setdefault("_history_tiers", {})[f"{window}.{pool}"] = limits[window]
-        if not re.fullmatch(r"[a-z0-9_-]{1,64}", slug):
+        win = _history_tier(patch, raw_pool, window, limits[window])
+        if not _routing_tier(slug):
             continue
         # The aliases supply routing evidence only. Never truncate a slug
         # to fit a suffix, since that could select a different pool.
-        win = {**limits[window], "_history_pool": None}
         if len(slug + suffix) <= 64:
             tiers[slug + suffix] = win
         if window == "weekly_7d":
@@ -4044,22 +4069,32 @@ def _parse_json_object(obj, patch, *, agent=None, now_dt=None):
         by_id = rpc_res.get("rateLimitsByLimitId")
         if isinstance(by_id, dict):
             tiers = patch.setdefault("tiers", {})
+            paired = set(patch[_HISTORY_COMPLETE].only or ()) if _HISTORY_COMPLETE in patch else set()
+            sparse = set()
             for lid, lobj in by_id.items():
                 if not isinstance(lobj, dict):
                     continue
+                raw_pool = "shared" if lid == "codex" else lobj.get("normalModelSlug") or lobj.get("limitName") or lid
+                if pool := quota_history_label(raw_pool):
+                    if "primary" in lobj and "secondary" in lobj and _complete_limit_slots(lobj, allow_empty=True):
+                        paired.add(pool)
+                    else:
+                        sparse.add(pool)
                 if lid == "codex":
                     if _apply_rate_limits_dict(lobj, patch, "result.rateLimitsByLimitId.codex"):
                         changed = True
                     continue
                 sub_patch: dict = {}
                 if _apply_rate_limits_dict(lobj, sub_patch, f"result.rateLimitsByLimitId.{lid}"):
-                    raw_pool = lobj.get("normalModelSlug") or lobj.get("limitName") or lid
                     _add_codex_pool(patch, tiers, raw_pool, lid, sub_patch)
                     changed = True
-            # Only an intact account-wide RPC can establish that another
-            # pool disappeared. Ordinary rateLimits covers shared slots only.
-            if agent == "codex" and "codex" in by_id and all(_complete_limit_slots(item) for item in by_id.values()):
-                patch[_HISTORY_COMPLETE] = "all"
+            # An intact RPC lists all pools, but each pool may still omit a
+            # slot. Only an explicit pair can retire a present pool's window.
+            if agent == "codex":
+                if "codex" in by_id and all(_complete_limit_slots(item) for item in by_id.values()):
+                    patch[_HISTORY_COMPLETE] = QuotaCoverage(exclude=tuple(sparse - paired))
+                elif paired:
+                    patch[_HISTORY_COMPLETE] = QuotaCoverage(only=tuple(paired))
     cmd_obj = obj.get("command")
     handled_agy_cmd = False
     if isinstance(cmd_obj, dict) and cmd_obj.get("name") == "usage" and isinstance(cmd_obj.get("data"), dict):
@@ -4157,13 +4192,14 @@ _RESET_RE = re.compile(
 _CLAUDE_LIMIT_RE = re.compile(r"Claude AI usage limit reached\|(\d+)", re.IGNORECASE)
 _HIT_LIMIT_RE = re.compile(r"\bhit\s+your\b.{0,40}\blimit\b", re.IGNORECASE)
 _TIER_LINE_RE = re.compile(
-    r"(?:tier\s+([a-z0-9._-]+)|(?:current\s+week|weekly|limit|quota)\s*\(\s*([a-z0-9._-]+)\s*\)|^\s*([a-z0-9._-]+)\s*:\s*\d)",
+    r"(?:tier\s+([a-z0-9._+-]+)(?=\s|[:·|])|(?:current\s+week|weekly|limit|quota)\s*\(\s*([a-z0-9._+-]+)\s*\)"
+    r"|^\s*([a-z0-9._+-]+)\s*:\s*\d)",
     re.IGNORECASE,
 )
 _CLAUDE_QUOTA_LINE_RE = re.compile(
     r"^(?:(?:current\s+(?:session|week)|session(?:_5h| limit)|weekly(?:_7d)?|"
     r"5h|5-hour|7d|7-day|primary|secondary|limit|quota)"
-    r"(?:\s+(?:limit|usage))?(?:\s*\([^\n)]+\))?|tier\s+[a-z0-9._-]+|[a-z0-9._-]+(?=\s*:))"
+    r"(?:\s+(?:limit|usage))?(?:\s*\([^\n)]+\))?|tier\s+[a-z0-9._+-]+|[a-z0-9._+-]+(?=\s*:))"
     r"\s*[:·|]?\s*\d+(?:\.\d+)?\s*%(?:\s*(?:used|remaining)\b|(?=\s*(?:$|\(?resets?\b)))",
     re.IGNORECASE,
 )
@@ -4268,9 +4304,12 @@ def _parse_text_usage(raw_text, patch, *, agent=None):
                 "limit",
                 "quota",
             ):
-                tiers = patch.setdefault("tiers", {})
-                win["_history_pool"] = _bucket_pool_label(reported_tier)
-                tiers[tier_token] = win
+                pool, slot = _bucket_identity(reported_tier)
+                if slot is None and ("current week" in lower or "weekly" in lower):
+                    slot = "weekly_7d"
+                win = _history_tier(patch, pool, slot, win)
+                if _routing_tier(tier_token):
+                    patch.setdefault("tiers", {})[tier_token] = win
                 changed = True
                 continue
 

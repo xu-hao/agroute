@@ -1244,3 +1244,114 @@ def test_codex_pool_history_discards_invalid_original_labels(router):
     })
     rows = read_quota_history(router.config, agent="codex")
     assert [(r["pool"], r["used_pct"]) for r in rows] == [("shared", 10)]
+
+
+@pytest.mark.parametrize("missing", ["primary", "secondary"])
+def test_codex_rpc_coverage_distinguishes_pools_from_slots(router, missing):
+    full = {"primary": {"usedPercent": 10}, "secondary": {"usedPercent": 20}}
+    sparse = {slot: value for slot, value in full.items() if slot != missing}
+    for minute in range(7):
+        limits = sparse if minute % 2 else full
+        codex_pool_report(router, minute, {"codex": limits, "Spark": limits})
+    rows = read_quota_history(router.config, agent="codex")
+    assert len(rows) == 4
+    assert {(r["pool"], r["window"], r["used_pct"], r["last_measured_at"]) for r in rows} == {
+        (pool, window, pct, at(6)) for pool in ("shared", "Spark") for window, pct in ((SESSION, 10), (WEEK, 20))
+    }
+    codex_pool_report(router, 7, {"codex": sparse, "Spark": {**sparse, missing: None}})
+    codex_pool_report(router, 8, {"codex": sparse})
+    rows = read_quota_history(router.config, agent="codex")
+    removed = SESSION if missing == "primary" else WEEK
+    assert [(r["pool"], r["window"], r["first_measured_at"]) for r in rows if not r["present"]] == [
+        ("Spark", removed, at(7)), ("Spark", WEEK if removed == SESSION else SESSION, at(8)),
+    ]
+
+
+@pytest.mark.parametrize("source", ["report", "event", "groups", "table", "status", "text"])
+def test_provider_history_precedes_routing_normalization(router, source):
+    labels = ["Model.A", "Model-A", "Model+A", "X" * 64]
+    if source in ("groups", "table"):
+        labels = ["Alpha.A", "Alpha-A", "Alpha+A", "X" * 64]
+    if source in ("status", "text"):
+        labels.append(labels[1].lower())
+    expected = {name: pct for pct, name in enumerate(labels, 10)}
+    agent = "agy" if source in ("groups", "table", "status") else "claude"
+    for minute in range(2):
+        entries = list(expected.items())
+        if minute:
+            entries.reverse()
+        if source == "report":
+            payload = {"usage_report": {"rate_limits": {"limits": [
+                {"kind": "five_hour", "scope": label, "used_pct": pct} for label, pct in entries
+            ]}}}
+        elif source == "event":
+            payload = [{"rate_limit_info": {"rate_limit_type": "five_hour", "scope": label, "used_pct": pct}}
+                       for label, pct in entries]
+        elif source == "groups":
+            payload = {"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": [
+                {"name": label, "buckets": [{"window": "5h", "used_pct": pct}]} for label, pct in entries
+            ]}}}
+        elif source == "table":
+            payload = {"status": "SUCCESS", "response": "\n".join(
+                f"{label} 5h Limit Used {pct}% {at(290)}" for label, pct in entries
+            )}
+        elif source == "status":
+            payload = {"quota": {f"{label}-5h": {"used_pct": pct} for label, pct in entries}}
+        else:
+            payload = "\n".join(f"Current week ({label}): {pct}% used" for label, pct in entries)
+        raw = payload if isinstance(payload, str) else json.dumps(payload)
+        router.usage_ingest(agent, raw, now=at(minute))
+    rows = read_quota_history(router.config, agent=agent)
+    assert len(rows) == len(expected)
+    assert {r["pool"]: r["used_pct"] for r in rows} == expected
+    assert all(r["window"] == (WEEK if source == "text" else SESSION) and r["last_measured_at"] == at(1)
+               for r in rows)
+    tiers = router.usage_show(agent, now=at(2))["agents"][agent]["tiers"]
+    assert all(len(key) <= 64 for key in tiers)
+
+
+def test_scoped_claude_transcript_does_not_replay_after_probe(router, monkeypatch):
+    from agroute.adapters import get_adapter
+    from agroute.usage import parse_native_usage
+
+    transcript = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / "session" / "session.jsonl"
+    transcript.parent.mkdir(parents=True)
+    event = {"rate_limit_info": {"rateLimitType": "five_hour", "scope": "Model.A", "status": "rejected"}}
+    transcript.write_text(json.dumps(event) + "\n")
+    os.utime(transcript, (START.timestamp(),) * 2)
+    report = {"usage_report": {"rate_limits": {"limits": [
+        {"kind": "five_hour", "scope": "Model.A", "used_pct": 10, "status": "allowed"},
+        {"kind": "five_hour", "scope": "Model-A", "used_pct": 20, "status": "allowed"},
+    ]}}}
+    monkeypatch.setattr(get_adapter("claude"), "probe_usage",
+                        lambda cwd: parse_native_usage("claude", json.dumps(report)))
+    router.usage_probe("claude", now=at(1))
+    before = read_quota_history(router.config, agent="claude")
+    assert {r["pool"] for r in before if r["source"] == "probe"} == {"Model.A", "Model-A"}
+    with transcript.open("a") as stream:
+        stream.write(json.dumps({"type": "assistant"}) + "\n")
+    os.utime(transcript, (START.timestamp() + 120,) * 2)
+    live = router.usage_show("claude", now=at(2))["agents"]["claude"]
+    assert live["tiers"]["model-a-5h"]["status"] == "allowed"
+    assert read_quota_history(router.config, agent="claude") == before
+
+
+def test_codex_paired_nulls_only_cover_their_pool_in_partial_map(router):
+    full = {"primary": {"usedPercent": 10}, "secondary": {"usedPercent": 20}}
+    codex_pool_report(router, 0, {"codex": full, "Spark": full, "Other": full})
+    codex_pool_report(router, 1, {"Spark": {"primary": None, "secondary": None}, "broken": {"primary": {}}})
+    rows = read_quota_history(router.config, agent="codex")
+    assert {(r["pool"], r["window"]) for r in rows if not r["present"]} == {("Spark", SESSION), ("Spark", WEEK)}
+
+
+def test_colliding_claude_scopes_have_independent_clocks(router):
+    for early, late in [(0, 4), (1, 5), (0, 6)]:
+        payload = {"usage_report": {"rate_limits": {"limits": [
+            {"kind": "five_hour", "scope": "Model.A", "observed_at": at(early), "used_pct": 10 + early},
+            {"kind": "five_hour", "scope": "Model-A", "observed_at": at(late), "used_pct": 20},
+        ]}}}
+        router.usage_ingest("claude", json.dumps(payload), now=at(late))
+    dotted = read_quota_history(router.config, agent="claude", pool="Model.A")
+    assert [(r["used_pct"], r["last_measured_at"]) for r in dotted] == [(10, at(0)), (11, at(1))]
+    dashed = read_quota_history(router.config, agent="claude", pool="Model-A")
+    assert [(r["used_pct"], r["last_measured_at"]) for r in dashed] == [(20, at(6))]
