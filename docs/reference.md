@@ -652,10 +652,12 @@ percent used, reset time, first and last measurement times, and source. Sources
 are `probe`, `transcript`, `status_line`, `ingest`, `set`, and `clear`. Plan
 and pool labels are kept as reported, including names without a preset. The
 `window_reported` field keeps the provider's window label when supplied. Labels
-must be at most 64 characters and use only letters, digits, underscores, or hyphens.
-Invalid reported plan and window labels are omitted, and readings with invalid pool
-labels are skipped. The store carries no account names, addresses, paths, or free-form
-text. It also accepts free plans and pools without credit amounts.
+must be 1 to 64 characters and use only letters, digits, spaces, dots, `_`, `+`,
+or `-` (for example `GPT-5.3-Spark` or `Google AI Ultra`). Invalid reported plan
+and window labels are omitted, and readings with invalid pool labels are skipped
+without marking sibling windows incomplete. The store carries no account names,
+addresses, paths, or free-form text. It also accepts free plans and pools without
+credit amounts.
 
 The series is the agent, login, pool, and window (`session_5h` or `weekly_7d`).
 `present = false` records an omission from a complete report or a manual clear.
@@ -664,9 +666,15 @@ counter. The row records its `rate_limited` value, including a tier status set
 by hand.
 Account-level facts, such as a free-plan report with no windows or a manual cooldown,
 have a null pool, window, and presence flag. A repeat in the same series extends only
-the last measurement time. Percent, presence, rate-limit status, window label and
-length, both plans, and manual provenance must match. Reset times match within
-60 seconds inclusive, measured from the reset time stored in the row.
+the last measurement time when the reading states a percentage or the series has none;
+a reading without a percentage never moves the last-measured time of a percentage and
+never copies an old percentage onto a new row. Unstated fields count as unchanged
+against the series's last stated values, and different provider words for the same
+plan or window are no change. Presence, effective rate-limit status, effective plan,
+any stated percentage, window length, plan alias, and manual provenance must match.
+Stated reset times match within 60 seconds inclusive, measured from the series's last
+stated reset time. Evidence older than the newest kept for the same series (and older
+plan reports refused by the live state) is not recorded, except after a clock rollback.
 The row keeps the first reading's reset time and source. A partial report supplies no
 evidence that a window disappeared.
 
@@ -682,7 +690,7 @@ Writes are best effort. A transaction uses a 10 ms SQLite busy timeout and skips
 unavailable, locked, or damaged database. Damaged rows are ignored when reading
 and appending. Rows are never deleted automatically.
 In a measurement with one agent, default login, and pool, the database used
-12 KiB for one reading, 76 KiB for 1,000 distinct readings, and stayed at 76 KiB
+16 KiB for one reading, 120 KiB for 1,000 distinct readings, and stayed at 120 KiB
 after another 1,000 repeats. Rows with longer identifiers can use more space.
 See [the quota history technical report](quota-history.md) for worked cases.
 

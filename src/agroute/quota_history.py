@@ -9,7 +9,7 @@ import sqlite3
 from .files import shared_spool_dir
 from .route_store import _is_non_regular_file, open_sqlite_readonly
 from .source_reads import connect_db
-from .validation import AgRouteError, format_timestamp, parse_timestamp, text
+from .validation import AgRouteError, format_timestamp, parse_timestamp
 
 SCHEMA_VERSION = 1
 RESET_JITTER_TOLERANCE_SECONDS = 60.0
@@ -50,6 +50,10 @@ _LATEST_INDEX = """
 CREATE INDEX quota_readings_latest ON quota_readings (agent, login, pool, window)
 WHERE latest = 1
 """
+_SERIES_INDEX = """
+CREATE INDEX quota_readings_series ON quota_readings (agent, login, pool, window, id)
+"""
+_LABEL = re.compile(r"[A-Za-z0-9 ._+-]{1,64}")
 
 
 @dataclass(frozen=True)
@@ -87,11 +91,13 @@ def quota_history_path(config):
 
 def quota_history_label(value: object) -> str | None:
     """Keep a provider label verbatim when it meets the history's label rules."""
-    if value is not None:
-        try:
-            return text(value, "quota history label", label=True, max_length=64)
-        except AgRouteError:
-            pass
+    if (
+        isinstance(value, str)
+        and value not in (".", "..")
+        and value.strip() == value
+        and _LABEL.fullmatch(value) is not None
+    ):
+        return value
     return None
 
 
@@ -141,29 +147,69 @@ def _history_rows(db, query, params):
     return (row for row in db.execute(query, params) if _valid_row(row))
 
 
+def _same_plan(agent, previous, incoming):
+    if previous == incoming:
+        return True
+    if previous is None or incoming is None:
+        return False
+    from .config import OTHER_PLAN, reported_plan_slug
+
+    prev_slug = reported_plan_slug(agent, previous)
+    new_slug = reported_plan_slug(agent, incoming)
+    if prev_slug is None or new_slug is None or prev_slug != new_slug:
+        return False
+    if prev_slug == OTHER_PLAN:
+        return previous.casefold() == incoming.casefold()
+    return True
+
+
+def _last_stated(db, report, reading, previous, column, now):
+    value = previous[column]
+    if value is not None:
+        return value
+    rows = _history_rows(
+        db,
+        f"SELECT {_READING_COLUMNS} FROM quota_readings "
+        f"WHERE agent = ? AND login IS ? AND pool IS ? AND window IS ? "
+        f"AND first_measured_at <= ? AND {column} IS NOT NULL "
+        "ORDER BY id DESC",
+        (report.agent, report.login, reading.pool, reading.window, now),
+    )
+    row = next(rows, None)
+    return None if row is None else row[column]
+
+
 def _record(db, report, reading, previous, now):
     measured = reading.measured_at.timestamp()
     source = reading.source or report.source
     if measured > now:
         return
+    reset = _epoch(reading.reset_at)
     if previous is not None and previous["last_measured_at"] <= now:
         last = previous["last_measured_at"]
-        if source == "transcript" and measured <= last:
-            # Multiple repositories and repeated passive scans can see the same file.
+        if measured < last or (source == "transcript" and measured <= last):
+            # Older evidence is never kept; repeated transcript scans at the same timestamp are ignored.
             return
         if (
-            measured >= last
-            and previous["present"] == reading.present
-            and previous["window_minutes"] == reading.window_minutes
-            and previous["window_reported"] == reading.window_reported
-            and previous["used_pct"] == reading.used_pct
-            and previous["rate_limited"] == reading.rate_limited
-            and previous["plan_reported"] == report.plan_reported
+            previous["present"] == reading.present
+            and (reading.used_pct is None or previous["used_pct"] == reading.used_pct)
+            and bool(previous["rate_limited"]) == bool(reading.rate_limited)
             and previous["plan_used"] == report.plan_used
-            and _same_reset(previous["reset_at"], _epoch(reading.reset_at))
+            and (
+                report.plan_reported is None
+                or _same_plan(report.agent, _last_stated(db, report, reading, previous, "plan_reported", now), report.plan_reported)
+            )
+            and (
+                reading.window_minutes is None
+                or _last_stated(db, report, reading, previous, "window_minutes", now) == reading.window_minutes
+            )
+            and (
+                reset is None
+                or _same_reset(_last_stated(db, report, reading, previous, "reset_at", now), reset)
+            )
             and (previous["source"] == source or {previous["source"], source}.isdisjoint(_MANUAL))
         ):
-            if measured > last:
+            if measured > last and not (previous["used_pct"] is not None and reading.used_pct is None):
                 db.execute("UPDATE quota_readings SET last_measured_at = ? WHERE id = ?", (measured, previous["id"]))
             return
     if previous is not None:
@@ -175,7 +221,7 @@ def _record(db, report, reading, previous, now):
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)""",
         (
             report.agent, report.login, report.plan_reported, report.plan_used, reading.pool,
-            reading.window, reading.window_reported, reading.window_minutes, reading.used_pct, _epoch(reading.reset_at),
+            reading.window, reading.window_reported, reading.window_minutes, reading.used_pct, reset,
             measured, measured, source, reading.present, reading.rate_limited,
         ),
     )
@@ -234,6 +280,7 @@ def record_quota_history(config, reports, now_dt):
                     return
                 db.execute(_SCHEMA)
                 db.execute(_LATEST_INDEX)
+                db.execute(_SERIES_INDEX)
                 db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
             elif version != SCHEMA_VERSION:
                 return

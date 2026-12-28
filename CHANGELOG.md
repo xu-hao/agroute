@@ -3,7 +3,8 @@
 ## Unreleased
 
 - **`agr` keeps a history of subscription limits (#416).** Changes to a reading, its reset time,
-  its window, or the plan stay in a small local store. Repeated readings extend the time seen,
+  its window, its rejection status, or the plan stay in a small local store with readable provider
+  names. Repeated or partial readings extend the time seen without duplicating unchanged limits,
   and manual changes are marked separately.
 
 ## 0.18.1 — 2026-12-26

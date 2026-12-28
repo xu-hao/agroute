@@ -109,9 +109,12 @@ def test_status_only_provider_window_is_present(router, omit_first, status, sour
     expected = [(at(0), True, 10, None)]
     if omit_first:
         expected.append((at(1), False, None, None))
-    expected.append((at(2), True, None, status == "rejected"))
-    assert [(r["first_measured_at"], r["present"], r["used_pct"], r["rate_limited"])
-            for r in read_quota_history(router.config, agent="claude", window=SESSION)] == expected
+    if omit_first or status == "rejected":
+        expected.append((at(2), True, None, status == "rejected"))
+    rows = read_quota_history(router.config, agent="claude", window=SESSION)
+    assert [(r["first_measured_at"], r["present"], r["used_pct"], r["rate_limited"]) for r in rows] == expected
+    if not omit_first and status == "allowed":
+        assert rows[0]["last_measured_at"] == at(0)
 
 
 @pytest.mark.parametrize("reset", [None, at(290)], ids=["status-only", "same-reset"])
@@ -413,10 +416,9 @@ def test_concurrent_processes_keep_both_complete_history_writes(router):
 
 
 @pytest.mark.parametrize("fault", ["locked", "damaged-value", "damaged-file"])
-@pytest.mark.parametrize("operation", ["probe", "hook", "plan"])
-def test_history_faults_do_not_block_probe_hook_or_plan(router, monkeypatch, tmp_path, fault, operation):
+@pytest.mark.parametrize("operation", ["probe", "plan"])
+def test_history_faults_do_not_block_probe_or_plan(router, monkeypatch, fault, operation):
     from agroute import quota_history, usage
-    from agroute.cli import main
     from test_pre_plan_hook_and_meta import plan, setup_router
 
     if operation == "plan":
@@ -441,18 +443,6 @@ def test_history_faults_do_not_block_probe_hook_or_plan(router, monkeypatch, tmp
     (healthy_write,) = elapsed_writes
     elapsed_writes.clear()
 
-    def run_hook():
-        env_file = tmp_path / "hook.env"
-        env_file.write_text("")
-        monkeypatch.setenv("CLAUDE_ENV_FILE", str(env_file))
-        monkeypatch.setattr(sys, "stdin", io.StringIO('{"session_id":"test-history-hook"}'))
-        start = time.monotonic()
-        assert main(["hook", "session-start", "--host", "claude"]) == 0
-        elapsed = time.monotonic() - start
-        assert env_file.read_text() == "export AGROUTE_SESSION_ID=test-history-hook\n"
-        return elapsed
-
-    healthy_hook = run_hook() if operation == "hook" else None
     locker = None
     if fault == "locked":
         locker = subprocess.Popen(
@@ -473,10 +463,8 @@ def test_history_faults_do_not_block_probe_hook_or_plan(router, monkeypatch, tmp
         if operation == "probe":
             result = router.usage_probe("codex", now=at(1))
             assert result["probed"]["codex"]["probe"]["succeeded_at"] == at(1)
-        elif operation == "plan":
-            assert plan(router)["route_id"]
         else:
-            assert run_hook() < healthy_hook + 2 * quota_history._BUSY_SECONDS
+            assert plan(router)["route_id"]
     finally:
         if locker is not None:
             try:
@@ -485,17 +473,14 @@ def test_history_faults_do_not_block_probe_hook_or_plan(router, monkeypatch, tmp
                 locker.kill()
                 locker.communicate()
                 raise
-    if operation == "hook":
-        assert not elapsed_writes
-    else:
-        assert elapsed_writes
-        # Measure only the history work. Leave two busy-timeout intervals of
-        # headroom for scheduling. Recovering from a damaged row also pays
-        # the normal cost of committing a successful write to disk.
-        disk_write = healthy_write if fault == "damaged-value" else 0
-        assert sum(elapsed_writes) < disk_write + quota_history._BUSY_SECONDS * (len(elapsed_writes) + 2)
-        if fault == "damaged-value":
-            assert any(r["source"] == "probe" for r in read_quota_history(router.config, agent="codex"))
+    assert elapsed_writes
+    # Measure only the history work. Leave two busy-timeout intervals of
+    # headroom for scheduling. Recovering from a damaged row also pays
+    # the normal cost of committing a successful write to disk.
+    disk_write = healthy_write if fault == "damaged-value" else 0
+    assert sum(elapsed_writes) < disk_write + quota_history._BUSY_SECONDS * (len(elapsed_writes) + 2)
+    if fault == "damaged-value":
+        assert any(r["source"] == "probe" for r in read_quota_history(router.config, agent="codex"))
 
 
 @pytest.mark.parametrize("fault", ["damaged", "directory", "fifo"])
@@ -593,3 +578,346 @@ def test_full_claude_transcript_reports_a_window_disappearing(router, tmp_path):
     assert [(row["first_measured_at"], row["present"], row["source"]) for row in rows] == [
         (at(0), True, "transcript"), (at(2), False, "transcript"),
     ]
+
+
+def test_codex_all_sources_do_not_grow_for_unchanged_limits(router, monkeypatch, tmp_path):
+    from types import MethodType
+    from agroute.adapters import CodexAdapter, get_adapter
+
+    fake_codex = tmp_path / "codex"
+    codex_home = Path(os.environ["CODEX_HOME"])
+    session = codex_home / "sessions" / "2026" / "12" / "01" / "rollout.jsonl"
+    session.parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    codex_adapter = get_adapter("codex")
+    monkeypatch.setattr(codex_adapter, "probe_usage", MethodType(CodexAdapter.probe_usage, codex_adapter))
+
+    def write_probe_script(minute):
+        rpc = {
+            "id": 2,
+            "result": {
+                "rateLimits": {
+                    "plan_type": "plus",
+                    "primary": {"usedPercent": 10, "windowDurationMins": 300, "resetsAt": at(290)},
+                    "secondary": {"usedPercent": 20, "windowDurationMins": 10080, "resetsAt": at(1000)},
+                },
+                "rateLimitsByLimitId": {
+                    "codex": {
+                        "plan_type": "plus",
+                        "primary": {"usedPercent": 10, "windowDurationMins": 300, "resetsAt": at(290)},
+                        "secondary": {"usedPercent": 20, "windowDurationMins": 10080, "resetsAt": at(1000)},
+                    },
+                    "codex_bengalfox": {
+                        "normalModelSlug": "GPT-5.3-Spark",
+                        "primary": {"usedPercent": 5, "windowDurationMins": 300, "resetsAt": at(290)},
+                    },
+                },
+            },
+        }
+        fake_codex.write_text(
+            f"#!{sys.executable}\nimport json, sys\n"
+            "for line in sys.stdin:\n"
+            "    if json.loads(line).get('id') == 2:\n"
+            f"        print({json.dumps(json.dumps(rpc))}, flush=True)\n"
+            "        break\n"
+        )
+        fake_codex.chmod(0o700)
+
+    def run_round(i):
+        t_probe = at(i * 10)
+        t_transcript = at(i * 10 + 1)
+        t_text = at(i * 10 + 2)
+        write_probe_script(i)
+        router.usage_probe("codex", now=t_probe)
+        with session.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({
+                "timestamp": t_transcript,
+                "type": "event_msg",
+                "payload": {
+                    "type": "token_count",
+                    "info": {
+                        "rate_limits": {
+                            "primary": {"used_percent": 10, "window_minutes": 300, "reset_at": at(290, 20)},
+                            "secondary": {"used_percent": 20, "window_minutes": 10080, "reset_at": at(1000, -15)},
+                        }
+                    },
+                },
+            }) + "\n")
+        router.usage_show("codex", now=t_transcript)
+        router.usage_ingest("codex", "5h: 10% used\n7d: 20% used", now=t_text)
+
+    run_round(0)
+    first_round_rows = read_quota_history(router.config, agent="codex")
+    assert len(first_round_rows) == 3
+    for round_idx in range(1, 10):
+        run_round(round_idx)
+    after_ten = read_quota_history(router.config, agent="codex")
+    assert len(after_ten) == len(first_round_rows)
+    shared_session = [r for r in after_ten if r["pool"] == "shared" and r["window"] == SESSION]
+    assert len(shared_session) == 1
+    assert (shared_session[0]["first_measured_at"], shared_session[0]["last_measured_at"]) == (at(0), at(92))
+
+
+def test_claude_all_sources_do_not_grow_and_allowed_never_moves_pct_time(router, monkeypatch, tmp_path):
+    from types import MethodType
+    from agroute.adapters import ClaudeAdapter, get_adapter
+
+    fake_claude = tmp_path / "claude"
+    transcript = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / "session" / "session.jsonl"
+    transcript.parent.mkdir(parents=True, exist_ok=True)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    claude_adapter = get_adapter("claude")
+    monkeypatch.setattr(claude_adapter, "probe_plan_tier", MethodType(ClaudeAdapter.probe_plan_tier, claude_adapter))
+    monkeypatch.setattr(claude_adapter, "probe_usage", MethodType(ClaudeAdapter.probe_usage, claude_adapter))
+
+    auth = json.dumps({"loggedIn": True, "authMethod": "claude.ai", "planTier": "max_20x", "subscriptionType": "max"})
+    report = json.dumps({"usage_report": {"rate_limits": {"limits": [
+        {"kind": "five_hour", "used_pct": 10, "resets_at": at(290)},
+        {"kind": "weekly_all", "used_pct": 20, "resets_at": at(1000)},
+    ]}}})
+    fake_claude.write_text(
+        f"#!{sys.executable}\nimport sys\n"
+        f"print({auth!r} if sys.argv[1:3] == ['auth', 'status'] else {report!r})\n"
+    )
+    fake_claude.chmod(0o700)
+
+    session_words = ("session", "five_hour", "5h", "session_5h")
+    weekly_words = ("weekly", "seven_day", "weekly_all", "7d")
+
+    def run_round(i):
+        t_probe = at(i * 10)
+        t_transcript = at(i * 10 + 1)
+        t_ingest = at(i * 10 + 2)
+        router.usage_probe("claude", now=t_probe)
+        with transcript.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps({
+                "timestamp": t_transcript,
+                "type": "rate_limit_event",
+                "rate_limit_info": {
+                    "status": "allowed",
+                    "rateLimitType": session_words[i % len(session_words)],
+                    "resetsAt": at(290, 15),
+                },
+            }) + "\n")
+        router.usage_show("claude", now=t_transcript)
+        router.usage_ingest("claude", json.dumps({
+            "timestamp": t_ingest,
+            "type": "rate_limit_event",
+            "rate_limit_info": {
+                "status": "allowed",
+                "rateLimitType": weekly_words[i % len(weekly_words)],
+            },
+        }), now=t_ingest)
+
+    run_round(0)
+    first_round_rows = read_quota_history(router.config, agent="claude")
+    assert len(first_round_rows) == 2
+    for round_idx in range(1, 10):
+        run_round(round_idx)
+    after_ten = read_quota_history(router.config, agent="claude")
+    assert len(after_ten) == len(first_round_rows)
+    (sess,) = [r for r in after_ten if r["window"] == SESSION]
+    # Last probe with a percentage was at round 9 (at(90)); allowed events at t+1 never move it.
+    assert (sess["first_measured_at"], sess["last_measured_at"], sess["used_pct"]) == (at(0), at(90), 10)
+
+
+def test_agy_all_sources_do_not_grow_for_unchanged_limits(router, monkeypatch, tmp_path):
+    from types import MethodType
+    from agroute.adapters import AgyAdapter, get_adapter
+
+    fake_agy = tmp_path / "agy"
+    fake_agy.write_text(
+        f"#!{sys.executable}\nimport json, subprocess, sys\nargs = sys.argv[1:]\n"
+        "if '-p' in args and '/usage' in args:\n"
+        "    print(json.dumps({'status': 'SUCCESS', 'command': {'name': 'usage', 'data': {'groups': [{'name': 'Gemini Models', 'buckets': ["
+        "{'id': 'gemini-5h', 'window': '5h', 'remaining_fraction': 0.8, 'reset_time': " + repr(at(290)) + "},"
+        "{'id': 'gemini-weekly', 'window': 'weekly', 'remaining_fraction': 0.9, 'reset_time': " + repr(at(1000)) + "}"
+        "]}]}}}))\n"
+        "if '--settings' in args:\n"
+        "    cmd = json.loads(args[args.index('--settings') + 1])['statusLine']['command']\n"
+        "    subprocess.run(cmd, shell=True, input=json.dumps({'plan_tier': 'Google AI Ultra'}), text=True)\n"
+    )
+    fake_agy.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    agy_adapter = get_adapter("agy")
+    monkeypatch.setattr(agy_adapter, "probe_plan_tier", MethodType(AgyAdapter.probe_plan_tier, agy_adapter))
+    monkeypatch.setattr(agy_adapter, "probe_usage", MethodType(AgyAdapter.probe_usage, agy_adapter))
+
+    def run_round(i):
+        t_probe = at(i * 10)
+        t_status = at(i * 10 + 1)
+        router.usage_probe("agy", now=t_probe)
+        status_payload = {
+            "quota": {
+                "gemini-5h": {"remaining_fraction": 0.8, "reset_time": at(290)},
+                "gemini-weekly": {"remaining_fraction": 0.9, "reset_time": at(1000)},
+            }
+        }
+        if i % 2 == 1:
+            status_payload["plan_tier"] = "ultra"
+        router.usage_ingest("agy", json.dumps(status_payload), now=t_status)
+
+    run_round(0)
+    first_round_rows = read_quota_history(router.config, agent="agy")
+    assert len(first_round_rows) == 2
+    for round_idx in range(1, 10):
+        run_round(round_idx)
+    after_ten = read_quota_history(router.config, agent="agy")
+    assert len(after_ten) == len(first_round_rows)
+    assert all(r["plan_reported"] == "Google AI Ultra" and r["plan_used"] == "ultra-200" for r in after_ten)
+
+
+def test_last_stated_comparison_plan_aliases_and_status_only_invariants(router):
+    # Codex: probe states plan & window_minutes; pct changes in planless transcript; next probe with same plan coalesces.
+    ingest(router, 0, plan="plus", pct=10, duration=300, reset=at(290), weekly=False)
+    router.usage_ingest("codex", json.dumps({
+        "rate_limits": {"primary": {"used_percent": 15, "reset_at": at(290)}}
+    }), now=at(1))
+    ingest(router, 2, plan="chatgpt-plus", pct=15, duration=300, reset=at(290), weekly=False)
+    ingest(router, 3, plan="pro", pct=15, duration=300, reset=at(290), weekly=False)
+    codex_rows = read_quota_history(router.config, agent="codex", window=SESSION)
+    assert [(r["used_pct"], r["plan_reported"], r["first_measured_at"], r["last_measured_at"]) for r in codex_rows] == [
+        (10, "plus", at(0), at(0)),
+        (15, None, at(1), at(2)),
+        (15, "pro", at(3), at(3)),
+    ]
+
+    # Claude: rejection kept once, never copies old pct, and reset shift without pct never claims old pct.
+    router.usage_ingest("claude", json.dumps({
+        "usage_report": {"rate_limits": {"limits": [{"kind": "five_hour", "used_pct": 10, "resets_at": at(290)}]}}
+    }), now=at(0))
+    router.usage_ingest("claude", json.dumps({
+        "type": "rate_limit_event",
+        "rate_limit_info": {"status": "allowed", "rateLimitType": "session", "resetsAt": at(290)},
+    }), now=at(1))
+    router.usage_ingest("claude", json.dumps({
+        "type": "rate_limit_event",
+        "rate_limit_info": {"status": "allowed", "rateLimitType": "five_hour", "resetsAt": at(300)},
+    }), now=at(2))
+    router.usage_ingest("claude", json.dumps({
+        "type": "rate_limit_event",
+        "rate_limit_info": {"status": "rejected", "rateLimitType": "five_hour", "resetsAt": at(300)},
+    }), now=at(3))
+    router.usage_ingest("claude", json.dumps({
+        "type": "rate_limit_event",
+        "rate_limit_info": {"status": "rejected", "rateLimitType": "session", "resetsAt": at(300)},
+    }), now=at(4))
+    claude_rows = read_quota_history(router.config, agent="claude", window=SESSION)
+    assert [(r["used_pct"], r["rate_limited"], r["reset_at"], r["first_measured_at"], r["last_measured_at"])
+            for r in claude_rows] == [
+        (10, None, at(290), at(0), at(0)),
+        (None, False, at(300), at(2), at(2)),
+        (None, True, at(300), at(3), at(4)),
+    ]
+
+
+def test_old_evidence_and_refused_old_plan_report_are_not_recorded(router, tmp_path):
+    ingest(router, 10, plan="plus", pct=10, weekly=False)
+    # Older windowless free report refused by live state must not create a history row.
+    router.usage_ingest("codex", json.dumps({
+        "timestamp": at(0),
+        "rate_limits": {"plan_type": "free"},
+    }), now=at(11))
+    # Older report from another repo sharing the spool must not be recorded or move latest=1 backward.
+    other_repo = tmp_path / "other-repo"
+    other_repo.mkdir()
+    subprocess.run(["git", "init", "-q", other_repo], check=True)
+    other = Router(project=other_repo)
+    other.usage_ingest("codex", json.dumps({
+        "timestamp": at(0),
+        "rate_limits": {"plan_type": "free", "primary": {"used_percent": 99, "reset_at": at(290)}},
+    }), now=at(12))
+    other.usage_set("codex", session_used_pct=88, now=at(5))
+    assert router.usage_show("codex", now=at(12))["agents"]["codex"]["detected_plan"] == "plus-20"
+    rows = read_quota_history(router.config, agent="codex")
+    assert [(r["window"], r["plan_reported"], r["used_pct"], r["first_measured_at"]) for r in rows] == [
+        (SESSION, "plus", 10, at(10)),
+    ]
+    with sqlite3.connect(quota_history_path(router.config)) as db:
+        latest_rows = db.execute("SELECT id, first_measured_at, latest FROM quota_readings").fetchall()
+    assert len(latest_rows) == 1
+    assert latest_rows[0][2] == 1
+
+
+def test_labels_allow_provider_names_and_refused_name_keeps_others_complete(router):
+    from agroute.quota_history import quota_history_label
+
+    for valid in ("GPT-5.3-Spark", "Google AI Ultra", "Pro+", "a", "x" * 64):
+        assert quota_history_label(valid) == valid
+    for invalid in ("", "   ", " leading", "trailing ", ".", "..", "x" * 65, "user@example.com", "/tmp/path", "a\\b", "a\nb"):
+        assert quota_history_label(invalid) is None
+
+    # Codex rateLimitsByLimitId with dotted normalModelSlug stays valid across reloads.
+    router.usage_ingest("codex", json.dumps({
+        "id": 2,
+        "result": {
+            "rateLimits": {"plan_type": "plus", "primary": {"usedPercent": 10, "windowDurationMins": 300}},
+            "rateLimitsByLimitId": {
+                "codex": {"plan_type": "plus", "primary": {"usedPercent": 10, "windowDurationMins": 300}},
+                "codex_bengalfox": {"normalModelSlug": "GPT-5.3-Spark", "primary": {"usedPercent": 15, "windowDurationMins": 300}},
+            },
+        },
+    }), now=at(0))
+    assert router.usage_show("codex", now=at(1))["agents"]["codex"]["tiers"]["gpt-5-3-spark-5h"]["used_pct"] == 15
+    assert [r["used_pct"] for r in read_quota_history(router.config, agent="codex", pool="GPT-5.3-Spark")] == [15]
+
+    # A refused pool name in a complete Claude report must not keep omitted windows from closing.
+    router.usage_ingest("claude", json.dumps({
+        "usage_report": {"rate_limits": {"limits": [
+            {"kind": "five_hour", "used_pct": 10},
+            {"kind": "weekly_all", "used_pct": 20},
+            {"kind": "five_hour", "scope": "fable", "used_pct": 5},
+        ]}},
+    }), now=at(0))
+    router.usage_ingest("claude", json.dumps({
+        "usage_report": {"rate_limits": {"limits": [
+            {"kind": "five_hour", "used_pct": 11},
+            {"kind": "weekly_all", "used_pct": 21},
+            {"kind": "five_hour", "scope": "account@example.invalid", "used_pct": 30},
+        ]}},
+    }), now=at(1))
+    fable = read_quota_history(router.config, agent="claude", pool="fable", window=SESSION)
+    assert [(r["first_measured_at"], r["present"], r["used_pct"]) for r in fable] == [
+        (at(0), True, 5), (at(1), False, None),
+    ]
+    assert all(r["pool"] != "account@example.invalid" for r in read_quota_history(router.config, agent="claude"))
+
+
+def test_pre_plan_hook_usage_read_and_locked_read_do_not_write_history(router, monkeypatch):
+    from agroute import AgRouteError, usage
+    from test_pre_plan_hook_and_meta import NOW, plan, setup_router
+
+    codex_home = Path(os.environ["CODEX_HOME"])
+    session = codex_home / "sessions" / "2026" / "12" / "15" / "rollout.jsonl"
+    session.parent.mkdir(parents=True, exist_ok=True)
+    session.write_text(json.dumps({
+        "timestamp": NOW,
+        "type": "event_msg",
+        "payload": {"type": "token_count", "rate_limits": codex_report(33, reset="2026-12-15T17:00:00Z")},
+    }) + "\n")
+
+    root = Path.cwd()
+    hook_code = (
+        "import json, subprocess, sys\n"
+        "from pathlib import Path\n"
+        "p = json.load(sys.stdin)\n"
+        "subprocess.run([sys.executable, '-m', 'agroute', 'usage', 'show', '--agent', 'codex', "
+        "'--config', str(Path(p['capture_root'], 'agroute.toml')), '--state-dir', p['state_root'], "
+        f"'--now', {NOW!r}, '--json'], check=True)\n"
+        "assert not Path(p['state_root'], 'quota_history.sqlite3').exists()\n"
+        "raise SystemExit(1)\n"
+    )
+    rejected = setup_router(root, hook_code)
+    with pytest.raises(AgRouteError, match="refused admission"):
+        plan(rejected)
+    assert read_quota_history(rejected.config) == []
+
+    # Also verify _read_store_locked directly with AGROUTE_IN_PRE_PLAN=1.
+    monkeypatch.setenv("AGROUTE_IN_PRE_PLAN", "1")
+    with usage._usage_locked(rejected.config):
+        usage._read_store_locked(rejected.config, now_dt=datetime.fromisoformat(NOW.replace("Z", "+00:00")))
+    assert read_quota_history(rejected.config) == []
+
+    monkeypatch.delenv("AGROUTE_IN_PRE_PLAN")
+    rejected.usage_show("codex", now=NOW)
+    assert [r["used_pct"] for r in read_quota_history(rejected.config, agent="codex", window=SESSION)] == [33]

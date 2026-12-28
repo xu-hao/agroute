@@ -749,7 +749,7 @@ def test_explicit_plan_overrides_detected_plan_and_empty_plan_disables_preset(tm
 
 
 @pytest.mark.parametrize("plan_tier, stored, reported", [
-    ("Google AI Ultra", "ultra-200", None), ("free-tier", "free", "free-tier"), ("Preview_Promo", None, "Preview_Promo"),
+    ("Google AI Ultra", "ultra-200", "Google AI Ultra"), ("free-tier", "free", "free-tier"), ("Preview_Promo", None, "Preview_Promo"),
 ])
 def test_agy_and_claude_adapter_probe_plan_tier_in_isolated_tmp_path(tmp_path, monkeypatch, plan_tier, stored, reported):
     import subprocess

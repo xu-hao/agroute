@@ -37,12 +37,17 @@ eventually differ enough from that time to start a row. Calibration uses its
 own 600-second tolerance when matching credit intervals.
 
 A partial report leaves sibling windows alone. A reported window with only
-an allowed or rejected status is present. A manual set or clear records
-its own source, even when a provider had reported the same values. Reports from
-other logins use separate series. Evidence dated after the command's clock
-cannot become a measurement. When a compressed run spans a clock rollback,
-only its first measurement is known to have happened before the new clock
-time.
+an allowed or rejected status is present. What a reading omits (such as a plan,
+window length, reset time, or percentage) counts as unchanged against the
+series's last stated values, and different provider words for the same plan or
+window are no change. A reading without a percentage never moves the
+last-measured time of a percentage and never claims an old percentage as new. A
+manual set or clear records its own source, even when a provider had reported
+the same values. Reports from other logins use separate series. Evidence dated
+after the command's clock, evidence older than the newest kept for the same
+series, or an older plan report refused by the live state cannot become a
+measurement. When a compressed run spans a clock rollback, only its first
+measurement is known to have happened before the new clock time.
 
 ## Limits
 
@@ -52,9 +57,11 @@ observations. These records supply no estimate of capacity or reason for a
 change. The first value and the last-seen time in a compressed row cannot tell
 when intermediate observations arrived. Valid provider labels retain their
 spelling and case even if agroute has no preset for them. For example, a pool
-reported as `fable` and a window reported as `Burst_Preview` remain readable.
-Reported labels must pass the short-label validation. A path or email address
-is discarded.
+reported as `GPT-5.3-Spark` or `fable`, a window reported as `Burst_Preview`,
+and a plan reported as `Google AI Ultra` remain readable. Reported labels must
+be 1 to 64 characters and use only letters, digits, spaces, dots, `_`, `+`, or
+`-`. A path or email address is discarded, and a refused pool name does not make
+sibling windows incomplete.
 
 The writer uses one short SQLite transaction for a batch. Concurrent writers
 can add distinct readings without replacing one another's rows. If SQLite
@@ -63,9 +70,9 @@ A damaged or unwritable database can leave a longer gap. A row with damaged
 values is ignored, allowing a later reading to start a new row. The timeout
 bounds SQLite lock waits. Filesystem latency depends on the host.
 
-One session series used 12 KiB after its first reading and 76 KiB after
+One session series used 16 KiB after its first reading and 120 KiB after
 1,000 distinct readings. A further 1,000 equal readings kept the file at
-76 KiB. To reproduce, start with a fresh isolated store, call
+120 KiB. To reproduce, start with a fresh isolated store, call
 `Router.usage_set("codex", session_used_pct=i / 10, now=...)` for each
 integer `i` from 0 through 999 at one-second intervals, then advance the
 clock in one-second intervals for another 1,000 calls with `99.9`. Measure

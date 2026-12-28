@@ -1278,15 +1278,24 @@ def _quota_history_windows(name, windows):
         yield pool, window, win, minutes
 
 
-def _quota_history_report(config, name, state, patch, accepted, source, now_dt):
+def _quota_history_report(config, name, state, patch, accepted, source, now_dt, *, plan_accepted=True):
     from .config import FREE_PLAN, normalize_plan_slug
 
     plan_at = patch.get("plan_reported_at")
     reported = quota_history_label(patch.get("_history_plan", patch.get("detected_plan")))
     names_plan = "_history_plan" in patch or patch.get("detected_plan") is not None
-    plan_unusable = plan_at and (plan_at == EPOCH_TIMESTAMP or parse_timestamp(plan_at) > now_dt)
+    state_plan_at = state.get("plan_reported_at")
+    older_than_state_plan = (
+        plan_at and state_plan_at and state_plan_at != EPOCH_TIMESTAMP
+        and parse_timestamp(state_plan_at) <= now_dt
+        and parse_timestamp(plan_at) < parse_timestamp(state_plan_at)
+    )
+    plan_unusable = not plan_accepted or older_than_state_plan or (
+        plan_at and (plan_at == EPOCH_TIMESTAMP or parse_timestamp(plan_at) > now_dt)
+    )
     if plan_unusable:
         reported = None
+        names_plan = False
     configured = config.agents[name].get("plan")
     detected = state.get("detected_plan")
     if plan_unusable or state.get("plan_reported_at") and (
@@ -1321,9 +1330,7 @@ def _quota_history_report(config, name, state, patch, accepted, source, now_dt):
         (patch.get(COMPLETE_REPORT) or patch.get(_HISTORY_COMPLETE))
         and complete_at <= now_dt
         and not any(
-            _future_keys(win, now_dt)
-            or win.get("status") == "invalid"
-            or "_history_pool" in win and win["_history_pool"] is None
+            _future_keys(win, now_dt) or win.get("status") == "invalid"
             for _, win in _patch_windows(patch)
         )
     )
@@ -1372,7 +1379,7 @@ def _take_plan_report(state, plan, reported_at, *, passive=False, probed=False):
     from .config import FREE_PLAN, stored_plan
 
     if plan is None:
-        return
+        return True
     # A state of an older release has no time for its plan. The plan is then as old as the last evidence.
     known = state.get("plan_reported_at")
     if known is None and (state["detected_plan"] is not None or plan == FREE_PLAN):
@@ -1381,12 +1388,13 @@ def _take_plan_report(state, plan, reported_at, *, passive=False, probed=False):
         known = _order_time(state, known)
     if known is not None:
         if reported_at is None or parse_timestamp(reported_at) < parse_timestamp(known):
-            return
+            return False
         if passive and parse_timestamp(reported_at) == parse_timestamp(known):
-            return
+            return False
     state["detected_plan"], state["plan_reported_at"] = stored_plan(state["detected_plan"], plan), reported_at
     if plan == FREE_PLAN:  # it can come without a window
         state["updated_at"] = _latest(state["updated_at"], reported_at)
+    return True
 
 
 def _take_passive_plan(state, patch):
@@ -1395,10 +1403,10 @@ def _take_passive_plan(state, patch):
 
     plan, reported_at = patch.get("detected_plan"), patch.get("plan_reported_at")
     if reported_at is None and plan == FREE_PLAN:
-        return
+        return False
     if plan is None and reported_at is not None:
         plan = OTHER_PLAN
-    _take_plan_report(state, plan, reported_at or _window_time(patch), passive=True)
+    return _take_plan_report(state, plan, reported_at or _window_time(patch), passive=True)
 
 
 def _read_reconciled_store(config, raw_store=None, *, now_dt=None, history):
@@ -1513,9 +1521,11 @@ def _read_reconciled_store(config, raw_store=None, *, now_dt=None, history):
                     ag["rate_limited"] = bool(patch["rate_limited"])
                 if "cooldown_until" in patch and ag["cooldown_until"] is None:
                     ag["cooldown_until"] = patch["cooldown_until"]
-            _take_passive_plan(ag, patch)
+            plan_accepted = _take_passive_plan(ag, patch)
             if patch.get("_history_transcript"):
-                if report := _quota_history_report(config, name, ag, patch, accepted, "transcript", now_dt):
+                if report := _quota_history_report(
+                    config, name, ag, patch, accepted, "transcript", now_dt, plan_accepted=plan_accepted,
+                ):
                     history.append(report)
         for patch in late:
             _keep_late_limits(name, ag, patch, cfg, now_dt)
@@ -3998,7 +4008,7 @@ def _parse_json_object(obj, patch, *, agent=None, now_dt=None):
                 sub_patch: dict = {}
                 if _apply_rate_limits_dict(lobj, sub_patch, f"result.rateLimitsByLimitId.{lid}"):
                     raw_pool = lobj.get("normalModelSlug") or lobj.get("limitName") or lid
-                    slug = str(raw_pool).strip().lower()
+                    slug = re.sub(r"[^a-z0-9_-]+", "-", str(raw_pool).strip().lower()).strip("-_") or str(lid).strip().lower()
                     for _, win in _patch_windows(sub_patch):
                         win["_history_pool"] = quota_history_label(raw_pool)
                     if "session_5h" in sub_patch:
@@ -4414,10 +4424,11 @@ def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pendin
         from .config import FREE_PLAN, reported_plan_slug
 
         reported = reported_plan_slug(agent, patch.get("detected_plan"))
+        plan_accepted = True
         if reported is not None:
             seen = patch.get("plan_reported_at") or (_window_time(patch) if source == "ingest" else None)
             seen = min(parse_timestamp(seen), now_dt) if seen else now_dt
-            _take_plan_report(current, reported, format_timestamp(seen), probed=source == "probe")
+            plan_accepted = _take_plan_report(current, reported, format_timestamp(seen), probed=source == "probe")
         elif source == "probe" and current["detected_plan"] == FREE_PLAN and current["plan_reported_at"] is None:
             # The state of an older release: the free plan was known when the state was last updated.
             current["plan_reported_at"] = current["updated_at"] or format_timestamp(now_dt)
@@ -4495,7 +4506,9 @@ def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pendin
         history_source = source
         if source == "ingest" and accepted and all(win.get("_history_source") == "status_line" for win in accepted.values()):
             history_source = "status_line"
-        history = _quota_history_report(config, agent, current, patch, accepted, history_source, now_dt)
+        history = _quota_history_report(
+            config, agent, current, patch, accepted, history_source, now_dt, plan_accepted=plan_accepted,
+        )
         if pending_refresh is not None:
             pending_refresh.dirty = True
             pending_refresh.has_updates = True
@@ -4626,9 +4639,9 @@ def _record_probe_failure(config, name, exc, now, *, pending_refresh=None, conta
         was_free = ag["detected_plan"] == FREE_PLAN
         report = getattr(exc, "plan_report", None) or {}
         plan_at = report.get("plan_reported_at") or now_iso
-        _take_plan_report(ag, report.get("detected_plan"), plan_at, probed=True)
+        plan_accepted = _take_plan_report(ag, report.get("detected_plan"), plan_at, probed=True)
         history = None
-        if report.get("detected_plan") and ag["plan_reported_at"] == plan_at:
+        if report.get("detected_plan") and plan_accepted:
             plan_patch = {key: report[key] for key in ("detected_plan", "_history_plan") if key in report}
             plan_patch["plan_reported_at"] = plan_at
             history = _quota_history_report(config, name, ag, plan_patch, {}, "probe", now_dt)
