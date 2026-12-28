@@ -504,6 +504,17 @@ def _assert_codex_turn_usage(out):
     ]
 
 
+def test_codex_turn_usage_ignores_decrease_until_previous_high_is_exceeded(harness, monkeypatch):
+    monkeypatch.setenv("FAKE_STEPS", "1")
+    monkeypatch.setenv("FAKE_ORDER", "counter_recovery")
+    rid = harness.plan("codex", "gpt-6.2-sol", "high")
+    out = harness.tmp / "codex.out"
+    assert harness.exec(rid, "--output-file", str(out)).wait(timeout=20) == 0
+    assert [e["usage"] for e in _events(out) if e["type"] == "turn.completed"] == [
+        {"input_tokens": 11, "cached_input_tokens": 2, "output_tokens": 5, "reasoning_output_tokens": 1},
+    ]
+
+
 def test_codex_turn_usage_after_steer_arrives_too_late(harness, monkeypatch):
     monkeypatch.setenv("FAKE_STEPS", "40")
     monkeypatch.setenv("FAKE_ORDER", "steer_too_late")

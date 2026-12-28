@@ -253,6 +253,11 @@ def codex() -> int:
                 if ORDER == "last_only":
                     codex_usage(thread_id, turn_id, (7, 2, 3, 1), None)
                     codex_usage(thread_id, turn_id, (4, 0, 2, 0), None)
+                elif ORDER == "counter_recovery":
+                    codex_usage(thread_id, turn_id, (7, 2, 3, 1), (7, 2, 3, 1))
+                    codex_usage(thread_id, turn_id, (4, 1, 2, 0), (4, 1, 2, 0))
+                    codex_usage(thread_id, turn_id, (6, 2, 3, 1), (6, 2, 3, 1))
+                    codex_usage(thread_id, turn_id, (5, 0, 2, 0), (11, 2, 5, 1))
                 elif turn_no == 1:
                     codex_usage(thread_id, turn_id, (7, 2, 3, 1), (7, 2, 3, 1))
                     codex_usage(thread_id, turn_id, (7, 2, 3, 1), (7, 2, 3, 1))  # repeated snapshot

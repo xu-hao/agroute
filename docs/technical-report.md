@@ -372,6 +372,8 @@ A missing intermediate update is recoverable when a later total spans it. A miss
 final update can leave an undercount. A resumed process cannot infer work missed
 before its first new request or distinguish an old request replayed under the new
 turn ID. A decreasing counter adds nothing until it exceeds its previous high.
+For example, when the input total goes from 7 to 4 to 6 to 11, the two lower
+readings add nothing. The last update adds 11 − 7 = 4, bringing the turn to 11.
 Without totals, the channel adds each available `last` count and cannot identify
 duplicates. A failed or interrupted turn emits no successful completion.
 
