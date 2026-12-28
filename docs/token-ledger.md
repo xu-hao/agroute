@@ -14,7 +14,7 @@ The method assumes that
 2. replay preserves Claude message identifiers and Codex event times and counters,
 3. provider counters describe the same categories across a response,
 4. the selected login's surviving local files cover the work of interest, and
-5. Codex and the scanner share the local UTC clock.
+5. Both transcript writers and the scanner share the local UTC clock.
 
 ## From one message to a slice
 
@@ -51,11 +51,16 @@ Codex includes cached reads in input and reasoning in output. A report with
 not changed since the last report in this file, the ledger adds nothing, even
 if the quota changed. Otherwise it uses the last response when available.
 When only cumulative counts exist it subtracts the prior counts for that file,
-starting from zero. When a counter decreases, the scanner checks for a copy
-in the current batch and in committed responses. A replay leaves the baseline
+starting from zero. When a counter decreases or an older timestamp returns,
+the scanner checks for a copy in the current batch and on disk. Even an
+unchanged snapshot leaves a fingerprint without creating a slice. This costs
+one extra disk key per distinct repeat and keeps memory bounded by the batch. A replay leaves the baseline
 unchanged. For example, after 100 and 150 input tokens, a copy of the first
 response leaves 150 as the baseline. The next total of 180 adds 30, even
 across a restart. Rewinding to 100 would add 80 and inflate the total to 230.
+Suppose a repeat at 12:04 also reports 100 with last-response counts.
+Replaying it after 150 still adds nothing. Even if a reset has since lowered
+the baseline to 50, the old 100 leaves it at 50 and the next 80 adds 30.
 A new response with decreased counters needs last-response counts to start
 a new baseline. Without them the line is unread.
 
@@ -97,7 +102,7 @@ and cursor together. Another screen advancing the same file causes a retry
 on a later sweep. A failed commit leaves the previous cursor usable. Deleted
 files leave their counts and unread history in place.
 
-A sweep starting at 12:03 can see a Codex file that already contains a
+Both providers use the same timestamp check. A sweep starting at 12:03 can see a Codex file that already contains a
 12:04 reading. The scanner commits through 12:03, leaves coverage incomplete
 and retries the newer event in a later sweep. At 12:04 it can import both
 the new count and its quota reading. If that line also has a bad counter,

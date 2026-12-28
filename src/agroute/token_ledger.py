@@ -22,6 +22,7 @@ _BATCH = 64
 _CATEGORIES = ("input", "output", "cache_read", "cache_write", "cache_write_5m", "cache_write_1h")
 _COUNTS = ", ".join(f"{key} INTEGER NOT NULL" for key in _CATEGORIES)
 _SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS token_repeats (id BLOB PRIMARY KEY) WITHOUT ROWID",
     """CREATE TABLE IF NOT EXISTS token_files (
         file BLOB PRIMARY KEY, agent TEXT, login TEXT, position INTEGER NOT NULL, context TEXT NOT NULL, unread INTEGER NOT NULL
     ) WITHOUT ROWID""",
@@ -106,10 +107,16 @@ def _files(root, failed):
 def _read_batch(stream, config, agent, end, context, now, db, login):
     responses, reports, unread = [], [], 0
 
-    def seen(key):
+    repeats = set()
+
+    def seen(key, *, repeats_only=False):
+        identity = digest(agent, login, key.hex())
+        if key in repeats or db.execute("SELECT 1 FROM token_repeats WHERE id=?", (identity,)).fetchone():
+            return True
+        if repeats_only:
+            return False
         if any(response.key == key for response in responses):
             return True
-        identity = digest(agent, login, key.hex())
         return db.execute("SELECT 1 FROM token_responses WHERE id=?", (identity,)).fetchone() is not None
 
     start = stream.tell()
@@ -127,7 +134,7 @@ def _read_batch(stream, config, agent, end, context, now, db, login):
             stream.seek(at)
             break
         try:
-            response, report, bad = parse_line(config, agent, raw, context, now, seen)
+            response, report, bad = parse_line(config, agent, raw, context, now, seen, repeats)
         except AfterSweep:
             stream.seek(at)
             break
@@ -136,7 +143,7 @@ def _read_batch(stream, config, agent, end, context, now, db, login):
             responses.append(response)
         if report:
             reports.append(report)
-    return responses, reports, unread
+    return responses, reports, unread, repeats
 
 
 def _cursor(db, key):
@@ -186,7 +193,7 @@ def _scan(db, config, agent, roots, stop, now):
                 stream.seek(offset)
                 context = json.loads(state)
                 while offset < st.st_size and not stop.is_set():
-                    responses, reports, extra = _read_batch(
+                    responses, reports, extra, repeats = _read_batch(
                         stream, config, agent, st.st_size, context, now, db, login
                     )
                     position = stream.tell()
@@ -197,6 +204,8 @@ def _scan(db, config, agent, roots, stop, now):
                         # Another screen advanced the file. Retry on the next sweep.
                         db.rollback()
                         return
+                    db.executemany("INSERT OR IGNORE INTO token_repeats VALUES (?)",
+                                   ((digest(agent, login, k.hex()),) for k in repeats))
                     for response in responses:
                         _add(db, agent, login, response)
                     for report in reports:
