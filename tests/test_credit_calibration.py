@@ -677,3 +677,48 @@ def test_exponential_forgetting_cap_manual_override_and_clear_preservation(tmp_p
     (foreign / "credit_calibration.json").write_text("{}", encoding="utf-8")
     with pytest.raises(AgRouteError, match="unclaimed"):
         Router(cfg, project=repo, state_directory=foreign, include_user_config=False)
+
+
+def test_unplanned_session_cannot_lower_the_weekly_ceiling(tmp_path):
+    cfg = tmp_path / "agroute.toml"
+    cfg.write_text('[agents.claude]\nplan = "max-20x"\n', encoding="utf-8")
+    router = Router(cfg, project=tmp_path, state_directory=tmp_path / "state", include_user_config=False)
+    reset = "2026-12-18T12:00:00Z"
+    router.usage_set("claude", weekly_used_pct=10, weekly_reset_at=reset, now="2026-12-12T12:00:00Z")
+    route = router.plan(
+        "claude",
+        {
+            "decision_id": "planned",
+            "chosen": {"model": "claude/claude-sonnet-4-6", "effort": "high"},
+            "cap_met": True,
+            "needs_review": False,
+        },
+        prompt="planned work",
+        now="2026-12-12T12:01:00Z",
+    )
+    # Sonnet output costs 15 USD per million tokens. Both sessions together use
+    # 2.25 USD, exactly 0.25% of the 900 USD ceiling. The close covers only 0.75.
+    for session, tokens in (("planned", 50_000), ("unplanned", 100_000)):
+        _append_jsonl(
+            Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / "project" / f"{session}.jsonl",
+            {
+                "type": "assistant",
+                "timestamp": "2026-12-12T12:03:00Z",
+                "sessionId": session,
+                "requestId": f"req-{session}",
+                "message": {
+                    "id": f"msg-{session}",
+                    "model": "claude-sonnet-4-6",
+                    "usage": {
+                        "input_tokens": 0, "output_tokens": tokens,
+                        "cache_creation_input_tokens": 0, "cache_read_input_tokens": 0,
+                    },
+                },
+            },
+        )
+    router.close_route(route["route_id"], status="done", credit_usd=0.75, now="2026-12-12T12:05:00Z")
+    now = "2026-12-12T12:10:00Z"
+    router.usage_set("claude", weekly_used_pct=10.25, weekly_reset_at=reset, now=now)
+    shown = router.usage_show(agent="claude", now=now)["agents"]["claude"]
+    weekly = shown["credit_calibration"]["shared"]["weekly_7d"]
+    assert weekly["calibrated_credit_usd"] == 900.0
