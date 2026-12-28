@@ -995,3 +995,99 @@ def test_codex_late_baseline_across_unread_total(files, order, last_only):
         assert [(r["start"], r["input"]) for r in read_token_slices(config)] == [
             (at(), 80), (at(10), 20), (at(30), 30)]
         assert token_progress(config, agent="codex")["unread"] == 1
+
+
+@pytest.mark.parametrize("partial", [0, 23])
+def test_observed_shrink_resets_generation_before_complete_record(files, partial):
+    config, _, path = files
+    append(path, TURN, codex(3, 100, 4))
+    assert list(scan_tokens(config))
+    size = path.stat().st_size
+    replacement = json.dumps(codex(21, 130, 6)).encode().ljust(size - 1) + b"\n"
+    path.write_bytes(replacement[:partial])
+    list(scan_tokens(config))
+    progress = token_progress(config, agent="codex")
+    assert (progress["bytes_read"], progress["bytes_total"]) == (0, partial)
+    with path.open("ab") as stream:
+        stream.write(replacement[partial:])
+    list(scan_tokens(config))
+    assert [(r["model"], r["input"]) for r in read_token_slices(config)] == [
+        ("gpt-5.4", 80), (None, 110)]
+    assert token_progress(config, agent="codex")["status"] == "complete"
+    assert not list(scan_tokens(config))
+
+
+@pytest.mark.parametrize("fork_first", [True, False])
+@pytest.mark.parametrize("order", ["together", "checkpoint", "late-reset"])
+@pytest.mark.parametrize("total", [100, 130])
+def test_tied_reset_in_longer_history(files, fork_first, order, total):
+    config, _, path = files
+    a = codex(3, 100, 4)
+    b = codex(3, 50, 5, {"input_tokens": 20, "output_tokens": 0})
+    c = codex(21, total, 6)
+    for fork in (fork_first, not fork_first):
+        target = path.with_name("fork.jsonl") if fork else path
+        if fork:
+            # Padding and replays are no evidence of extra counter history.
+            append(target, b" " * 512 + json.dumps(a).encode(), a, a, c)
+        elif order == "together":
+            append(target, a, b, c)
+        else:
+            first, second = (c, b) if order == "late-reset" else (b, c)
+            append(target, a, first)
+            assert list(scan_tokens(config))
+            append(target, second)
+        assert list(scan_tokens(config))
+    assert [r["input"] for r in read_token_slices(config)] == [100, total - 50]
+    assert token_progress(config, agent="codex")["status"] == "complete"
+    assert not list(scan_tokens(config))
+
+
+def test_shrink_does_not_rewind_concurrent_checkpoint(files, monkeypatch):
+    from agroute import token_ledger
+
+    config, _, path = files
+    append(path, TURN, codex(3, 100, 4), b"{")
+    assert list(scan_tokens(config))
+    path.write_bytes(b"")
+    cursor = token_ledger._cursor
+
+    def refill_after_inventory(db, key):
+        old = cursor(db, key)
+        monkeypatch.setattr(token_ledger, "_cursor", cursor)
+        list(scan_tokens(config))
+        append(path, codex(21, 130, 6), b"{")
+        sweep = scan_tokens(config)
+        assert next(sweep) == path.stat().st_size
+        sweep.close()
+        return old
+
+    monkeypatch.setattr(token_ledger, "_cursor", refill_after_inventory)
+    assert not list(scan_tokens(config))
+    assert not list(scan_tokens(config))
+    assert token_progress(config, agent="codex")["unread"] == 2
+    assert [r["input"] for r in read_token_slices(config)] == [80, 110]
+
+
+def test_stale_file_size_does_not_rewind_newer_checkpoint(files, monkeypatch):
+    from agroute import token_ledger
+
+    config, _, path = files
+    append(path, TURN, codex(3, 100, 4))
+    assert list(scan_tokens(config))
+    path.write_bytes(b"")
+    inventory = token_ledger._files
+
+    def refill_before_cursor(root, failed):
+        for item in inventory(root, failed):
+            monkeypatch.setattr(token_ledger, "_files", inventory)
+            list(scan_tokens(config))
+            append(path, codex(21, 130, 6), b"{")
+            assert list(scan_tokens(config))
+            yield item
+
+    monkeypatch.setattr(token_ledger, "_files", refill_before_cursor)
+    list(scan_tokens(config))
+    assert not list(scan_tokens(config))
+    assert token_progress(config, agent="codex")["unread"] == 1
+    assert [r["input"] for r in read_token_slices(config)] == [80, 110]

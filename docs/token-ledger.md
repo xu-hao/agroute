@@ -191,14 +191,29 @@ Each copy supplies a replaceable estimate. An unchanged reading suppresses
 a provisional contribution unless a closer baseline shows an intervening
 change. Otherwise a direct last-response count wins. A copy reporting 15
 fresh and 2 output at 12:11 replaces an estimate of 50 fresh. For inferred
-counts the latest preceding cumulative time wins. At equal baseline times
-the smallest sum of fresh input, cached input and output wins, with the
+counts the latest preceding cumulative time wins. When baseline times
+tie, the ledger compares **depth**, the number of distinct cumulative
+readings at that time through the baseline, in file order. Greater depth
+wins even if the shorter copy reported an unchanged count. With equal
+time and depth, the smallest sum of fresh input, cached input and output wins, with the
 count tuple breaking ties. This favors a copy that includes more intervening
 increments. After 100 input and a last-only increment of 20, a total of 150
 adds 30. A fork beginning at the 20 would infer 110 fresh input. The longer
 history corrects this. No comparison can reconstruct missing predecessors
 when no copy contains the relevant interval. Incompatible histories and
 conflicting direct counts can still lead to incorrect attribution.
+
+For example, the original has two readings at 12:03, first 100 input,
+then a reset to 50 with an explicit increment of 20. A fork has only the
+100. Both have a total of 130 at 12:21. The original has depth 2 and
+contributes 130 − 50 = 80 fresh input at 12:21. Choosing the smaller
+estimate from depth 1 would give only 130 − 100 = 30. If the final total
+is 100 instead, the same rule gives 100 − 50 = 50 even though the fork
+appears unchanged. Extra bytes and exact replays cannot increase depth.
+The scanner stores depth and baseline depth as two integers
+per observation, indexing the latter. It reads the preceding total to compute depth
+without scanning the entire tied group. Depth is a heuristic when the
+histories disagree about which readings occurred at the same time.
 
 A session tier such as `priority` still applies when a turn specifies only
 the model. A turn can override the session default. If a fork with missing
@@ -235,6 +250,17 @@ inventory, the finishing sweep reads the durable unread sum again under the
 same write lock that publishes coverage. One malformed line therefore keeps
 coverage incomplete even when this sweep had no bytes left to read. A failed
 commit leaves the previous cursor usable. Deleted files leave their counts and unread history in place.
+
+If another connection committed during inventory, the scanner verifies
+an apparent shrink with a new file size after reading the cursor. Otherwise
+a concurrent refill could look like a truncation of the newer checkpoint.
+When a file shrinks below its saved position, the scanner checks the
+cursor under the same write lock and immediately saves position zero
+with a new generation and no inherited labels. Counts and unread history
+survive. Even if only 23 bytes of an unfinished line remain, a refill to
+the old size starts from zero. For example, after 100 input including 20
+cached, a replacement file starting with 130 including 20 cached adds
+110 fresh input. Carrying the old baseline forward would add only 30.
 
 Both providers require a positive UTC slice start. A record at or before
 the Unix epoch, or in the first ten minutes after it, adds one unread line

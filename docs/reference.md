@@ -789,7 +789,10 @@ tier without a duration, the readers match the login, pool, measurement
 time and percentage against both windows at stored row endpoints. When Codex
 copies disagree on how much a changed total added, the ledger prefers a
 direct last-response count and otherwise uses the closest preceding counter
-in event time. Late arrivals split previously inferred deltas. Conflicting
+in event time. Tied baselines favor the copy with more distinct cumulative
+readings at that time through the baseline. Late arrivals split previously
+inferred deltas. An observed shrink below a saved offset resets the position,
+labels and counter context even if no complete line remains. Conflicting
 implicit decreases and unresolved gaps of more than 1,024 last-only records
 leave coverage incomplete.
 

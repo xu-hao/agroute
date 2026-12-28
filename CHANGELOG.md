@@ -13,7 +13,9 @@
   a background scan counts Claude Code and Codex work in ten-minute slices, including
   work outside `agr`. It resumes from saved offsets, reports unread lines and imports
   earlier Codex quota readings with each window’s own timestamp. A longer
-  transcript corrects provisional counts from a fork. Late Codex responses split
+  transcript corrects provisional counts from a fork even when a reset shares
+  a timestamp with the previous total. A detected shrink restarts the file
+  even when it is temporarily empty. Late Codex responses split
   previously inferred counts even across one conflicting reading. Concurrent
   scans preserve unread lines. Skipped links
   and damaged labels or containers mark coverage incomplete. A damaged counter
