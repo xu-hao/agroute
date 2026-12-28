@@ -120,16 +120,16 @@ def _validate_window(win, where):
         reset_at = format_timestamp(parse_timestamp(reset_at, f"{where}.reset_at"))
     result = {"used_pct": used, "reset_at": reset_at}
     if "status" in win:
-        if win["status"] not in ("rejected", "allowed", "reported", "not_started", "invalid", "absent"):
+        if win["status"] not in ("rejected", "allowed", "reported", "not_started", "invalid"):
             raise AgRouteError(f"{where}.status: unsupported availability status")
         if win["status"] == "not_started":
             if reset_at is not None:
                 raise AgRouteError(f"{where}.reset_at: must be null when status is 'not_started'")
             if used != 0.0:
                 raise AgRouteError(f"{where}.used_pct: must be 0.0 when status is 'not_started'")
-        elif win["status"] in ("invalid", "absent"):
+        elif win["status"] == "invalid":
             if used is not None or reset_at is not None:
-                raise AgRouteError(f"{where}: {win['status']} window must leave used_pct and reset_at null")
+                raise AgRouteError(f"{where}: invalid window must leave used_pct and reset_at null")
         result["status"] = win["status"]
     if win.get("error") is not None:
         result["error"] = text(win["error"], f"{where}.error", max_length=1024)
@@ -1455,7 +1455,7 @@ def _merge_window(previous, incoming):
         for key in ("observed_at", "measured_at"):
             if incoming.get(key) is not None:
                 result[key] = incoming[key]
-        if result.get("status") in ("invalid", "absent") and (
+        if result.get("status") == "invalid" and (
             incoming.get("used_pct") is not None or incoming.get("reset_at") is not None
         ):
             result.pop("error", None)
@@ -1651,9 +1651,13 @@ def visible_agent_state(agent, state, cfg, now_dt):
 
 
 def _window_has_evidence(win):
-    if win.get("status") == "absent":
-        return False
-    return win.get("used_pct") is not None or win.get("status") is not None or win.get("reset_at") is not None
+    # A reported empty window dates its removal for merging, but supplies
+    # neither a counter nor an availability decision to refresh.
+    return (
+        win.get("used_pct") is not None
+        or win.get("status") not in (None, "reported")
+        or win.get("reset_at") is not None
+    )
 
 
 def _current_probe_evidence(patch, cfg, now_dt):
@@ -2899,6 +2903,19 @@ def _extract_window_dict(obj, where):
     return result
 
 
+def _codex_weekly_only(limits):
+    """A measured weekly primary and an explicitly empty secondary describe the shared windows."""
+    if not isinstance(limits, dict):
+        return False
+    primary = limits.get("primary")
+    return (
+        isinstance(primary, dict)
+        and primary.get("windowDurationMins") == 10080
+        and primary.get("usedPercent") is not None
+        and "secondary" in limits and limits["secondary"] is None
+    )
+
+
 def _apply_rate_limits_dict(rl_obj, patch, where="rate_limits"):
     table(rl_obj, where)
     changed = False
@@ -3754,17 +3771,11 @@ def _parse_json_object(obj, patch, *, agent=None, now_dt=None):
         if agent == "codex" and isinstance(allowed, bool) and isinstance(limits, dict):
             patch["availability"] = _codex_availability(not allowed)
             changed = True
-            primary = limits.get("primary")
-            if (
-                isinstance(primary, dict)
-                and primary.get("windowDurationMins") == 10080
-                and primary.get("usedPercent") is not None
-                and "secondary" in limits and limits["secondary"] is None
-                and "session_5h" not in patch
-            ):
+            shared = by_id.get("codex") if isinstance(by_id, dict) else None
+            if "session_5h" not in patch and (_codex_weekly_only(limits) or _codex_weekly_only(shared)):
                 # Date the explicit absence so an older rollout cannot put
                 # the retired session back after the account probe.
-                patch["session_5h"] = {**_empty_window(), "status": "absent"}
+                patch["session_5h"] = {**_empty_window(), "status": "reported"}
     cmd_obj = obj.get("command")
     handled_agy_cmd = False
     if isinstance(cmd_obj, dict) and cmd_obj.get("name") == "usage" and isinstance(cmd_obj.get("data"), dict):

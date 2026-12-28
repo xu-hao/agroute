@@ -546,8 +546,16 @@ def test_codex_weekly_only_probe_still_enforces_limits(tmp_path, allowed, weekly
 def test_codex_weekly_only_report_respects_session_clock(tmp_path):
     router = Router(project=tmp_path)
     limits = {"primary": {"usedPercent": 2, "windowDurationMins": 10080}, "secondary": None}
-    report = {"result": {"ordinaryUsageAllowed": True, "rateLimits": limits}}
+    report = {"result": {
+        "ordinaryUsageAllowed": True,
+        "rateLimits": {"primary": limits["primary"]},
+        "rateLimitsByLimitId": {"codex": limits},
+    }}
+    router.usage_set("codex", session_used_pct=57, now=T0)
     router.usage_ingest("codex", json.dumps({"timestamp": T0, **report}), now=T0)
+    session = router.usage_show("codex", now=T0)["agents"]["codex"]["session_5h"]
+    assert session["used_pct"] is None
+    assert session["observed_at"] == T0
     router.usage_set("codex", session_used_pct=100, session_reset_at=RESET, now=T1)
     router.usage_ingest("codex", json.dumps({"timestamp": T0, **report}), now=T1)
     assert not router.usage_show("codex", now=T1)["agents"]["codex"]["eligible_as_target"]

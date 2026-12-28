@@ -937,8 +937,8 @@ Configured cutoffs, credit reserves, and scoped rejections still apply. Press `P
 
 A Codex account response with a boolean `ordinaryUsageAllowed`, a measured
 10,080-minute primary window and an explicit `secondary: null` retires the
-shared five-hour counter. `session_5h` records `status = "absent"` with the
-observation time and null percentage and reset. An older session log cannot
+shared five-hour counter. `session_5h` records `status = "reported"` with the
+observation time and null percentage and reset. This records an absent window. An older session log cannot
 restore it. A newer session measurement can. An omitted secondary field,
 a missing percentage or a report containing a session window keeps the usual
 per-window merge. Model-specific tiers retain their own clocks.
