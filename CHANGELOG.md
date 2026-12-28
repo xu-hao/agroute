@@ -8,6 +8,10 @@
   and manual changes are marked separately. Codex account refusals and allowances have their own
   timestamps, and a complete quota check records pools that disappear or return. Codex, Claude
   and Antigravity pools keep their distinct names even when they share a routing key.
+  Equivalent fractions and percentages share a reading despite rounding noise.
+- **Codex can route again after a switch to weekly-only limits (#424).** An explicit
+  weekly-only account response now retires the old five-hour reading, including
+  when a session log supplies it again after a refresh.
 
 ## 0.18.1 — 2026-12-26
 

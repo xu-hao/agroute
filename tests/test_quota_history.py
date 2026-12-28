@@ -176,6 +176,39 @@ def claude_check(router, minute, pct=100, reset=at(290)):
     ]}}}), now=at(minute))
 
 
+def test_fractional_utilization_repeats_the_same_percentage(router):
+    report = {"usage_report": {"rate_limits": {"limits": [
+        {"kind": "five_hour", "percent": 29, "resets_at": at(240)},
+    ]}}}
+    event = {"type": "rate_limit_event", "rate_limit_info": {
+        "status": "allowed", "rateLimitType": "five_hour", "utilization": 0.29, "resetsAt": at(240),
+    }}
+    for minute in range(10):
+        obj = event if minute % 2 else report
+        router.usage_ingest("claude", json.dumps({"timestamp": at(minute), **obj}), now=at(minute))
+    claude_check(router, 10, 29.000000000001, at(240))
+    rows = read_quota_history(router.config, agent="claude", window=SESSION)
+    assert [(r["used_pct"], r["first_measured_at"], r["last_measured_at"]) for r in rows] == [
+        (29, at(0), at(9)), (29.000000000001, at(10), at(10)),
+    ]
+
+
+def test_fractional_utilization_noise_does_not_release_a_rejection(router):
+    claude_check(router, 0, 29)
+    claude_status(router, 1, "rejected")
+    # A newly reported duration starts a row. The counter itself hasn't fallen.
+    router.usage_ingest("claude", json.dumps({"rate_limit_info": {
+        "rateLimitType": "five_hour", "utilization": 0.29, "resetsAt": at(290), "window_minutes": 300,
+    }}), now=at(2))
+    claude_status(router, 3, "rejected")
+    claude_check(router, 4, 28.999999999999)
+    claude_status(router, 5, "rejected")
+    rows = read_quota_history(router.config, agent="claude", window=SESSION)
+    assert [(r["first_measured_at"], r["last_measured_at"]) for r in rows if r["rate_limited"]] == [
+        (at(1), at(3)), (at(5), at(5)),
+    ]
+
+
 @pytest.mark.parametrize("status", ["allowed", "rejected"])
 def test_only_explicit_status_repeats_extend_a_status_row(router, status):
     claude_status(router, 0, status)
@@ -1191,6 +1224,49 @@ def test_codex_account_status_ignores_sparse_stale_and_future_checks(router):
         (True, at(1), at(1)), (False, at(5), at(5)),
     ]
     assert [(r["used_pct"], r["last_measured_at"]) for r in rows if r["window"] == SESSION] == [(16, at(5))]
+
+
+@pytest.mark.parametrize("by_id", [False, True])
+def test_codex_weekly_primary_retires_only_the_session(router, by_id):
+    ingest(router, 0)
+    limits = {"primary": {"usedPercent": 2, "windowDurationMins": 10080}, "secondary": None}
+    result = {"ordinaryUsageAllowed": True, "rateLimits": limits}
+    if by_id:
+        result["rateLimitsByLimitId"] = {"codex": limits}
+    for minute in (1, 2):
+        router.usage_ingest("codex", json.dumps({"timestamp": at(minute), "result": result}), now=at(minute))
+    rows = read_quota_history(router.config, agent="codex", pool="shared")
+    assert [(r["window"], r["present"], r["last_measured_at"]) for r in rows if r["first_measured_at"] != at(0)] == [
+        (WEEK, True, at(2)), (SESSION, False, at(1)),
+    ]
+    assert router.usage_show("codex", now=at(2))["agents"]["codex"][SESSION]["used_pct"] is None
+
+
+@pytest.mark.parametrize("extra", [
+    {"used_percent": 4}, {"used_pct": None}, {"window_minutes": 1440},
+])
+def test_codex_mixed_weekly_primary_cannot_remove_a_session(router, extra):
+    ingest(router, 0)
+    limits = {"primary": {"usedPercent": 2, "windowDurationMins": 10080, **extra}, "secondary": None}
+    result = {"ordinaryUsageAllowed": True, "rateLimits": limits, "rateLimitsByLimitId": {"codex": limits}}
+    router.usage_ingest("codex", json.dumps({"result": result}), now=at(1))
+    rows = read_quota_history(router.config, agent="codex", pool="shared", window=SESSION)
+    assert [(r["present"], r["last_measured_at"]) for r in rows] == [(True, at(0))]
+
+
+def test_stale_weekly_primary_cannot_remove_a_session_after_a_lost_write(router):
+    from agroute.source_reads import connect_db
+
+    ingest(router, 0)
+    with connect_db(quota_history_path(router.config), isolation_level=None) as db:
+        db.execute("BEGIN IMMEDIATE")
+        router.usage_set("codex", session_used_pct=100, now=at(2))
+    limits = {"primary": {"usedPercent": 2, "windowDurationMins": 10080}, "secondary": None}
+    result = {"ordinaryUsageAllowed": True, "rateLimits": limits}
+    router.usage_ingest("codex", json.dumps({"timestamp": at(1), "result": result}), now=at(2))
+    assert router.usage_show("codex", now=at(2))["agents"]["codex"][SESSION]["used_pct"] == 100
+    rows = read_quota_history(router.config, agent="codex", pool="shared", window=SESSION)
+    assert [(r["present"], r["used_pct"]) for r in rows] == [(True, 10)]
 
 
 def test_codex_explicit_null_shared_slots_still_remove_windows_on_free_plan(router):

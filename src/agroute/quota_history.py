@@ -125,6 +125,14 @@ def _same_reset(previous, reset):
     return abs(previous - reset) <= RESET_JITTER_TOLERANCE_SECONDS
 
 
+def _same_percentage(previous, incoming):
+    if previous is None or incoming is None:
+        return previous == incoming
+    # Multiplying a utilization fraction by 100 can land one float away
+    # from a directly reported percentage. Compare with the stored value.
+    return math.nextafter(previous, incoming) == incoming
+
+
 def _valid_time(value):
     return type(value) in (int, float) and _MIN_EPOCH <= value < _END_EPOCH
 
@@ -233,6 +241,7 @@ def _record(db, report, reading, previous, now):
             return
         pct_row, status_row = _measurement_rows(db, previous)
         old_pct = pct_row["used_pct"] if pct_row is not None else None
+        same_pct = _same_percentage(old_pct, reading.used_pct)
         old_reset = _last_stated(db, report, reading, previous, "reset_at", now) if reset is not None else None
         same_reset = reset is None or _same_reset(old_reset, reset)
         same_presence = previous["present"] == reading.present
@@ -253,7 +262,7 @@ def _record(db, report, reading, previous, now):
         active = previous["rejection_active"]
         if (
             same_limit
-            and (reading.used_pct is None or old_pct == reading.used_pct)
+            and (reading.used_pct is None or same_pct)
             and (reading.rate_limited is None or active == reading.rate_limited)
         ):
             # An event can advance the series clock without measuring a percentage.
@@ -268,7 +277,7 @@ def _record(db, report, reading, previous, now):
                     db.execute("UPDATE quota_readings SET last_measured_at = ? WHERE id = ?", (measured, previous["id"]))
             return
         if (not same_presence or not same_source or (old_reset is not None and not same_reset)
-                or (reading.used_pct is not None and old_pct is not None and reading.used_pct < old_pct)):
+                or (not same_pct and reading.used_pct is not None and old_pct is not None and reading.used_pct < old_pct)):
             active = False
         elif reading.used_pct is not None and reading.rate_limited is None and status_row is not None:
             companion_id = status_row["id"]

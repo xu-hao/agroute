@@ -36,6 +36,17 @@ uses the reset time stored in the row. A series of small shifts can
 eventually differ enough from that time to start a row. Calibration uses its
 own 600-second tolerance when matching credit intervals.
 
+Claude can express the same usage as 29% or a utilization fraction of
+0.29. Multiplying the fraction by 100 in binary floating point gives
+28.999999999999996, the next representable number below 29. History treats
+equal or adjacent floating-point values as the same percentage. Ten reports
+alternating these formats at minutes 0 through 9 extend one row to minute 9.
+A reading of 29.000000000001% at minute 10 starts another row. The same
+comparison prevents rounding noise from ending a rejection. A genuine
+change of just one floating-point step is indistinguishable from this noise.
+Each comparison uses the original stored percentage, so small changes cannot
+accumulate unnoticed across repeated comparisons.
+
 ## Combining partial reports
 
 A partial report leaves sibling windows alone. A named window with just an
@@ -49,6 +60,14 @@ minute 0. At minutes 1, 3 and 5 only the 10% primary slot arrives. At
 minutes 2, 4 and 6 both counters repeat. All seven reports fit in two
 rows. The missing secondary slot gives no evidence of a change. Setting
 that slot to null alongside the primary reading would record a disappearance.
+
+The duration determines which window disappears. Suppose the same two
+Codex windows are present at minute 0. At minutes 1 and 2 an account check
+reports a 10,080-minute primary at 2% and a null secondary. History extends
+the weekly reading to minute 2 and marks the session absent once at minute 1.
+A conflicting percentage or duration cannot establish this disappearance.
+If a newer session reading reached the live store while history was locked,
+the live session clock still protects it from a delayed removal.
 
 A Codex RPC can list every pool while giving only some of the windows in
 each pool. Repeat the seven reports above for both the shared pool and

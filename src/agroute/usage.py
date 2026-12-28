@@ -1360,6 +1360,10 @@ def _quota_history_report(config, name, state, patch, accepted, source, now_dt, 
                 if win.get("observed_at") and parse_timestamp(win["observed_at"]) >= complete_at
             }
         reported_series = tuple((pool, window) for pool, window, _, _ in _quota_history_windows(name, reported_windows))
+        if name == "codex" and "session_5h" in reported_windows and "session_5h" not in accepted:
+            # A dated removal refused by the live session clock must not
+            # retire a history row, even if a previous history write was lost.
+            reported_series += (("shared", "session_5h"),)
         return QuotaReport(
             name, _agent_login_key(name), reported, used, source, min(complete_at if complete else measured, now_dt),
             tuple(readings.values()), coverage if complete else None,
@@ -1849,7 +1853,13 @@ def visible_agent_state(agent, state, cfg, now_dt):
 
 
 def _window_has_evidence(win):
-    return win.get("used_pct") is not None or win.get("status") is not None or win.get("reset_at") is not None
+    # A reported empty window dates its removal for merging, but supplies
+    # neither a counter nor an availability decision to refresh.
+    return (
+        win.get("used_pct") is not None
+        or win.get("status") not in (None, "reported")
+        or win.get("reset_at") is not None
+    )
 
 
 def _current_probe_evidence(patch, cfg, now_dt):
@@ -3113,6 +3123,25 @@ def _extract_window_dict(obj, where, *, strict_duration=False):
     return result
 
 
+def _codex_weekly_only(limits, weekly):
+    """A measured weekly primary and an explicitly empty secondary describe the shared windows."""
+    if not isinstance(limits, dict) or weekly.get("used_pct") is None:
+        return False
+    primary = limits.get("primary")
+    return (
+        isinstance(primary, dict)
+        and primary.get("windowDurationMins") == 10080
+        and primary.get("usedPercent") == weekly["used_pct"]
+        # A mixed or contradictory report is only a partial update.
+        and primary.keys().isdisjoint({
+            "window_minutes", "used_pct", "used_percent", "percent",
+            "remaining_pct", "remaining_percent", "remaining_fraction", "utilization",
+        })
+        and "weekly_7d" not in limits
+        and "secondary" in limits and limits["secondary"] is None
+    )
+
+
 def _apply_rate_limits_dict(rl_obj, patch, where="rate_limits"):
     table(rl_obj, where)
     changed = False
@@ -4060,11 +4089,9 @@ def _parse_json_object(obj, patch, *, agent=None, now_dt=None):
     rpc_res = obj.get("result")
     if isinstance(rpc_res, dict):
         allowed = rpc_res.get("ordinaryUsageAllowed")
-        if agent == "codex" and isinstance(allowed, bool) and isinstance(rpc_res.get("rateLimits"), dict):
-            patch["availability"] = _codex_availability(not allowed)
-            changed = True
-        if "rateLimits" in rpc_res and isinstance(rpc_res["rateLimits"], dict):
-            if _apply_rate_limits_dict(rpc_res["rateLimits"], patch, "result.rateLimits"):
+        limits = rpc_res.get("rateLimits")
+        if isinstance(limits, dict):
+            if _apply_rate_limits_dict(limits, patch, "result.rateLimits"):
                 changed = True
         by_id = rpc_res.get("rateLimitsByLimitId")
         if isinstance(by_id, dict):
@@ -4095,6 +4122,24 @@ def _parse_json_object(obj, patch, *, agent=None, now_dt=None):
                     patch[_HISTORY_COMPLETE] = QuotaCoverage(exclude=tuple(sparse - paired))
                 elif paired:
                     patch[_HISTORY_COMPLETE] = QuotaCoverage(only=tuple(paired))
+        if agent == "codex" and isinstance(allowed, bool) and isinstance(limits, dict):
+            patch["availability"] = _codex_availability(not allowed)
+            changed = True
+            accounts = [limits]
+            if isinstance(by_id, dict) and "codex" in by_id:
+                accounts.append(by_id["codex"])
+            weekly = patch.get("weekly_7d", {})
+            if "session_5h" not in patch and all(_codex_weekly_only(account, weekly) for account in accounts):
+                # Date the explicit absence so an older rollout cannot put
+                # the retired session back after the account probe.
+                patch["session_5h"] = {**_empty_window(), "status": "reported"}
+            elif "session_5h" not in patch and any(
+                isinstance(account, dict) and isinstance(account.get("primary"), dict) for account in accounts
+            ):
+                # A weekly primary with ambiguous or conflicting evidence
+                # cannot prove a shared omission. Other pools still can.
+                if coverage := patch.get(_HISTORY_COMPLETE):
+                    patch[_HISTORY_COMPLETE] = QuotaCoverage(coverage.only, (*coverage.exclude, "shared"))
     cmd_obj = obj.get("command")
     handled_agy_cmd = False
     if isinstance(cmd_obj, dict) and cmd_obj.get("name") == "usage" and isinstance(cmd_obj.get("data"), dict):

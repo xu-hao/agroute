@@ -103,6 +103,17 @@ A newer partial report refreshes only the scopes it actually covers. It cannot
 make an older retained scope fresh merely by advancing a provider-level timestamp.
 Unknown percentages remain unknown, rather than becoming zero consumption.
 
+Consider a Codex session measured at 57% at 12:00. At 12:31 the reading is
+1,860 seconds old, beyond the default 1,800-second freshness bound. A partial
+weekly update still leaves that session due for refresh. A Codex account reply
+with an explicit allowance, a 10,080-minute primary at 2% and a null secondary
+tells us which shared windows exist. The week spans 7 × 24 × 60 minutes.
+Recording the session's absence at 12:31 keeps a replay of the 12:00 reading
+from excluding the account. On a first probe the same observation protects
+against older logs discovered later. A newer five-hour reading restores that
+constraint. An account denial or a weekly cutoff still excludes the route.
+Run `python -m pytest tests/test_auto_quota_refresh.py -k codex` to check these cases.
+
 Routing refreshes missing evidence and known stale or expired scopes with bounded
 attempts. Unstarted Antigravity windows reported with `100%` remaining and the epoch
 sentinel (`1970-01-01T00:00:00Z`) are normalized to `status = "not_started"` with

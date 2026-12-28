@@ -683,7 +683,9 @@ when `rateLimitsByLimitId` includes `codex` and every entry supplies a quota
 reading in at least one slot, with all other slots omitted, null or valid.
 Within each listed pool, a missing slot still means unchanged. A pair of slots
 with one set to null can retire a window in that pool even if another entry
-makes the map incomplete.
+makes the map incomplete. An accepted weekly-only Codex account response
+marks the shared five-hour window absent. A conflicting weekly primary or
+a removal refused by the live session clock leaves its history alone.
 
 The newest row of a series tracks when the writer last saw evidence, whether a
 rejection is active, and a link to the other measurement when the percentage
@@ -698,6 +700,11 @@ manual provenance must match. A check without a status leaves a rejection active
 unless it reports a lower percentage or a changed reset outside the tolerance.
 An explicit allowance or a window disappearing or reappearing also ends the
 rejection. A subsequent rejection is recorded again.
+
+History treats two percentages as equal if they are identical or adjacent
+floating-point values. This accounts for rounding when a utilization fraction
+is converted to a percentage. The same rule applies when deciding whether a
+lower counter ends a rejection.
 
 Stated reset times match within 60 seconds inclusive, measured from the series's last
 stated reset time. Evidence older than the newest kept for the same series (and older
@@ -1018,6 +1025,16 @@ clears an older global rate limit, including one saved without a cooldown before
 early reset. A missing or null allowance leaves the previous decision in effect.
 Configured cutoffs, credit reserves, and scoped rejections still apply. Press `P` in
 `agr tui` to request a fresh account decision immediately.
+
+A Codex account response with a boolean `ordinaryUsageAllowed`, a measured
+10,080-minute primary window and an explicit `secondary: null` retires the
+shared five-hour counter. `session_5h` records `status = "reported"` with the
+observation time and null percentage and reset. This records an absent window. An older session log cannot
+restore it. A newer session measurement can. An omitted secondary field,
+a missing or conflicting measurement or a report with a session window keeps the usual
+per-window merge. When the response also names `rateLimitsByLimitId.codex`,
+both representations must agree on the weekly-only report. Model-specific
+tiers retain their own clocks.
 
 ### Claude availability evidence and freshness
 
