@@ -1,4 +1,4 @@
-"""Resumable local token accounting. Only the background worker opens transcripts."""
+"""Resumable local token accounting. The TUI worker and explicit usage updates can sweep transcripts."""
 
 from contextlib import contextmanager
 from datetime import datetime, timezone
@@ -214,10 +214,11 @@ def _scan(db, config, agent, roots, stop, now):
             failed(exc)
     if not stop.is_set():
         progress(False)
+        return True
 
 
-def scan_tokens(config, *, stop=None, now=None):
-    """Iterate a single sweep. Each yield follows a durable bounded batch."""
+def scan_tokens(config, *, stop=None, now=None, finished=None):
+    """Iterate a sweep, optionally recording which agents published final progress this time."""
     stop = stop or threading.Event()
     now = now or datetime.now(timezone.utc)
     try:
@@ -230,7 +231,9 @@ def scan_tokens(config, *, stop=None, now=None):
                                  ("claude", (_claude_home() / "projects",))):
                 if stop.is_set():
                     return
-                yield from _scan(db, config, agent, roots, stop, now)
+                published = yield from _scan(db, config, agent, roots, stop, now)
+                if published and finished is not None:
+                    finished.add(agent)
     except (*_ERRORS, ValueError, OverflowError, TypeError, AttributeError):
         return
 

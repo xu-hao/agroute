@@ -973,9 +973,11 @@ def refresh_calibration_tokens(config, agent_name, now_dt):
     with _skip_unwritable_spool(config):
         if calibration_path(config).is_file():
             # Honor the usage command's clock even when replaying a historical reading.
-            for _ in scan_tokens(config, now=now_dt):
+            finished = set()
+            for _ in scan_tokens(config, now=now_dt, finished=finished):
                 pass
-            return now_dt
+            # A failed scan can leave an older "complete" row with the very same --now.
+            return now_dt if agent_name in finished else None
     return None
 
 
@@ -991,7 +993,7 @@ def _local_interval_credit(config, agent, login, state, preset, group, previous,
         since=int(previous.timestamp() // 600) * 600,
         until=(int(current.timestamp() // 600) + 1) * 600,
     )
-    # A failed sweep can leave an earlier complete snapshot on disk.
+    # A concurrent sweep can replace progress between the refresh and this snapshot.
     if progress["status"] != "complete" or parse_timestamp(progress["sweep_at"]) != sweep_at or sweep_at < current:
         return None
 

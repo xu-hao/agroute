@@ -784,6 +784,9 @@ The Python functions in `agroute.token_ledger` accept a router's `config`.
 
 - Iterate `scan_tokens(config)` for one sweep. Each yield is the committed
   byte position in the current file. Closing the iterator interrupts the sweep.
+  Pass an empty set as `finished` to collect the agents whose final progress this
+  sweep published. A finished sweep can still report incomplete coverage. This
+  distinguishes a failed write from an older sweep with the same command clock.
 - `read_token_slices(config, *, agent=None, login=..., since=None, until=None)`
   selects UTC slice starts from inclusive `since` to exclusive `until`.
   Omit login for all logins or use `None` for the default. Each dictionary has
