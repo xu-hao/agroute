@@ -1,0 +1,148 @@
+"""Project provider JSONL into counts. Never pass transcript text to SQLite."""
+
+from dataclasses import dataclass, replace
+import hashlib
+import json
+import re
+
+from .quota_history import quota_history_label
+from .usage import _apply_rate_limits_dict, _patch_windows, _quota_history_report
+from .validation import format_timestamp, parse_timestamp
+
+
+@dataclass(frozen=True)
+class Response:
+    key: bytes
+    at: float
+    model: str | None
+    speed: str | None
+    service_tier: str | None
+    counts: tuple[int, ...]
+
+
+def digest(*parts):
+    return hashlib.sha256(json.dumps(parts, separators=(",", ":")).encode()).digest()
+
+
+def label(value):
+    if isinstance(value, str) and re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.+-]{0,127}", value):
+        return value
+
+
+def _count(row, key, default=None):
+    value = row.get(key, default)
+    if type(value) is not int or not 0 <= value <= 2**53 - 1:
+        raise ValueError(key)
+    return value
+
+
+def _claude(event):
+    message = event["message"]
+    if message.get("type") == "error" or message.get("model") == "<synthetic>":
+        return
+    usage = message.get("usage")
+    if usage is None:
+        return
+    identity = message.get("id") or event.get("requestId")
+    if not isinstance(identity, str) or not identity:
+        raise ValueError("no response identity")
+    creation = usage.get("cache_creation") or {}
+    short = _count(creation, "ephemeral_5m_input_tokens", 0)
+    long = _count(creation, "ephemeral_1h_input_tokens", 0)
+    other = _count(usage, "cache_creation_input_tokens", short + long) - short - long
+    if other < 0:
+        raise ValueError("cache creation")
+    return Response(
+        digest(identity), parse_timestamp(event["timestamp"]).timestamp(), label(message.get("model")),
+        label(usage.get("speed") or message.get("speed") or event.get("speed")),
+        label(usage.get("service_tier") or message.get("service_tier") or event.get("service_tier")),
+        (_count(usage, "input_tokens"), _count(usage, "output_tokens"),
+         _count(usage, "cache_read_input_tokens", 0), other, short, long),
+    )
+
+
+def _codex_counts(row):
+    cached = _count(row, "cached_input_tokens", 0)
+    fresh = _count(row, "input_tokens") - cached
+    if fresh < 0:
+        raise ValueError("cached input")
+    return fresh, _count(row, "output_tokens"), cached
+
+
+def _codex(payload, info, when, context):
+    total = info.get("total_token_usage")
+    last = info.get("last_token_usage")
+    current = _codex_counts(total) if total else None
+    previous = context.get("total")
+    if current and previous and list(current) == previous:
+        return
+    if last:
+        counts = _codex_counts(last)
+    elif current:
+        counts = tuple(a - b for a, b in zip(current, previous or (0, 0, 0)))
+        if min(counts) < 0:
+            raise ValueError("counter reset without last usage")
+    else:
+        raise ValueError("missing counters")
+    if current:
+        context["total"] = list(current)
+    if not any(counts):
+        return
+
+    def field(name):
+        return label(info.get(name) or payload.get(name) or (last or {}).get(name)) or context.get(name)
+
+    return Response(digest(when.timestamp(), current or counts), when.timestamp(),
+                    field("model"), field("speed"), field("service_tier"), (*counts, 0, 0, 0))
+
+
+_INVALID = (ValueError, KeyError, TypeError, AttributeError, OverflowError, OSError, RecursionError)
+
+
+def parse_line(config, agent, raw, context, now):
+    """Return (response, quota report, unread). Independent evidence survives a bad sibling."""
+    report = response = None
+    unread = 0
+    try:
+        event = json.loads(raw.decode("utf-8"))
+        if agent == "claude":
+            if event.get("type") == "assistant":
+                response = _claude(event)
+        elif event.get("type") in ("turn_context", "session_meta"):
+            payload = event["payload"]
+            for field in ("model", "speed", "service_tier"):
+                if field in payload or event["type"] == "turn_context":
+                    context[field] = label(payload.get(field))
+        else:
+            payload = event.get("payload", {})
+            info = payload.get("info") or {}
+            limits = payload.get("rate_limits") or info.get("rate_limits") or event.get("rate_limits")
+            tokens = payload.get("type") == "token_count" and info
+            if limits or tokens:
+                when = parse_timestamp(event["timestamp"])
+                if limits:
+                    try:
+                        patch = {}
+                        if _apply_rate_limits_dict(limits, patch):
+                            stamp = format_timestamp(when)
+                            windows = dict(_patch_windows(patch, include_history=True))
+                            for win in windows.values():
+                                win["measured_at"] = win["observed_at"] = stamp
+                            patch["updated_at"] = stamp
+                            report = _quota_history_report(config, "codex", patch, patch, windows,
+                                                           "transcript", now)
+                            pool = limits.get("limit_id")
+                            if pool and pool != "codex" and report:
+                                if quota_history_label(pool) is None:
+                                    raise ValueError("pool")
+                                report = replace(report, readings=tuple(
+                                    replace(r, pool=pool) if r.pool == "shared" else r for r in report.readings
+                                ))
+                    except _INVALID:
+                        report = None
+                        unread = 1
+                if tokens:
+                    response = _codex(payload, info, when, context)
+    except _INVALID:
+        unread = 1
+    return response, report, unread

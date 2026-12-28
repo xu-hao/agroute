@@ -1,0 +1,276 @@
+"""Public token ledger and quota history boundaries, with isolated synthetic sessions."""
+
+from datetime import datetime, timedelta, timezone
+import hashlib
+import json
+import os
+from pathlib import Path
+import sqlite3
+import threading
+
+import pytest
+
+from agroute import Router, cli
+from agroute.quota_history import quota_history_path, read_quota_history
+from agroute.token_ledger import read_token_slices, scan_tokens, token_progress
+
+
+def at(minutes=0, seconds=0):
+    t = datetime(2026, 1, 1, 12, tzinfo=timezone.utc) + timedelta(minutes=minutes, seconds=seconds)
+    return t.isoformat().replace("+00:00", "Z")
+
+
+def append(path, *lines):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("ab") as out:
+        for line in lines:
+            out.write((line if isinstance(line, bytes) else json.dumps(line).encode()) + b"\n")
+    return path
+
+
+def claude(identity="message-private", output=7, minute=8):
+    return {"type": "assistant", "timestamp": at(minute), "requestId": "sensitive-request",
+            "message": {"id": identity, "model": "claude-opus-4-6", "content": "sensitive-answer",
+                        "usage": {"input_tokens": 30, "output_tokens": output, "cache_read_input_tokens": 50,
+                                  "cache_creation_input_tokens": 17, "speed": "fast", "service_tier": "standard",
+                                  "cache_creation": {"ephemeral_5m_input_tokens": 5, "ephemeral_1h_input_tokens": 10}}}}
+
+
+def codex(minute, total, pct, last=None):
+    info = {"total_token_usage": {"input_tokens": total, "cached_input_tokens": 20,
+                                  "output_tokens": 10, "reasoning_output_tokens": 4}}
+    if last:
+        info["last_token_usage"] = last
+    return {"type": "event_msg", "timestamp": at(minute),
+            "payload": {"type": "token_count", "info": info,
+                        "rate_limits": {"primary": {"used_percent": pct, "window_minutes": 300},
+                                        "plan_type": "pro"}}}
+
+
+TURN = {"type": "turn_context", "payload": {"model": "gpt-5.4", "service_tier": "priority",
+                                             "cwd": "/sensitive-project", "instructions": "sensitive-prompt"}}
+
+
+@pytest.fixture
+def files(tmp_path):
+    return (Router(state_directory=tmp_path / "state").config,
+            Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects/sensitive-project/session.jsonl",
+            Path(os.environ["CODEX_HOME"]) / "sessions/session.jsonl")
+
+
+def test_claude_repeated_partial_resumed_forked_deleted_and_privacy(files):
+    config, path, other = files
+    append(path, claude(output=1), claude(), claude("second", minute=9), claude("third", minute=10))
+    copied = append(path.parent / "subagents/fork.jsonl", claude(), claude(output=1))
+    append(other, TURN)
+    assert list(scan_tokens(config))
+    assert read_token_slices(config, agent="claude", login=None, since=at(), until=at(10)) == [
+        dict(start=at(), first_at=at(8), last_at=at(9), agent="claude", model="claude-opus-4-6",
+             login=None, speed="fast", service_tier="standard", input=60, output=14, cache_read=100,
+             cache_write=4, cache_write_5m=10, cache_write_1h=20)]
+    assert read_token_slices(config, since=at(10))[0]["output"] == 7
+    assert not list(scan_tokens(config))
+    path.unlink()
+    copied.unlink()
+    assert not list(scan_tokens(config))
+    assert len(read_token_slices(config)) == 2
+    data = quota_history_path(config).read_bytes()
+    for secret in (b"sensitive", b"message-private", b"session.jsonl", os.fsencode(path.parent), b"price"):
+        assert secret not in data
+    assert token_progress(config, agent="agy") == {"status": "not measured"}
+    assert token_progress(config, agent="codex")["status"] == "not measured"
+
+
+def test_codex_counters_context_and_dated_backfill_after_live_reading(files):
+    config, _, path = files
+    router = Router(state_directory=config.state_root)
+    router.usage_set("codex", session_used_pct=80, now=at(50))
+    original = read_quota_history(config, agent="codex")[0]
+    last = {"input_tokens": 27, "cached_input_tokens": 5, "output_tokens": 3}
+    append(path, TURN, codex(3, 100, 4), codex(4, 100, 5), codex(11, 127, 6, last))
+    append(path.parent.parent / "archived_sessions/fork.jsonl", TURN, codex(3, 100, 4))
+    assert list(scan_tokens(config))
+    append(path, codex(12, 127, 7), codex(20, 130, 8))
+    assert list(scan_tokens(config))
+    rows = read_token_slices(config)
+    assert [(r["start"], r["input"], r["cache_read"], r["output"]) for r in rows] == [
+        (at(), 80, 20, 10), (at(10), 22, 5, 3), (at(20), 3, 0, 0)]
+    assert all(r["model"] == "gpt-5.4" and r["service_tier"] == "priority" for r in rows)
+    history = read_quota_history(config, agent="codex", window="session_5h")
+    assert [(r["used_pct"], r["first_measured_at"]) for r in history] == [
+        (4, at(3)), (5, at(4)), (6, at(11)), (7, at(12)), (8, at(20)), (80, at(50))]
+    assert history[-1] == original
+    assert all(r["source"] == "transcript" and r["plan_reported"] == "pro" for r in history[:-1])
+    router.usage_set("codex", session_used_pct=80, now=at(51))
+    assert read_quota_history(config, agent="codex", window="session_5h")[-1]["last_measured_at"] == at(51)
+
+
+def test_interrupt_resume_unread_and_partial_tail(files):
+    config, path, _ = files
+    append(path, *(claude(str(i)) for i in range(130)), b"\xff", b"{", b"x" * (3 * 1024 * 1024),
+           claude("bad", output=True), claude("ok"))
+    with path.open("ab") as stream:
+        stream.write(json.dumps(claude("partial")).encode())
+    scan = scan_tokens(config)
+    position = next(scan)
+    scan.close()
+    progress = token_progress(config, agent="claude")
+    assert 0 < position == progress["bytes_read"] < progress["bytes_total"] == path.stat().st_size
+    assert progress["status"] == "scanning"
+    assert list(scan_tokens(config))
+    assert read_token_slices(config)[0]["output"] == 131 * 7
+    progress = token_progress(config, agent="claude")
+    assert progress["unread"] == 4 and progress["status"] == "incomplete"
+    append(path, b"")
+    assert list(scan_tokens(config))
+    assert read_token_slices(config)[0]["output"] == 132 * 7
+    assert not list(scan_tokens(config))
+    assert token_progress(config, agent="claude")["unread"] == 4
+
+
+def test_login_separation_locked_and_unsupported_store(files, tmp_path, monkeypatch):
+    config, path, _ = files
+    append(path, claude())
+    assert list(scan_tokens(config))
+    new = tmp_path / "private-login"
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(new))
+    append(new / "projects/other.jsonl", claude())
+    db = sqlite3.connect(quota_history_path(config))
+    try:
+        db.execute("BEGIN IMMEDIATE")
+        assert not list(scan_tokens(config))
+        db.rollback()
+        assert list(scan_tokens(config))
+        key = hashlib.sha256(os.fsencode(new)).hexdigest()[:12]
+        assert len(read_token_slices(config)) == 2
+        assert len(read_token_slices(config, login=key)) == 1
+        assert token_progress(config, agent="claude", login=key)["status"] == "complete"
+        db.execute("PRAGMA user_version=99")
+        assert not list(scan_tokens(config))
+        assert read_token_slices(config) == []
+        assert token_progress(config, agent="claude")["status"] == "unavailable"
+    finally:
+        db.close()
+
+
+def test_tui_starts_during_blocked_scan_and_stops_worker(files, monkeypatch):
+    from agroute import token_ledger, tui, usage_process
+
+    config, path, _ = files
+    append(path, claude())
+    entered, release = threading.Event(), threading.Event()
+    parse = token_ledger.parse_line
+
+    def blocked(*args):
+        entered.set()
+        assert release.wait(5)
+        return parse(*args)
+
+    class Screen:
+        usage_screen = usage_process.Screen()
+
+        def run(self):
+            assert entered.wait(5)
+            assert not read_token_slices(config)
+            release.set()
+
+    monkeypatch.setattr(token_ledger, "parse_line", blocked)
+    monkeypatch.setattr(tui, "build_app", lambda *args, **kwargs: Screen())
+    args = ["--state-dir", str(config.state_root), "tui", "--no-probe"]
+    try:
+        assert cli.main(args) == 0
+    finally:
+        release.set()
+    assert read_token_slices(config)[0]["output"] == 7
+    assert not any(t.name == "agroute-token-ledger" for t in threading.enumerate())
+
+
+def test_append_reads_only_suffix_and_no_symlinks_or_pipes(files, monkeypatch):
+    config, path, _ = files
+    append(path, claude())
+    os.mkfifo(path.parent / "pipe.jsonl")
+    secret = append(path.parent.parent.parent / "private", claude("secret"))
+    (path.parent / "link.jsonl").symlink_to(secret)
+    assert list(scan_tokens(config))
+    position = path.stat().st_size
+    fdopen = os.fdopen
+    reads = []
+
+    class Track:
+        def __init__(self, stream):
+            self.stream = stream
+
+        def __getattr__(self, name):
+            return getattr(self.stream, name)
+
+        def readline(self, *args):
+            reads.append(self.stream.tell())
+            return self.stream.readline(*args)
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *args):
+            self.stream.close()
+
+    monkeypatch.setattr(os, "fdopen", lambda *args, **kwargs: Track(fdopen(*args, **kwargs)))
+    assert not list(scan_tokens(config))
+    append(path, claude("fresh"))
+    assert list(scan_tokens(config))
+    assert reads == [position]
+    assert read_token_slices(config)[0]["output"] == 14
+
+
+def test_unknown_model_unpriced_alternate_context_and_damaged_line(files):
+    config, _, path = files
+    broken = codex(6, 200, 5)
+    broken["payload"]["info"]["total_token_usage"]["input_tokens"] = "hidden"
+    append(path, TURN, codex(3, 100, 4), broken,
+           {"type": "turn_context", "payload": {"model": "gpt-preview-unknown"}},
+           codex(8, 140, 8), {"type": "turn_context", "payload": {"model": "a/private/path"}},
+           codex(9, 180, 9))
+    assert list(scan_tokens(config))
+    rows = read_token_slices(config)
+    assert {r["model"]: r["input"] for r in rows} == {"gpt-5.4": 80, "gpt-preview-unknown": 40, None: 40}
+    assert [r["used_pct"] for r in read_quota_history(config)] == [4, 5, 8, 9]
+    progress = token_progress(config, agent="codex")
+    assert progress["unread"] == 1 and progress["status"] == "incomplete"
+    assert (progress["first_at"], progress["last_at"]) == (at(3), at(9))
+
+
+def test_snapshot_sweep_watermark_and_skipped_row(files):
+    from agroute.token_ledger import read_token_snapshot
+
+    config, path, _ = files
+    append(path, claude(), claude("later", minute=10))
+    now = datetime.fromisoformat(at(20))
+    assert list(scan_tokens(config, now=now))
+    progress, counts = read_token_snapshot(config, agent="claude")
+    assert progress["sweep_at"] == at(20) and progress["status"] == "complete"
+    assert len(counts) == 2
+    db = sqlite3.connect(quota_history_path(config))
+    try:
+        db.execute("UPDATE token_slices SET output=-1 WHERE start=(SELECT min(start) FROM token_slices)")
+        db.commit()
+    finally:
+        db.close()
+    progress, remaining = read_token_snapshot(config, agent="claude")
+    assert progress["status"] == "incomplete"
+    assert remaining == counts[1:]
+    progress, remaining = read_token_snapshot(config, agent="claude", since=at(10))
+    assert progress["status"] == "complete"
+    assert remaining == counts[1:]
+
+
+@pytest.mark.parametrize("background_first", [True, False])
+def test_codex_live_and_background_import_same_reading_once(files, background_first):
+    config, _, path = files
+    router = Router(state_directory=config.state_root)
+    append(path, TURN, codex(3, 100, 4))
+    if background_first:
+        assert list(scan_tokens(config))
+    router.usage_show("codex", now=at(6))
+    if not background_first:
+        assert list(scan_tokens(config))
+    rows = read_quota_history(config, agent="codex")
+    assert [(r["first_measured_at"], r["used_pct"]) for r in rows] == [(at(3), 4)]

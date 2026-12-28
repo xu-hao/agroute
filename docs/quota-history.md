@@ -169,7 +169,11 @@ measurement is known to have happened before the new clock time.
 
 ## Limits
 
-History reflects what agroute accepts from quota checks, ingests, and its
+The [token ledger](token-ledger.md) also imports past Codex measurements as
+dated transcript rows, without requiring them to arrive in order. This
+historical import does not retire windows or advance the live series.
+
+Live history reflects what agroute accepts from quota checks, ingests, and its
 bounded scan of live transcripts. A reported change may have happened between
 observations. These records supply no estimate of capacity or reason for a
 change. The first value and the last-seen time in a compressed row cannot tell

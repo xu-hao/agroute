@@ -1,5 +1,6 @@
 """Best-effort history of accepted subscription quota readings."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 import math
@@ -211,6 +212,8 @@ def _last_stated(db, report, reading, previous, column, now):
             db,
             f"SELECT {_READING_COLUMNS} FROM quota_readings "
             f"WHERE agent = ? AND login IS ? AND pool IS ? AND window IS ? "
+            # A historical import keeps seen_at on a non-latest row.
+            "AND (latest=1 OR seen_at IS NULL) "
             f"AND first_measured_at <= ? AND {column} IS NOT NULL "
             "ORDER BY id DESC",
             (report.agent, report.login, pool, reading.window, now),
@@ -257,6 +260,15 @@ def _record(db, report, reading, previous, now):
     if measured > now:
         return
     reset = _epoch(reading.reset_at)
+    if source == "transcript" and report.agent == "codex" and db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE name='quota_backfill'"
+    ).fetchone() and db.execute(
+        "SELECT 1 FROM quota_readings WHERE agent=? AND login IS ? AND pool IS ? AND window IS ? "
+        "AND first_measured_at=? AND used_pct IS ? AND latest=0 AND seen_at IS NOT NULL LIMIT 1",
+        (report.agent, report.login, reading.pool, reading.window, measured, reading.used_pct),
+    ).fetchone():
+        # The background worker may have seen this exact observation first.
+        return
     active = False
     companion_id = None
     if previous is not None and previous["seen_at"] <= now:
@@ -384,32 +396,64 @@ def _record_report(db, report, now):
             _record(db, report, QuotaReading(None, None, report.measured_at, present=None), account, now)
 
 
+@contextmanager
+def history_writer(config):
+    """Open a verified history store with one immediate transaction in progress."""
+    path = quota_history_path(config)
+    if any(_is_non_regular_file(path.with_name(path.name + suffix)) for suffix in ("", "-journal", "-wal", "-shm")):
+        raise AgRouteError("unsafe history store")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with connect_db(path, timeout=_BUSY_SECONDS, isolation_level=None) as db:
+        db.execute("BEGIN IMMEDIATE")
+        version = db.execute("PRAGMA user_version").fetchone()[0]
+        if version == 0:
+            if db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone() is not None:
+                raise AgRouteError("unknown history store")
+            db.execute(_SCHEMA)
+            db.execute(_LATEST_INDEX)
+            db.execute(_SERIES_INDEX)
+            db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
+        elif version != SCHEMA_VERSION:
+            raise AgRouteError("unsupported history version")
+        yield db
+
+
 def record_quota_history(config, reports, now_dt):
     """Record a batch in one short transaction. SQLite or filesystem failures skip it."""
     if not reports:
         return
     try:
-        path = quota_history_path(config)
-        if any(_is_non_regular_file(path.with_name(path.name + suffix)) for suffix in ("", "-journal", "-wal", "-shm")):
-            return
-        path.parent.mkdir(parents=True, exist_ok=True)
-        with connect_db(path, timeout=_BUSY_SECONDS, isolation_level=None) as db:
-            db.execute("BEGIN IMMEDIATE")
-            version = db.execute("PRAGMA user_version").fetchone()[0]
-            if version == 0:
-                if db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone() is not None:
-                    return
-                db.execute(_SCHEMA)
-                db.execute(_LATEST_INDEX)
-                db.execute(_SERIES_INDEX)
-                db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
-            elif version != SCHEMA_VERSION:
-                return
+        with history_writer(config) as db:
             for report in reports:
                 _record_report(db, report, now_dt.timestamp())
             db.commit()
     except (OSError, sqlite3.Error, AgRouteError):
         return
+
+
+def backfill_transcript(db, report, now):
+    """Insert dated evidence without changing the live comparison state or inferring removals."""
+    for reading in report.readings:
+        at = reading.measured_at.timestamp()
+        if at > now or not reading.window:
+            continue
+        series = (report.agent, report.login, reading.pool, reading.window)
+        if db.execute(
+            "SELECT 1 FROM quota_readings WHERE agent=? AND login IS ? AND pool=? AND window=? "
+            "AND first_measured_at = ? AND used_pct IS ? "
+            "UNION ALL SELECT 1 FROM quota_readings WHERE agent=? AND login IS ? AND pool=? AND window=? "
+            "AND last_measured_at = ? AND used_pct IS ? AND latest=1 LIMIT 1",
+            (*series, at, reading.used_pct, *series, at, reading.used_pct),
+        ).fetchone():
+            continue
+        db.execute(
+            """INSERT INTO quota_readings (
+                agent, login, pool, window, plan_reported, plan_used, window_reported, window_minutes,
+                used_pct, reset_at, first_measured_at, last_measured_at, seen_at, source, present, latest
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'transcript', 1, 0)""",
+            (*series, report.plan_reported, report.plan_used, reading.window_reported, reading.window_minutes,
+             reading.used_pct, _epoch(reading.reset_at), at, at, at),
+        )
 
 
 def read_quota_history(config, *, agent=None, login=..., pool=None, window=None, since=None, now=None):

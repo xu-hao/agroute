@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Local token counts survive transcript deletion (#417).** While `agr tui` is open,
+  a background scan counts Claude Code and Codex work in ten-minute slices, including
+  work outside `agr`. It resumes from saved offsets, reports unread lines and imports
+  earlier Codex quota readings. Antigravity remains unmeasured.
+
 - **`agr` keeps a history of subscription limits (#416).** Changes to a reading, its reset time,
   its window, its rejection status, or the plan stay in a small local store with readable provider
   names. Repeated counters and status events update their own timestamps in either order,
