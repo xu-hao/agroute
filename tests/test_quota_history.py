@@ -117,6 +117,151 @@ def test_status_only_provider_window_is_present(router, omit_first, status, sour
         assert rows[0]["last_measured_at"] == at(0)
 
 
+@pytest.mark.parametrize("rejection_first", [False, True])
+@pytest.mark.parametrize("tier", [None, "opus"])
+@pytest.mark.parametrize("source", ["ingest", "transcript"])
+@pytest.mark.parametrize("kind,event_kind,window", [
+    ("session", "five_hour", SESSION),
+    ("weekly_all", "seven_day", WEEK),
+])
+def test_repeated_full_percentage_and_rejection_do_not_grow(router, rejection_first, kind, event_kind, window, tier, source):
+    transcript = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / "session" / "session.jsonl"
+
+    def send(minute, payload):
+        payload["timestamp"] = at(minute)
+        if source == "ingest":
+            router.usage_ingest("claude", json.dumps(payload), now=at(minute))
+        else:
+            transcript.parent.mkdir(parents=True, exist_ok=True)
+            with transcript.open("a", encoding="utf-8") as stream:
+                stream.write(json.dumps(payload) + "\n")
+            router.usage_show("claude", now=at(minute))
+
+    def check(minute):
+        send(minute, {
+            "usage_report": {"rate_limits": {"limits": [
+                {"kind": kind, "percent": 100, "resets_at": at(290), **({"scope": tier} if tier else {})},
+            ]}},
+        })
+
+    def rejection(minute):
+        send(minute, {
+            "type": "rate_limit_event",
+            "rate_limit_info": {"status": "rejected", "rateLimitType": event_kind, "resetsAt": at(290),
+                                **({"scope": tier} if tier else {})},
+        })
+
+    actions = (rejection, check) if rejection_first else (check, rejection)
+    for minute in range(6):
+        actions[minute % 2](minute)
+    rows = read_quota_history(router.config, agent="claude", pool=tier or "shared", window=window)
+    assert len(rows) == 2
+    assert sorted(((r["used_pct"], r["rate_limited"]) for r in rows), key=lambda x: x[0] is None) == [
+        (100, None), (None, True),
+    ]
+    if not rejection_first:
+        assert [r["last_measured_at"] for r in rows] == [at(4), at(5)]
+
+
+def claude_status(router, minute, status, *, now=None, reset=at(290)):
+    return router.usage_ingest("claude", json.dumps({
+        "type": "rate_limit_event", "timestamp": at(minute),
+        "rate_limit_info": {"status": status, "rateLimitType": "five_hour", "resetsAt": reset},
+    }), now=at(minute if now is None else now))
+
+
+def claude_check(router, minute, pct=100, reset=at(290)):
+    router.usage_ingest("claude", json.dumps({"usage_report": {"rate_limits": {"limits": [
+        {"kind": "session", "percent": pct, "resets_at": reset},
+    ]}}}), now=at(minute))
+
+
+def test_rejection_after_a_new_window_is_recorded_again(router):
+    claude_status(router, 0, "rejected")
+    claude_check(router, 1, 5, at(400))
+    claude_check(router, 2, 100, at(400))
+    claude_status(router, 3, "rejected", reset=at(400))
+    rows = read_quota_history(router.config, agent="claude", pool="shared", window=SESSION)
+    assert [(r["used_pct"], r["rate_limited"], r["reset_at"]) for r in rows] == [
+        (None, True, at(290)), (5, None, at(400)), (100, None, at(400)), (None, True, at(400)),
+    ]
+
+
+@pytest.mark.parametrize("release", ["lower", "reset", "allowed", "disappeared"])
+def test_rejection_can_end_and_be_recorded_again(router, release):
+    def check(minute, limits):
+        router.usage_ingest("claude", json.dumps({"usage_report": {"rate_limits": {"limits": limits}}}), now=at(minute))
+
+    session = {"kind": "session", "percent": 100, "resets_at": at(290)}
+    check(0, [session])
+    claude_status(router, 1, "rejected")
+    if release == "lower":
+        check(2, [{**session, "percent": 5}])
+    elif release == "reset":
+        check(2, [{**session, "resets_at": at(400)}])
+    elif release == "allowed":
+        claude_status(router, 2, "allowed")
+    else:
+        check(2, [{"kind": "weekly_all", "percent": 10}])
+        check(3, [session])
+    claude_status(router, 4, "rejected", reset=at(400) if release == "reset" else at(290))
+    rows = read_quota_history(router.config, agent="claude", pool="shared", window=SESSION)
+    assert [r["first_measured_at"] for r in rows if r["rate_limited"] is True] == [at(1), at(4)]
+
+
+def test_repeated_allowances_with_full_percentage_checks(router):
+    for minute in range(0, 6, 2):
+        claude_check(router, minute)
+        claude_status(router, minute + 1, "allowed")
+    (row,) = read_quota_history(router.config, agent="claude", pool="shared", window=SESSION)
+    assert (row["used_pct"], row["first_measured_at"], row["last_measured_at"]) == (100, at(0), at(4))
+
+
+def test_status_with_new_reset_does_not_extend_previous_percentage(router):
+    claude_check(router, 0)
+    claude_status(router, 1, "rejected", reset=at(400))
+    claude_check(router, 2, reset=at(400))
+    rows = read_quota_history(router.config, agent="claude", pool="shared", window=SESSION)
+    assert [(r["used_pct"], r["reset_at"], r["last_measured_at"]) for r in rows] == [
+        (100, at(290), at(0)), (None, at(400), at(1)), (100, at(400), at(2)),
+    ]
+
+
+def test_explicit_status_transitions_with_full_percentage_checks(router):
+    for minute, status in enumerate(("rejected", "allowed", "rejected", "allowed")):
+        claude_check(router, 2 * minute)
+        claude_status(router, 2 * minute + 1, status)
+    rows = read_quota_history(router.config, agent="claude", pool="shared", window=SESSION)
+    assert [(r["used_pct"], r["rate_limited"], r["first_measured_at"], r["last_measured_at"])
+            for r in rows] == [
+        (100, None, at(0), at(6)),
+        (None, True, at(1), at(1)),
+        (None, False, at(3), at(3)),
+        (None, True, at(5), at(5)),
+        (None, False, at(7), at(7)),
+    ]
+
+
+@pytest.mark.parametrize("status", ["allowed", "rejected"])
+def test_older_event_after_partial_repeat_is_ignored_across_projects(router, tmp_path, monkeypatch, status):
+    claude_check(router, 0)
+    if status == "rejected":
+        claude_status(router, 1, status)
+        claude_check(router, 3)
+    else:
+        claude_status(router, 3, status)
+    rows = read_quota_history(router.config, agent="claude", window=SESSION)
+    assert rows[0]["last_measured_at"] == at(3 if status == "rejected" else 0)
+    # Simulate a cache miss so the new project's live state accepts the delayed event.
+    monkeypatch.setattr("agroute.usage._read_shared_probe_cache", lambda agent: {})
+    project = tmp_path / "second-project"
+    subprocess.run(["git", "init", "-q", project], check=True)
+    other = Router(project=project)
+    result = claude_status(other, 2, "allowed" if status == "rejected" else "rejected", now=4)
+    assert result["usage"][SESSION]["observed_at"] == at(2)
+    assert read_quota_history(other.config, agent="claude", window=SESSION) == rows
+
+
 @pytest.mark.parametrize("reset", [None, at(290)], ids=["status-only", "same-reset"])
 def test_manual_tier_throttle_and_release_remain_distinct(router, reset):
     for minute, limited in enumerate((True, False)):

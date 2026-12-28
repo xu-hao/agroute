@@ -665,13 +665,21 @@ A named window with an allowed or rejected status is present even when it has no
 counter. The row records its `rate_limited` value, including a tier status set
 by hand.
 Account-level facts, such as a free-plan report with no windows or a manual cooldown,
-have a null pool, window, and presence flag. A repeat in the same series extends only
-the last measurement time when the reading states a percentage or the series has none;
-a reading without a percentage never moves the last-measured time of a percentage and
-never copies an old percentage onto a new row. Unstated fields count as unchanged
-against the series's last stated values, and different provider words for the same
-plan or window are no change. Presence, effective rate-limit status, effective plan,
-any stated percentage, window length, plan alias, and manual provenance must match.
+have a null pool, window, and presence flag.
+
+The newest row of a series tracks when the writer last saw evidence, whether a
+rejection is active, and which row holds the most recent applicable percentage.
+These fields are internal. A repeat with a percentage extends the measurement
+time of the percentage row, even across a status-only event. An event without a
+percentage never moves that time or copies a percentage onto a new row.
+Unstated fields count as unchanged, and different provider words for the same
+plan or window are no change. For a repeat, presence, effective rate-limit
+status, effective plan, any stated percentage, window length, plan alias, and
+manual provenance must match. A check without a status leaves a rejection active
+unless it reports a lower percentage or a changed reset outside the tolerance.
+An explicit allowance or a window disappearing or reappearing also ends the
+rejection. A subsequent rejection is recorded again.
+
 Stated reset times match within 60 seconds inclusive, measured from the series's last
 stated reset time. Evidence older than the newest kept for the same series (and older
 plan reports refused by the live state) is not recorded, except after a clock rollback.
@@ -690,7 +698,7 @@ Writes are best effort. A transaction uses a 10 ms SQLite busy timeout and skips
 unavailable, locked, or damaged database. Damaged rows are ignored when reading
 and appending. Rows are never deleted automatically.
 In a measurement with one agent, default login, and pool, the database used
-16 KiB for one reading, 120 KiB for 1,000 distinct readings, and stayed at 120 KiB
+16 KiB for one reading, 124 KiB for 1,000 distinct readings, and stayed at 124 KiB
 after another 1,000 repeats. Rows with longer identifiers can use more space.
 See [the quota history technical report](quota-history.md) for worked cases.
 

@@ -36,13 +36,43 @@ uses the reset time stored in the row. A series of small shifts can
 eventually differ enough from that time to start a row. Calibration uses its
 own 600-second tolerance when matching credit intervals.
 
-A partial report leaves sibling windows alone. A reported window with only
-an allowed or rejected status is present. What a reading omits (such as a plan,
-window length, reset time, or percentage) counts as unchanged against the
-series's last stated values, and different provider words for the same plan or
-window are no change. A reading without a percentage never moves the
-last-measured time of a percentage and never claims an old percentage as new. A
-manual set or clear records its own source, even when a provider had reported
+## Combining partial reports
+
+A partial report leaves sibling windows alone. A named window with just an
+allowed or rejected status is present. Different provider words for the same
+plan or window count as a match. A missing field leaves the last stated value
+unchanged. This assumes that the series still describes the same limit and
+that measurement times from different sources are comparable.
+
+For example, a 100% reading tells us how much was used. A rejection tells us
+whether the provider refused access. Either can arrive first. If the writer
+compared only the most recent row, the missing field would look like a change
+on every round. Instead it tracks these facts separately.
+
+| Minute | Report | Last percentage measurement | Result |
+| --- | --- | --- | --- |
+| 0 | 100% | 0 | Start the percentage row |
+| 1 | Rejected | 0 | Add a rejection with no percentage |
+| 2 | 100% | 2 | Extend the percentage row and keep the rejection active |
+| 3 | Rejected | 2 | Extend the rejection row |
+| 4 | 100% | 4 | Extend the percentage row |
+| 5 | Rejected | 4 | Extend the rejection row again |
+
+Those six readings use two rows. If the events alternate between
+rejected and allowed at minutes 1, 3, 5, and 7, with 100% checks in between,
+the eight readings use five rows. Each explicit switch adds a row. A lower
+percentage, a reset change outside the 60-second tolerance, or a window
+disappearing or reappearing also ends a rejection. A subsequent rejection
+then adds a row.
+
+Only the newest row of each series needs the comparison state. It holds
+the time of the latest accepted evidence, whether a rejection is active,
+and, when needed, a link to the percentage row for that limit. The reader
+returns only the original evidence and its measurement times. For example,
+a 100% check at minute 0 and an allowance at minute 3 leave the percentage
+time at 0. A rejection from minute 2 arriving at minute 4 is already stale.
+
+A manual set or clear records its own source, even when a provider reported
 the same values. Reports from other logins use separate series. Evidence dated
 after the command's clock, evidence older than the newest kept for the same
 series, or an older plan report refused by the live state cannot become a
@@ -70,9 +100,9 @@ A damaged or unwritable database can leave a longer gap. A row with damaged
 values is ignored, allowing a later reading to start a new row. The timeout
 bounds SQLite lock waits. Filesystem latency depends on the host.
 
-One session series used 16 KiB after its first reading and 120 KiB after
+One session series used 16 KiB after its first reading and 124 KiB after
 1,000 distinct readings. A further 1,000 equal readings kept the file at
-120 KiB. To reproduce, start with a fresh isolated store, call
+124 KiB. To reproduce, start with a fresh isolated store, call
 `Router.usage_set("codex", session_used_pct=i / 10, now=...)` for each
 integer `i` from 0 through 999 at one-second intervals, then advance the
 clock in one-second intervals for another 1,000 calls with `99.9`. Measure
