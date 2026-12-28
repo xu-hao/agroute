@@ -103,8 +103,15 @@ def _files(root, failed):
                     failed(exc)
 
 
-def _read_batch(stream, config, agent, end, context, now):
+def _read_batch(stream, config, agent, end, context, now, db, login):
     responses, reports, unread = [], [], 0
+
+    def seen(key):
+        if any(response.key == key for response in responses):
+            return True
+        identity = digest(agent, login, key.hex())
+        return db.execute("SELECT 1 FROM token_responses WHERE id=?", (identity,)).fetchone() is not None
+
     start = stream.tell()
     for _ in range(_BATCH):
         at = stream.tell()
@@ -120,7 +127,7 @@ def _read_batch(stream, config, agent, end, context, now):
             stream.seek(at)
             break
         try:
-            response, report, bad = parse_line(config, agent, raw, context, now)
+            response, report, bad = parse_line(config, agent, raw, context, now, seen)
         except AfterSweep:
             stream.seek(at)
             break
@@ -179,7 +186,9 @@ def _scan(db, config, agent, roots, stop, now):
                 stream.seek(offset)
                 context = json.loads(state)
                 while offset < st.st_size and not stop.is_set():
-                    responses, reports, extra = _read_batch(stream, config, agent, st.st_size, context, now)
+                    responses, reports, extra = _read_batch(
+                        stream, config, agent, st.st_size, context, now, db, login
+                    )
                     position = stream.tell()
                     if position == offset:
                         break

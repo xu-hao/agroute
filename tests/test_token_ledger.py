@@ -351,3 +351,42 @@ def test_routing_and_hooks_do_not_start_token_scan(files, tmp_path, monkeypatch)
         assert cli.main(["--state-dir", str(config.state_root), *command]) == 0
     assert not scans
     assert token_progress(config, agent="claude") == {"status": "not measured"}
+
+
+@pytest.mark.parametrize("checkpoint", [True, False])
+def test_codex_nonadjacent_replay_keeps_baseline(files, checkpoint):
+    config, _, path = files
+    first = codex(3, 100, 4, {"input_tokens": 100, "cached_input_tokens": 20, "output_tokens": 10})
+    append(path, first, codex(4, 150, 5))
+    if checkpoint:
+        assert list(scan_tokens(config))
+    append(path, first)
+    assert list(scan_tokens(config))
+    append(path, codex(11, 180, 6))
+    assert list(scan_tokens(config))
+    assert [(r["input"], r["cache_read"]) for r in read_token_slices(config)] == [(130, 20), (30, 0)]
+    assert token_progress(config, agent="codex")["unread"] == 0
+
+
+@pytest.mark.parametrize("total", ["invalid", 90])
+def test_codex_invalid_future_count_does_not_stall(files, total):
+    config, _, path = files
+    broken = codex(3, total, 4)
+    broken["timestamp"] = "9999-01-01T00:00:00Z"
+    append(path, broken, codex(4, 100, 5))
+    list(scan_tokens(config, now=datetime.fromisoformat(at(4))))
+    assert [r["input"] for r in read_token_slices(config)] == [80]
+    assert [r["used_pct"] for r in read_quota_history(config)] == [5]
+    assert token_progress(config, agent="codex")["unread"] == 1
+    assert not list(scan_tokens(config))
+
+
+def test_post_watermark_quota_survives_bad_counter(files):
+    config, _, path = files
+    append(path, codex(3, 100, 4), codex(4, "invalid", 5))
+    assert list(scan_tokens(config, now=datetime.fromisoformat(at(3))))
+    assert token_progress(config, agent="codex")["unread"] == 0
+    assert list(scan_tokens(config, now=datetime.fromisoformat(at(4))))
+    assert [r["used_pct"] for r in read_quota_history(config)] == [4, 5]
+    assert token_progress(config, agent="codex")["unread"] == 1
+    assert not list(scan_tokens(config))

@@ -12,8 +12,9 @@ The method assumes that
 
 1. each transcript grows by appending complete JSON lines,
 2. replay preserves Claude message identifiers and Codex event times and counters,
-3. provider counters describe the same categories across a response, and
-4. the selected login's surviving local files cover the work of interest.
+3. provider counters describe the same categories across a response,
+4. the selected login's surviving local files cover the work of interest, and
+5. Codex and the scanner share the local UTC clock.
 
 ## From one message to a slice
 
@@ -50,7 +51,13 @@ Codex includes cached reads in input and reasoning in output. A report with
 not changed since the last report in this file, the ledger adds nothing, even
 if the quota changed. Otherwise it uses the last response when available.
 When only cumulative counts exist it subtracts the prior counts for that file,
-starting from zero. A decrease without last-response counts is unread.
+starting from zero. When a counter decreases, the scanner checks for a copy
+in the current batch and in committed responses. A replay leaves the baseline
+unchanged. For example, after 100 and 150 input tokens, a copy of the first
+response leaves 150 as the baseline. The next total of 180 adds 30, even
+across a restart. Rewinding to 100 would add 80 and inflate the total to 230.
+A new response with decreased counters needs last-response counts to start
+a new baseline. Without them the line is unread.
 
 | Time | Cumulative input | Last response | Added fresh input, reads, output | Quota used |
 | --- | --- | --- | --- | --- |
@@ -93,8 +100,13 @@ files leave their counts and unread history in place.
 A sweep starting at 12:03 can see a Codex file that already contains a
 12:04 reading. The scanner commits through 12:03, leaves coverage incomplete
 and retries the newer event in a later sweep. At 12:04 it can import both
-the new count and its quota reading. A timestamp far ahead of the local
-clock can delay all later records in that file until the clock catches up.
+the new count and its quota reading. If that line also has a bad counter,
+the retry imports the quota and counts the damage once. A timestamp later
+than the actual read time cannot represent a local append under the shared
+clock assumption. For example, a record dated in year 9999 adds one unread
+line even with valid counts. The scanner continues with the next line.
+A writer clock ahead of the reader or a backward clock adjustment can
+therefore discard valid evidence and leave coverage incomplete.
 
 ## Limits
 
