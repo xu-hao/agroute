@@ -423,3 +423,34 @@ def test_claude_clock_guard(files):
     assert progress["last_at"] == at(10) and progress["bytes_read"] == progress["bytes_total"]
     assert progress["unread"] == 1 and progress["status"] == "incomplete"
     assert [r["output"] for r in read_token_slices(config)] == [7, 7]
+
+
+@pytest.mark.parametrize("order", ["fork-first", "original-first", "checkpoint"])
+@pytest.mark.parametrize("minute", [4, 14])
+def test_codex_repeat_arrival_order(files, order, minute):
+    config, _, path = files
+    fork = path.with_name("fork.jsonl")
+    first = codex(3, 100, 4)
+    repeat = codex(minute, 100, 5, {"input_tokens": 80, "output_tokens": 10})
+    if order == "fork-first":
+        append(fork, repeat)
+        assert list(scan_tokens(config))
+        assert token_progress(config, agent="codex")["last_at"] == at(minute)
+    append(path, first, first)
+    if order == "checkpoint":
+        assert list(scan_tokens(config))
+        append(fork, repeat)
+        assert list(scan_tokens(config))
+    append(path, repeat)
+    assert list(scan_tokens(config))
+    if order == "original-first":
+        append(fork, repeat)
+        assert list(scan_tokens(config))
+    assert [(r["input"], r["output"], r["cache_read"]) for r in read_token_slices(config)] == [(80, 10, 20)]
+    progress = token_progress(config, agent="codex")
+    assert progress["first_at"] == progress["last_at"] == at(3)
+    assert progress["status"] == "complete"
+    append(fork, codex(21, 150, 6))
+    assert list(scan_tokens(config))
+    assert [r["input"] for r in read_token_slices(config)] == [80, 50]
+    assert not list(scan_tokens(config))

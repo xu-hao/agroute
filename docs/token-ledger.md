@@ -77,6 +77,15 @@ own time, including the 5% and 7% rows. In the test a live 80% reading at
 12:50 already exists. The earlier observations become history without moving
 the live series or changing calibration.
 
+A fork may start at 12:04 with the unchanged total of 100 and a last response
+of 80 fresh input and 10 output. With no earlier baseline, the scanner counts
+that response provisionally. When the original file shows the same total at
+12:03 and 12:04, the scanner retracts the 12:04 contribution and removes its
+slice if empty in the same transaction. Only the 12:03 response remains.
+An exact copy at 12:03 cannot cancel itself. The fork still has a baseline
+of 100, so its next total of 150 adds 50. If the original never arrives,
+the scanner cannot distinguish the repeat from new work.
+
 A session tier such as `priority` still applies when a turn specifies only
 the model. A turn can override the session default. If a fork with missing
 labels arrives first, a labeled copy moves its contribution to the matching
