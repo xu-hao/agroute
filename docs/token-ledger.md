@@ -77,6 +77,15 @@ own time, including the 5% and 7% rows. In the test a live 80% reading at
 12:50 already exists. The earlier observations become history without moving
 the live series or changing calibration.
 
+The session and weekly windows can have different clocks in one event.
+For a percentage, both readers use the window's `measured_at`, then its
+`observed_at` if the measurement time is absent, then the event timestamp.
+A 12:03 event with a 4% session measurement at 12:02 and a 9% weekly
+measurement without its own clock contributes one reading at 12:02 and
+one at 12:03 in either import order. At 12:06 a window dated 12:07 is
+excluded while the weekly reading still counts. A malformed clock makes
+the quota report unreadable, but valid token counts on the line survive.
+
 A fork may start at 12:04 with the unchanged total of 100 and a last response
 of 80 fresh input and 10 output. With no earlier baseline, the scanner counts
 that response provisionally. When the original file shows the same total at
@@ -119,6 +128,9 @@ the model. A turn can override the session default. If a fork with missing
 labels arrives first, a labeled copy moves its contribution to the matching
 slice. In either order the 12:03 response contributes 80 fresh input tokens
 once. When labels conflict, the first nonempty value for each field wins.
+A malformed label such as `priority/fast` leaves that field unknown and
+adds one unread line. Valid token counts survive, but coverage is incomplete.
+Only an absent label can inherit a default.
 
 ## Interruption and recovery
 
@@ -131,6 +143,12 @@ response brings output to 131 × 7 = 917. The unread count is 4. A partial
 final line is retried when the writer appends a newline, bringing output to
 132 × 7 = 924. Recovery preserves the unread count. An empty inventory and
 unsupported sources remain unmeasured.
+
+The scanner skips links, including linked transcript roots, without opening
+their targets. A link might hide a directory even if its name has no JSONL
+suffix. Each skipped link or nonregular JSONL file counts as an unreadable
+entry for that sweep. With one readable response of 80 fresh input tokens
+and one linked archive the snapshot still shows 80, with incomplete coverage.
 
 Parsing happens outside the SQLite write transaction. The scanner checks the
 old cursor again under the lock, then commits counts, quota imports, progress

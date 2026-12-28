@@ -235,7 +235,7 @@ def test_unknown_model_unpriced_alternate_context_and_damaged_line(files):
     assert {r["model"]: r["input"] for r in rows} == {"gpt-5.4": 80, "gpt-preview-unknown": 40, None: 40}
     assert [r["used_pct"] for r in read_quota_history(config)] == [4, 5, 8, 9]
     progress = token_progress(config, agent="codex")
-    assert progress["unread"] == 1 and progress["status"] == "incomplete"
+    assert progress["unread"] == 2 and progress["status"] == "incomplete"
     assert (progress["first_at"], progress["last_at"]) == (at(3), at(9))
 
 
@@ -572,3 +572,144 @@ def test_codex_fork_partial_baseline_and_reset(files, fork_first, reset):
     assert list(scan_tokens(config))
     assert [r["input"] for r in read_token_slices(config)] == [80, 20, 30, 40]
     assert token_progress(config, agent="codex")["status"] == "complete"
+
+
+@pytest.mark.parametrize("background_first", [True, False])
+@pytest.mark.parametrize("clock", ["measured_at", "observed_at"])
+@pytest.mark.parametrize("minute", [2, 7, None])
+def test_codex_window_clock_in_both_imports(files, background_first, clock, minute):
+    config, _, path = files
+    router = Router(state_directory=config.state_root)
+    event = codex(3, 100, 4)
+    limits = event["payload"]["rate_limits"]
+    limits["primary"][clock] = at(minute) if minute else "bad"
+    limits["secondary"] = {"used_percent": 9, "window_minutes": 10080}
+    append(path, TURN, event)
+    expected = []
+    if minute == 2:
+        expected.append(("shared", "session_5h", "primary", 300, at(2), at(2), 4, "transcript"))
+    if minute is not None:
+        expected.append(("shared", "weekly_7d", "secondary", 10080, at(3), at(3), 9, "transcript"))
+    for background in (background_first, not background_first):
+        if background:
+            assert list(scan_tokens(config, now=datetime.fromisoformat(at(6))))
+            assert len(read_token_slices(config, agent="codex")) == 1
+        else:
+            router.usage_show("codex", now=at(6))
+        rows = read_quota_history(config, agent="codex")
+        assert [(r["pool"], r["window"], r["window_reported"], r["window_minutes"],
+                 r["first_measured_at"], r["last_measured_at"], r["used_pct"], r["source"])
+                for r in rows] == expected
+
+
+@pytest.mark.parametrize("background_first", [True, False])
+def test_codex_split_window_metadata(files, background_first):
+    config, _, path = files
+    router = Router(state_directory=config.state_root)
+    event = codex(3, 100, 4)
+    event["payload"]["info"]["rate_limits"] = {
+        "secondary": {"used_percent": 9, "window_minutes": 10080, "observed_at": at(1)},
+    }
+    event["rate_limits"] = {"tiers": {
+        "extra-5h": {"used_percent": 8, "window_minutes": 300, "observed_at": at(2)},
+    }}
+    append(path, TURN, event)
+    previous = None
+    for background in (background_first, not background_first):
+        if background:
+            assert list(scan_tokens(config, now=datetime.fromisoformat(at(6))))
+        else:
+            router.usage_show("codex", now=at(6))
+        rows = read_quota_history(config, agent="codex")
+        assert [(r["pool"], r["window"], r["first_measured_at"], r["source"]) for r in rows] == [
+            ("shared", "weekly_7d", at(1), "transcript"),
+            ("extra", "session_5h", at(2), "transcript"),
+            ("shared", "session_5h", at(3), "transcript"),
+        ]
+        metadata = [{k: v for k, v in row.items() if k != "id"} for row in rows]
+        if previous:
+            assert metadata == previous
+        previous = metadata
+
+
+def test_codex_malformed_limit_container_preserves_valid_siblings(files):
+    config, _, path = files
+    event = codex(3, 100, 4)
+    event["rate_limits"] = "bad"
+    append(path, TURN, event)
+    assert list(scan_tokens(config, now=datetime.fromisoformat(at(6))))
+    assert token_progress(config, agent="codex")["unread"] == 1
+    assert len(read_token_slices(config, agent="codex")) == 1
+    rows = read_quota_history(config, agent="codex")
+    assert [(r["first_measured_at"], r["used_pct"]) for r in rows] == [(at(3), 4)]
+    Router(state_directory=config.state_root).usage_show("codex", now=at(6))
+    assert [(r["first_measured_at"], r["used_pct"]) for r in read_quota_history(config)] == [(at(3), 4)]
+
+
+@pytest.mark.parametrize("kind", ["root", "directory", "file", "dangling", "pipe"])
+def test_skipped_transcript_prevents_complete_snapshot(files, tmp_path, kind):
+    from agroute.token_ledger import read_token_snapshot
+
+    config, _, path = files
+    append(path, TURN, codex(3, 100, 4))
+    hidden = append(tmp_path / "hidden" / "secret.jsonl", TURN, codex(11, 200, 5))
+    if kind == "root":
+        (path.parent.parent / "archived_sessions").symlink_to(hidden.parent)
+    elif kind == "directory":
+        (path.parent / "nested").symlink_to(hidden.parent)
+    elif kind == "pipe":
+        os.mkfifo(path.parent / "pipe.jsonl")
+    else:
+        (path.parent / "link.jsonl").symlink_to(hidden if kind == "file" else tmp_path / "missing")
+    assert list(scan_tokens(config))
+    progress, rows = read_token_snapshot(config, agent="codex")
+    assert [row["input"] for row in rows] == [80]
+    assert (progress["status"], progress["files_unreadable"]) == ("incomplete", 1)
+
+
+@pytest.mark.parametrize("where", ["claude", "session_meta", "turn_context", "info", "payload", "last"])
+@pytest.mark.parametrize("field", ["model", "speed", "service_tier"])
+def test_damaged_explicit_label_prevents_complete_snapshot(files, where, field):
+    from agroute.token_ledger import read_token_snapshot
+
+    config, path, other = files
+    invalid = "priority/fast"
+    if where == "claude":
+        event = claude()
+        message = event["message"]
+        (message if field == "model" else message["usage"])[field] = invalid
+        append(path, event)
+    else:
+        last = {"input_tokens": 80, "output_tokens": 10}
+        event = codex(3, 100, 4, last)
+        payload = event["payload"]
+        session = {"type": "session_meta", "payload": {field: "default"}}
+        turn = {"type": "turn_context", "payload": {}}
+        {"session_meta": session["payload"], "turn_context": turn["payload"],
+         "info": payload["info"], "payload": payload, "last": last}[where][field] = invalid
+        append(other, session, turn, event)
+    assert list(scan_tokens(config))
+    agent = "claude" if where == "claude" else "codex"
+    progress, rows = read_token_snapshot(config, agent=agent)
+    assert (progress["status"], progress["unread"]) == ("incomplete", 1)
+    assert len(rows) == 1 and rows[0][field] is None
+    assert invalid.encode() not in quota_history_path(config).read_bytes()
+
+
+@pytest.mark.parametrize("background_first", [True, False])
+def test_codex_bare_tier_uses_history_window(files, background_first):
+    config, _, path = files
+    router = Router(state_directory=config.state_root)
+    event = codex(3, 100, 4)
+    event["payload"]["rate_limits"]["tiers"] = {"extra": {"used_percent": 7, "measured_at": at(2)}}
+    append(path, event, *([TURN] * 70))  # Cross a checkpoint after resolving the implicit window.
+    for background in (background_first, not background_first):
+        if background:
+            assert list(scan_tokens(config, now=datetime.fromisoformat(at(6))))
+        else:
+            router.usage_show("codex", now=at(6))
+        if background:
+            assert token_progress(config, agent="codex")["status"] == "complete"
+        rows = read_quota_history(config, agent="codex", pool="extra")
+        assert [(r["window"], r["first_measured_at"], r["source"]) for r in rows] == [
+            ("weekly_7d", at(2), "transcript")]

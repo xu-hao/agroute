@@ -1,6 +1,6 @@
 """Resumable local token accounting. Only the background worker opens transcripts."""
 
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timezone
 import json
 import os
@@ -13,6 +13,7 @@ from .quota_history import (
     _BUSY_SECONDS, _LOGIN, SCHEMA_VERSION, _epoch, backfill_transcript, history_writer, quota_history_path,
 )
 from .route_store import open_sqlite_readonly
+from .state import check, claim, identity_locked
 from .token_events import AfterSweep, digest, label, parse_line
 from .usage import _agent_login_key
 from .validation import AgRouteError, format_timestamp
@@ -115,18 +116,40 @@ def _add(db, agent, login, response):
 
 
 def _files(root, failed):
-    if not root.exists() or root.is_symlink():
-        return
-    for parent, _, names in os.walk(root, onerror=failed):
-        for name in names:
-            if name.endswith(".jsonl"):
-                path = os.path.join(parent, name)
-                try:
-                    st = os.lstat(path)
-                    if stat.S_ISREG(st.st_mode):
-                        yield path, st
-                except OSError as exc:
-                    failed(exc)
+    pending = [root]
+    while pending:
+        parent = pending.pop()
+        try:
+            fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+        except FileNotFoundError as exc:
+            if parent != root:  # An optional transcript root may never have existed.
+                failed(exc)
+            continue
+        except OSError as exc:
+            failed(exc)
+            continue
+        try:
+            with os.scandir(fd) as entries:
+                for entry in entries:
+                    path = os.path.join(parent, entry.name)
+                    try:
+                        # Never resolve a link to decide whether it hides a directory.
+                        if entry.is_symlink():
+                            failed(None)
+                        elif entry.is_dir(follow_symlinks=False):
+                            pending.append(path)
+                        elif entry.name.endswith(".jsonl"):
+                            st = entry.stat(follow_symlinks=False)
+                            if stat.S_ISREG(st.st_mode):
+                                yield path, st
+                            else:
+                                failed(None)
+                    except OSError as exc:
+                        failed(exc)
+        except OSError as exc:
+            failed(exc)
+        finally:
+            os.close(fd)
 
 
 def _read_batch(stream, config, agent, end, context, now, db, login):
@@ -260,7 +283,15 @@ def scan_tokens(config, *, stop=None, now=None):
     stop = stop or threading.Event()
     now = now or datetime.now(timezone.utc)
     try:
-        with history_writer(config) as db:
+        local = quota_history_path(config).parent == config.state_root
+        with ExitStack() as stack:
+            # A first scan can be the only writer in an explicit state directory.
+            # Establish its identity under both locks, then release the project
+            # lock before walking or reading any transcripts.
+            with identity_locked(config) if local else nullcontext():
+                db = stack.enter_context(history_writer(config))
+                if local:
+                    claim(config)
             for sql in _SCHEMA:
                 db.execute(sql)
             db.commit()
@@ -297,7 +328,10 @@ def background_tokens(config):
 
 @contextmanager
 def _reader(config):
-    with open_sqlite_readonly(quota_history_path(config), timeout=_BUSY_SECONDS) as db:
+    path = quota_history_path(config)
+    if path.parent == config.state_root:
+        check(config)
+    with open_sqlite_readonly(path, timeout=_BUSY_SECONDS) as db:
         if db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
             raise AgRouteError("unsupported history version")
         db.execute("BEGIN")

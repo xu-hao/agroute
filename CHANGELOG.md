@@ -5,8 +5,9 @@
 - **Local token counts survive transcript deletion (#417).** While `agr tui` is open,
   a background scan counts Claude Code and Codex work in ten-minute slices, including
   work outside `agr`. It resumes from saved offsets, reports unread lines and imports
-  earlier Codex quota readings. A longer transcript corrects provisional
-  counts from a fork. Overlapping scans preserve unread lines. Antigravity remains unmeasured.
+  earlier Codex quota readings with each window’s own timestamp. A longer
+  transcript corrects provisional counts from a fork. Overlapping scans preserve unread lines. Skipped links
+  and damaged labels mark coverage incomplete. Antigravity remains unmeasured.
 
 ## 0.19.0 — 2026-12-28
 
