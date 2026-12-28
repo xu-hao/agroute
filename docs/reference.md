@@ -1026,6 +1026,27 @@ its age first, followed by the failed refresh. Claude evidence newer
 than a failed probe (an ingested or transcript `rate_limit_event`, or a successful probe) clears that
 failure record, so a stale scoped window cannot keep it alive.
 
+### Codex login and account limits
+
+For the built-in `codex app-server` probe, an error reply to
+`account/rateLimits/read` carries a diagnostic instead of quota data.
+The diagnostic gives the numeric RPC code when available and a recognized
+reason such as HTTP 503 Service Unavailable. Unrecognized text falls back to
+a standard RPC description or a server error. Raw error bodies can contain
+credentials and are never copied to the store or terminal.
+
+On `token_expired`, the probe gives the running server up to one second to
+renew the login and requests limits once more within the same 15-second
+deadline. See {ref}`the renewal calculation <codex-renewal>`. Another expiry,
+a closed connection or no reply by that deadline leaves `auth.status` set to
+`expired`. Routing excludes Codex immediately and recommends `codex login`.
+The next check can run immediately and a successful probe clears the login
+failure. Only Codex handles credentials.
+
+The probe keeps `account/updated` notifications' `params.planType` even on
+failure. A plan in the final quota reply takes precedence. A plan notification
+alone supplies no counters and does not confirm renewal.
+
 Codex account quota probes report `ordinaryUsageAllowed`. A boolean updates account
 availability independently of the five-hour and weekly counters. An explicit allowance
 clears an older global rate limit, including one saved without a cooldown before an

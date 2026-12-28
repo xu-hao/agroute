@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Codex gets a chance to renew an expired login (#421).** The quota check asks
+  the same app server once more, keeps plan updates and recommends `codex login`
+  if the token stays expired. The next successful check clears the login warning.
+  Other server errors now show a safe reason.
+
 - **`agr` keeps a history of subscription limits (#416).** Changes to a reading, its reset time,
   its window, its rejection status, or the plan stay in a small local store with readable provider
   names. Repeated counters and status events update their own timestamps in either order,
