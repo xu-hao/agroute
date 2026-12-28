@@ -941,6 +941,38 @@ def test_claude_all_sources_do_not_grow_and_allowed_never_moves_pct_time(router,
     assert (sess["first_measured_at"], sess["last_measured_at"], sess["used_pct"]) == (at(0), at(90), 10)
 
 
+def test_agy_remaining_fraction_history_precedes_live_rounding(router):
+    for minute in range(8):
+        fraction = 0.812345 if minute < 6 else 0.81234499999999
+        bucket = {"remaining_fraction": fraction, "reset_time": at(290)}
+        if minute % 2:
+            payload = {"quota": {"gemini-5h": bucket}}
+        else:
+            group = {"name": "Gemini Models", "buckets": [dict(bucket, id="gemini-5h", window="5h")]}
+            payload = {"status": "SUCCESS", "command": {"name": "usage", "data": {"groups": [group]}}}
+        live = router.usage_ingest("agy", json.dumps(payload), now=at(minute))["usage"]
+        assert live["tiers"]["gemini-5h"]["used_pct"] == (18.7655 if minute % 2 else 18.77)
+
+    rows = read_quota_history(router.config, agent="agy")
+    assert [(r["used_pct"], r["first_measured_at"], r["last_measured_at"]) for r in rows] == [
+        (18.7655, at(0), at(5)), (18.765500000001, at(6), at(7)),
+    ]
+
+
+def test_agy_small_counter_matches_equivalent_remaining_percentages(router):
+    reports = [
+        {"quota": {"gemini-5h": {field: value, "reset_time": at(290)}}}
+        for field, value in (("used_pct", 0.0000009), ("remaining_fraction", 0.999999991),
+                             ("remaining_pct", 99.9999991), ("remaining_percent", 99.9999991))
+    ]
+    for minute, report in enumerate(reports):
+        router.usage_ingest("agy", json.dumps(report), now=at(minute))
+    router.usage_ingest("agy", f"gemini 5h Limit Remaining 99.9999991% {at(290)}", now=at(4))
+    router.usage_ingest("agy", f"gemini-5h: 99.9999991% remaining (resets at {at(290)})", now=at(5))
+    rows = read_quota_history(router.config, agent="agy")
+    assert [(r["used_pct"], r["last_measured_at"]) for r in rows] == [(0.0000009, at(5))]
+
+
 def test_agy_all_sources_do_not_grow_for_unchanged_limits(router, monkeypatch, tmp_path):
     from types import MethodType
     from agroute.adapters import AgyAdapter, get_adapter

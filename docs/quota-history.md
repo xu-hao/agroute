@@ -47,6 +47,15 @@ change of just one floating-point step is indistinguishable from this noise.
 Each comparison uses the original stored percentage, so small changes cannot
 accumulate unnoticed across repeated comparisons.
 
+Antigravity reports a remaining fraction of 0.812345 in both a grouped
+check and a status line. The live values round to 18.77% and 18.7655% used,
+respectively. History uses the decimal representation of the parsed number
+to compute `100 − 100 × 0.812345 = 18.7655` before converting the result to
+a floating-point percentage. Alternating these reports at minutes 0 through
+5 extends one row. A remaining fraction of 0.81234499999999 at minute 6
+starts another row at 18.765500000001% used, even though neither live
+value changes. Digits lost when parsing the input cannot be recovered.
+
 ## Combining partial reports
 
 A partial report leaves sibling windows alone. A named window with just an

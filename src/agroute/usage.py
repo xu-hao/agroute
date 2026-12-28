@@ -5,6 +5,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
 import fcntl
+from fractions import Fraction
 import hashlib
 import inspect
 import json
@@ -56,7 +57,8 @@ AUTOMATIC_CHECK_MAX_SECONDS = 1800.0
 COMPLETE_REPORT = "complete_report"
 _HISTORY_COMPLETE = "_history_complete"
 _HISTORY_WINDOW_FIELDS = (
-    "window_minutes", "_history_source", "_history_alias", "_history_route", "_history_window", "_history_status_reset_at",
+    "window_minutes", "_history_source", "_history_alias", "_history_route", "_history_window",
+    "_history_status_reset_at", "_history_used_pct",
 )
 # `plan_reported_at` is stored as this scope without evidence, because an older release refuses a new key.
 PLAN_REPORT = "plan-report"
@@ -1308,7 +1310,7 @@ def _quota_history_report(config, name, state, patch, accepted, source, now_dt, 
     for pool, window, win, minutes in _quota_history_windows(name, accepted):
         # A Claude allowance can carry forward the old counter for routing.
         # The new reading only reports availability and an optional reset.
-        used_pct = None if "_history_status_reset_at" in win else win.get("used_pct")
+        used_pct = None if "_history_status_reset_at" in win else win.get("_history_used_pct", win.get("used_pct"))
         reset_at = win.get("_history_status_reset_at", win.get("reset_at"))
         status = win.get("status")
         clock = (win.get("measured_at") if used_pct is not None else None) or win.get("observed_at")
@@ -3088,16 +3090,29 @@ def _extract_window_minutes(obj, where, *, strict=False):
     return None
 
 
+def _history_used_pct(remaining, *, fraction=False):
+    # Subtract in decimal units before converting to a float. Subtracting
+    # nearly equal floats can lose most of the digits of a small counter.
+    return float(100 - Fraction(str(remaining)) * (100 if fraction else 1))
+
+
 def _extract_window_dict(obj, where, *, strict_duration=False):
     table(obj, where)
+    result = {}
     used = obj.get("used_pct", obj.get("used_percent", obj.get("usedPercent", obj.get("percent"))))
     if used is None and "remaining_pct" in obj and obj["remaining_pct"] is not None:
-        used = 100.0 - percentage(obj["remaining_pct"], f"{where}.remaining_pct")
+        remaining = percentage(obj["remaining_pct"], f"{where}.remaining_pct")
+        used = 100.0 - remaining
+        result["_history_used_pct"] = _history_used_pct(remaining)
     elif used is None and "remaining_percent" in obj and obj["remaining_percent"] is not None:
-        used = 100.0 - percentage(obj["remaining_percent"], f"{where}.remaining_percent")
+        remaining = percentage(obj["remaining_percent"], f"{where}.remaining_percent")
+        used = 100.0 - remaining
+        result["_history_used_pct"] = _history_used_pct(remaining)
     elif used is None and "remaining_fraction" in obj and obj["remaining_fraction"] is not None:
-        rem_frac = percentage(float(obj["remaining_fraction"]) * 100.0, f"{where}.remaining_fraction")
-        used = round(100.0 - rem_frac, 2)
+        frac = float(obj["remaining_fraction"])
+        rem_pct = percentage(frac * 100.0, f"{where}.remaining_fraction")
+        used = round(100.0 - rem_pct, 2)
+        result["_history_used_pct"] = _history_used_pct(frac, fraction=True)
     elif used is None and "utilization" in obj and obj["utilization"] is not None:
         util = percentage(obj["utilization"], f"{where}.utilization")
         if util == 0:
@@ -3112,7 +3127,7 @@ def _extract_window_dict(obj, where, *, strict_duration=False):
         used = percentage(used, f"{where}.used_pct")
     reset_raw = obj.get("reset_at", obj.get("resets_at", obj.get("resetsAt", obj.get("reset_time"))))
     reset_at = format_timestamp(parse_timestamp(reset_raw, f"{where}.reset_at")) if reset_raw is not None else None
-    result = {"used_pct": used, "reset_at": reset_at}
+    result.update(used_pct=used, reset_at=reset_at)
     if (minutes := _extract_window_minutes(obj, where, strict=strict_duration)) is not None:
         result["window_minutes"] = minutes
     if "window" in obj:
@@ -3428,7 +3443,10 @@ def _apply_agy_usage_response(raw_text: str, patch: dict, *, successful: bool = 
             pct_val = percentage(float(pct_raw[:-1]), f"{where}.percentage")
             used_pct = round(100.0 - pct_val, 6) if direction == "remaining" else pct_val
             reset_iso = format_timestamp(parse_timestamp(reset_raw, f"{where}.reset_at"))
-            win = _normalize_agy_window({"used_pct": used_pct, "reset_at": reset_iso}, where)
+            win = {"used_pct": used_pct, "reset_at": reset_iso}
+            if direction == "remaining":
+                win["_history_used_pct"] = _history_used_pct(pct_val)
+            win = _normalize_agy_window(win, where)
         except (AgRouteError, TypeError, ValueError) as exc:
             complete = False
             _warn(patch, f"agy usage row skipped: {exc}")
@@ -3648,6 +3666,7 @@ def _apply_agy_status_line(obj: dict, patch: dict) -> bool:
                     else None
                 )
                 win = {"used_pct": used_pct, "reset_at": reset_at}
+                win["_history_used_pct"] = _history_used_pct(frac, fraction=True)
                 if (minutes := _extract_window_minutes(bkt, f"agy.quota.{bid}")) is not None:
                     win["window_minutes"] = minutes
                 for key in ("observed_at", "measured_at"):
@@ -4328,6 +4347,8 @@ def _parse_text_usage(raw_text, patch, *, agent=None):
         direction = (pct_match.group(2) or "used").lower()
         used_pct = 100.0 - val if direction == "remaining" else val
         win = {"used_pct": used_pct, "reset_at": reset_iso}
+        if direction == "remaining":
+            win["_history_used_pct"] = _history_used_pct(val)
 
         # Check model tier lines first (e.g. "Current week (Opus): 80% used", "tier pro: 75% used", or "pro: 97% used")
         tier_match = _TIER_LINE_RE.search(line)

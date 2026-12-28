@@ -701,6 +701,9 @@ unless it reports a lower percentage or a changed reset outside the tolerance.
 An explicit allowance or a window disappearing or reappearing also ends the
 rejection. A subsequent rejection is recorded again.
 
+History converts remaining fractions and percentages to usage before live
+rounding. Antigravity grouped checks and status lines can therefore share a
+row even when their live values have different precision.
 History treats two percentages as equal if they are identical or adjacent
 floating-point values. This accounts for rounding when a utilization fraction
 is converted to a percentage. The same rule applies when deciding whether a
