@@ -260,22 +260,24 @@ def _record(db, report, reading, previous, now):
     if measured > now:
         return
     reset = _epoch(reading.reset_at)
+    if previous is not None and previous["seen_at"] <= now:
+        last = previous["seen_at"]
+        if measured < last or (source == "transcript" and measured == last):
+            return
     if source == "transcript" and report.agent == "codex" and db.execute(
         "SELECT 1 FROM sqlite_schema WHERE name='quota_backfill'"
-    ).fetchone() and db.execute(
-        "SELECT 1 FROM quota_readings WHERE agent=? AND login IS ? AND pool IS ? AND window IS ? "
-        "AND first_measured_at=? AND used_pct IS ? AND latest=0 AND seen_at IS NOT NULL LIMIT 1",
-        (report.agent, report.login, reading.pool, reading.window, measured, reading.used_pct),
     ).fetchone():
-        # The background worker may have seen this exact observation first.
-        return
+        # Consume the matching historical copy only after accepting the live
+        # timestamp. The normal live path can then compress or promote it.
+        db.execute(
+            "DELETE FROM quota_readings WHERE agent=? AND login IS ? AND pool IS ? AND window IS ? "
+            "AND first_measured_at=? AND used_pct IS ? AND latest=0 AND seen_at IS NOT NULL",
+            (report.agent, report.login, reading.pool, reading.window, measured, reading.used_pct),
+        )
     active = False
     companion_id = None
     if previous is not None and previous["seen_at"] <= now:
         last = previous["seen_at"]
-        if measured < last or (source == "transcript" and measured <= last):
-            # Older evidence is never kept; repeated transcript scans at the same timestamp are ignored.
-            return
         pct_row, status_row = _measurement_rows(db, previous)
         old_pct = pct_row["used_pct"] if pct_row is not None else None
         same_pct = _same_percentage(old_pct, reading.used_pct)
@@ -442,7 +444,7 @@ def backfill_transcript(db, report, now):
             "SELECT 1 FROM quota_readings WHERE agent=? AND login IS ? AND pool=? AND window=? "
             "AND first_measured_at = ? AND used_pct IS ? "
             "UNION ALL SELECT 1 FROM quota_readings WHERE agent=? AND login IS ? AND pool=? AND window=? "
-            "AND last_measured_at = ? AND used_pct IS ? AND latest=1 LIMIT 1",
+            "AND last_measured_at = ? AND used_pct IS ? LIMIT 1",
             (*series, at, reading.used_pct, *series, at, reading.used_pct),
         ).fetchone():
             continue

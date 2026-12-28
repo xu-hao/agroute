@@ -1,11 +1,10 @@
 """Project provider JSONL into counts. Never pass transcript text to SQLite."""
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass
 import hashlib
 import json
 import re
 
-from .quota_history import quota_history_label
 from .usage import _apply_rate_limits_dict, _patch_windows, _quota_history_report
 from .validation import format_timestamp, parse_timestamp
 
@@ -99,6 +98,10 @@ def _codex(payload, info, when, context):
 _INVALID = (ValueError, KeyError, TypeError, AttributeError, OverflowError, OSError, RecursionError)
 
 
+class AfterSweep(Exception):
+    """The cursor must stop before this event until the clock catches up."""
+
+
 def parse_line(config, agent, raw, context, now):
     """Return (response, quota report, unread). Independent evidence survives a bad sibling."""
     report = response = None
@@ -111,8 +114,9 @@ def parse_line(config, agent, raw, context, now):
         elif event.get("type") in ("turn_context", "session_meta"):
             payload = event["payload"]
             for field in ("model", "speed", "service_tier"):
-                if field in payload or event["type"] == "turn_context":
-                    context[field] = label(payload.get(field))
+                if event["type"] == "session_meta":
+                    context["session_" + field] = label(payload.get(field))
+                context[field] = label(payload[field]) if field in payload else context.get("session_" + field)
         else:
             payload = event.get("payload", {})
             info = payload.get("info") or {}
@@ -120,6 +124,8 @@ def parse_line(config, agent, raw, context, now):
             tokens = payload.get("type") == "token_count" and info
             if limits or tokens:
                 when = parse_timestamp(event["timestamp"])
+                if when > now:
+                    raise AfterSweep
                 if limits:
                     try:
                         patch = {}
@@ -131,13 +137,6 @@ def parse_line(config, agent, raw, context, now):
                             patch["updated_at"] = stamp
                             report = _quota_history_report(config, "codex", patch, patch, windows,
                                                            "transcript", now)
-                            pool = limits.get("limit_id")
-                            if pool and pool != "codex" and report:
-                                if quota_history_label(pool) is None:
-                                    raise ValueError("pool")
-                                report = replace(report, readings=tuple(
-                                    replace(r, pool=pool) if r.pool == "shared" else r for r in report.readings
-                                ))
                     except _INVALID:
                         report = None
                         unread = 1
