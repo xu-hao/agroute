@@ -151,6 +151,28 @@ def parse_line(config, agent, raw, context, now, seen, repeats):
                     unread = 1
                 return parsed
 
+    def limits_from(source):
+        nonlocal unread
+        limits = source.get("rate_limits")
+        if limits is None:
+            return
+        if not isinstance(limits, dict):
+            unread = 1
+            return
+        # Null slots are valid in Codex reports. Drop damaged containers
+        # independently so another slot or counter can still be read.
+        for slot in ("primary", "secondary", "session_5h", "weekly_7d", "tiers"):
+            if limits.get(slot) is not None and not isinstance(limits[slot], dict):
+                unread = 1
+                del limits[slot]
+        tiers = limits.get("tiers")
+        if isinstance(tiers, dict):
+            for key in list(tiers):
+                if not isinstance(tiers[key], dict):
+                    unread = 1
+                    del tiers[key]
+        return limits
+
     try:
         event = json.loads(raw.decode("utf-8"))
         if agent == "claude":
@@ -167,11 +189,11 @@ def parse_line(config, agent, raw, context, now, seen, repeats):
                 context[name] = value if name in payload else context.get("session_" + name)
         else:
             payload = event.get("payload", {})
-            info = payload.get("info") or {}
-            limits = event.get("rate_limits")
-            payload_limits = payload.get("rate_limits")
-            info_limits = info.get("rate_limits") if isinstance(info, dict) else None
-            tokens = payload.get("type") == "token_count" and info
+            info = payload.get("info")
+            tokens = payload.get("type") == "token_count" and info is not None
+            limits = limits_from(event)
+            payload_limits = limits_from(payload)
+            info_limits = limits_from(info) if isinstance(info, dict) else None
             has_limits = limits or payload_limits or info_limits
             if has_limits or tokens:
                 when = _event_time(event, now)
@@ -181,8 +203,6 @@ def parse_line(config, agent, raw, context, now, seen, repeats):
                         # content through parsers for other kinds of usage evidence.
                         quota = {"timestamp": event["timestamp"], "rate_limits": limits,
                                  "payload": {"rate_limits": payload_limits, "info": {"rate_limits": info_limits}}}
-                        if any(item and not isinstance(item, dict) for item in (limits, payload_limits, info_limits)):
-                            unread = 1
                         patch = {}
                         if _parse_json_objects([quota], patch):
                             windows = dict(_patch_windows(patch))

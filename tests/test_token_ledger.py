@@ -713,3 +713,65 @@ def test_codex_bare_tier_uses_history_window(files, background_first):
         rows = read_quota_history(config, agent="codex", pool="extra")
         assert [(r["window"], r["first_measured_at"], r["source"]) for r in rows] == [
             ("weekly_7d", at(2), "transcript")]
+
+
+@pytest.mark.parametrize("damage", ["primary", "secondary", "tiers", "tier", "info", "limits"])
+def test_codex_unread_nested_container(files, damage):
+    config, _, path = files
+    event = codex(3, 100, 4)
+    payload = event["payload"]
+    if damage == "info":
+        payload["info"] = []
+    elif damage == "tier":
+        payload["rate_limits"]["tiers"] = {"extra": []}
+    elif damage == "limits":
+        event["rate_limits"] = []
+    else:
+        payload["rate_limits"][damage] = "invalid"
+        if damage == "primary":
+            payload["rate_limits"]["secondary"] = {"used_percent": 4}
+    append(path, TURN, event)
+    assert list(scan_tokens(config))
+    assert token_progress(config, agent="codex")["unread"] == 1
+    assert len(read_token_slices(config, agent="codex")) == int(damage != "info")
+    assert [r["used_pct"] for r in read_quota_history(config)] == [4]
+
+
+@pytest.mark.parametrize("session_first", [True, False])
+@pytest.mark.parametrize("archived", [True, False])
+def test_archived_bare_tier_keeps_original_window(files, session_first, archived):
+    config, _, path = files
+    router = Router(state_directory=config.state_root)
+    if session_first:
+        router.usage_set("codex", tier="extra-5h", tier_used_pct=5, now=at(1))
+    event = codex(3, 100, 4)
+    event["payload"]["rate_limits"]["tiers"] = {"extra": {"used_percent": 7, "measured_at": at(2)}}
+    append(path.parent.parent / "archived_sessions/original.jsonl" if archived else path, event)
+    assert list(scan_tokens(config, now=datetime.fromisoformat(at(4))))
+    window = "session_5h" if session_first else "weekly_7d"
+    tier = "extra-weekly" if session_first else "extra-5h"
+    router.usage_set("codex", tier=tier, tier_used_pct=9, now=at(6))
+    before = read_quota_history(config, agent="codex", pool="extra")
+    assert any(r["used_pct"] == 9 and r["window"] != window for r in before)
+    assert [(r["window"], r["first_measured_at"]) for r in before if r["used_pct"] == 7] == [(window, at(2))]
+    append(path.parent.parent / "archived_sessions/copy.jsonl", event)
+    assert list(scan_tokens(config, now=datetime.fromisoformat(at(7))))
+    assert read_quota_history(config, agent="codex", pool="extra") == before
+    router.usage_clear("codex")
+    cleared = read_quota_history(config, agent="codex", pool="extra")
+    assert any(not r["present"] for r in cleared)
+    append(path.parent.parent / "archived_sessions/replay.jsonl", event)
+    assert list(scan_tokens(config))
+    assert read_quota_history(config, agent="codex", pool="extra") == cleared
+
+
+def test_explicit_windows_at_same_time_remain_distinct(files):
+    config, _, path = files
+    event = codex(3, 100, 4)
+    event["payload"]["rate_limits"]["tiers"] = {
+        name: {"used_percent": 7, "measured_at": at(2)} for name in ("extra-weekly", "extra-5h")
+    }
+    append(path, event, event)
+    assert list(scan_tokens(config))
+    rows = read_quota_history(config, agent="codex", pool="extra")
+    assert sorted((r["window"], r["used_pct"]) for r in rows) == [("session_5h", 7), ("weekly_7d", 7)]

@@ -783,7 +783,9 @@ no prompt, response text, paths, project names or prices. Historical Codex
 measurements use the `transcript` source and each window's own measurement
 or observation time, falling back to the event time. This import can add
 older rows without advancing live history, inferring removals or calibrating
-credit. Repeated files do not add the same observation again. When Codex
+credit. Repeated files do not add the same observation again. For a Codex
+tier without a duration, the readers match the login, pool, measurement
+time and percentage against both windows at stored row endpoints. When Codex
 copies disagree on how much a changed total added, the ledger prefers a
 direct last-response count and otherwise uses the largest known baseline.
 
@@ -809,7 +811,7 @@ The Python functions in `agroute.token_ledger` accept a router's `config`.
   `not measured`, `scanning`, `complete`, `incomplete` or `unavailable`.
   Where available, `sweep_at` is the UTC time before inventory (the earliest
   for multiple logins), `bytes_read` and `bytes_total` refer to surviving files,
-  `unread` counts lines with invalid data including malformed labels,
+  `unread` counts lines with invalid data including damaged labels and malformed token or quota containers,
   `files_unreadable` counts filesystem errors, skipped links and nonregular JSONL files,
   and `first_at` and `last_at` bound retained responses.
 - `read_token_snapshot(config, *, agent, login=None, since=None, until=None)`

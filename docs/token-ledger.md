@@ -87,6 +87,24 @@ one at 12:03 in either import order. At 12:06 a window dated 12:07 is
 excluded while the weekly reading still counts. A malformed clock makes
 the quota report unreadable, but valid token counts on the line survive.
 
+A bare tier omits its duration. The first reader uses the current login's
+history to choose a window. Before resolving a copy, both readers look
+for the same login, pool, measurement time and percentage at either end
+of a stored row, across both windows. For example, `extra` at 7% at 12:02
+defaults to weekly with no history. A live `extra-5h` reading at 9% at
+12:06 establishes a session window. Replaying the 12:02 event from an
+archive still gives one weekly measurement. In the other direction, a
+session reading at 5% at 12:01 makes the 12:02 reading a session reading,
+even after a weekly window appears. Explicit durations bypass this lookup.
+A clear retains dated evidence. Equal percentages at the same instant in
+different windows are ambiguous without a duration. Compression can lose
+an intermediate time, so a newly discovered intermediate reading can add
+a dated row.
+
+A malformed Codex `info` or quota container adds one unread line. The
+scanner retains independent counters and well-formed sibling windows.
+A null quota slot is allowed and supplies no measurement.
+
 A fork may start at 12:04 with the unchanged total of 100 and a last response
 of 80 fresh input and 10 output. With no earlier baseline, the scanner counts
 that response provisionally. When the original file shows the same total at
