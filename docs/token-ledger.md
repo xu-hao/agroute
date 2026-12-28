@@ -104,6 +104,16 @@ A malformed Codex `info` or quota container adds one unread line. The
 scanner retains independent counters and well-formed sibling windows.
 A null quota slot is allowed and supplies no measurement.
 
+The same rule applies to token counters. An absent or null optional field
+supplies no evidence. An array, false, zero or empty string in place of a
+counter object marks the line unread once. With 17 Claude writes and a
+damaged lifetime split, all 17 remain unspecified. If the 1h count of 10
+survives, 7 remain unspecified. For Codex, a valid last response or a valid
+cumulative snapshot still supplies a baseline when the other is damaged.
+Starting at 100 input including 20 cached, the next total of 130 with the
+same cache count adds 30 fresh tokens. A damaged service label marks even
+an unchanged snapshot unread without counting the response again.
+
 A fork may start at 12:04 with the unchanged total of 100 and a last response
 of 80 fresh input and 10 output. With no earlier baseline, the scanner counts
 that response provisionally. When the original file shows the same total at

@@ -7,7 +7,8 @@
   work outside `agr`. It resumes from saved offsets, reports unread lines and imports
   earlier Codex quota readings with each window’s own timestamp. A longer
   transcript corrects provisional counts from a fork. Overlapping scans preserve unread lines. Skipped links
-  and damaged labels or containers mark coverage incomplete. Archived copies retain
+  and damaged labels or containers mark coverage incomplete. A damaged counter
+  leaves independent counts on the same line intact. Archived copies retain
   the original quota window even when later readings change the available windows.
   Antigravity remains unmeasured.
 

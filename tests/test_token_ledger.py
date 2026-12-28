@@ -667,7 +667,7 @@ def test_skipped_transcript_prevents_complete_snapshot(files, tmp_path, kind):
     assert (progress["status"], progress["files_unreadable"]) == ("incomplete", 1)
 
 
-@pytest.mark.parametrize("where", ["claude", "session_meta", "turn_context", "info", "payload", "last"])
+@pytest.mark.parametrize("where", ["claude", "session_meta", "turn_context", "info", "payload", "last", "total"])
 @pytest.mark.parametrize("field", ["model", "speed", "service_tier"])
 def test_damaged_explicit_label_prevents_complete_snapshot(files, where, field):
     from agroute.token_ledger import read_token_snapshot
@@ -686,7 +686,8 @@ def test_damaged_explicit_label_prevents_complete_snapshot(files, where, field):
         session = {"type": "session_meta", "payload": {field: "default"}}
         turn = {"type": "turn_context", "payload": {}}
         {"session_meta": session["payload"], "turn_context": turn["payload"],
-         "info": payload["info"], "payload": payload, "last": last}[where][field] = invalid
+         "info": payload["info"], "payload": payload, "last": last,
+         "total": payload["info"]["total_token_usage"]}[where][field] = invalid
         append(other, session, turn, event)
     assert list(scan_tokens(config))
     agent = "claude" if where == "claude" else "codex"
@@ -775,3 +776,47 @@ def test_explicit_windows_at_same_time_remain_distinct(files):
     assert list(scan_tokens(config))
     rows = read_quota_history(config, agent="codex", pool="extra")
     assert sorted((r["window"], r["used_pct"]) for r in rows) == [("session_5h", 7), ("weekly_7d", 7)]
+
+
+@pytest.mark.parametrize("damage", [[], False, 0, "", None, {"ephemeral_5m_input_tokens": False,
+                                                          "ephemeral_1h_input_tokens": 10}])
+def test_cache_split_retains_total(files, damage):
+    config, path, _ = files
+    event = claude()
+    event["message"]["usage"]["cache_creation"] = damage
+    append(path, event)
+    assert list(scan_tokens(config))
+    progress = token_progress(config, agent="claude")
+    assert progress["unread"] == int(damage is not None)
+    assert progress["status"] == ("complete" if damage is None else "incomplete")
+    row, = read_token_slices(config)
+    long = 10 if isinstance(damage, dict) else 0
+    assert (row["cache_write"], row["cache_write_5m"], row["cache_write_1h"]) == (17 - long, 0, long)
+
+
+@pytest.mark.parametrize("key", ["last_token_usage", "total_token_usage"])
+@pytest.mark.parametrize("damage", [[], False, 0, "", None, {}, {"input_tokens": False, "output_tokens": 1}])
+def test_counter_retains_sibling(files, key, damage):
+    config, _, path = files
+    event = codex(3, 100, 4, {"input_tokens": 100, "cached_input_tokens": 20, "output_tokens": 10})
+    event["payload"]["info"][key] = damage
+    append(path, TURN, event, codex(11, 130, 5))
+    assert list(scan_tokens(config))
+    progress = token_progress(config, agent="codex")
+    assert progress["unread"] == int(damage is not None)
+    assert progress["status"] == ("complete" if damage is None else "incomplete")
+    assert [(r["input"], r["cache_read"], r["output"]) for r in read_token_slices(config)] == [
+        (80, 20, 10), (30, 0, 0)]
+    assert [r["used_pct"] for r in read_quota_history(config)] == [4, 5]
+
+
+@pytest.mark.parametrize("value", [False, 0, [], "", None])
+def test_repeated_counter_validates_service_label(files, value):
+    config, _, path = files
+    repeat = codex(4, 100, 5)
+    repeat["payload"]["info"]["service_tier"] = value
+    append(path, TURN, codex(3, 100, 4), repeat)
+    assert list(scan_tokens(config))
+    assert token_progress(config, agent="codex")["unread"] == int(value is not None)
+    row, = read_token_slices(config)
+    assert (row["input"], row["service_tier"]) == (80, "priority")
