@@ -19,6 +19,7 @@ class Response:
     service_tier: str | None
     counts: tuple[int, ...]
     inferred: bool = False
+    total: tuple[int, ...] | None = None
 
 
 def digest(*parts):
@@ -31,13 +32,17 @@ def label(value):
 
 
 def _count(row, key, default=None):
-    value = row.get(key, default)
+    if not isinstance(row, dict):
+        raise ValueError(key)
+    value = row.get(key)
+    if value is None:
+        value = default
     if type(value) is not int or not 0 <= value <= 2**53 - 1:
         raise ValueError(key)
     return value
 
 
-def _claude(event, now, field):
+def _claude(event, now, field, recover):
     message = event["message"]
     if message.get("type") == "error" or message.get("model") == "<synthetic>":
         return
@@ -47,12 +52,15 @@ def _claude(event, now, field):
     identity = message.get("id") or event.get("requestId")
     if not isinstance(identity, str) or not identity:
         raise ValueError("no response identity")
-    creation = usage.get("cache_creation") or {}
-    short = _count(creation, "ephemeral_5m_input_tokens", 0)
-    long = _count(creation, "ephemeral_1h_input_tokens", 0)
-    other = _count(usage, "cache_creation_input_tokens", short + long) - short - long
-    if other < 0:
+    creation = usage.get("cache_creation")
+    if creation is None:
+        creation = {}
+    short = recover(lambda: _count(creation, "ephemeral_5m_input_tokens", 0), 0)
+    long = recover(lambda: _count(creation, "ephemeral_1h_input_tokens", 0), 0)
+    total = recover(lambda: _count(usage, "cache_creation_input_tokens", short + long), short + long)
+    if total < short + long:
         raise ValueError("cache creation")
+    other = total - short - long
     return Response(
         digest(identity), _event_time(event, now).timestamp(), field("model", message),
         field("speed", usage, message, event),
@@ -70,50 +78,20 @@ def _codex_counts(row):
     return fresh, _count(row, "output_tokens"), cached
 
 
-def _codex(payload, info, when, context, seen, repeats, field):
+def _codex(payload, info, when, context, field, recover):
     total = info.get("total_token_usage")
     last = info.get("last_token_usage")
-    current = _codex_counts(total) if total else None
-    explicit = _codex_counts(last) if last else None
+    current = recover(lambda: _codex_counts(total)) if total is not None else None
+    explicit = recover(lambda: _codex_counts(last)) if last is not None else None
     if current is None and explicit is None:
         raise ValueError("missing counters")
 
+    # Even a repeated snapshot can contain damaged service metadata.
+    sources = [row for row in (info, payload, last, total, context) if isinstance(row, dict)]
+    labels = [field(name, *sources) for name in ("model", "speed", "service_tier")]
     stamp = when.timestamp()
     key = digest(stamp, current or explicit)
-    previous = context.get("total")
-    previous_at = context.get("total_at", 0)
-    if previous and current and list(current) == previous and stamp > previous_at:
-        # A later observation proves that this snapshot contributed nothing.
-        repeats.add(key)
-        return
-
-    # Replays can enrich an existing response but must never rewind the
-    # file cursor's counter state, even if a reset has lowered the totals.
-    # A newer reset still advances this file even if a fork saw it first.
-    replay = previous and stamp <= previous_at and seen(key)
-    if replay and not explicit:
-        return
-
-    if explicit:
-        counts = explicit
-    else:
-        counts = tuple(a - b for a, b in zip(current, previous or (0, 0, 0)))
-        if min(counts) < 0:
-            raise ValueError("counter reset without last usage")
-
-    if not replay:
-        if current is None:
-            # Carry a last-only increment into the next cumulative delta.
-            current = tuple(a + b for a, b in zip(previous or (0, 0, 0), counts))
-        context.update(total=list(current), total_at=stamp)
-        if not any(counts):
-            repeats.add(key)
-    if not any(counts):
-        return
-
-    sources = (info, payload, last or {}, context)
-    return Response(key, stamp, field("model", *sources), field("speed", *sources), field("service_tier", *sources),
-                    (*counts, 0, 0, 0), inferred=explicit is None)
+    return Response(key, stamp, *labels, explicit or (), inferred=explicit is None, total=current)
 
 
 _INVALID = (ValueError, KeyError, TypeError, AttributeError, OverflowError, OSError, RecursionError)
@@ -135,10 +113,18 @@ def _event_time(event, now):
     return when
 
 
-def parse_line(config, agent, raw, context, now, seen, repeats):
+def parse_line(config, agent, raw, context, now):
     """Return (response, quota report, unread). Independent evidence survives a bad sibling."""
     report = response = None
     unread = 0
+
+    def recover(read, default=None):
+        nonlocal unread
+        try:
+            return read()
+        except ValueError:
+            unread = 1
+            return default
 
     def field(name, *sources):
         nonlocal unread
@@ -177,7 +163,7 @@ def parse_line(config, agent, raw, context, now, seen, repeats):
         event = json.loads(raw.decode("utf-8"))
         if agent == "claude":
             if event.get("type") == "assistant":
-                response = _claude(event, now, field)
+                response = _claude(event, now, field, recover)
         elif event.get("type") in ("turn_context", "session_meta"):
             if "timestamp" in event:
                 _event_time(event, now)
@@ -212,7 +198,7 @@ def parse_line(config, agent, raw, context, now, seen, repeats):
                         report = None
                         unread = 1
                 if tokens:
-                    response = _codex(payload, info, when, context, seen, repeats, field)
+                    response = _codex(payload, info, when, context, field, recover)
     except _INVALID:
         unread = 1
     return response, report, unread

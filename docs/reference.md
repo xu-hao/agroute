@@ -787,7 +787,10 @@ credit. Repeated files do not add the same observation again. For a Codex
 tier without a duration, the readers match the login, pool, measurement
 time and percentage against both windows at stored row endpoints. When Codex
 copies disagree on how much a changed total added, the ledger prefers a
-direct last-response count and otherwise uses the largest known baseline.
+direct last-response count and otherwise uses the closest preceding counter
+in event time. Late arrivals split previously inferred deltas. Conflicting
+implicit decreases and unresolved gaps of more than 1,024 last-only records
+leave coverage incomplete.
 
 The Python functions in `agroute.token_ledger` accept a router's `config`.
 

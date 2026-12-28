@@ -14,6 +14,7 @@ from .quota_history import (
 )
 from .route_store import open_sqlite_readonly
 from .state import check, claim, identity_locked
+from .token_counters import COUNTER_SCHEMA, reconcile
 from .token_events import AfterSweep, digest, label, parse_line
 from .usage import _agent_login_key
 from .validation import AgRouteError, format_timestamp
@@ -23,7 +24,7 @@ _BATCH = 64
 _CATEGORIES = ("input", "output", "cache_read", "cache_write", "cache_write_5m", "cache_write_1h")
 _COUNTS = ", ".join(f"{key} INTEGER NOT NULL" for key in _CATEGORIES)
 _SCHEMA = (
-    "CREATE TABLE IF NOT EXISTS token_repeats (id BLOB PRIMARY KEY) WITHOUT ROWID",
+    *COUNTER_SCHEMA,
     """CREATE TABLE IF NOT EXISTS token_files (
         file BLOB PRIMARY KEY, agent TEXT, login TEXT, position INTEGER NOT NULL, context TEXT NOT NULL, unread INTEGER NOT NULL
     ) WITHOUT ROWID""",
@@ -58,9 +59,7 @@ def _drop_empty(db, slice_id):
                "(SELECT 1 FROM token_responses WHERE slice_id=?)", (slice_id, slice_id))
 
 
-def _mark_repeat(db, key):
-    db.execute("INSERT OR IGNORE INTO token_repeats VALUES (?)", (key,))
-    # A fork starting here may already have counted this snapshot.
+def _remove(db, key):
     previous = db.execute("SELECT * FROM token_responses WHERE id=?", (key,)).fetchone()
     if previous:
         _, _, slice_id, _, *counts = previous
@@ -70,9 +69,9 @@ def _mark_repeat(db, key):
 
 
 def _add(db, agent, login, response):
-    key = digest(agent, login, response.key.hex())
-    # Recheck under the write lock, including repeats discovered after parsing.
-    if agent == "codex" and db.execute("SELECT 1 FROM token_repeats WHERE id=?", (key,)).fetchone():
+    key = response.key if agent == "codex" else digest(agent, login, response.key.hex())
+    if agent == "codex" and not any(response.counts):
+        _remove(db, key)
         return
     counts = response.counts
     inferred = response.inferred
@@ -85,12 +84,7 @@ def _add(db, agent, login, response):
         _, at, old_id, old_inferred, *old = previous
         old_meta = db.execute("SELECT model,speed,service_tier FROM token_slices WHERE id=?", (old_id,)).fetchone()
         metadata = tuple(a or b for a, b in zip(old_meta, metadata))
-        if agent == "codex":
-            # Explicit last usage wins. For a monotone cumulative series,
-            # the smallest delta uses the most complete known baseline.
-            if not old_inferred or (inferred and (sum(old), tuple(old)) <= (sum(counts), counts)):
-                inferred, counts = old_inferred, tuple(old)
-        else:
+        if agent == "claude":
             # Claude can split a message into records with growing counts.
             # A later record may break down an earlier generic cache total.
             merged = list(map(max, old, counts))
@@ -152,18 +146,8 @@ def _files(root, failed):
             os.close(fd)
 
 
-def _read_batch(stream, config, agent, end, context, now, db, login):
+def _read_batch(stream, config, agent, end, context, now):
     responses, reports, unread = [], [], 0
-
-    repeats = set()
-
-    def seen(key):
-        identity = digest(agent, login, key.hex())
-        if key in repeats or db.execute("SELECT 1 FROM token_repeats WHERE id=?", (identity,)).fetchone():
-            return True
-        if any(response.key == key for response in responses):
-            return True
-        return db.execute("SELECT 1 FROM token_responses WHERE id=?", (identity,)).fetchone() is not None
 
     start = stream.tell()
     for _ in range(_BATCH):
@@ -180,16 +164,16 @@ def _read_batch(stream, config, agent, end, context, now, db, login):
             stream.seek(at)
             break
         try:
-            response, report, bad = parse_line(config, agent, raw, context, now, seen, repeats)
+            response, report, bad = parse_line(config, agent, raw, context, now)
         except AfterSweep:
             stream.seek(at)
             break
         unread += bad
         if response:
-            responses.append(response)
+            responses.append((response, at, bad))
         if report:
             reports.append(report)
-    return responses, reports, unread, repeats
+    return responses, reports, unread
 
 
 def _cursor(db, key):
@@ -242,8 +226,8 @@ def _scan(db, config, agent, roots, stop, now):
                 stream.seek(offset)
                 context = json.loads(state)
                 while offset < st.st_size and not stop.is_set():
-                    responses, reports, extra, repeats = _read_batch(
-                        stream, config, agent, st.st_size, context, now, db, login
+                    responses, reports, extra = _read_batch(
+                        stream, config, agent, st.st_size, context, now
                     )
                     position = stream.tell()
                     if position == offset:
@@ -253,10 +237,17 @@ def _scan(db, config, agent, roots, stop, now):
                         # Another screen advanced the file. Retry on the next sweep.
                         db.rollback()
                         return
-                    for repeat in repeats:
-                        _mark_repeat(db, digest(agent, login, repeat.hex()))
-                    for response in responses:
-                        _add(db, agent, login, response)
+                    for response, position_in_file, damaged in responses:
+                        if agent == "codex":
+                            if "series" not in context:
+                                context["series"] = os.urandom(16).hex()
+                            updates, change = reconcile(db, context["series"], login, position_in_file,
+                                                        response, damaged)
+                            extra += change
+                            for update in updates:
+                                _add(db, agent, login, update)
+                        else:
+                            _add(db, agent, login, response)
                     for report in reports:
                         backfill_transcript(db, report, now.timestamp())
                     done += position - offset

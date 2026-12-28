@@ -2,7 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 import hashlib
-from itertools import permutations
+from itertools import combinations, permutations
 import json
 import os
 from pathlib import Path
@@ -667,7 +667,7 @@ def test_skipped_transcript_prevents_complete_snapshot(files, tmp_path, kind):
     assert (progress["status"], progress["files_unreadable"]) == ("incomplete", 1)
 
 
-@pytest.mark.parametrize("where", ["claude", "session_meta", "turn_context", "info", "payload", "last"])
+@pytest.mark.parametrize("where", ["claude", "session_meta", "turn_context", "info", "payload", "last", "total"])
 @pytest.mark.parametrize("field", ["model", "speed", "service_tier"])
 def test_damaged_explicit_label_prevents_complete_snapshot(files, where, field):
     from agroute.token_ledger import read_token_snapshot
@@ -686,7 +686,8 @@ def test_damaged_explicit_label_prevents_complete_snapshot(files, where, field):
         session = {"type": "session_meta", "payload": {field: "default"}}
         turn = {"type": "turn_context", "payload": {}}
         {"session_meta": session["payload"], "turn_context": turn["payload"],
-         "info": payload["info"], "payload": payload, "last": last}[where][field] = invalid
+         "info": payload["info"], "payload": payload, "last": last,
+         "total": payload["info"]["total_token_usage"]}[where][field] = invalid
         append(other, session, turn, event)
     assert list(scan_tokens(config))
     agent = "claude" if where == "claude" else "codex"
@@ -775,3 +776,222 @@ def test_explicit_windows_at_same_time_remain_distinct(files):
     assert list(scan_tokens(config))
     rows = read_quota_history(config, agent="codex", pool="extra")
     assert sorted((r["window"], r["used_pct"]) for r in rows) == [("session_5h", 7), ("weekly_7d", 7)]
+
+
+@pytest.mark.parametrize("damage", [[], False, 0, "", None, {"ephemeral_5m_input_tokens": False,
+                                                          "ephemeral_1h_input_tokens": 10}])
+def test_cache_split_retains_total(files, damage):
+    config, path, _ = files
+    event = claude()
+    event["message"]["usage"]["cache_creation"] = damage
+    append(path, event)
+    assert list(scan_tokens(config))
+    progress = token_progress(config, agent="claude")
+    assert progress["unread"] == int(damage is not None)
+    assert progress["status"] == ("complete" if damage is None else "incomplete")
+    row, = read_token_slices(config)
+    long = 10 if isinstance(damage, dict) else 0
+    assert (row["cache_write"], row["cache_write_5m"], row["cache_write_1h"]) == (17 - long, 0, long)
+
+
+@pytest.mark.parametrize("key", ["last_token_usage", "total_token_usage"])
+@pytest.mark.parametrize("damage", [[], False, 0, "", None, {}, {"input_tokens": False, "output_tokens": 1}])
+def test_counter_retains_sibling(files, key, damage):
+    config, _, path = files
+    event = codex(3, 100, 4, {"input_tokens": 100, "cached_input_tokens": 20, "output_tokens": 10})
+    event["payload"]["info"][key] = damage
+    append(path, TURN, event, codex(11, 130, 5))
+    assert list(scan_tokens(config))
+    progress = token_progress(config, agent="codex")
+    assert progress["unread"] == int(damage is not None)
+    assert progress["status"] == ("complete" if damage is None else "incomplete")
+    assert [(r["input"], r["cache_read"], r["output"]) for r in read_token_slices(config)] == [
+        (80, 20, 10), (30, 0, 0)]
+    assert [r["used_pct"] for r in read_quota_history(config)] == [4, 5]
+
+
+@pytest.mark.parametrize("value", [False, 0, [], "", None])
+def test_repeated_counter_validates_service_label(files, value):
+    config, _, path = files
+    repeat = codex(4, 100, 5)
+    repeat["payload"]["info"]["service_tier"] = value
+    append(path, TURN, codex(3, 100, 4), repeat)
+    assert list(scan_tokens(config))
+    assert token_progress(config, agent="codex")["unread"] == int(value is not None)
+    row, = read_token_slices(config)
+    assert (row["input"], row["service_tier"]) == (80, "priority")
+
+
+@pytest.mark.parametrize("original_positions", [None, *combinations(range(5), 2)])
+@pytest.mark.parametrize("last_only", [False, True])
+def test_codex_out_of_order_explicit(files, original_positions, last_only):
+    config, _, path = files
+    a = codex(3, 100, 4, {"input_tokens": 100, "cached_input_tokens": 20, "output_tokens": 10})
+    if last_only:
+        del a["payload"]["info"]["total_token_usage"]
+    b = codex(11, 150, 5, {"input_tokens": 50, "output_tokens": 0})
+    c = codex(21, 180, 6)
+    fork = path.with_name("fork.jsonl")
+    if original_positions is None:
+        append(fork, b, a, c)
+        assert list(scan_tokens(config))
+        append(path, a, b)
+        assert list(scan_tokens(config))
+    else:
+        # All interleavings preserving each file's own order.
+        original, copied = iter((a, b)), iter((b, a, c))
+        for index in range(5):
+            if index in original_positions:
+                append(path, next(original))
+            else:
+                append(fork, next(copied))
+            assert list(scan_tokens(config))
+    assert [r["input"] for r in read_token_slices(config)] == [80, 50, 30]
+    assert token_progress(config, agent="codex")["status"] == "complete"
+
+
+def test_codex_out_of_order_ambiguous(files):
+    config, _, path = files
+    append(path, codex(11, 150, 5), codex(3, 200, 4), codex(21, 180, 6))
+    assert list(scan_tokens(config))
+    assert [r["input"] for r in read_token_slices(config)] == [130, 30]
+    assert token_progress(config, agent="codex")["unread"] == 1
+
+
+@pytest.mark.parametrize("reset", [True, False])
+def test_codex_tied_time_uses_file_order(files, reset):
+    config, _, path = files
+    a = codex(3, 100, 4)
+    b = codex(3, 50 if reset else 150, 5, {"input_tokens": 20 if reset else 50, "output_tokens": 0})
+    append(path.with_name("fork.jsonl"), b)
+    assert list(scan_tokens(config))
+    append(path, a, b)
+    assert list(scan_tokens(config))
+    append(path, a, codex(21, 80 if reset else 180, 6))
+    assert list(scan_tokens(config))
+    assert [r["input"] for r in read_token_slices(config)] == [100 if reset else 130, 30]
+    assert token_progress(config, agent="codex")["status"] == "complete"
+
+
+def test_codex_older_copy_enriches_metadata(files):
+    config, _, path = files
+    a = codex(3, 100, 4)
+    append(path, a, codex(11, 150, 5))
+    assert list(scan_tokens(config))
+    a["payload"]["info"]["model"] = "gpt-5.4"
+    append(path, a, codex(21, 180, 6))
+    assert list(scan_tokens(config))
+    assert [(r["input"], r["model"]) for r in read_token_slices(config)] == [
+        (80, "gpt-5.4"), (50, None), (30, None)]
+
+
+def test_codex_many_tied_counters_across_batches(files):
+    config, _, path = files
+    append(path, *(codex(3, value, 4) for value in range(100, 170)), codex(3, 120, 4), codex(21, 180, 6))
+    assert list(scan_tokens(config))
+    assert [r["input"] for r in read_token_slices(config)] == [149, 11]
+    assert token_progress(config, agent="codex")["status"] == "complete"
+
+
+def test_codex_reset_between_equal_totals(files):
+    config, _, path = files
+    late = codex(6, 50, 5, {"input_tokens": 20, "output_tokens": 0})
+    append(path, codex(3, 100, 4), codex(11, 100, 5), late, codex(21, 130, 6))
+    assert list(scan_tokens(config))
+    assert [r["input"] for r in read_token_slices(config)] == [100, 50, 30]
+
+
+@pytest.mark.parametrize("order", list(permutations(range(4))))
+@pytest.mark.parametrize("middle", ["explicit", "implicit", "last-only"])
+def test_codex_split_inferred_delta(files, order, middle):
+    config, _, path = files
+    b = codex(11, 150, 5, {"input_tokens": 50, "output_tokens": 0})
+    if middle == "last-only":
+        del b["payload"]["info"]["total_token_usage"]
+    elif middle == "implicit":
+        del b["payload"]["info"]["last_token_usage"]
+    events = [codex(3, 100, 4), b, codex(21, 180, 6), codex(31, 210, 7)]
+    for i in order:
+        append(path, events[i])
+        assert list(scan_tokens(config))
+    expected = [(80, 20, 10), (50, 0, 0), (30, 0, 0), (30, 0, 0)]
+    for target in (path, path.with_name("fork.jsonl")):
+        assert [(r["input"], r["cache_read"], r["output"]) for r in read_token_slices(config)] == expected
+        assert token_progress(config, agent="codex")["status"] == "complete"
+        append(target, *events)
+        assert list(scan_tokens(config))
+    assert [r["input"] for r in read_token_slices(config)] == [80, 50, 30, 30]
+
+
+@pytest.mark.parametrize("order", list(permutations(range(3))))
+def test_codex_late_reset_replaces_stale_estimate(files, order):
+    config, _, path = files
+    events = [codex(3, 100, 4), codex(11, 50, 5, {"input_tokens": 20, "output_tokens": 0}),
+              codex(21, 130, 6)]
+    for index in order:
+        append(path, events[index])
+        assert list(scan_tokens(config))
+    assert [r["input"] for r in read_token_slices(config)] == [80, 20, 80]
+    assert token_progress(config, agent="codex")["status"] == "complete"
+
+
+@pytest.mark.parametrize("fork_first", [True, False])
+def test_codex_incomplete_fork_misses_reset(files, fork_first):
+    config, _, path = files
+    a, repeat = codex(3, 100, 4), codex(21, 100, 6)
+    reset = codex(11, 50, 5, {"input_tokens": 20, "output_tokens": 0})
+    for fork in (fork_first, not fork_first):
+        if fork:
+            append(path.with_name("fork.jsonl"), a, repeat)
+        else:
+            append(path, a, repeat, reset)
+        assert list(scan_tokens(config))
+    assert [r["input"] for r in read_token_slices(config)] == [80, 20, 50]
+    assert token_progress(config, agent="codex")["status"] == "complete"
+
+
+@pytest.mark.parametrize("length", [1024, 1025])
+def test_codex_bounded_gap_and_late_split(files, length):
+    config, _, path = files
+    records = []
+    for index in range(length):
+        record = codex(3, 100, 4, {"input_tokens": 1, "output_tokens": 0})
+        record["timestamp"] = at(4, 2 * index + 1)
+        del record["payload"]["info"]["total_token_usage"], record["payload"]["rate_limits"]
+        records.append(record)
+    append(path, codex(3, 100, 4), *records, codex(45, 100 + length + 30, 6))
+    assert list(scan_tokens(config))
+    assert token_progress(config, agent="codex")["unread"] == int(length > 1024)
+    assert sum(row["input"] for row in read_token_slices(config)) == 80 + length + (30 if length == 1024 else 0)
+    append(path, codex(14, 400, 5))
+    assert list(scan_tokens(config))
+    assert token_progress(config, agent="codex")["status"] == "complete"
+    assert sum(row["input"] for row in read_token_slices(config)) == 80 + length + 30
+
+
+def test_codex_older_implicit_before_first_total(files):
+    config, _, path = files
+    append(path, codex(11, 150, 5), codex(3, 80, 4), codex(21, 180, 6))
+    assert list(scan_tokens(config))
+    assert [r["input"] for r in read_token_slices(config)] == [60, 70, 30]
+    assert token_progress(config, agent="codex")["status"] == "complete"
+
+
+@pytest.mark.parametrize("order", list(permutations(range(4))))
+@pytest.mark.parametrize("last_only", [False, True])
+def test_codex_late_baseline_across_unread_total(files, order, last_only):
+    config, _, path = files
+    middle = codex(11, 120, 5)
+    if last_only:
+        middle["payload"]["info"] = {"last_token_usage": {"input_tokens": 20, "output_tokens": 0}}
+    events = [codex(3, 100, 4), middle, codex(21, 200, 6), codex(31, 150, 7)]
+    for index in order:
+        append(path, events[index])
+        assert list(scan_tokens(config))
+    for replay in (False, True):
+        if replay:
+            append(path, *events)
+            assert list(scan_tokens(config))
+        assert [(r["start"], r["input"]) for r in read_token_slices(config)] == [
+            (at(), 80), (at(10), 20), (at(30), 30)]
+        assert token_progress(config, agent="codex")["unread"] == 1
