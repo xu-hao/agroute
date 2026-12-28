@@ -686,9 +686,10 @@ with one set to null can retire a window in that pool even if another entry
 makes the map incomplete.
 
 The newest row of a series tracks when the writer last saw evidence, whether a
-rejection is active, and which row holds the most recent applicable percentage.
-These fields are internal. A repeat with a percentage extends the measurement
-time of the percentage row, even across a status-only event. An event without a
+rejection is active, and a link to the other measurement when the percentage
+and status occupy separate rows. These fields are internal. A repeated status
+extends its status-only row even across percentage checks. A repeated counter
+extends its percentage row even across status events. An event without a
 percentage never moves that time or copies a percentage onto a new row.
 Unstated fields count as unchanged, and different provider words for the same
 plan or window are no change. For a repeat, presence, effective rate-limit

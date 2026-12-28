@@ -46,7 +46,7 @@ CREATE TABLE quota_readings (
     latest INTEGER NOT NULL,
     seen_at REAL,
     rejection_active INTEGER,
-    percentage_id INTEGER
+    companion_id INTEGER
 )
 """
 _LATEST_INDEX = """
@@ -191,20 +191,31 @@ def _last_stated(db, report, reading, previous, column, now):
     return None if row is None else row[column]
 
 
-def _percentage_row(db, previous):
-    if previous["used_pct"] is not None:
-        return previous
-    if previous["percentage_id"] is None:
-        return None
-    # Only follow links within this series, even in a damaged store.
-    rows = _history_rows(
-        db, f"SELECT {_READING_COLUMNS} FROM quota_readings "
-        "WHERE id = ? AND agent = ? AND login IS ? AND pool IS ? AND window IS ? "
-        "AND used_pct IS NOT NULL AND last_measured_at <= ?",
-        (previous["percentage_id"], previous["agent"], previous["login"],
-         previous["pool"], previous["window"], previous["seen_at"]),
-    )
-    return next(rows, None)
+def _same_provenance(first, second):
+    return first == second or {first, second}.isdisjoint(_MANUAL)
+
+
+def _measurement_rows(db, previous):
+    """The newest row can point to the other measurement, in either arrival order."""
+    companion = None
+    link = previous["companion_id"]
+    if type(link) is int and 0 < link < previous["id"]:
+        rows = _history_rows(
+            db, f"SELECT {_READING_COLUMNS} FROM quota_readings "
+            "WHERE id = ? AND agent = ? AND login IS ? AND pool IS ? AND window IS ? "
+            "AND present IS ? AND latest = 0 AND last_measured_at <= ?",
+            (link, previous["agent"], previous["login"], previous["pool"], previous["window"],
+             previous["present"], previous["seen_at"]),
+        )
+        companion = next(rows, None)
+        if companion is not None and not _same_provenance(previous["source"], companion["source"]):
+            companion = None
+    pct, status = (previous, companion) if previous["used_pct"] is not None else (companion, previous)
+    if pct is not None and pct["used_pct"] is None:
+        pct = None
+    if status is not None and (status["used_pct"] is not None or status["rate_limited"] != previous["rejection_active"]):
+        status = None
+    return pct, status
 
 
 def _record(db, report, reading, previous, now):
@@ -214,17 +225,18 @@ def _record(db, report, reading, previous, now):
         return
     reset = _epoch(reading.reset_at)
     active = False
-    percentage_id = None
+    companion_id = None
     if previous is not None and previous["seen_at"] <= now:
         last = previous["seen_at"]
         if measured < last or (source == "transcript" and measured <= last):
             # Older evidence is never kept; repeated transcript scans at the same timestamp are ignored.
             return
-        pct_row = _percentage_row(db, previous)
+        pct_row, status_row = _measurement_rows(db, previous)
         old_pct = pct_row["used_pct"] if pct_row is not None else None
         old_reset = _last_stated(db, report, reading, previous, "reset_at", now) if reset is not None else None
         same_reset = reset is None or _same_reset(old_reset, reset)
         same_presence = previous["present"] == reading.present
+        same_source = _same_provenance(previous["source"], source)
         same_limit = (
             same_presence and same_reset
             and (report.plan_used is None or _last_stated(db, report, reading, previous, "plan_used", now) == report.plan_used)
@@ -236,7 +248,7 @@ def _record(db, report, reading, previous, now):
                 reading.window_minutes is None
                 or _last_stated(db, report, reading, previous, "window_minutes", now) == reading.window_minutes
             )
-            and (previous["source"] == source or {previous["source"], source}.isdisjoint(_MANUAL))
+            and same_source
         )
         active = previous["rejection_active"]
         if (
@@ -247,30 +259,36 @@ def _record(db, report, reading, previous, now):
             # An event can advance the series clock without measuring a percentage.
             if measured > last:
                 db.execute("UPDATE quota_readings SET seen_at = ? WHERE id = ?", (measured, previous["id"]))
-                target = pct_row if reading.used_pct is not None else previous
-                if reading.used_pct is not None or target["used_pct"] is None:
-                    db.execute("UPDATE quota_readings SET last_measured_at = ? WHERE id = ?", (measured, target["id"]))
+                if reading.used_pct is not None:
+                    db.execute("UPDATE quota_readings SET last_measured_at = ? WHERE id = ?", (measured, pct_row["id"]))
+                if reading.rate_limited is not None and status_row is not None:
+                    db.execute("UPDATE quota_readings SET last_measured_at = ? WHERE id = ?", (measured, status_row["id"]))
+                if (reading.used_pct is None and reading.rate_limited is None
+                        and previous["used_pct"] is None and previous["rate_limited"] is None):
+                    db.execute("UPDATE quota_readings SET last_measured_at = ? WHERE id = ?", (measured, previous["id"]))
             return
-        if same_limit and reading.used_pct is None and pct_row is not None:
-            percentage_id = pct_row["id"]
-        if (not same_presence or (old_reset is not None and not same_reset)
+        if (not same_presence or not same_source or (old_reset is not None and not same_reset)
                 or (reading.used_pct is not None and old_pct is not None and reading.used_pct < old_pct)):
             active = False
+        elif reading.used_pct is not None and reading.rate_limited is None and status_row is not None:
+            companion_id = status_row["id"]
+        elif same_limit and reading.used_pct is None and pct_row is not None:
+            companion_id = pct_row["id"]
     if reading.rate_limited is not None:
         active = reading.rate_limited
     if previous is not None:
         db.execute("UPDATE quota_readings SET latest = 0, seen_at = NULL, rejection_active = NULL, "
-                   "percentage_id = NULL WHERE id = ?", (previous["id"],))
+                   "companion_id = NULL WHERE id = ?", (previous["id"],))
     db.execute(
         """INSERT INTO quota_readings (
             agent, login, plan_reported, plan_used, pool, window, window_reported, window_minutes, used_pct,
             reset_at, first_measured_at, last_measured_at, source, present, rate_limited, latest,
-            seen_at, rejection_active, percentage_id
+            seen_at, rejection_active, companion_id
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?)""",
         (
             report.agent, report.login, report.plan_reported, report.plan_used, reading.pool,
             reading.window, reading.window_reported, reading.window_minutes, reading.used_pct, reset,
-            measured, measured, source, reading.present, reading.rate_limited, measured, active, percentage_id,
+            measured, measured, source, reading.present, reading.rate_limited, measured, active, companion_id,
         ),
     )
 
@@ -279,7 +297,7 @@ def _latest_rows(db, report):
     return {
         (row["pool"], row["window"]): row
         for row in _history_rows(
-            db, f"SELECT {_READING_COLUMNS}, seen_at, rejection_active, percentage_id FROM quota_readings "
+            db, f"SELECT {_READING_COLUMNS}, seen_at, rejection_active, companion_id FROM quota_readings "
             "WHERE latest = 1 AND agent = ? AND login IS ? ORDER BY id",
             (report.agent, report.login),
         )

@@ -102,8 +102,13 @@ on every round. Instead it tracks these facts separately.
 | 4 | 100% | 4 | Extend the percentage row |
 | 5 | Rejected | 4 | Extend the rejection row again |
 
-Those six readings use two rows. If the events alternate between
-rejected and allowed at minutes 1, 3, 5, and 7, with 100% checks in between,
+Those six readings use two rows. Reverse the order so that rejections
+arrive at minutes 0, 2 and 4 and the counter arrives at minutes 1, 3 and 5.
+The rejection row ends at minute 4 and the percentage row at minute 5.
+A search starting at minute 1 finds both rows.
+
+If the events alternate between rejected and allowed at minutes 1, 3, 5,
+and 7, with 100% checks in between,
 the eight readings use five rows. Each explicit switch adds a row. A lower
 percentage, a reset change outside the 60-second tolerance, or a window
 disappearing or reappearing also ends a rejection. A subsequent rejection
@@ -111,7 +116,9 @@ then adds a row.
 
 Only the newest row of each series needs the comparison state. It holds
 the time of the latest accepted evidence, whether a rejection is active,
-and, when needed, a link to the percentage row for that limit. The reader
+and a link between the percentage and status-only rows when both exist.
+The link points from the newer row to the older one, so a repeat can
+reach its own row by ID without searching earlier observations. The reader
 returns only the original evidence and its measurement times. For example,
 a 100% check at minute 0 and an allowance at minute 3 leave the percentage
 time at 0. A rejection from minute 2 arriving at minute 4 is already stale.

@@ -159,8 +159,8 @@ def test_repeated_full_percentage_and_rejection_do_not_grow(router, rejection_fi
     assert sorted(((r["used_pct"], r["rate_limited"]) for r in rows), key=lambda x: x[0] is None) == [
         (100, None), (None, True),
     ]
-    if not rejection_first:
-        assert [r["last_measured_at"] for r in rows] == [at(4), at(5)]
+    assert [r["last_measured_at"] for r in rows] == [at(4), at(5)]
+    assert read_quota_history(router.config, agent="claude", pool=tier or "shared", window=window, since=at(1)) == rows
 
 
 def claude_status(router, minute, status, *, now=None, reset=at(290)):
@@ -174,6 +174,31 @@ def claude_check(router, minute, pct=100, reset=at(290)):
     router.usage_ingest("claude", json.dumps({"usage_report": {"rate_limits": {"limits": [
         {"kind": "session", "percent": pct, "resets_at": reset},
     ]}}}), now=at(minute))
+
+
+@pytest.mark.parametrize("status", ["allowed", "rejected"])
+def test_only_explicit_status_repeats_extend_a_status_row(router, status):
+    claude_status(router, 0, status)
+    claude_check(router, 1, 90)
+    claude_check(router, 2, 95)
+    claude_status(router, 3, status)
+    claude_check(router, 4, 95)
+    rows = read_quota_history(router.config, agent="claude", window=SESSION)
+    assert [(r["used_pct"], r["rate_limited"], r["last_measured_at"]) for r in rows] == [
+        (None, status == "rejected", at(3)), (90, None, at(1)), (95, None, at(4)),
+    ]
+
+
+def test_manual_status_does_not_suppress_a_provider_rejection(router):
+    router.usage_set("claude", tier="opus-5h", rate_limited=True, tier_reset_at=at(290), now=at(0))
+    for minute, reading in enumerate(({"percent": 100}, {"status": "rejected"}), start=1):
+        router.usage_ingest("claude", json.dumps({"usage_report": {"rate_limits": {"limits": [
+            {"kind": "session", "scope": "opus", "resets_at": at(290), **reading},
+        ]}}}), now=at(minute))
+    rows = read_quota_history(router.config, agent="claude", pool="opus", window=SESSION)
+    assert [(r["source"], r["rate_limited"], r["last_measured_at"]) for r in rows] == [
+        ("set", True, at(0)), ("ingest", None, at(1)), ("ingest", True, at(2)),
+    ]
 
 
 def test_rejection_after_a_new_window_is_recorded_again(router):
