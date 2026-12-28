@@ -621,31 +621,46 @@ def test_concurrent_processes_keep_both_complete_history_writes(router):
 @pytest.mark.parametrize("fault", ["locked", "damaged-value", "damaged-file"])
 @pytest.mark.parametrize("operation", ["probe", "plan"])
 def test_history_faults_do_not_block_probe_or_plan(router, monkeypatch, fault, operation):
+    from contextlib import contextmanager
+    from statistics import median
+
     from agroute import quota_history, usage
     from test_pre_plan_hook_and_meta import plan, setup_router
 
     if operation == "plan":
         router = setup_router(Path.cwd(), "print('{}')")
     path = quota_history_path(router.config)
-    elapsed_writes = []
+    router.usage_ingest("codex", '{"session_5h":{"used_pct":10}}', now=at(0))
+
+    connect = quota_history.connect_db
+    timeouts = []
+    errors = []
+
+    @contextmanager
+    def observed_connect(*args, **kwargs):
+        with connect(*args, **kwargs) as db:
+            # Check the documented 10 ms limit on the real SQLite connection.
+            timeouts.append(db.execute("PRAGMA busy_timeout").fetchone()[0])
+            try:
+                yield db
+            except sqlite3.Error as exc:
+                errors.append(exc.sqlite_errorcode)
+                raise
+
+    monkeypatch.setattr(quota_history, "connect_db", observed_connect)
     original_record = usage.record_quota_history
+    batches = []
+    elapsed_writes = []
 
     def timed_record(config, reports, now):
         if not reports:
             return original_record(config, reports, now)
+        batches.append((config, tuple(reports), now))
         start = time.monotonic()
-        try:
-            return original_record(config, reports, now)
-        finally:
-            elapsed_writes.append(time.monotonic() - start)
+        original_record(config, reports, now)
+        elapsed_writes.append(time.monotonic() - start)
 
     monkeypatch.setattr(usage, "record_quota_history", timed_record)
-    router.usage_ingest("codex", '{"session_5h":{"used_pct":9}}', now=at(0, -1))
-    elapsed_writes.clear()
-    router.usage_ingest("codex", '{"session_5h":{"used_pct":10}}', now=at(0))
-    (healthy_write,) = elapsed_writes
-    elapsed_writes.clear()
-
     locker = None
     if fault == "locked":
         locker = subprocess.Popen(
@@ -668,6 +683,22 @@ def test_history_faults_do_not_block_probe_or_plan(router, monkeypatch, fault, o
             assert result["probed"]["codex"]["probe"]["succeeded_at"] == at(1)
         else:
             assert plan(router)["route_id"]
+
+        assert timeouts == [10]
+        if fault == "damaged-value":
+            # Recovery commits to disk. Its fsync time has no SQLite lock budget.
+            assert not errors
+            assert any(r["source"] == "probe" for r in read_quota_history(router.config, agent="codex"))
+        else:
+            # Failed writes leave the store unchanged. Replay the same batch
+            # under the same fault so a single scheduling pause cannot decide it.
+            (batch,) = batches
+            for _ in range(2):
+                timed_record(*batch)
+            assert timeouts == [10] * 3
+            expected = sqlite3.SQLITE_BUSY if locker is not None else sqlite3.SQLITE_NOTADB
+            assert errors == [expected] * 3
+            assert median(elapsed_writes) < 0.030, elapsed_writes
     finally:
         if locker is not None:
             try:
@@ -676,14 +707,6 @@ def test_history_faults_do_not_block_probe_or_plan(router, monkeypatch, fault, o
                 locker.kill()
                 locker.communicate()
                 raise
-    assert elapsed_writes
-    # Measure only the history work. Leave two busy-timeout intervals of
-    # headroom for scheduling. Recovering from a damaged row also pays
-    # the normal cost of committing a successful write to disk.
-    disk_write = healthy_write if fault == "damaged-value" else 0
-    assert sum(elapsed_writes) < disk_write + quota_history._BUSY_SECONDS * (len(elapsed_writes) + 2)
-    if fault == "damaged-value":
-        assert any(r["source"] == "probe" for r in read_quota_history(router.config, agent="codex"))
 
 
 @pytest.mark.parametrize("fault", ["damaged", "directory", "fifo"])
