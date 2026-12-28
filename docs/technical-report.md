@@ -311,6 +311,15 @@ side of a reading. Here are three successive decisions on a Codex session pool.
 | 12:08 to 12:10 | Previous bucket ends at 12:03. A new bucket starts at 12:10. | Count the 1.50 USD at the included right endpoint. |
 | 12:10 to 12:15 | 12:10 and 12:11 together | Skip. Preserve the previous match. |
 
+A scan and a quota reading write to the same SQLite database. A writer
+waits only 10 ms for SQLite. If a sweep holds a transaction for 300 ms,
+a concurrent reading could lose both its session and weekly records.
+Explicit scans therefore take the same project usage lock as the reading
+before each write transaction. They release it between batches, so walking
+files and parsing transcripts leave the project available. The background
+scanner and other projects still use SQLite's bounded wait independently,
+so these sources of contention can still leave gaps.
+
 A single unread line can hide spend at any time and invalidate a whole sweep.
 For example, suppose a scan finds 100,000 output tokens for a planned
 Codex response and a symbolic link to a second transcript. The scanner

@@ -965,7 +965,7 @@ def _pool_cost_metadata(
 
 
 def refresh_calibration_tokens(config, agent_name, now_dt):
-    """Sweep outside the usage and calibration locks once there is a calibration store."""
+    """Read transcripts outside the usage and calibration locks once a calibration store exists."""
     if agent_name not in ("codex", "claude"):
         return None
     from .token_ledger import scan_tokens

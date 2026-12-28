@@ -625,8 +625,9 @@ Subscription quotas belong to the account, so the store's location follows state
   added to local spend. An interval can qualify even without a route. See the
   {ref}`worked calibration example <credit-coverage>`.
 - Explicit `agr usage set`, `ingest` and `probe` percentage updates for Claude Code
-  and Codex refresh the {ref}`local ledger <local-token-accounting>` before taking
-  the usage and calibration locks when a calibration file exists. Each update
+  and Codex refresh the {ref}`local ledger <local-token-accounting>` when a calibration
+  file exists. The scanner takes the project usage lock for each database write
+  and releases it before reading transcripts or yielding progress. Each update
   reads transcripts only for the agent being updated. For example, updating
   Claude Code cannot import historical Codex quota readings. The sweep uses
   the command's clock and can take time on a large initial history. The scan must
