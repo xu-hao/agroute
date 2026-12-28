@@ -18,6 +18,7 @@ class Response:
     speed: str | None
     service_tier: str | None
     counts: tuple[int, ...]
+    inferred: bool = False
 
 
 def digest(*parts):
@@ -73,34 +74,37 @@ def _codex(payload, info, when, context, seen, repeats):
     total = info.get("total_token_usage")
     last = info.get("last_token_usage")
     current = _codex_counts(total) if total else None
+    explicit = _codex_counts(last) if last else None
+    if current is None and explicit is None:
+        raise ValueError("missing counters")
+
+    stamp = when.timestamp()
+    key = digest(stamp, current or explicit)
     previous = context.get("total")
-    if current:
-        stamp = when.timestamp()
-        key = digest(stamp, current)
-        if previous and list(current) == previous:
-            # An exact replay is the original identity. Only a later
-            # observation proves a distinct snapshot contributed nothing.
-            if stamp > context.get("total_at", 0):
-                repeats.add(key)
-            return
-        # A replay after a reset can increase every counter. A fork still
-        # needs a baseline when it starts with a known snapshot.
-        if previous and (stamp <= context.get("total_at", 0)
-                         or any(a < b for a, b in zip(current, previous))):
-            if seen(key):
-                return
-        if seen(key, repeats_only=True):
-            context.update(total=list(current), total_at=stamp)
-            return
-    if last:
-        counts = _codex_counts(last)
-    elif current:
+    previous_at = context.get("total_at", 0)
+    if previous and current and list(current) == previous and stamp > previous_at:
+        # A later observation proves that this snapshot contributed nothing.
+        repeats.add(key)
+        return
+
+    # Replays can enrich an existing response but must never rewind the
+    # file cursor's counter state, even if a reset has lowered the totals.
+    # A newer reset still advances this file even if a fork saw it first.
+    replay = previous and stamp <= previous_at and seen(key)
+    if replay and not explicit:
+        return
+
+    if explicit:
+        counts = explicit
+    else:
         counts = tuple(a - b for a, b in zip(current, previous or (0, 0, 0)))
         if min(counts) < 0:
             raise ValueError("counter reset without last usage")
-    else:
-        raise ValueError("missing counters")
-    if current:
+
+    if not replay:
+        if current is None:
+            # Carry a last-only increment into the next cumulative delta.
+            current = tuple(a + b for a, b in zip(previous or (0, 0, 0), counts))
         context.update(total=list(current), total_at=stamp)
         if not any(counts):
             repeats.add(key)
@@ -110,8 +114,8 @@ def _codex(payload, info, when, context, seen, repeats):
     def field(name):
         return label(info.get(name) or payload.get(name) or (last or {}).get(name)) or context.get(name)
 
-    return Response(digest(when.timestamp(), current or counts), when.timestamp(),
-                    field("model"), field("speed"), field("service_tier"), (*counts, 0, 0, 0))
+    return Response(key, stamp, field("model"), field("speed"), field("service_tier"),
+                    (*counts, 0, 0, 0), inferred=explicit is None)
 
 
 _INVALID = (ValueError, KeyError, TypeError, AttributeError, OverflowError, OSError, RecursionError)
@@ -123,6 +127,8 @@ class AfterSweep(Exception):
 
 def _event_time(event, now):
     when = parse_timestamp(event["timestamp"])
+    if when.timestamp() < 600:
+        raise ValueError("timestamp outside positive UTC slices")
     if when > now:
         # Local writers can append between sweep start and this read.
         if when > datetime.now(timezone.utc):
@@ -141,6 +147,8 @@ def parse_line(config, agent, raw, context, now, seen, repeats):
             if event.get("type") == "assistant":
                 response = _claude(event, now)
         elif event.get("type") in ("turn_context", "session_meta"):
+            if "timestamp" in event:
+                _event_time(event, now)
             payload = event["payload"]
             for field in ("model", "speed", "service_tier"):
                 if event["type"] == "session_meta":

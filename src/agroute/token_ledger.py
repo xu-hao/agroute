@@ -31,7 +31,7 @@ _SCHEMA = (
         unread INTEGER, files_unreadable INTEGER, PRIMARY KEY (agent, login)
     ) WITHOUT ROWID""",
     f"""CREATE TABLE IF NOT EXISTS token_responses (
-        id BLOB PRIMARY KEY, measured REAL, slice_id INTEGER, {_COUNTS}
+        id BLOB PRIMARY KEY, measured REAL, slice_id INTEGER, inferred INTEGER, {_COUNTS}
     ) WITHOUT ROWID""",
     "CREATE INDEX IF NOT EXISTS token_times ON token_responses(slice_id,measured)",
     f"""CREATE TABLE IF NOT EXISTS token_slices (
@@ -62,7 +62,7 @@ def _mark_repeat(db, key):
     # A fork starting here may already have counted this snapshot.
     previous = db.execute("SELECT * FROM token_responses WHERE id=?", (key,)).fetchone()
     if previous:
-        _, _, slice_id, *counts = previous
+        _, _, slice_id, _, *counts = previous
         _subtract(db, slice_id, counts)
         db.execute("DELETE FROM token_responses WHERE id=?", (key,))
         _drop_empty(db, slice_id)
@@ -74,25 +74,28 @@ def _add(db, agent, login, response):
     if agent == "codex" and db.execute("SELECT 1 FROM token_repeats WHERE id=?", (key,)).fetchone():
         return
     counts = response.counts
+    inferred = response.inferred
     start = int(response.at // 600) * 600
     metadata = (response.model or "", response.speed or "", response.service_tier or "")
     previous = db.execute("SELECT * FROM token_responses WHERE id=?", (key,)).fetchone()
     if not any(counts):
         return
     if previous:
-        _, at, old_id, *old = previous
+        _, at, old_id, old_inferred, *old = previous
         old_meta = db.execute("SELECT model,speed,service_tier FROM token_slices WHERE id=?", (old_id,)).fetchone()
         metadata = tuple(a or b for a, b in zip(old_meta, metadata))
         if agent == "codex":
-            # A fork may supply missing labels but no additional tokens.
-            counts = tuple(old)
+            # Explicit last usage wins. For a monotone cumulative series,
+            # the smallest delta uses the most complete known baseline.
+            if not old_inferred or (inferred and (sum(old), tuple(old)) <= (sum(counts), counts)):
+                inferred, counts = old_inferred, tuple(old)
         else:
             # Claude can split a message into records with growing counts.
             # A later record may break down an earlier generic cache total.
             merged = list(map(max, old, counts))
             merged[3] = max(0, max(sum(old[3:]), sum(counts[3:])) - sum(merged[4:]))
             counts = tuple(merged)
-        if at <= response.at and counts == tuple(old) and metadata == old_meta:
+        if at <= response.at and inferred == old_inferred and counts == tuple(old) and metadata == old_meta:
             return
         start = min(start, int(at // 600) * 600)
         _subtract(db, old_id, old)
@@ -104,8 +107,8 @@ def _add(db, agent, login, response):
         "SELECT id FROM token_slices WHERE start=? AND agent=? AND login=? AND model=? AND speed=? AND service_tier=?",
         dimensions,
     ).fetchone()
-    db.execute("INSERT OR REPLACE INTO token_responses VALUES (?,?,?,?,?,?,?,?,?)",
-               (key, min(response.at, previous[1]) if previous else response.at, slice_id, *counts))
+    db.execute("INSERT OR REPLACE INTO token_responses VALUES (?,?,?,?,?,?,?,?,?,?)",
+               (key, min(response.at, previous[1]) if previous else response.at, slice_id, inferred, *counts))
 
     if previous and previous[2] != slice_id:
         _drop_empty(db, previous[2])
@@ -131,12 +134,10 @@ def _read_batch(stream, config, agent, end, context, now, db, login):
 
     repeats = set()
 
-    def seen(key, *, repeats_only=False):
+    def seen(key):
         identity = digest(agent, login, key.hex())
         if key in repeats or db.execute("SELECT 1 FROM token_repeats WHERE id=?", (identity,)).fetchone():
             return True
-        if repeats_only:
-            return False
         if any(response.key == key for response in responses):
             return True
         return db.execute("SELECT 1 FROM token_responses WHERE id=?", (identity,)).fetchone() is not None
@@ -161,7 +162,7 @@ def _read_batch(stream, config, agent, end, context, now, db, login):
             stream.seek(at)
             break
         unread += bad
-        if response and response.at > 0:
+        if response:
             responses.append(response)
         if report:
             reports.append(report)
@@ -184,9 +185,12 @@ def _scan(db, config, agent, roots, stop, now):
         db.execute("INSERT OR REPLACE INTO token_progress VALUES (?,?,?,?,?,?,?,?)",
                    (agent, login, now.timestamp(), scanning, done, total, unread, errors))
 
+    def durable_unread():
+        return db.execute("SELECT coalesce(sum(unread),0) FROM token_files WHERE agent=? AND login=?",
+                          (agent, login)).fetchone()[0]
+
     done = total = 0
-    unread, = db.execute("SELECT coalesce(sum(unread),0) FROM token_files WHERE agent=? AND login=?",
-                         (agent, login)).fetchone()
+    unread = durable_unread()
     progress(True)
     pending = []
     for root in roots:
@@ -244,7 +248,11 @@ def _scan(db, config, agent, roots, stop, now):
         except OSError as exc:
             failed(exc)
     if not stop.is_set():
+        # Another scanner can finish a file before this inventory sees it.
+        db.execute("BEGIN IMMEDIATE")
+        unread = durable_unread()
         progress(False)
+        db.commit()
 
 
 def scan_tokens(config, *, stop=None, now=None):
