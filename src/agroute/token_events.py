@@ -78,7 +78,10 @@ def _codex(payload, info, when, context, seen, repeats):
         stamp = when.timestamp()
         key = digest(stamp, current)
         if previous and list(current) == previous:
-            repeats.add(key)
+            # An exact replay is the original identity. Only a later
+            # observation proves a distinct snapshot contributed nothing.
+            if stamp > context.get("total_at", 0):
+                repeats.add(key)
             return
         # A replay after a reset can increase every counter. A fork still
         # needs a baseline when it starts with a known snapshot.

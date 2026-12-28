@@ -47,8 +47,32 @@ _SCHEMA = (
 _ERRORS = (sqlite3.Error, OSError, AgRouteError)
 
 
+def _subtract(db, slice_id, counts):
+    subtract = ",".join(f"{name}={name}-?" for name in _CATEGORIES)
+    db.execute(f"UPDATE token_slices SET {subtract} WHERE id=?", (*counts, slice_id))
+
+
+def _drop_empty(db, slice_id):
+    db.execute("DELETE FROM token_slices WHERE id=? AND NOT EXISTS "
+               "(SELECT 1 FROM token_responses WHERE slice_id=?)", (slice_id, slice_id))
+
+
+def _mark_repeat(db, key):
+    db.execute("INSERT OR IGNORE INTO token_repeats VALUES (?)", (key,))
+    # A fork starting here may already have counted this snapshot.
+    previous = db.execute("SELECT * FROM token_responses WHERE id=?", (key,)).fetchone()
+    if previous:
+        _, _, slice_id, *counts = previous
+        _subtract(db, slice_id, counts)
+        db.execute("DELETE FROM token_responses WHERE id=?", (key,))
+        _drop_empty(db, slice_id)
+
+
 def _add(db, agent, login, response):
     key = digest(agent, login, response.key.hex())
+    # Recheck under the write lock, including repeats discovered after parsing.
+    if agent == "codex" and db.execute("SELECT 1 FROM token_repeats WHERE id=?", (key,)).fetchone():
+        return
     counts = response.counts
     start = int(response.at // 600) * 600
     metadata = (response.model or "", response.speed or "", response.service_tier or "")
@@ -71,8 +95,7 @@ def _add(db, agent, login, response):
         if at <= response.at and counts == tuple(old) and metadata == old_meta:
             return
         start = min(start, int(at // 600) * 600)
-        subtract = ",".join(f"{name}={name}-?" for name in _CATEGORIES)
-        db.execute(f"UPDATE token_slices SET {subtract} WHERE id=?", (*old, old_id))
+        _subtract(db, old_id, old)
     dimensions = (start, agent, login, *metadata)
     add = ",".join(f"{name}={name}+excluded.{name}" for name in _CATEGORIES)
     db.execute(f"""INSERT INTO token_slices VALUES (NULL,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -85,8 +108,7 @@ def _add(db, agent, login, response):
                (key, min(response.at, previous[1]) if previous else response.at, slice_id, *counts))
 
     if previous and previous[2] != slice_id:
-        db.execute("DELETE FROM token_slices WHERE id=? AND NOT EXISTS "
-                   "(SELECT 1 FROM token_responses WHERE slice_id=?)", (previous[2], previous[2]))
+        _drop_empty(db, previous[2])
 
 
 def _files(root, failed):
@@ -204,8 +226,8 @@ def _scan(db, config, agent, roots, stop, now):
                         # Another screen advanced the file. Retry on the next sweep.
                         db.rollback()
                         return
-                    db.executemany("INSERT OR IGNORE INTO token_repeats VALUES (?)",
-                                   ((digest(agent, login, k.hex()),) for k in repeats))
+                    for repeat in repeats:
+                        _mark_repeat(db, digest(agent, login, repeat.hex()))
                     for response in responses:
                         _add(db, agent, login, response)
                     for report in reports:
