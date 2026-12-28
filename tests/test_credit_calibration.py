@@ -936,3 +936,30 @@ def test_monitoring_and_hooks_do_not_start_an_extra_calibration_sweep(tmp_path, 
         router.tui_probe(manual=boundary == "tui-manual", now=now)
         assert _session_pool(router)["last_snapshot"]["used_pct"] == 15
     assert not scans
+
+
+@pytest.mark.parametrize(("agent", "other"), [("codex", "claude"), ("claude", "codex")])
+def test_usage_update_scans_only_requested_agent(tmp_path, agent, other):
+    from agroute.quota_history import read_quota_history
+    from agroute.token_ledger import read_token_slices, scan_tokens, token_progress
+
+    router = _coverage_router(tmp_path)
+    for provider in (agent, other):
+        write_token_credit("2026-12-12T12:04:00Z", 1, agent=provider)
+    path = Path(os.environ["CODEX_HOME"]) / "sessions" / "calibration.jsonl"
+    row = json.loads(path.read_text())
+    row["payload"]["rate_limits"] = {"primary": {"used_percent": 12, "window_minutes": 300}}
+    path.write_text(json.dumps(row) + "\n")
+
+    router.usage_set(agent, session_used_pct=15, now="2026-12-12T12:05:00Z")
+    history = read_quota_history(router.config, agent="codex")
+    assert [r["used_pct"] for r in history if r["source"] == "transcript"] == ([12] if agent == "codex" else [])
+    assert read_token_slices(router.config, agent=agent)
+    assert not read_token_slices(router.config, agent=other)
+    assert token_progress(router.config, agent=other)["status"] == "not measured"
+
+    # The TUI's default sweep must still process both agents.
+    finished = set()
+    list(scan_tokens(router.config, finished=finished))
+    assert finished == {"codex", "claude"}
+    assert read_token_slices(router.config, agent=other)

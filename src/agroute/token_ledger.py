@@ -226,7 +226,7 @@ def _scan(db, config, agent, roots, stop, now):
         return True
 
 
-def scan_tokens(config, *, stop=None, now=None, finished=None):
+def scan_tokens(config, *, agent=None, stop=None, now=None, finished=None):
     """Iterate a sweep, optionally recording which agents published final progress this time."""
     stop = stop or threading.Event()
     now = now or datetime.now(timezone.utc)
@@ -235,14 +235,19 @@ def scan_tokens(config, *, stop=None, now=None, finished=None):
             for sql in _SCHEMA:
                 db.execute(sql)
             db.commit()
-            codex = _codex_home()
-            for agent, roots in (("codex", (codex / "sessions", codex / "archived_sessions")),
-                                 ("claude", (_claude_home() / "projects",))):
+            for provider in ("codex", "claude"):
                 if stop.is_set():
                     return
-                published = yield from _scan(db, config, agent, roots, stop, now)
+                if agent is not None and agent != provider:
+                    continue
+                if provider == "codex":
+                    home = _codex_home()
+                    roots = (home / "sessions", home / "archived_sessions")
+                else:
+                    roots = (_claude_home() / "projects",)
+                published = yield from _scan(db, config, provider, roots, stop, now)
                 if published and finished is not None:
-                    finished.add(agent)
+                    finished.add(provider)
     except (*_ERRORS, ValueError, OverflowError, TypeError, AttributeError):
         return
 

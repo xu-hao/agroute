@@ -272,6 +272,10 @@ The planned session already appears in the [ledger](token-ledger.md). Its
 reconciled credit is a lower bound, so a local total below 0.75 would skip the
 interval. Adding the close to the ledger would charge that session twice.
 
+An explicit percentage update scans only the selected agent's transcripts.
+For example, a Claude Code update leaves Codex token counts and historical
+quota readings untouched. The TUI background worker still scans both providers.
+
 For each relevant slice, multiply each token class by its built-in price per
 million, sum and divide by one million. A Fable 5.2 example has 100,000 fresh
 inputs, 10,000 outputs, 100,000 cached reads and 60,000 cache writes. Of those

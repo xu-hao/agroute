@@ -626,7 +626,9 @@ Subscription quotas belong to the account, so the store's location follows state
   {ref}`worked calibration example <credit-coverage>`.
 - Explicit `agr usage set`, `ingest` and `probe` percentage updates for Claude Code
   and Codex refresh the {ref}`local ledger <local-token-accounting>` before taking
-  the usage and calibration locks when a calibration file exists. The sweep uses
+  the usage and calibration locks when a calibration file exists. Each update
+  reads transcripts only for the agent being updated. For example, updating
+  Claude Code cannot import historical Codex quota readings. The sweep uses
   the command's clock and can take time on a large initial history. The scan must
   complete at that time and cover the later reading. Routing and TUI probes do
   not start a calibration sweep. Without one the anchor rules still apply, but
@@ -782,7 +784,9 @@ credit. Repeated files do not add the same observation again.
 
 The Python functions in `agroute.token_ledger` accept a router's `config`.
 
-- Iterate `scan_tokens(config)` for one sweep. Each yield is the committed
+- Iterate `scan_tokens(config)` for one sweep of both providers, as in the TUI.
+  Pass `agent="claude"` or `agent="codex"` to scan only that provider.
+  Each yield is the committed
   byte position in the current file. Closing the iterator interrupts the sweep.
   Pass an empty set as `finished` to collect the agents whose final progress this
   sweep published. A finished sweep can still report incomplete coverage. This

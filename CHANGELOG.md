@@ -4,7 +4,8 @@
 
 - **Credit calibration includes work outside `agr` (#420).** Explicit usage updates
   compare the change in an account's quota with the list price of all local Claude
-  Code or Codex work in the interval. Incomplete coverage and unsupported agents
+  Code or Codex work in the interval. Each update scans only the selected agent's
+  transcripts. Incomplete coverage and unsupported agents
   leave earlier estimates intact. Routing starts no token scans.
 
 - **Local token counts survive transcript deletion (#417).** While `agr tui` is open,

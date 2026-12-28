@@ -974,7 +974,7 @@ def refresh_calibration_tokens(config, agent_name, now_dt):
         if calibration_path(config).is_file():
             # Honor the usage command's clock even when replaying a historical reading.
             finished = set()
-            for _ in scan_tokens(config, now=now_dt, finished=finished):
+            for _ in scan_tokens(config, agent=agent_name, now=now_dt, finished=finished):
                 pass
             # A failed scan can leave an older "complete" row with the very same --now.
             return now_dt if agent_name in finished else None
