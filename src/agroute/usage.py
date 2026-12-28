@@ -120,16 +120,16 @@ def _validate_window(win, where):
         reset_at = format_timestamp(parse_timestamp(reset_at, f"{where}.reset_at"))
     result = {"used_pct": used, "reset_at": reset_at}
     if "status" in win:
-        if win["status"] not in ("rejected", "allowed", "reported", "not_started", "invalid"):
+        if win["status"] not in ("rejected", "allowed", "reported", "not_started", "invalid", "absent"):
             raise AgRouteError(f"{where}.status: unsupported availability status")
         if win["status"] == "not_started":
             if reset_at is not None:
                 raise AgRouteError(f"{where}.reset_at: must be null when status is 'not_started'")
             if used != 0.0:
                 raise AgRouteError(f"{where}.used_pct: must be 0.0 when status is 'not_started'")
-        elif win["status"] == "invalid":
+        elif win["status"] in ("invalid", "absent"):
             if used is not None or reset_at is not None:
-                raise AgRouteError(f"{where}: invalid window must leave used_pct and reset_at null")
+                raise AgRouteError(f"{where}: {win['status']} window must leave used_pct and reset_at null")
         result["status"] = win["status"]
     if win.get("error") is not None:
         result["error"] = text(win["error"], f"{where}.error", max_length=1024)
@@ -1455,7 +1455,7 @@ def _merge_window(previous, incoming):
         for key in ("observed_at", "measured_at"):
             if incoming.get(key) is not None:
                 result[key] = incoming[key]
-        if result.get("status") == "invalid" and (
+        if result.get("status") in ("invalid", "absent") and (
             incoming.get("used_pct") is not None or incoming.get("reset_at") is not None
         ):
             result.pop("error", None)
@@ -1651,6 +1651,8 @@ def visible_agent_state(agent, state, cfg, now_dt):
 
 
 def _window_has_evidence(win):
+    if win.get("status") == "absent":
+        return False
     return win.get("used_pct") is not None or win.get("status") is not None or win.get("reset_at") is not None
 
 
@@ -3725,11 +3727,9 @@ def _parse_json_object(obj, patch, *, agent=None, now_dt=None):
     rpc_res = obj.get("result")
     if isinstance(rpc_res, dict):
         allowed = rpc_res.get("ordinaryUsageAllowed")
-        if agent == "codex" and isinstance(allowed, bool) and isinstance(rpc_res.get("rateLimits"), dict):
-            patch["availability"] = _codex_availability(not allowed)
-            changed = True
-        if "rateLimits" in rpc_res and isinstance(rpc_res["rateLimits"], dict):
-            if _apply_rate_limits_dict(rpc_res["rateLimits"], patch, "result.rateLimits"):
+        limits = rpc_res.get("rateLimits")
+        if isinstance(limits, dict):
+            if _apply_rate_limits_dict(limits, patch, "result.rateLimits"):
                 changed = True
         by_id = rpc_res.get("rateLimitsByLimitId")
         if isinstance(by_id, dict):
@@ -3751,6 +3751,20 @@ def _parse_json_object(obj, patch, *, agent=None, now_dt=None):
                         tiers[f"{slug}-weekly"] = sub_patch["weekly_7d"]
                         tiers[slug] = sub_patch["weekly_7d"]
                     changed = True
+        if agent == "codex" and isinstance(allowed, bool) and isinstance(limits, dict):
+            patch["availability"] = _codex_availability(not allowed)
+            changed = True
+            primary = limits.get("primary")
+            if (
+                isinstance(primary, dict)
+                and primary.get("windowDurationMins") == 10080
+                and primary.get("usedPercent") is not None
+                and "secondary" in limits and limits["secondary"] is None
+                and "session_5h" not in patch
+            ):
+                # Date the explicit absence so an older rollout cannot put
+                # the retired session back after the account probe.
+                patch["session_5h"] = {**_empty_window(), "status": "absent"}
     cmd_obj = obj.get("command")
     handled_agy_cmd = False
     if isinstance(cmd_obj, dict) and cmd_obj.get("name") == "usage" and isinstance(cmd_obj.get("data"), dict):

@@ -935,6 +935,14 @@ early reset. A missing or null allowance leaves the previous decision in effect.
 Configured cutoffs, credit reserves, and scoped rejections still apply. Press `P` in
 `agr tui` to request a fresh account decision immediately.
 
+A Codex account response with a boolean `ordinaryUsageAllowed`, a measured
+10,080-minute primary window and an explicit `secondary: null` retires the
+shared five-hour counter. `session_5h` records `status = "absent"` with the
+observation time and null percentage and reset. An older session log cannot
+restore it. A newer session measurement can. An omitted secondary field,
+a missing percentage or a report containing a session window keeps the usual
+per-window merge. Model-specific tiers retain their own clocks.
+
 ### Claude availability evidence and freshness
 
 Claude reports may name a limit with a string scope or a structured
