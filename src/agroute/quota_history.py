@@ -369,12 +369,41 @@ def _series_key(agent, latest, pool, window, now):
     return pool, window
 
 
+def _matching_window(db, report, reading):
+    # A bare tier has no duration in its replay identity. Search both indexed
+    # endpoints before resolving it against potentially newer live history.
+    windows = _WINDOWS if reading.window is None else (reading.window, reading.window)
+    params = (report.agent, report.login, reading.pool, *windows, reading.measured_at.timestamp(), reading.used_pct)
+    match = db.execute(
+        "SELECT window FROM quota_readings WHERE agent=? AND login IS ? AND pool=? AND window IN (?,?) "
+        "AND first_measured_at=? AND used_pct IS ? AND present=1 "
+        "UNION ALL SELECT window FROM quota_readings WHERE agent=? AND login IS ? AND pool=? AND window IN (?,?) "
+        "AND last_measured_at=? AND used_pct IS ? AND present=1 LIMIT 1",
+        (*params, *params),
+    ).fetchone()
+    return match[0] if match else None
+
+
+def _reading_key(db, report, latest, reading, now):
+    if (reading.pool and reading.window is None and report.agent == "codex"
+            and report.source == "transcript" and db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE name='quota_backfill'"
+            ).fetchone()):
+        if window := _matching_window(db, report, reading):
+            return reading.pool, window
+    return _series_key(report.agent, latest, reading.pool, reading.window, now)
+
+
 def _record_report(db, report, now):
     if report.measured_at.timestamp() > now:
         return
     latest = _latest_rows(db, report)
-    series = {_series_key(report.agent, latest, r.pool, r.window, now): r for r in report.readings}
-    reported_series = {_series_key(report.agent, latest, pool, window, now) for pool, window in report.reported_series}
+    series = {_reading_key(db, report, latest, r, now): r for r in report.readings}
+    resolved = {(reading.pool, reading.window): key for key, reading in series.items()}
+    reported_series = {
+        resolved.get((pool, window)) or _series_key(report.agent, latest, pool, window, now)
+        for pool, window in report.reported_series
+    }
     for key, reading in series.items():
         if key[1] != reading.window:
             reading = replace(reading, window=key[1])
@@ -438,7 +467,7 @@ def backfill_transcript(db, report, now):
     latest = None
     for reading in report.readings:
         at = reading.measured_at.timestamp()
-        if at > now or not reading.pool:
+        if at > now or not reading.pool or _matching_window(db, report, reading):
             continue
         if reading.window is None:
             if latest is None:
@@ -452,14 +481,6 @@ def backfill_transcript(db, report, now):
             _, window = _series_key(report.agent, latest, reading.pool, None, now)
             reading = replace(reading, window=window)
         series = (report.agent, report.login, reading.pool, reading.window)
-        if db.execute(
-            "SELECT 1 FROM quota_readings WHERE agent=? AND login IS ? AND pool=? AND window=? "
-            "AND first_measured_at = ? AND used_pct IS ? "
-            "UNION ALL SELECT 1 FROM quota_readings WHERE agent=? AND login IS ? AND pool=? AND window=? "
-            "AND last_measured_at = ? AND used_pct IS ? LIMIT 1",
-            (*series, at, reading.used_pct, *series, at, reading.used_pct),
-        ).fetchone():
-            continue
         db.execute(
             """INSERT INTO quota_readings (
                 agent, login, pool, window, plan_reported, plan_used, window_reported, window_minutes,
