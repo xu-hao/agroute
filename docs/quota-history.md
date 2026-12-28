@@ -23,18 +23,21 @@ the first measurement, and the Plus plan.
 | Minute | Evidence | Stored change |
 | --- | --- | --- |
 | 0 | The first report arrives in an empty store | Start a row with first and last measurement both at minute 0 |
-| 1 | The same quota with the reset 599 seconds later | Extend the row to minute 1 and keep its original reset time |
-| 2 | The same quota with the reset 600 seconds earlier than the original | Start a row with the earlier reset |
+| 1 | The same quota with the reset 60 seconds later | Extend the row to minute 1 and keep its original reset time |
+| 2 | The same quota with the reset 61 seconds earlier than the original | Start a row with the earlier reset |
 | 3 | The session window reports 270 minutes, and the full report omits the weekly window | Start a session row with the new length and a weekly row for the omission |
 | 4 | A full report names Pro and includes the weekly window again | Start session and weekly rows with the new plan |
 | 5 | Session usage drops from 10% to 9% | Start a session row with the new percentage |
 
-A reset shift of 599 seconds falls below the calibration tolerance of 600
-seconds. A shift of exactly 600 seconds starts a new row. Each comparison
-uses the reset time stored in the row. A series of small shifts can eventually
-differ enough from that anchor to start a row.
+A shift of 60 seconds in either direction matches a repeated reading. A
+shift of 61 seconds starts a new row. Repeated Codex readings can vary by
+up to 60 seconds, so history uses that inclusive limit. Each comparison
+uses the reset time stored in the row. A series of small shifts can
+eventually differ enough from that time to start a row. Calibration uses its
+own 600-second tolerance when matching credit intervals.
 
-A partial report leaves sibling windows alone. A manual set or clear records
+A partial report leaves sibling windows alone. A reported window with only
+an allowed or rejected status is present. A manual set or clear records
 its own source, even when a provider had reported the same values. Reports from
 other logins use separate series. Evidence dated after the command's clock
 cannot become a measurement. When a compressed run spans a clock rollback,
@@ -56,8 +59,9 @@ is discarded.
 The writer uses one short SQLite transaction for a batch. Concurrent writers
 can add distinct readings without replacing one another's rows. If SQLite
 cannot get a lock within its 10 ms busy timeout, that write may be lost.
-A damaged or unwritable database can leave a longer gap. The timeout bounds
-SQLite lock waits. Filesystem latency depends on the host.
+A damaged or unwritable database can leave a longer gap. A row with damaged
+values is ignored, allowing a later reading to start a new row. The timeout
+bounds SQLite lock waits. Filesystem latency depends on the host.
 
 One session series used 12 KiB after its first reading and 76 KiB after
 1,000 distinct readings. A further 1,000 equal readings kept the file at

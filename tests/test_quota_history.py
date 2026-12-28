@@ -2,6 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -46,20 +47,21 @@ def ingest(router, minutes, **kwargs):
 
 
 def test_repeat_reset_boundary_length_plan_and_window_changes(router):
+    earlier_reset = at(290, -61)
     ingest(router, 0)
-    ingest(router, 1, reset=at(290, 599))
-    ingest(router, 2, reset=at(280))
-    ingest(router, 3, reset=at(280), duration=270, weekly=False)
-    ingest(router, 4, reset=at(280), duration=270, plan="pro")
-    ingest(router, 5, reset=at(280), duration=270, plan="pro", pct=9)
+    ingest(router, 1, reset=at(290, 60))
+    ingest(router, 2, reset=earlier_reset)
+    ingest(router, 3, reset=earlier_reset, duration=270, weekly=False)
+    ingest(router, 4, reset=earlier_reset, duration=270, plan="pro")
+    ingest(router, 5, reset=earlier_reset, duration=270, plan="pro", pct=9)
     session = read_quota_history(router.config, agent="codex", login=None, pool="shared", window=SESSION)
     assert [(r["first_measured_at"], r["last_measured_at"]) for r in session] == [
         (at(0), at(1)), (at(2), at(2)), (at(3), at(3)), (at(4), at(4)), (at(5), at(5)),
     ]
     assert [(r["window_minutes"], r["used_pct"], r["reset_at"], r["plan_reported"]) for r in session] == [
-        (300, 10, at(290), "plus"), (300, 10, at(280), "plus"),
-        (270, 10, at(280), "plus"), (270, 10, at(280), "pro"),
-        (270, 9, at(280), "pro"),
+        (300, 10, at(290), "plus"), (300, 10, earlier_reset, "plus"),
+        (270, 10, earlier_reset, "plus"), (270, 10, earlier_reset, "pro"),
+        (270, 9, earlier_reset, "pro"),
     ]
     weekly = read_quota_history(router.config, window=WEEK)
     assert [(r["first_measured_at"], r["present"], r["used_pct"]) for r in weekly] == [
@@ -69,6 +71,67 @@ def test_repeat_reset_boundary_length_plan_and_window_changes(router):
     assert read_quota_history(router.config, window=SESSION, since=at(1, 1)) == session[1:]
     assert read_quota_history(router.config, agent="claude") == []
     assert read_quota_history(router.config, pool="sonnet") == []
+
+
+@pytest.mark.parametrize("direction", [-1, 1], ids=["earlier", "later"])
+def test_reset_jitter_uses_inclusive_sixty_seconds_from_stored_reset(router, direction):
+    ingest(router, 0)
+    ingest(router, 1, reset=at(290, direction * 60))
+    ingest(router, 2, reset=at(290, direction * 61))
+    assert [(r["reset_at"], r["first_measured_at"], r["last_measured_at"])
+            for r in read_quota_history(router.config, window=SESSION)] == [
+        (at(290), at(0), at(1)),
+        (at(290, direction * 61), at(2), at(2)),
+    ]
+
+
+@pytest.mark.parametrize("omit_first", [False, True], ids=["still-present", "returns"])
+@pytest.mark.parametrize("status", ["rejected", "allowed"])
+@pytest.mark.parametrize("source", ["ingest", "transcript"])
+def test_status_only_provider_window_is_present(router, omit_first, status, source):
+    transcript = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / "session" / "session.jsonl"
+
+    def report(minute, limits):
+        encoded = json.dumps({"timestamp": at(minute), "usage_report": {"rate_limits": {"limits": limits}}})
+        if source == "ingest":
+            router.usage_ingest("claude", encoded, now=at(minute))
+        else:
+            transcript.parent.mkdir(parents=True, exist_ok=True)
+            with transcript.open("a", encoding="utf-8") as stream:
+                stream.write(encoded + "\n")
+            router.usage_show("claude", now=at(minute))
+
+    weekly = {"kind": "weekly_all", "percent": 20, "resets_at": at(400)}
+    report(0, [{"kind": "five_hour", "percent": 10, "resets_at": at(290)}, weekly])
+    if omit_first:
+        report(1, [weekly])
+    report(2, [{"kind": "five_hour", "status": status}, {**weekly, "percent": 21}])
+    expected = [(at(0), True, 10, None)]
+    if omit_first:
+        expected.append((at(1), False, None, None))
+    expected.append((at(2), True, None, status == "rejected"))
+    assert [(r["first_measured_at"], r["present"], r["used_pct"], r["rate_limited"])
+            for r in read_quota_history(router.config, agent="claude", window=SESSION)] == expected
+
+
+@pytest.mark.parametrize("reset", [None, at(290)], ids=["status-only", "same-reset"])
+def test_manual_tier_throttle_and_release_remain_distinct(router, reset):
+    for minute, limited in enumerate((True, False)):
+        router.usage_set("claude", tier="opus-5h", rate_limited=limited, tier_reset_at=reset, now=at(minute))
+    assert [(r["source"], r["rate_limited"], r["reset_at"])
+            for r in read_quota_history(router.config, agent="claude", pool="opus", window=SESSION)] == [
+        ("set", True, reset), ("set", False, reset),
+    ]
+
+
+def test_identical_ingest_set_ingest_preserve_manual_provenance(router):
+    report = "5h: 10% used"
+    router.usage_ingest("codex", report, now=at(0))
+    router.usage_set("codex", session_used_pct=10, now=at(1))
+    router.usage_ingest("codex", report, now=at(2))
+    rows = read_quota_history(router.config)
+    assert [r["source"] for r in rows] == ["ingest", "set", "ingest"]
+    assert [r["first_measured_at"] for r in rows] == [at(0), at(1), at(2)]
 
 
 def test_partial_report_leaves_the_unreported_window_alone(router):
@@ -262,6 +325,179 @@ def test_unknown_schema_version_leaves_database_intact(router):
     assert [r["used_pct"] for r in read_quota_history(router.config, window=SESSION)] == [10]
 
 
+def test_missing_history_column_does_not_break_commands(router):
+    ingest(router, 0)
+    with sqlite3.connect(quota_history_path(router.config)) as db:
+        db.execute("ALTER TABLE quota_readings RENAME COLUMN window_reported TO unusable_field")
+    assert read_quota_history(router.config) == []
+    observed = router.usage_set("codex", session_used_pct=15, now=at(1))
+    assert observed["usage"][SESSION]["used_pct"] == 15
+
+
+@pytest.mark.parametrize(("column", "bad_value"), [
+    ("id", -1), ("last_measured_at", "bad"), ("first_measured_at", -1e300), ("reset_at", "bad"),
+    ("used_pct", 101), ("window_minutes", -1), ("present", 2), ("rate_limited", "bad"), ("latest", 2),
+    ("agent", b"codex"), ("login", "account@example.invalid"), ("pool", "/private/path"), ("window", "unknown"),
+    ("plan_reported", b"bad"), ("plan_used", "/private/path"), ("source", "unknown"), ("window_reported", "/not/a/label"),
+    ("plan_reported", b"\xff"),
+])
+@pytest.mark.parametrize("operation", ["read", "write"])
+def test_bad_history_values_are_ignored_and_later_readings_survive(router, column, bad_value, operation):
+    ingest(router, 0)
+    with sqlite3.connect(quota_history_path(router.config)) as db:
+        value_sql = "CAST(? AS TEXT)" if bad_value == b"\xff" else "?"
+        db.execute(f"UPDATE quota_readings SET {column} = {value_sql} WHERE window = ?", (bad_value, SESSION))
+    if operation == "read":
+        assert [r["window"] for r in read_quota_history(router.config)] == [WEEK]
+    ingest(router, 1, pct=15)
+    assert [(r["window"], r["used_pct"]) for r in read_quota_history(router.config)] == [
+        (WEEK, 20), (SESSION, 15),
+    ]
+
+
+def test_history_without_write_permission_keeps_usage_working(router):
+    ingest(router, 0)
+    path = quota_history_path(router.config)
+    original_mode = path.stat().st_mode
+    path.chmod(0o444)
+    try:
+        if os.access(path, os.W_OK):
+            pytest.skip("the test process can write read-only files")
+        observed = router.usage_set("codex", session_used_pct=15, now=at(1))
+        assert observed["usage"][SESSION]["used_pct"] == 15
+        assert [r["used_pct"] for r in read_quota_history(router.config, window=SESSION)] == [10]
+    finally:
+        path.chmod(original_mode)
+    ingest(router, 2, pct=16)
+    assert [r["used_pct"] for r in read_quota_history(router.config, window=SESSION)] == [10, 16]
+
+
+def test_concurrent_processes_keep_both_complete_history_writes(router):
+    ingest(router, 0)
+    code = (
+        "from agroute import Router\n"
+        "import json, sys\n"
+        "router = Router()\n"
+        "print('ready', flush=True)\n"
+        "input()\n"
+        "p = int(sys.argv[1])\n"
+        "router.usage_ingest('codex', json.dumps({'session_5h': {'used_pct': p},\n"
+        "    'weekly_7d': {'used_pct': p + 20}}), now=sys.argv[2])\n"
+    )
+    writers = []
+    try:
+        # Start both ingests together. The repository usage lock orders the
+        # state changes, and both batches must survive in the shared history.
+        for pct in (12, 13):
+            writers.append(subprocess.Popen(
+                [sys.executable, "-c", code, str(pct), at(1)],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+            ))
+        for writer in writers:
+            assert writer.stdout.readline().strip() == "ready"
+        for writer in writers:
+            writer.stdin.write("\n")
+            writer.stdin.flush()
+        for writer in writers:
+            _, err = writer.communicate(timeout=10)
+            assert writer.returncode == 0, err
+    finally:
+        for writer in writers:
+            if writer.poll() is None:
+                writer.kill()
+            writer.communicate()
+    rows = read_quota_history(router.config, since=at(1))
+    assert sorted((r["window"], r["used_pct"]) for r in rows) == [
+        (SESSION, 12), (SESSION, 13), (WEEK, 32), (WEEK, 33),
+    ]
+
+
+@pytest.mark.parametrize("fault", ["locked", "damaged-value", "damaged-file"])
+@pytest.mark.parametrize("operation", ["probe", "hook", "plan"])
+def test_history_faults_do_not_block_probe_hook_or_plan(router, monkeypatch, tmp_path, fault, operation):
+    from agroute import quota_history, usage
+    from agroute.cli import main
+    from test_pre_plan_hook_and_meta import plan, setup_router
+
+    if operation == "plan":
+        router = setup_router(Path.cwd(), "print('{}')")
+    path = quota_history_path(router.config)
+    elapsed_writes = []
+    original_record = usage.record_quota_history
+
+    def timed_record(config, reports, now):
+        if not reports:
+            return original_record(config, reports, now)
+        start = time.monotonic()
+        try:
+            return original_record(config, reports, now)
+        finally:
+            elapsed_writes.append(time.monotonic() - start)
+
+    monkeypatch.setattr(usage, "record_quota_history", timed_record)
+    router.usage_ingest("codex", '{"session_5h":{"used_pct":9}}', now=at(0, -1))
+    elapsed_writes.clear()
+    router.usage_ingest("codex", '{"session_5h":{"used_pct":10}}', now=at(0))
+    (healthy_write,) = elapsed_writes
+    elapsed_writes.clear()
+
+    def run_hook():
+        env_file = tmp_path / "hook.env"
+        env_file.write_text("")
+        monkeypatch.setenv("CLAUDE_ENV_FILE", str(env_file))
+        monkeypatch.setattr(sys, "stdin", io.StringIO('{"session_id":"test-history-hook"}'))
+        start = time.monotonic()
+        assert main(["hook", "session-start", "--host", "claude"]) == 0
+        elapsed = time.monotonic() - start
+        assert env_file.read_text() == "export AGROUTE_SESSION_ID=test-history-hook\n"
+        return elapsed
+
+    healthy_hook = run_hook() if operation == "hook" else None
+    locker = None
+    if fault == "locked":
+        locker = subprocess.Popen(
+            [sys.executable, "-c",
+             "import sqlite3, sys; db = sqlite3.connect(sys.argv[1]); "
+             "db.execute('BEGIN EXCLUSIVE'); print('locked', flush=True); input()", str(path)],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        )
+    elif fault == "damaged-value":
+        with sqlite3.connect(path) as db:
+            db.execute("UPDATE quota_readings SET last_measured_at = 'bad'")
+    else:
+        path.write_bytes(b"unrecognized database")
+
+    try:
+        if locker is not None:
+            assert locker.stdout.readline().strip() == "locked"
+        if operation == "probe":
+            result = router.usage_probe("codex", now=at(1))
+            assert result["probed"]["codex"]["probe"]["succeeded_at"] == at(1)
+        elif operation == "plan":
+            assert plan(router)["route_id"]
+        else:
+            assert run_hook() < healthy_hook + 2 * quota_history._BUSY_SECONDS
+    finally:
+        if locker is not None:
+            try:
+                locker.communicate("\n", timeout=5)
+            except subprocess.TimeoutExpired:
+                locker.kill()
+                locker.communicate()
+                raise
+    if operation == "hook":
+        assert not elapsed_writes
+    else:
+        assert elapsed_writes
+        # Measure only the history work. Leave two busy-timeout intervals of
+        # headroom for scheduling. Recovering from a damaged row also pays
+        # the normal cost of committing a successful write to disk.
+        disk_write = healthy_write if fault == "damaged-value" else 0
+        assert sum(elapsed_writes) < disk_write + quota_history._BUSY_SECONDS * (len(elapsed_writes) + 2)
+        if fault == "damaged-value":
+            assert any(r["source"] == "probe" for r in read_quota_history(router.config, agent="codex"))
+
+
 @pytest.mark.parametrize("fault", ["damaged", "directory", "fifo"])
 def test_bad_history_store_does_not_break_usage(router, fault):
     path = quota_history_path(router.config)
@@ -287,10 +523,8 @@ def test_locked_history_skips_record_and_resumes_after_release(router):
     )
     try:
         assert locker.stdout.readline().strip() == "locked"
-        start = time.monotonic()
         result = router.usage_set("codex", session_used_pct=12, now=at(1))
         assert result["usage"]["session_5h"]["used_pct"] == 12
-        assert time.monotonic() - start < 1
     finally:
         locker.communicate("\n", timeout=5)
     assert [r["used_pct"] for r in read_quota_history(router.config, window=SESSION)] == [10]

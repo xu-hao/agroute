@@ -1,8 +1,10 @@
 """Best-effort history of accepted subscription quota readings."""
 
-import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import math
+import re
+import sqlite3
 
 from .files import shared_spool_dir
 from .route_store import _is_non_regular_file, open_sqlite_readonly
@@ -10,10 +12,19 @@ from .source_reads import connect_db
 from .validation import AgRouteError, format_timestamp, parse_timestamp, text
 
 SCHEMA_VERSION = 1
-RESET_JITTER_TOLERANCE_SECONDS = 600.0
+RESET_JITTER_TOLERANCE_SECONDS = 60.0
 _BUSY_SECONDS = 0.010
 _MANUAL = frozenset({"set", "clear"})
+_SOURCES = _MANUAL | {"probe", "transcript", "status_line", "ingest"}
+_WINDOWS = ("session_5h", "weekly_7d")
+_LOGIN = re.compile(r"[0-9a-f]{12}")
+_MIN_EPOCH = datetime.min.replace(tzinfo=timezone.utc).timestamp()
+_END_EPOCH = datetime.max.replace(tzinfo=timezone.utc).timestamp()
 
+_READING_COLUMNS = """
+id, agent, login, plan_reported, plan_used, pool, window, window_reported, window_minutes, used_pct, reset_at,
+first_measured_at, last_measured_at, source, present, rate_limited, latest
+"""
 _SCHEMA = """
 CREATE TABLE quota_readings (
     id INTEGER PRIMARY KEY,
@@ -93,7 +104,41 @@ def _epoch(value):
 def _same_reset(previous, reset):
     if previous is None or reset is None:
         return previous == reset
-    return abs(previous - reset) < RESET_JITTER_TOLERANCE_SECONDS
+    return abs(previous - reset) <= RESET_JITTER_TOLERANCE_SECONDS
+
+
+def _valid_time(value):
+    return type(value) in (int, float) and _MIN_EPOCH <= value < _END_EPOCH
+
+
+def _valid_row(row):
+    """Validate SQLite values before a row can participate in history."""
+    login, pool, window = row["login"], row["pool"], row["window"]
+    first, last, reset = row["first_measured_at"], row["last_measured_at"], row["reset_at"]
+    minutes, pct = row["window_minutes"], row["used_pct"]
+    return (
+        type(row["id"]) is int and row["id"] > 0
+        and quota_history_label(row["agent"]) is not None
+        and (login is None or isinstance(login, str) and _LOGIN.fullmatch(login) is not None)
+        and all(value is None or quota_history_label(value) is not None
+                for value in (row["plan_reported"], row["plan_used"], pool, row["window_reported"]))
+        and (window is None and pool is None or window in _WINDOWS and pool is not None)
+        and (minutes is None or type(minutes) in (int, float) and math.isfinite(minutes) and minutes > 0)
+        and (pct is None or type(pct) in (int, float) and 0 <= pct <= 100)
+        and (reset is None or _valid_time(reset))
+        and _valid_time(first) and _valid_time(last) and first <= last
+        and row["source"] in _SOURCES
+        and row["present"] in (None, 0, 1)
+        and row["rate_limited"] in (None, 0, 1)
+        and row["latest"] in (0, 1)
+    )
+
+
+def _history_rows(db, query, params):
+    db.row_factory = sqlite3.Row
+    # A malformed TEXT value must not abort iteration before we can skip its row.
+    db.text_factory = lambda value: value.decode("utf-8", errors="surrogateescape")
+    return (row for row in db.execute(query, params) if _valid_row(row))
 
 
 def _record(db, report, reading, previous, now):
@@ -139,8 +184,8 @@ def _record(db, report, reading, previous, now):
 def _latest_rows(db, report):
     return {
         (row["pool"], row["window"]): row
-        for row in db.execute(
-            "SELECT * FROM quota_readings WHERE latest = 1 AND agent = ? AND login IS ?",
+        for row in _history_rows(
+            db, f"SELECT {_READING_COLUMNS} FROM quota_readings WHERE latest = 1 AND agent = ? AND login IS ? ORDER BY id",
             (report.agent, report.login),
         )
     }
@@ -182,7 +227,6 @@ def record_quota_history(config, reports, now_dt):
             return
         path.parent.mkdir(parents=True, exist_ok=True)
         with connect_db(path, timeout=_BUSY_SECONDS, isolation_level=None) as db:
-            db.row_factory = sqlite3.Row
             db.execute("BEGIN IMMEDIATE")
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version == 0:
@@ -223,11 +267,10 @@ def read_quota_history(config, *, agent=None, login=..., pool=None, window=None,
         with open_sqlite_readonly(path, timeout=_BUSY_SECONDS) as db:
             if db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
                 return []
-            db.row_factory = sqlite3.Row
-            rows = db.execute(
-                "SELECT * FROM quota_readings WHERE " + " AND ".join(clauses) + " ORDER BY first_measured_at, id",
-                params,
-            ).fetchall()
+            rows = list(_history_rows(
+                db, f"SELECT {_READING_COLUMNS} FROM quota_readings WHERE "
+                + " AND ".join(clauses) + " ORDER BY first_measured_at, id", params,
+            ))
     except (OSError, AgRouteError):
         return []
     result = []

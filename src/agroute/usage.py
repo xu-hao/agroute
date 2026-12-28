@@ -55,7 +55,9 @@ AUTOMATIC_CHECK_MAX_SECONDS = 1800.0
 # Patch marker: the report covers every quota window the agent currently has.
 COMPLETE_REPORT = "complete_report"
 _HISTORY_COMPLETE = "_history_complete"
-_HISTORY_WINDOW_FIELDS = ("window_minutes", "_history_source", "_history_pool", "_history_window")
+_HISTORY_WINDOW_FIELDS = (
+    "window_minutes", "_history_source", "_history_pool", "_history_window", "_history_status_reset_at",
+)
 # `plan_reported_at` is stored as this scope without evidence, because an older release refuses a new key.
 PLAN_REPORT = "plan-report"
 # `seen_until` is stored in the same way: evidence dated up to this future time was known to the last good probe.
@@ -1271,9 +1273,7 @@ def _quota_history_windows(name, windows):
         pool = quota_history_label(win.get("_history_pool", pool))
         if pool is None:
             continue
-        if win.get("status") == "invalid" or (
-            win.get("used_pct") is None and win.get("reset_at") is None and minutes is None
-        ):
+        if win.get("status") == "invalid" or (not _window_has_evidence(win) and minutes is None):
             continue
         yield pool, window, win, minutes
 
@@ -1298,13 +1298,19 @@ def _quota_history_report(config, name, state, patch, accepted, source, now_dt):
     )
     readings = {}
     for pool, window, win, minutes in _quota_history_windows(name, accepted):
-        clock = (win.get("measured_at") if win.get("used_pct") is not None else None) or win.get("observed_at")
+        # A Claude allowance can carry forward the old counter for routing.
+        # The new reading only reports availability and an optional reset.
+        used_pct = None if "_history_status_reset_at" in win else win.get("used_pct")
+        reset_at = win.get("_history_status_reset_at", win.get("reset_at"))
+        status = win.get("status")
+        clock = (win.get("measured_at") if used_pct is not None else None) or win.get("observed_at")
         if not clock or clock == EPOCH_TIMESTAMP or _future_keys(win, now_dt):
             continue
         measured = parse_timestamp(clock)
         readings[pool, window] = QuotaReading(
-            pool, window, measured, minutes, win.get("used_pct"), win.get("reset_at"),
+            pool, window, measured, minutes, used_pct, reset_at,
             source="status_line" if source == "ingest" and win.get("_history_source") == "status_line" else None,
+            rate_limited=(status == "rejected") if status in ("rejected", "allowed") else None,
             window_reported=quota_history_label(win.get("_history_window")),
         )
     report_clock = _latest(patch.get("updated_at"), plan_at, _window_time(patch))
@@ -3434,6 +3440,8 @@ def _claude_evidence(item, timestamp=None, event_id=None):
         win["status"] = "rejected"
     elif status in ("allowed", "accepted"):
         win["status"] = "allowed"
+        if win["used_pct"] is None:
+            win["_history_status_reset_at"] = win["reset_at"]
     elif win["used_pct"] is not None:
         win["status"] = "reported"
     if timestamp is not None:

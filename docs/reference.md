@@ -659,10 +659,14 @@ text. It also accepts free plans and pools without credit amounts.
 
 The series is the agent, login, pool, and window (`session_5h` or `weekly_7d`).
 `present = false` records an omission from a complete report or a manual clear.
+A named window with an allowed or rejected status is present even when it has no
+counter. The row records its `rate_limited` value, including a tier status set
+by hand.
 Account-level facts, such as a free-plan report with no windows or a manual cooldown,
 have a null pool, window, and presence flag. A repeat in the same series extends only
-the last measurement time. Percent, presence, window label and length, both plans, and manual
-provenance must match. Reset times less than 600 seconds apart match, as in calibration.
+the last measurement time. Percent, presence, rate-limit status, window label and
+length, both plans, and manual provenance must match. Reset times match within
+60 seconds inclusive, measured from the reset time stored in the row.
 The row keeps the first reading's reset time and source. A partial report supplies no
 evidence that a window disappeared.
 
@@ -675,7 +679,8 @@ row starts before the current time and ends after it, the reader exposes the fir
 measurement as the last confirmed time.
 
 Writes are best effort. A transaction uses a 10 ms SQLite busy timeout and skips an
-unavailable, locked, or damaged database. Rows are never deleted automatically.
+unavailable, locked, or damaged database. Damaged rows are ignored when reading
+and appending. Rows are never deleted automatically.
 In a measurement with one agent, default login, and pool, the database used
 12 KiB for one reading, 76 KiB for 1,000 distinct readings, and stayed at 76 KiB
 after another 1,000 repeats. Rows with longer identifiers can use more space.
