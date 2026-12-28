@@ -522,6 +522,10 @@ def test_codex_weekly_only_probe_retires_old_session(tmp_path, monkeypatch, boun
     {},
     {"secondary": {}},
     {"primary": {"windowDurationMins": 10080}, "secondary": None},
+    {"primary": {"windowDurationMins": 10080, "usedPercent": 2, "used_pct": None}, "secondary": None},
+    {"primary": {"windowDurationMins": 10080, "usedPercent": 2, "used_percent": 4}, "secondary": None},
+    {"primary": {"windowDurationMins": 10080, "usedPercent": 2, "window_minutes": 1440}, "secondary": None},
+    {"primary": {"windowDurationMins": 10080, "usedPercent": 2}, "secondary": None, "weekly_7d": {}},
     {"primary": {"usedPercent": 100, "windowDurationMins": 300},
      "secondary": {"usedPercent": 2, "windowDurationMins": 10080}},
 ])

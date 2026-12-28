@@ -940,7 +940,7 @@ A Codex account response with a boolean `ordinaryUsageAllowed`, a measured
 shared five-hour counter. `session_5h` records `status = "reported"` with the
 observation time and null percentage and reset. This records an absent window. An older session log cannot
 restore it. A newer session measurement can. An omitted secondary field,
-a missing percentage or a report containing a session window keeps the usual
+a missing or conflicting measurement or a report with a session window keeps the usual
 per-window merge. Model-specific tiers retain their own clocks.
 
 ### Claude availability evidence and freshness

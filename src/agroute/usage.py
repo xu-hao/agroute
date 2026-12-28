@@ -2903,15 +2903,21 @@ def _extract_window_dict(obj, where):
     return result
 
 
-def _codex_weekly_only(limits):
+def _codex_weekly_only(limits, weekly):
     """A measured weekly primary and an explicitly empty secondary describe the shared windows."""
-    if not isinstance(limits, dict):
+    if not isinstance(limits, dict) or weekly.get("used_pct") is None:
         return False
     primary = limits.get("primary")
     return (
         isinstance(primary, dict)
         and primary.get("windowDurationMins") == 10080
-        and primary.get("usedPercent") is not None
+        and primary.get("usedPercent") == weekly["used_pct"]
+        # A mixed or contradictory report is only a partial update.
+        and primary.keys().isdisjoint({
+            "window_minutes", "used_pct", "used_percent", "percent",
+            "remaining_pct", "remaining_percent", "remaining_fraction", "utilization",
+        })
+        and "weekly_7d" not in limits
         and "secondary" in limits and limits["secondary"] is None
     )
 
@@ -3772,7 +3778,8 @@ def _parse_json_object(obj, patch, *, agent=None, now_dt=None):
             patch["availability"] = _codex_availability(not allowed)
             changed = True
             shared = by_id.get("codex") if isinstance(by_id, dict) else None
-            if "session_5h" not in patch and (_codex_weekly_only(limits) or _codex_weekly_only(shared)):
+            weekly = patch.get("weekly_7d", {})
+            if "session_5h" not in patch and any(_codex_weekly_only(account, weekly) for account in (limits, shared)):
                 # Date the explicit absence so an older rollout cannot put
                 # the retired session back after the account probe.
                 patch["session_5h"] = {**_empty_window(), "status": "reported"}
