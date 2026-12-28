@@ -941,7 +941,9 @@ shared five-hour counter. `session_5h` records `status = "reported"` with the
 observation time and null percentage and reset. This records an absent window. An older session log cannot
 restore it. A newer session measurement can. An omitted secondary field,
 a missing or conflicting measurement or a report with a session window keeps the usual
-per-window merge. Model-specific tiers retain their own clocks.
+per-window merge. When the response also names `rateLimitsByLimitId.codex`,
+both representations must agree on the weekly-only report. Model-specific
+tiers retain their own clocks.
 
 ### Claude availability evidence and freshness
 

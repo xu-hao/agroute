@@ -3777,9 +3777,11 @@ def _parse_json_object(obj, patch, *, agent=None, now_dt=None):
         if agent == "codex" and isinstance(allowed, bool) and isinstance(limits, dict):
             patch["availability"] = _codex_availability(not allowed)
             changed = True
-            shared = by_id.get("codex") if isinstance(by_id, dict) else None
+            accounts = [limits]
+            if isinstance(by_id, dict) and "codex" in by_id:
+                accounts.append(by_id["codex"])
             weekly = patch.get("weekly_7d", {})
-            if "session_5h" not in patch and any(_codex_weekly_only(account, weekly) for account in (limits, shared)):
+            if "session_5h" not in patch and all(_codex_weekly_only(account, weekly) for account in accounts):
                 # Date the explicit absence so an older rollout cannot put
                 # the retired session back after the account probe.
                 patch["session_5h"] = {**_empty_window(), "status": "reported"}
