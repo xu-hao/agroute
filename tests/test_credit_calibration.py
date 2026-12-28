@@ -805,11 +805,17 @@ def test_unknown_interval_coverage_advances_without_learning(tmp_path, monkeypat
     end = "2026-12-12T12:08:00Z"
     if problem in ("stale", "replay"):
         # Replaying the same command clock must not reuse an older complete sweep.
+        from agroute.quota_history import quota_history_path
+        from agroute.source_reads import connect_db
+
         stamp = datetime.fromisoformat(end) if problem == "replay" else None
-        list(token_ledger.scan_tokens(router.config, now=stamp))
+        assert list(token_ledger.scan_tokens(router.config, now=stamp))
         write_token_credit("2026-12-12T12:06:00Z", 1)
-        monkeypatch.setattr(token_ledger, "scan_tokens", lambda config, **kwargs: iter(()))
-    if problem == "right":
+        with connect_db(quota_history_path(router.config), isolation_level=None) as db:
+            db.execute("BEGIN IMMEDIATE")
+            router.usage_set("codex", session_used_pct=15, now=end)
+            assert token_ledger.token_progress(router.config, agent="codex")["status"] == "complete"
+    elif problem == "right":
         # The sweep completes after the later response. It is the reading that splits a slice.
         report = {"timestamp": end, "type": "event_msg", "payload": {
             "type": "token_count", "rate_limits": {"primary": {"used_percent": 15}},
