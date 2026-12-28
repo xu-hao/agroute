@@ -312,6 +312,11 @@ side of a reading. Here are three successive decisions on a Codex session pool.
 | 12:10 to 12:15 | 12:10 and 12:11 together | Skip. Preserve the previous match. |
 
 A single unread line can hide spend at any time and invalidate a whole sweep.
+For example, suppose a scan finds 100,000 output tokens for a planned
+Codex response and a symbolic link to a second transcript. The scanner
+leaves the link alone. The first response covers the planned 1 USD, but
+the second session's cost is unknown, so calibration skips the interval.
+A malformed speed or service tier also leaves the price uncertain.
 A fresh complete sweep can qualify the next clean interval. Persistent unread
 history can prevent learning indefinitely. Deleted histories, off-machine use,
 late appends and login directories shared by different accounts can still

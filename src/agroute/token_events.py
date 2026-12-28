@@ -6,8 +6,8 @@ import hashlib
 import json
 import re
 
-from .usage import _apply_rate_limits_dict, _patch_windows, _quota_history_report
-from .validation import format_timestamp, parse_timestamp
+from .usage import _parse_json_objects, _patch_windows, _quota_history_report
+from .validation import parse_timestamp
 
 
 @dataclass(frozen=True)
@@ -37,7 +37,7 @@ def _count(row, key, default=None):
     return value
 
 
-def _claude(event, now):
+def _claude(event, now, field):
     message = event["message"]
     if message.get("type") == "error" or message.get("model") == "<synthetic>":
         return
@@ -54,9 +54,9 @@ def _claude(event, now):
     if other < 0:
         raise ValueError("cache creation")
     return Response(
-        digest(identity), _event_time(event, now).timestamp(), label(message.get("model")),
-        label(usage.get("speed") or message.get("speed") or event.get("speed")),
-        label(usage.get("service_tier") or message.get("service_tier") or event.get("service_tier")),
+        digest(identity), _event_time(event, now).timestamp(), field("model", message),
+        field("speed", usage, message, event),
+        field("service_tier", usage, message, event),
         (_count(usage, "input_tokens"), _count(usage, "output_tokens"),
          _count(usage, "cache_read_input_tokens", 0), other, short, long),
     )
@@ -70,7 +70,7 @@ def _codex_counts(row):
     return fresh, _count(row, "output_tokens"), cached
 
 
-def _codex(payload, info, when, context, seen, repeats):
+def _codex(payload, info, when, context, seen, repeats, field):
     total = info.get("total_token_usage")
     last = info.get("last_token_usage")
     current = _codex_counts(total) if total else None
@@ -111,10 +111,8 @@ def _codex(payload, info, when, context, seen, repeats):
     if not any(counts):
         return
 
-    def field(name):
-        return label(info.get(name) or payload.get(name) or (last or {}).get(name)) or context.get(name)
-
-    return Response(key, stamp, field("model"), field("speed"), field("service_tier"),
+    sources = (info, payload, last or {}, context)
+    return Response(key, stamp, field("model", *sources), field("speed", *sources), field("service_tier", *sources),
                     (*counts, 0, 0, 0), inferred=explicit is None)
 
 
@@ -141,42 +139,60 @@ def parse_line(config, agent, raw, context, now, seen, repeats):
     """Return (response, quota report, unread). Independent evidence survives a bad sibling."""
     report = response = None
     unread = 0
+
+    def field(name, *sources):
+        nonlocal unread
+        for source in sources:
+            value = source.get(name)
+            if value is not None:
+                parsed = label(value)
+                if parsed is None:
+                    # Retain valid counts, but never substitute a default for damaged evidence.
+                    unread = 1
+                return parsed
+
     try:
         event = json.loads(raw.decode("utf-8"))
         if agent == "claude":
             if event.get("type") == "assistant":
-                response = _claude(event, now)
+                response = _claude(event, now, field)
         elif event.get("type") in ("turn_context", "session_meta"):
             if "timestamp" in event:
                 _event_time(event, now)
             payload = event["payload"]
-            for field in ("model", "speed", "service_tier"):
+            for name in ("model", "speed", "service_tier"):
+                value = field(name, payload)
                 if event["type"] == "session_meta":
-                    context["session_" + field] = label(payload.get(field))
-                context[field] = label(payload[field]) if field in payload else context.get("session_" + field)
+                    context["session_" + name] = value
+                context[name] = value if name in payload else context.get("session_" + name)
         else:
             payload = event.get("payload", {})
             info = payload.get("info") or {}
-            limits = payload.get("rate_limits") or info.get("rate_limits") or event.get("rate_limits")
+            limits = event.get("rate_limits")
+            payload_limits = payload.get("rate_limits")
+            info_limits = info.get("rate_limits") if isinstance(info, dict) else None
             tokens = payload.get("type") == "token_count" and info
-            if limits or tokens:
+            has_limits = limits or payload_limits or info_limits
+            if has_limits or tokens:
                 when = _event_time(event, now)
-                if limits:
+                if has_limits:
                     try:
+                        # Share discovery's clock and pool rules, without sending transcript
+                        # content through parsers for other kinds of usage evidence.
+                        quota = {"timestamp": event["timestamp"], "rate_limits": limits,
+                                 "payload": {"rate_limits": payload_limits, "info": {"rate_limits": info_limits}}}
+                        if any(item and not isinstance(item, dict) for item in (limits, payload_limits, info_limits)):
+                            unread = 1
                         patch = {}
-                        if _apply_rate_limits_dict(limits, patch):
-                            stamp = format_timestamp(when)
-                            windows = dict(_patch_windows(patch, include_history=True))
-                            for win in windows.values():
-                                win["measured_at"] = win["observed_at"] = stamp
-                            patch["updated_at"] = stamp
+                        if _parse_json_objects([quota], patch):
+                            windows = dict(_patch_windows(patch))
                             report = _quota_history_report(config, "codex", patch, patch, windows,
                                                            "transcript", now)
                     except _INVALID:
                         report = None
                         unread = 1
                 if tokens:
-                    response = _codex(payload, info, when, context, seen, repeats)
+                    response = _codex(payload, info, when, context, seen, repeats, field)
     except _INVALID:
         unread = 1
     return response, report, unread

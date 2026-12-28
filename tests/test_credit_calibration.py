@@ -769,7 +769,8 @@ def _session_pool(router):
 
 
 @pytest.mark.parametrize("problem", ["missing", "partial", "unread", "overlap", "short", "left", "right",
-                                     "unpriced", "no-model", "priority", "fast", "stale", "replay", "login"])
+                                     "unpriced", "no-model", "priority", "fast", "bad-tier", "bad-speed",
+                                     "linked-root", "linked-dir", "linked-file", "stale", "replay", "login"])
 def test_unknown_interval_coverage_advances_without_learning(tmp_path, monkeypatch, problem):
     from agroute import token_ledger
 
@@ -797,18 +798,34 @@ def test_unknown_interval_coverage_advances_without_learning(tmp_path, monkeypat
             return enumerate_files(root, failed)
 
         monkeypatch.setattr(token_ledger, "_files", concurrent_scan)
+    if problem.startswith("linked-"):
+        # A second response lives behind a link outside the transcript roots.
+        target = tmp_path / "outside"
+        target.mkdir()
+        record = target / "unplanned.jsonl"
+        record.write_bytes(path.read_bytes().replace(b"12:04:", b"12:06:"))
+        if problem == "linked-root":
+            (path.parent.parent / "archived_sessions").symlink_to(target, target_is_directory=True)
+        elif problem == "linked-dir":
+            (path.parent / "other").symlink_to(target, target_is_directory=True)
+        else:
+            (path.parent / record.name).symlink_to(record)
     if problem in ("partial", "unread"):
         with path.open("ab") as stream:
             stream.write(b"{" if problem == "partial" else b"bad\n")
     if problem in ("left", "right"):
         minute = "02" if problem == "left" else "09"
         write_token_credit(f"2026-12-12T12:{minute}:00Z", 1.0)
-    if problem in ("unpriced", "no-model", "priority", "fast"):
+    if problem in ("unpriced", "no-model", "priority", "fast", "bad-tier", "bad-speed"):
         info = {"model": "gpt-6.1-sol", "last_token_usage": {"input_tokens": 1, "output_tokens": 2}}
         if problem == "unpriced":
             info["model"] = "not-priced"
         elif problem == "no-model":
             del info["model"]
+        elif problem == "bad-tier":
+            info["service_tier"] = "priority "
+        elif problem == "bad-speed":
+            info["speed"] = "fast "
         elif problem == "priority":
             info["service_tier"] = "priority"
         else:
@@ -837,6 +854,9 @@ def test_unknown_interval_coverage_advances_without_learning(tmp_path, monkeypat
         assert token_ledger.token_progress(router.config, agent="codex")["status"] == "complete"
     else:
         router.usage_set("codex", session_used_pct=15, now=end)
+    if problem.startswith("linked-"):
+        rows = token_ledger.read_token_slices(router.config, agent="codex")
+        assert sum(row["output"] for row in rows) == 100_000
     if problem == "overlap":
         progress, rows = token_ledger.read_token_snapshot(router.config, agent="codex")
         assert len(rows) == 1

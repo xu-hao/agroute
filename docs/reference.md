@@ -773,12 +773,15 @@ Antigravity has no supported all-session history source and reports
 `not measured`. See the [local token ledger report](token-ledger.md) for
 the evidence, category arithmetic and limitations.
 
-The ledger adds optional tables to the same version 1 quota history database,
+If the scan is the first writer in a project state directory, it establishes
+the usual project identity before scanning. Shared spool scans require no
+project claim. The ledger adds optional tables to the version 1 quota history database,
 with the same spool selection, busy timeout and best-effort writes. It retains
 counts across deletion, digests of file and response identities, positions,
 validated model and tier labels, counter state and scan progress. It stores
 no prompt, response text, paths, project names or prices. Historical Codex
-measurements use the event time and `transcript` source. This import can add
+measurements use the `transcript` source and each window's own measurement
+or observation time, falling back to the event time. This import can add
 older rows without advancing live history, inferring removals or calibrating
 credit. Repeated files do not add the same observation again. When Codex
 copies disagree on how much a changed total added, the ledger prefers a
@@ -806,7 +809,8 @@ The Python functions in `agroute.token_ledger` accept a router's `config`.
   `not measured`, `scanning`, `complete`, `incomplete` or `unavailable`.
   Where available, `sweep_at` is the UTC time before inventory (the earliest
   for multiple logins), `bytes_read` and `bytes_total` refer to surviving files,
-  `unread` counts unread lines, `files_unreadable` counts filesystem errors,
+  `unread` counts lines with invalid data including malformed labels,
+  `files_unreadable` counts filesystem errors, skipped links and nonregular JSONL files,
   and `first_at` and `last_at` bound retained responses.
 - `read_token_snapshot(config, *, agent, login=None, since=None, until=None)`
   returns progress and a list of slices in one SQLite read transaction.

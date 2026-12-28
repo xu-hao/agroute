@@ -435,10 +435,22 @@ def record_quota_history(config, reports, now_dt):
 
 def backfill_transcript(db, report, now):
     """Insert dated evidence without changing the live comparison state or inferring removals."""
+    latest = None
     for reading in report.readings:
         at = reading.measured_at.timestamp()
-        if at > now or not reading.window:
+        if at > now or not reading.pool:
             continue
+        if reading.window is None:
+            if latest is None:
+                # The ledger compares cursor tuples after every batch. History
+                # reads install sqlite3.Row, so restore the ledger's factories.
+                factories = db.row_factory, db.text_factory
+                try:
+                    latest = _latest_rows(db, report)
+                finally:
+                    db.row_factory, db.text_factory = factories
+            _, window = _series_key(report.agent, latest, reading.pool, None, now)
+            reading = replace(reading, window=window)
         series = (report.agent, report.login, reading.pool, reading.window)
         if db.execute(
             "SELECT 1 FROM quota_readings WHERE agent=? AND login IS ? AND pool=? AND window=? "
