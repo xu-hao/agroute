@@ -1258,6 +1258,8 @@ def _quota_history_windows(name, windows):
                 minutes = None
         if key in ("session_5h", "weekly_7d"):
             pool, window = ("gemini" if name == "agy" else "shared"), key
+        elif key.startswith("_history_tiers."):
+            _, window, pool = key.split(".", 2)
         elif key.startswith("tiers."):
             pool = key.removeprefix("tiers.")
             if pool.endswith("-5h"):
@@ -1328,15 +1330,15 @@ def _quota_history_report(config, name, state, patch, accepted, source, now_dt, 
     measured = parse_timestamp(report_clock) if report_clock else now_dt
     complete_clock = patch.get("_history_complete_at")
     complete_at = parse_timestamp(complete_clock) if complete_clock else measured
+    reported_windows = dict(_patch_windows(patch, include_history=True))
     complete = (
         (patch.get(COMPLETE_REPORT) or patch.get(_HISTORY_COMPLETE))
         and complete_at <= now_dt
         and not any(
             _future_keys(win, now_dt) or win.get("status") == "invalid"
-            for _, win in _patch_windows(patch)
+            for win in reported_windows.values()
         )
     )
-    reported_windows = dict(_patch_windows(patch))
     if names_plan and not plan_unusable and not any(_quota_history_windows(name, reported_windows)) and (
         parse_timestamp(EPOCH_TIMESTAMP) < measured <= now_dt
     ):
@@ -1581,13 +1583,16 @@ def write_store(config, store):
     return validated
 
 
-def _patch_windows(patch):
+def _patch_windows(patch, *, include_history=False):
     for key in ("session_5h", "weekly_7d", "availability"):
         if isinstance(patch.get(key), dict):
             yield key, patch[key]
     for container in ("tiers", "scope_availability"):
         for key, win in patch.get(container, {}).items():
             yield container + "." + key, win
+    if include_history:
+        for key, win in patch.get("_history_tiers", {}).items():
+            yield "_history_tiers." + key, win
 
 
 def _get_window(state, key):
@@ -3128,7 +3133,9 @@ def _apply_rate_limits_dict(rl_obj, patch, where="rate_limits"):
             elif slot == "weekly_7d" or slot == "secondary" or (win_mins is not None and win_mins > 360):
                 patch["weekly_7d"] = win
                 changed = True
-    if changed and _complete_limit_slots(rl_obj, allow_empty=True):
+    # Only an explicit pair of shared slots can attest to a missing window.
+    # A complete account-wide RPC map has its own coverage rule.
+    if changed and "primary" in rl_obj and "secondary" in rl_obj and _complete_limit_slots(rl_obj, allow_empty=True):
         patch[_HISTORY_COMPLETE] = "shared"
     if "rate_limited" in rl_obj and rl_obj["rate_limited"] is not None:
         patch["rate_limited"] = boolean(rl_obj["rate_limited"], f"{where}.rate_limited")
@@ -3876,7 +3883,7 @@ def _parse_json_events(raw_text, patch, *, agent=None, now_dt=None, claude_logge
                 patch.pop("_history_plan", None)
         if observed is not None:
             if recognized:
-                for _, win in _patch_windows(event_patch):
+                for _, win in _patch_windows(event_patch, include_history=True):
                     win.setdefault("observed_at", observed)
                     if win.get("used_pct") is not None:
                         win.setdefault("measured_at", win["observed_at"])
@@ -3892,7 +3899,7 @@ def _parse_json_events(raw_text, patch, *, agent=None, now_dt=None, claude_logge
                 null_time = parse_timestamp(observed)
                 if latest_timed_null is None or null_time > latest_timed_null:
                     latest_timed_null = null_time
-        for key, win in _patch_windows(event_patch):
+        for key, win in _patch_windows(event_patch, include_history=True):
             _put_window(patch, key, _merge_window(_get_window(patch, key), win))
         if "auth" in event_patch:
             auth_entry = deepcopy(event_patch["auth"])
@@ -3978,6 +3985,29 @@ def _parse_json_events(raw_text, patch, *, agent=None, now_dt=None, claude_logge
     return changed
 
 
+def _add_codex_pool(patch, tiers, raw_pool, lid, limits):
+    # Distinct names can share a routing slug. Keep the original series in
+    # the transient patch before assigning the routing aliases.
+    pool = quota_history_label(raw_pool)
+    slug = re.sub(r"[^a-z0-9_-]+", "-", str(raw_pool).strip().lower()).strip("-_") or str(lid).strip().lower()
+    for window, suffix in (("session_5h", "-5h"), ("weekly_7d", "-weekly")):
+        if window not in limits:
+            continue
+        if pool is not None:
+            patch.setdefault("_history_tiers", {})[f"{window}.{pool}"] = limits[window]
+        if not re.fullmatch(r"[a-z0-9_-]{1,64}", slug):
+            continue
+        # The aliases supply routing evidence only. Never truncate a slug
+        # to fit a suffix, since that could select a different pool.
+        win = {**limits[window], "_history_pool": None}
+        if len(slug + suffix) <= 64:
+            tiers[slug + suffix] = win
+        if window == "weekly_7d":
+            tiers[slug] = win
+        else:
+            tiers.setdefault(slug, win)
+
+
 def _parse_json_object(obj, patch, *, agent=None, now_dt=None):
     """Normalize one external event before combining independent observations."""
     changed = False
@@ -4024,15 +4054,7 @@ def _parse_json_object(obj, patch, *, agent=None, now_dt=None):
                 sub_patch: dict = {}
                 if _apply_rate_limits_dict(lobj, sub_patch, f"result.rateLimitsByLimitId.{lid}"):
                     raw_pool = lobj.get("normalModelSlug") or lobj.get("limitName") or lid
-                    slug = re.sub(r"[^a-z0-9_-]+", "-", str(raw_pool).strip().lower()).strip("-_") or str(lid).strip().lower()
-                    for _, win in _patch_windows(sub_patch):
-                        win["_history_pool"] = quota_history_label(raw_pool)
-                    if "session_5h" in sub_patch:
-                        tiers[f"{slug}-5h"] = sub_patch["session_5h"]
-                        tiers.setdefault(slug, sub_patch["session_5h"])
-                    if "weekly_7d" in sub_patch:
-                        tiers[f"{slug}-weekly"] = sub_patch["weekly_7d"]
-                        tiers[slug] = sub_patch["weekly_7d"]
+                    _add_codex_pool(patch, tiers, raw_pool, lid, sub_patch)
                     changed = True
             # Only an intact account-wide RPC can establish that another
             # pool disappeared. Ordinary rateLimits covers shared slots only.
@@ -4411,7 +4433,7 @@ def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pendin
         if source == "ingest":
             patch = _without_replaced(current, patch, config.agents[agent], now_dt)
         accepted = {}
-        for key, win in _patch_windows(patch):
+        for key, win in _patch_windows(patch, include_history=True):
             incoming = _validate_window(_without_history_fields(win), key)
             if source in ("ingest", "probe", "set"):
                 if incoming.get("used_pct") is not None:
@@ -4423,7 +4445,8 @@ def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pendin
             previous = _get_window(current, key)
             if _accepted_history_window(previous, incoming):
                 accepted[key] = {**incoming, **{k: win[k] for k in _HISTORY_WINDOW_FIELDS if k in win}}
-            _put_window(current, key, _merge_window(previous, incoming))
+            if not key.startswith("_history_tiers."):
+                _put_window(current, key, _merge_window(previous, incoming))
         if agent == "claude":
             probed = {} if source == "probe" else None
             if probed is not None:

@@ -25,7 +25,7 @@ the first measurement, and the Plus plan.
 | 0 | The first report arrives in an empty store | Start a row with first and last measurement both at minute 0 |
 | 1 | The same quota with the reset 60 seconds later | Extend the row to minute 1 and keep its original reset time |
 | 2 | The same quota with the reset 61 seconds earlier than the original | Start a row with the earlier reset |
-| 3 | The session window reports 270 minutes, and the full report omits the weekly window | Start a session row with the new length and a weekly row for the omission |
+| 3 | The session window reports 270 minutes, and the full report sets the weekly slot to null | Start a session row with the new length and a weekly row for the disappearance |
 | 4 | A full report names Pro and includes the weekly window again | Start session and weekly rows with the new plan |
 | 5 | Session usage drops from 10% to 9% | Start a session row with the new percentage |
 
@@ -44,6 +44,12 @@ plan or window count as a match. A missing field leaves the last stated value
 unchanged. This assumes that the series still describes the same limit and
 that measurement times from different sources are comparable.
 
+For example, Codex reports 10% session usage and 20% weekly usage at
+minute 0. At minutes 1, 3 and 5 only the 10% primary slot arrives. At
+minutes 2, 4 and 6 both counters repeat. All seven reports fit in two
+rows. The missing secondary slot gives no evidence of a change. Setting
+that slot to null alongside the primary reading would record a disappearance.
+
 Suppose one project reports 20% used on tier `beta` over 300 minutes.
 A second project reports 20% for the same login and tier without the duration.
 The writer finds the session window in the shared history and extends its row.
@@ -57,6 +63,13 @@ says nothing about another pool. If a complete Codex `rateLimitsByLimitId`
 map shows Spark at minute 0, omits it at minute 5 and restores it at minute 7,
 Spark has three rows. An empty map or a malformed entry cannot prove an
 omission.
+
+Routing converts the names `Model.A`, `Model-A` and `Model+A` to the same
+key, `model-a`. History uses each original pool label. With a session and
+weekly reading per pool and one shared session reading, there are
+3 × 2 + 1 = 7 rows, even if all three pools have identical percentages.
+A 64-character pool name stays intact in history. A routing key that
+would exceed 64 characters with the `-5h` or `-weekly` suffix is skipped.
 
 A 100% reading tells us how much was used. A rejection tells us
 whether the provider refused access. Either can arrive first. If the writer

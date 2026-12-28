@@ -756,6 +756,10 @@ def test_codex_all_sources_do_not_grow_for_unchanged_limits(router, monkeypatch,
                         "normalModelSlug": "GPT-5.3-Spark",
                         "primary": {"usedPercent": 5, "windowDurationMins": 300, "resetsAt": at(290)},
                     },
+                    "other_pool": {
+                        "normalModelSlug": "GPT-5-3-Spark",
+                        "primary": {"usedPercent": 7, "windowDurationMins": 300, "resetsAt": at(290)},
+                    },
                 },
             },
         }
@@ -793,7 +797,7 @@ def test_codex_all_sources_do_not_grow_for_unchanged_limits(router, monkeypatch,
 
     run_round(0)
     first_round_rows = read_quota_history(router.config, agent="codex")
-    assert len(first_round_rows) == 3
+    assert len(first_round_rows) == 4
     for round_idx in range(1, 10):
         run_round(round_idx)
     after_ten = read_quota_history(router.config, agent="codex")
@@ -801,6 +805,19 @@ def test_codex_all_sources_do_not_grow_for_unchanged_limits(router, monkeypatch,
     shared_session = [r for r in after_ten if r["pool"] == "shared" and r["window"] == SESSION]
     assert len(shared_session) == 1
     assert (shared_session[0]["first_measured_at"], shared_session[0]["last_measured_at"]) == (at(0), at(92))
+
+    # Older and future reports cannot change either series behind the same routing key.
+    for minute, pct, other in ((89, 99, 99), (94, 5, 7), (105, 99, 99)):
+        by_id = {
+            "codex_bengalfox": {"normalModelSlug": "GPT-5.3-Spark", "primary": {"usedPercent": pct}},
+            "other_pool": {"normalModelSlug": "GPT-5-3-Spark", "primary": {"usedPercent": other}},
+        }
+        report = {"timestamp": at(minute), "result": {"rateLimitsByLimitId": by_id}}
+        router.usage_ingest("codex", json.dumps(report), now=at(100))
+    rows = read_quota_history(router.config, agent="codex", now=at(110))
+    assert [(r["pool"], r["used_pct"], r["source"], r["last_measured_at"]) for r in rows if r["pool"] != "shared"] == [
+        ("GPT-5.3-Spark", 5, "probe", at(94)), ("GPT-5-3-Spark", 7, "probe", at(94)),
+    ]
 
 
 def test_claude_all_sources_do_not_grow_and_allowed_never_moves_pct_time(router, monkeypatch, tmp_path):
@@ -1159,3 +1176,71 @@ def test_codex_explicit_null_shared_slots_still_remove_windows_on_free_plan(rout
     assert {(r["window"], r["present"], r["plan_reported"]) for r in rows if r["first_measured_at"] == at(1)} == {
         (SESSION, False, "free"), (WEEK, False, "free"),
     }
+
+
+@pytest.mark.parametrize("slot,pct", [("primary", 10), ("secondary", 20)])
+def test_partial_codex_slots_leave_unstated_window_alone(router, slot, pct):
+    ingest(router, 0)
+    partial = json.dumps({"rate_limits": {slot: {"used_percent": pct}}})
+    for minute in (1, 3, 5):
+        router.usage_ingest("codex", partial, now=at(minute))
+        ingest(router, minute + 1)
+    rows = read_quota_history(router.config, agent="codex")
+    assert [(r["window"], r["used_pct"], r["last_measured_at"]) for r in rows] == [
+        (SESSION, 10, at(6)), (WEEK, 20, at(6)),
+    ]
+
+
+def codex_pool_report(router, minute, pools):
+    by_id = {"codex": {"primary": {"usedPercent": 10}}, **pools}
+    rpc = {"result": {"rateLimitsByLimitId": by_id}}
+    router.usage_ingest("codex", json.dumps(rpc), now=at(minute))
+    return router.usage_show("codex", now=at(minute))["agents"]["codex"]["tiers"]
+
+
+@pytest.mark.parametrize("identical", [False, True])
+@pytest.mark.parametrize("use_id", [False, True])
+def test_codex_pool_history_precedes_routing_normalization(router, identical, use_id):
+    pools = {}
+    expected = {("shared", SESSION): 10}
+    for i, label in enumerate(("Model.A", "Model-A", "Model+A")):
+        delta = 0 if identical else i
+        pools[label if use_id else f"tier_{i}"] = {
+            **({} if use_id else {"normalModelSlug": label}),
+            "primary": {"usedPercent": 20 + delta},
+            "secondary": {"usedPercent": 40 + delta},
+        }
+        expected[label, SESSION] = 20 + delta
+        expected[label, WEEK] = 40 + delta
+
+    codex_pool_report(router, 0, pools)
+    tiers = codex_pool_report(router, 1, pools)
+    assert {k: v["used_pct"] for k, v in tiers.items()} == {
+        "model-a-5h": expected["Model+A", SESSION],
+        "model-a-weekly": expected["Model+A", WEEK],
+        "model-a": expected["Model+A", WEEK],
+    }
+    rows = read_quota_history(router.config, agent="codex")
+    assert len(rows) == len(expected)
+    assert {(r["pool"], r["window"]): r["used_pct"] for r in rows} == expected
+    assert all(r["last_measured_at"] == at(1) for r in rows)
+
+
+@pytest.mark.parametrize("length", [57, 58, 61, 62, 64])
+def test_codex_pool_history_allows_full_label_before_routing_suffix(router, length):
+    label = "X" * length
+    tiers = codex_pool_report(router, 0, {
+        "tier": {"normalModelSlug": label, "primary": {"usedPercent": 20}, "secondary": {"usedPercent": 40}},
+    })
+    assert set(tiers) == {label.lower() + s for s in ("", "-5h", "-weekly") if length + len(s) <= 64}
+    rows = read_quota_history(router.config, agent="codex", pool=label)
+    assert [(r["window"], r["used_pct"]) for r in rows] == [(SESSION, 20), (WEEK, 40)]
+
+
+def test_codex_pool_history_discards_invalid_original_labels(router):
+    codex_pool_report(router, 0, {
+        f"tier_{i}": {"normalModelSlug": label, "primary": {"usedPercent": 50}}
+        for i, label in enumerate(("x" * 65, "owner@example.invalid", "/private/path"))
+    })
+    rows = read_quota_history(router.config, agent="codex")
+    assert [(r["pool"], r["used_pct"]) for r in rows] == [("shared", 10)]
