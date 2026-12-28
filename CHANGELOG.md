@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.19.0 — 2026-12-28
+
 - **`agr` keeps a history of subscription limits (#416).** Changes to a reading, its reset time,
   its window, its rejection status, or the plan stay in a small local store with readable provider
   names. Repeated counters and status events update their own timestamps in either order,
