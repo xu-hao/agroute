@@ -975,3 +975,23 @@ def test_codex_older_implicit_before_first_total(files):
     assert list(scan_tokens(config))
     assert [r["input"] for r in read_token_slices(config)] == [60, 70, 30]
     assert token_progress(config, agent="codex")["status"] == "complete"
+
+
+@pytest.mark.parametrize("order", list(permutations(range(4))))
+@pytest.mark.parametrize("last_only", [False, True])
+def test_codex_late_baseline_across_unread_total(files, order, last_only):
+    config, _, path = files
+    middle = codex(11, 120, 5)
+    if last_only:
+        middle["payload"]["info"] = {"last_token_usage": {"input_tokens": 20, "output_tokens": 0}}
+    events = [codex(3, 100, 4), middle, codex(21, 200, 6), codex(31, 150, 7)]
+    for index in order:
+        append(path, events[index])
+        assert list(scan_tokens(config))
+    for replay in (False, True):
+        if replay:
+            append(path, *events)
+            assert list(scan_tokens(config))
+        assert [(r["start"], r["input"]) for r in read_token_slices(config)] == [
+            (at(), 80), (at(10), 20), (at(30), 30)]
+        assert token_progress(config, agent="codex")["unread"] == 1

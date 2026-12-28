@@ -44,7 +44,7 @@ def _estimate(cursor, row):
 
     total = json.loads(row["total"])
     prev = _neighbor(cursor, series, point, earlier=True)
-    if prev and not explicit and not prev["explicit"] and _exceeds(json.loads(prev["total"]), total):
+    if prev and _conflict(prev, row):
         # The prior observation is itself inconsistent with this total.
         prev = _neighbor(cursor, series, _point(prev), earlier=True)
     baseline = prev["measured"] if prev else 0
@@ -64,7 +64,7 @@ def _estimate(cursor, row):
         following = _neighbor(cursor, series, point, earlier=False)
         # Do not invent a reset when an older observation exceeds the next
         # implicit total. A later explicit reset can resolve the disagreement.
-        if following and not following["explicit"] and _exceeds(total, json.loads(following["total"])):
+        if following and _conflict(row, following):
             return _AMBIGUOUS, baseline, _ZERO
     if not any(delta):
         return _REPEAT, baseline, _ZERO
@@ -75,8 +75,10 @@ def _estimate(cursor, row):
     return _INFERRED, baseline, delta
 
 
-def _exceeds(left, right):
-    return any(a > b for a, b in zip(left, right))
+def _conflict(left, right):
+    if left["explicit"] or right["explicit"]:
+        return False
+    return any(a > b for a, b in zip(json.loads(left["total"]), json.loads(right["total"])))
 
 
 def _project(cursor, row):
@@ -121,7 +123,14 @@ def reconcile(db, series, login, offset, response, damaged):
     current = cursor.execute("SELECT * FROM token_counters WHERE series=? AND identity=?",
                              (series, identity)).fetchone()
     point = _point(current)
-    rows = [current, _neighbor(cursor, series, point, earlier=False)]
+    following = _neighbor(cursor, series, point, earlier=False)
+    rows = [current, following]
+    # The second successor can skip the first and use this point as its
+    # baseline or as a last-only increment. No estimate skips two totals.
+    if following and not following["explicit"]:
+        second = _neighbor(cursor, series, _point(following), earlier=False)
+        if second and _conflict(following, second):
+            rows.append(second)
     if total:
         rows.append(_neighbor(cursor, series, point, earlier=True))
     changes = [_project(cursor, row) for row in rows if row]

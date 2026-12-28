@@ -81,10 +81,20 @@ including a restart between appends and copies in both files.
 
 For each category the scanner subtracts the preceding cumulative count
 and every intervening last-only increment from the next cumulative count.
-The next reading closes the interval. A late arrival changes only its own
-contribution and the interval that contains it. The scanner also checks
-the preceding total for conflicts, using indexed neighbors without reading
-old transcript bytes. Each estimate examines at most 1,025 last-only rows
+A late total can change the preceding total’s conflict status and the next
+total’s baseline. One further total can depend on the insertion when it
+skips a conflicting reading. The scanner checks these indexed neighbors
+without reading old transcript bytes.
+
+For example, totals of 100, 200 and 150 at 12:03, 12:21 and 12:31 leave
+the 200 unread. The final reading initially contributes 150 − 100 = 50.
+A late 120 at 12:11 changes that to 150 − 120 = 30. A last-only increment
+of 20 instead gives 150 − 100 − 20 = 30. Either way the fresh counts are
+80, 20 and 30 after excluding 20 cached tokens at 12:03. Replaying the
+events leaves one unread reading. The estimator skips at most one total,
+so no later interval can depend on the insertion.
+
+Each estimate examines at most 1,025 last-only rows
 in the gap. At 1,024 one-token increments, a total rising from 100 to 1,154
 still adds 30. At 1,025 increments and a total of 1,155 it retains the
 increments and marks the unresolved line unread. A late total of 400 after
