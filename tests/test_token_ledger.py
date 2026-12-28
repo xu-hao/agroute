@@ -850,10 +850,9 @@ def test_codex_out_of_order_explicit(files, original_positions, last_only):
     assert token_progress(config, agent="codex")["status"] == "complete"
 
 
-@pytest.mark.parametrize("older", [80, 200])
-def test_codex_out_of_order_ambiguous(files, older):
+def test_codex_out_of_order_ambiguous(files):
     config, _, path = files
-    append(path, codex(11, 150, 5), codex(3, older, 4), codex(21, 180, 6))
+    append(path, codex(11, 150, 5), codex(3, 200, 4), codex(21, 180, 6))
     assert list(scan_tokens(config))
     assert [r["input"] for r in read_token_slices(config)] == [130, 30]
     assert token_progress(config, agent="codex")["unread"] == 1
@@ -894,9 +893,85 @@ def test_codex_many_tied_counters_across_batches(files):
     assert token_progress(config, agent="codex")["status"] == "complete"
 
 
-def test_codex_repeat_advances_clock(files):
+def test_codex_reset_between_equal_totals(files):
     config, _, path = files
     late = codex(6, 50, 5, {"input_tokens": 20, "output_tokens": 0})
     append(path, codex(3, 100, 4), codex(11, 100, 5), late, codex(21, 130, 6))
     assert list(scan_tokens(config))
-    assert [r["input"] for r in read_token_slices(config)] == [100, 30]
+    assert [r["input"] for r in read_token_slices(config)] == [100, 50, 30]
+
+
+@pytest.mark.parametrize("order", list(permutations(range(4))))
+@pytest.mark.parametrize("middle", ["explicit", "implicit", "last-only"])
+def test_codex_split_inferred_delta(files, order, middle):
+    config, _, path = files
+    b = codex(11, 150, 5, {"input_tokens": 50, "output_tokens": 0})
+    if middle == "last-only":
+        del b["payload"]["info"]["total_token_usage"]
+    elif middle == "implicit":
+        del b["payload"]["info"]["last_token_usage"]
+    events = [codex(3, 100, 4), b, codex(21, 180, 6), codex(31, 210, 7)]
+    for i in order:
+        append(path, events[i])
+        assert list(scan_tokens(config))
+    expected = [(80, 20, 10), (50, 0, 0), (30, 0, 0), (30, 0, 0)]
+    for target in (path, path.with_name("fork.jsonl")):
+        assert [(r["input"], r["cache_read"], r["output"]) for r in read_token_slices(config)] == expected
+        assert token_progress(config, agent="codex")["status"] == "complete"
+        append(target, *events)
+        assert list(scan_tokens(config))
+    assert [r["input"] for r in read_token_slices(config)] == [80, 50, 30, 30]
+
+
+@pytest.mark.parametrize("order", list(permutations(range(3))))
+def test_codex_late_reset_replaces_stale_estimate(files, order):
+    config, _, path = files
+    events = [codex(3, 100, 4), codex(11, 50, 5, {"input_tokens": 20, "output_tokens": 0}),
+              codex(21, 130, 6)]
+    for index in order:
+        append(path, events[index])
+        assert list(scan_tokens(config))
+    assert [r["input"] for r in read_token_slices(config)] == [80, 20, 80]
+    assert token_progress(config, agent="codex")["status"] == "complete"
+
+
+@pytest.mark.parametrize("fork_first", [True, False])
+def test_codex_incomplete_fork_misses_reset(files, fork_first):
+    config, _, path = files
+    a, repeat = codex(3, 100, 4), codex(21, 100, 6)
+    reset = codex(11, 50, 5, {"input_tokens": 20, "output_tokens": 0})
+    for fork in (fork_first, not fork_first):
+        if fork:
+            append(path.with_name("fork.jsonl"), a, repeat)
+        else:
+            append(path, a, repeat, reset)
+        assert list(scan_tokens(config))
+    assert [r["input"] for r in read_token_slices(config)] == [80, 20, 50]
+    assert token_progress(config, agent="codex")["status"] == "complete"
+
+
+@pytest.mark.parametrize("length", [1024, 1025])
+def test_codex_bounded_gap_and_late_split(files, length):
+    config, _, path = files
+    records = []
+    for index in range(length):
+        record = codex(3, 100, 4, {"input_tokens": 1, "output_tokens": 0})
+        record["timestamp"] = at(4, 2 * index + 1)
+        del record["payload"]["info"]["total_token_usage"], record["payload"]["rate_limits"]
+        records.append(record)
+    append(path, codex(3, 100, 4), *records, codex(45, 100 + length + 30, 6))
+    assert list(scan_tokens(config))
+    assert token_progress(config, agent="codex")["unread"] == int(length > 1024)
+    assert sum(row["input"] for row in read_token_slices(config)) == 80 + length + (30 if length == 1024 else 0)
+    append(path, codex(14, 400, 5))
+    assert list(scan_tokens(config))
+    assert token_progress(config, agent="codex")["status"] == "complete"
+    assert sum(row["input"] for row in read_token_slices(config)) == 80 + length + 30
+
+
+def test_codex_older_implicit_before_first_total(files):
+    config, _, path = files
+    append(path, codex(11, 150, 5), codex(3, 80, 4), codex(21, 180, 6))
+    assert list(scan_tokens(config))
+    assert [r["input"] for r in read_token_slices(config)] == [60, 70, 30]
+    assert token_progress(config, agent="codex")["status"] == "complete"

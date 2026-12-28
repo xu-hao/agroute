@@ -19,6 +19,7 @@ class Response:
     service_tier: str | None
     counts: tuple[int, ...]
     inferred: bool = False
+    total: tuple[int, ...] | None = None
 
 
 def digest(*parts):
@@ -77,7 +78,7 @@ def _codex_counts(row):
     return fresh, _count(row, "output_tokens"), cached
 
 
-def _codex(payload, info, when, context, seen, repeats, field, recover):
+def _codex(payload, info, when, context, field, recover):
     total = info.get("total_token_usage")
     last = info.get("last_token_usage")
     current = recover(lambda: _codex_counts(total)) if total is not None else None
@@ -90,38 +91,7 @@ def _codex(payload, info, when, context, seen, repeats, field, recover):
     labels = [field(name, *sources) for name in ("model", "speed", "service_tier")]
     stamp = when.timestamp()
     key = digest(stamp, current or explicit)
-    previous = context.get("total")
-    previous_at = context.get("total_at", 0)
-
-    # Time orders snapshots, even when a fork is the first file to show an
-    # older response. At equal times use file order, remembering local keys
-    # across checkpoints so another file cannot decide whether this is a reset.
-    tied = context.get("tied", []) if stamp == previous_at else []
-    group = context.get("tie_group") if stamp == previous_at else None
-    if stamp < previous_at or key.hex() in tied or (group and seen(key, group)):
-        if explicit is None and not seen(key):
-            raise ValueError("older counter without a causal baseline")
-        # An existing contribution can still gain labels. The entire total
-        # is an upper bound and cannot improve a previously inferred delta.
-        counts = explicit or current
-    else:
-        if current and list(current) == previous and stamp > previous_at:
-            counts = (0, 0, 0)
-        else:
-            counts = explicit or tuple(a - b for a, b in zip(current, previous or (0, 0, 0)))
-        if min(counts) < 0:
-            raise ValueError("counter reset without last usage")
-        if current is None:
-            # Carry a last-only increment into the next cumulative delta.
-            current = tuple(a + b for a, b in zip(previous or (0, 0, 0), counts))
-        tied.append(key.hex())
-        context.update(total=list(current), total_at=stamp, tied=tied, tie_group=group)
-        if not any(counts):
-            repeats.add(key)
-    if not any(counts):
-        return
-
-    return Response(key, stamp, *labels, (*counts, 0, 0, 0), inferred=explicit is None)
+    return Response(key, stamp, *labels, explicit or (), inferred=explicit is None, total=current)
 
 
 _INVALID = (ValueError, KeyError, TypeError, AttributeError, OverflowError, OSError, RecursionError)
@@ -143,7 +113,7 @@ def _event_time(event, now):
     return when
 
 
-def parse_line(config, agent, raw, context, now, seen, repeats):
+def parse_line(config, agent, raw, context, now):
     """Return (response, quota report, unread). Independent evidence survives a bad sibling."""
     report = response = None
     unread = 0
@@ -228,7 +198,7 @@ def parse_line(config, agent, raw, context, now, seen, repeats):
                         report = None
                         unread = 1
                 if tokens:
-                    response = _codex(payload, info, when, context, seen, repeats, field, recover)
+                    response = _codex(payload, info, when, context, field, recover)
     except _INVALID:
         unread = 1
     return response, report, unread

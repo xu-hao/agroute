@@ -49,37 +49,64 @@ Codex includes cached reads in input and reasoning in output. A report with
 20 reads and 10 output. A cumulative counter sums many responses. If it has
 not changed since the last report in this file, the ledger adds nothing, even
 if the quota changed. Otherwise it uses the last response when available.
-When only cumulative counts exist it subtracts the prior counts for that file,
-starting from zero. The file clock advances even on an unchanged total. Even an
-unchanged snapshot leaves a fingerprint without creating a slice. This costs
-one extra disk key per distinct repeat and keeps memory bounded by the batch. A replay leaves the baseline
-unchanged. For example, after 100 and 150 input tokens, a copy of the first
-response leaves 150 as the baseline. The next total of 180 adds 30, even
-across a restart. Rewinding to 100 would add 80 and inflate the total to 230.
-Suppose a repeat at 12:04 also reports 100 with last-response counts.
-Replaying it after 150 still adds nothing. Even if a reset has since lowered
-the baseline to 50, the old 100 leaves it at 50 and the next 80 adds 30.
-A new response with decreased counters needs last-response counts to start
-a new baseline. Without them the line is unread.
+The scanner orders distinct observations in each file by event time. It
+keeps one indexed row per observation and file generation, including unchanged
+snapshots. A file generation begins on first scan or after a detected shrink.
+It has a random identifier. No session name or transcript text is needed.
+Copies at the same time with the same counters reuse the first file position.
+An exact replay therefore cannot rewind a later baseline or advance it twice.
 
-An older response can arrive for the first time after a newer one. A fork
-might report 150 at 12:11 with 50 fresh tokens, then 100 at 12:03 with
-80 fresh and 20 cached, then 180 at 12:21. Both explicit counts survive
-and the baseline stays at 150. The last slice receives 180 − 150 = 30.
-The same rule applies if the older response supplies only its own usage.
-A known copy can fill missing labels. For an unknown older total without
-last usage, subtracting a later baseline has no meaning. Both 80 − 150 and
-200 − 150 are invalid in that order. The scanner marks the line unread,
-keeps the baseline and still imports valid quota readings.
+### Splitting a cumulative delta
 
-When timestamps tie, file order breaks the tie between distinct counters.
-A reset from 100 to 50 at the same instant still takes effect if another
-file saw 50 first. A local replay of 100 leaves 50 in place. At a checkpoint
-the cursor keeps one fingerprint for its latest timestamp. Extra fingerprints
-for that timestamp go into an indexed table under a fresh group identifier
-so even 70 tied records can cross a 64-record batch boundary. This costs
-disk space for ties that reach a checkpoint. A counter repeated at the
-same instant in the same file cannot be distinguished from a replay.
+A baseline is the preceding cumulative reading, or zero before the first one.
+A delta is the amount added since then. For two cumulative readings with 100
+and 180 input and no change in reads or output, the second adds 180 − 100 = 80
+fresh input. What if the file now supplies a missing response between them?
+
+| UTC | Cumulative input | Fresh input before insertion | Fresh input after insertion |
+| --- | --- | --- | --- |
+| 12:03 | 100 including 20 cached | 80 | 80 |
+| 12:11 | 150 | absent | 50 |
+| 12:21 | 180 | 80 | 30 |
+| 12:31 | 210 | 30 | 30 |
+
+The new 50 already belonged to the old 80. The scanner replaces that 80
+with 180 − 150 = 30 in the same transaction. Adding the new response alone
+would charge 240 fresh tokens instead of 190. The series still has 20 cached
+and 10 output tokens, all at 12:03. This works whether the middle response
+gives both counts, just its total, or just the 50-token increment. With only
+an increment, subtract it as well as the baseline from the next total.
+The regression runs all 24 arrival orders for each of these three cases,
+including a restart between appends and copies in both files.
+
+For each category the scanner subtracts the preceding cumulative count
+and every intervening last-only increment from the next cumulative count.
+The next reading closes the interval. A late arrival changes only its own
+contribution and the interval that contains it. The scanner also checks
+the preceding total for conflicts, using indexed neighbors without reading
+old transcript bytes. Each estimate examines at most 1,025 last-only rows
+in the gap. At 1,024 one-token increments, a total rising from 100 to 1,154
+still adds 30. At 1,025 increments and a total of 1,155 it retains the
+increments and marks the unresolved line unread. A late total of 400 after
+300 increments splits either gap into two within the bound. The scanner
+can then assign the 30 and clear that uncertainty. It never clears damage
+reported independently on the same line.
+
+A valid explicit reset can increase an estimate. Suppose 100 at 12:03
+and 130 at 12:21 first suggest 30. An intervening total of 50 reporting
+20 new tokens starts another series. Now 12:21 receives 130 − 50 = 80.
+Even a provisional repeat of 100 becomes a delta of 50 after that reset.
+A decrease without explicit evidence is ambiguous. If an implicit 200
+precedes an implicit 150, the scanner flags the conflicting 200 as unread
+and keeps 150 as a baseline. A consistent older 80 instead splits the
+150 into 60 fresh plus 20 cached, then 70 fresh. The scanner cannot
+recover a missing reset from a sequence of inconsistent totals.
+
+When timestamps tie, first file position breaks the tie. A reset from 100
+to 50 at the same instant still takes effect if another file saw 50 first.
+A local replay of 100 leaves 50 in place. Even 70 tied readings crossing
+a 64-record batch boundary use the same ordering rule. A counter repeated
+at the same instant in the same file cannot be distinguished from a replay.
 
 | Time | Cumulative input | Last response | Added fresh input, reads, output | Quota used |
 | --- | --- | --- | --- | --- |
@@ -149,25 +176,18 @@ copy reveals 100 input including 20 cached and 10 output at 12:03. The
 to 12:03 restores the original total. Leaving both snapshots at their full
 values would charge 210 fresh, 40 cached and 20 output.
 
-The baseline is the preceding total used for subtraction. Each snapshot
-records whether its count was inferred. Among estimates the smallest sum of
-fresh input, cached input and output wins. For increasing counters this uses
-the largest known baseline, even if a fork lacks earlier increments. For a
-12:21 total of 180, the 12:11 baseline gives 30 new input instead of the 80
-inferred from 12:03. A direct last-response count takes precedence over
-either estimate. For example, a copy reporting 15 fresh and 2 output for
-12:11 replaces the estimate of 50 fresh. A proven unchanged snapshot still
-contributes nothing. If only a last response is present, the scanner carries
-its increment forward. After 100 input and a last-only increment of 20,
-the next total of 150 adds 30. This assumes the increment belongs to the
-same cumulative series and that predecessor timestamps follow response order.
-A fork beginning at that 20 would infer 110 fresh input from the later
-total. The longer history replaces 110 with 30. A later reset to 50 with
-explicit usage starts a new series even if a fork saw that reset first.
-Subsequent totals of 80 and 120 add 30 and 40 respectively. Incompatible
-counter histories can break this rule. Ties between estimates use the
-lexicographically smaller count tuple, and conflicting explicit counts keep
-the first observation.
+Each copy supplies a replaceable estimate. An unchanged reading suppresses
+a provisional contribution unless a closer baseline shows an intervening
+change. Otherwise a direct last-response count wins. A copy reporting 15
+fresh and 2 output at 12:11 replaces an estimate of 50 fresh. For inferred
+counts the latest preceding cumulative time wins. At equal baseline times
+the smallest sum of fresh input, cached input and output wins, with the
+count tuple breaking ties. This favors a copy that includes more intervening
+increments. After 100 input and a last-only increment of 20, a total of 150
+adds 30. A fork beginning at the 20 would infer 110 fresh input. The longer
+history corrects this. No comparison can reconstruct missing predecessors
+when no copy contains the relevant interval. Incompatible histories and
+conflicting direct counts can still lead to incorrect attribution.
 
 A session tier such as `priority` still applies when a turn specifies only
 the model. A turn can override the session default. If a fork with missing
