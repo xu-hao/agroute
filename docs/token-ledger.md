@@ -26,6 +26,19 @@ larger observation arrives, the same transaction removes the old contribution,
 adds the replacement and updates the response record. The earliest response
 time determines the slice even when the copy arrived first.
 
+Suppose a Claude fragment at 12:09 reports zero tokens, fast speed and the
+standard service tier. Alone it leaves coverage unmeasured. At 12:11 the same
+message reports 30 input and 7 output tokens without either label. In either
+arrival order the 12:00 slice gets 30 input and 7 output at fast speed on the
+standard tier. Discarding the zero fragment would put the work in the 12:10
+slice and lose both labels.
+
+A separate pending table keeps the digest, earliest time and available labels
+across scans. This costs one extra lookup for each new Claude message and one
+row per unfinished message, indefinitely if counts never arrive. It keeps
+pending times out of coverage queries. The scanner removes the pending row
+when it records the first positive count in the same transaction.
+
 The cache write total includes writes with a reported lifetime. For 17 writes,
 5 short and 10 long, the unspecified remainder is 17 − 5 − 10 = 2. Charging all
 17 again would count the 15 specified tokens twice. When a later line supplies

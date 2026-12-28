@@ -14,6 +14,8 @@
   and damaged labels or containers mark coverage incomplete. A damaged counter
   leaves independent counts on the same line intact. Archived copies retain
   the original quota window even when later readings change the available windows.
+  Claude fragments with zero tokens preserve the time and labels of a later
+  count without extending measured coverage on their own.
   Antigravity remains unmeasured.
 
 ## 0.19.0 — 2026-12-28

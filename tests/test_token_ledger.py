@@ -1091,3 +1091,37 @@ def test_stale_file_size_does_not_rewind_newer_checkpoint(files, monkeypatch):
     assert not list(scan_tokens(config))
     assert token_progress(config, agent="codex")["unread"] == 1
     assert [r["input"] for r in read_token_slices(config)] == [80, 110]
+
+
+@pytest.mark.parametrize("zero_first", [True, False])
+def test_claude_zero_fragment_across_checkpoints(files, zero_first):
+    from agroute.token_ledger import read_token_snapshot
+
+    config, path, _ = files
+    zero = claude(minute=9)
+    zero["message"]["usage"] = dict(input_tokens=0, output_tokens=0, speed="fast", service_tier="standard")
+    work = claude(minute=11)
+    work["message"]["usage"] = dict(input_tokens=30, output_tokens=7)
+    first, second = (zero, work) if zero_first else (work, zero)
+    append(path, first)
+    assert list(scan_tokens(config))
+    progress, rows = read_token_snapshot(config, agent="claude")
+    if zero_first:
+        assert progress["status"] == "not measured"
+        assert progress["first_at"] is progress["last_at"] is None
+        assert rows == read_token_slices(config) == []
+        data = quota_history_path(config).read_bytes()
+        assert b"sensitive" not in data and b"message-private" not in data
+    else:
+        assert progress["first_at"] == at(11)
+        assert rows[0]["speed"] is None
+
+    append(path, second)
+    assert list(scan_tokens(config))
+    assert not list(scan_tokens(config))
+    progress, rows = read_token_snapshot(config, agent="claude")
+    assert progress["status"] == "complete"
+    assert progress["first_at"] == progress["last_at"] == at(9)
+    assert rows == [dict(start=at(), first_at=at(9), last_at=at(9), agent="claude", model="claude-opus-4-6",
+                         login=None, speed="fast", service_tier="standard", input=30, output=7, cache_read=0,
+                         cache_write=0, cache_write_5m=0, cache_write_1h=0)]
