@@ -23,6 +23,7 @@ _BATCH = 64
 _CATEGORIES = ("input", "output", "cache_read", "cache_write", "cache_write_5m", "cache_write_1h")
 _COUNTS = ", ".join(f"{key} INTEGER NOT NULL" for key in _CATEGORIES)
 _SCHEMA = (
+    "CREATE TABLE IF NOT EXISTS token_ties (id BLOB PRIMARY KEY) WITHOUT ROWID",
     "CREATE TABLE IF NOT EXISTS token_repeats (id BLOB PRIMARY KEY) WITHOUT ROWID",
     """CREATE TABLE IF NOT EXISTS token_files (
         file BLOB PRIMARY KEY, agent TEXT, login TEXT, position INTEGER NOT NULL, context TEXT NOT NULL, unread INTEGER NOT NULL
@@ -157,7 +158,9 @@ def _read_batch(stream, config, agent, end, context, now, db, login):
 
     repeats = set()
 
-    def seen(key):
+    def seen(key, group=None):
+        if group:
+            return db.execute("SELECT 1 FROM token_ties WHERE id=?", (digest(group, key.hex()),)).fetchone() is not None
         identity = digest(agent, login, key.hex())
         if key in repeats or db.execute("SELECT 1 FROM token_repeats WHERE id=?", (identity,)).fetchone():
             return True
@@ -262,6 +265,15 @@ def _scan(db, config, agent, roots, stop, now):
                     done += position - offset
                     unread += extra
                     bad += extra
+                    # A single timestamp can span arbitrarily many batches.
+                    # Keep one fingerprint inline and spill additional ties
+                    # under a cursor-specific group, fresh even after truncation.
+                    tied = context.get("tied", [])
+                    if len(tied) > 1:
+                        group = context["tie_group"] = context.get("tie_group") or os.urandom(16).hex()
+                        db.executemany("INSERT OR IGNORE INTO token_ties VALUES (?)",
+                                       ((digest(group, item),) for item in tied[1:]))
+                        del tied[1:]
                     row = (position, json.dumps(context), bad)
                     db.execute("INSERT OR REPLACE INTO token_files VALUES (?,?,?,?,?,?)", (key, agent, login, *row))
                     progress(True)

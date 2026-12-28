@@ -50,8 +50,7 @@ Codex includes cached reads in input and reasoning in output. A report with
 not changed since the last report in this file, the ledger adds nothing, even
 if the quota changed. Otherwise it uses the last response when available.
 When only cumulative counts exist it subtracts the prior counts for that file,
-starting from zero. When a counter decreases or an older timestamp returns,
-the scanner checks for a copy in the current batch and on disk. Even an
+starting from zero. The file clock advances even on an unchanged total. Even an
 unchanged snapshot leaves a fingerprint without creating a slice. This costs
 one extra disk key per distinct repeat and keeps memory bounded by the batch. A replay leaves the baseline
 unchanged. For example, after 100 and 150 input tokens, a copy of the first
@@ -62,6 +61,25 @@ Replaying it after 150 still adds nothing. Even if a reset has since lowered
 the baseline to 50, the old 100 leaves it at 50 and the next 80 adds 30.
 A new response with decreased counters needs last-response counts to start
 a new baseline. Without them the line is unread.
+
+An older response can arrive for the first time after a newer one. A fork
+might report 150 at 12:11 with 50 fresh tokens, then 100 at 12:03 with
+80 fresh and 20 cached, then 180 at 12:21. Both explicit counts survive
+and the baseline stays at 150. The last slice receives 180 − 150 = 30.
+The same rule applies if the older response supplies only its own usage.
+A known copy can fill missing labels. For an unknown older total without
+last usage, subtracting a later baseline has no meaning. Both 80 − 150 and
+200 − 150 are invalid in that order. The scanner marks the line unread,
+keeps the baseline and still imports valid quota readings.
+
+When timestamps tie, file order breaks the tie between distinct counters.
+A reset from 100 to 50 at the same instant still takes effect if another
+file saw 50 first. A local replay of 100 leaves 50 in place. At a checkpoint
+the cursor keeps one fingerprint for its latest timestamp. Extra fingerprints
+for that timestamp go into an indexed table under a fresh group identifier
+so even 70 tied records can cross a 64-record batch boundary. This costs
+disk space for ties that reach a checkpoint. A counter repeated at the
+same instant in the same file cannot be distinguished from a replay.
 
 | Time | Cumulative input | Last response | Added fresh input, reads, output | Quota used |
 | --- | --- | --- | --- | --- |

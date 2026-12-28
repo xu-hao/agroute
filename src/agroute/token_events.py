@@ -92,30 +92,30 @@ def _codex(payload, info, when, context, seen, repeats, field, recover):
     key = digest(stamp, current or explicit)
     previous = context.get("total")
     previous_at = context.get("total_at", 0)
-    if previous and current and list(current) == previous and stamp > previous_at:
-        # A later observation proves that this snapshot contributed nothing.
-        repeats.add(key)
-        return
 
-    # Replays can enrich an existing response but must never rewind the
-    # file cursor's counter state, even if a reset has lowered the totals.
-    # A newer reset still advances this file even if a fork saw it first.
-    replay = previous and stamp <= previous_at and seen(key)
-    if replay and not explicit:
-        return
-
-    if explicit:
-        counts = explicit
+    # Time orders snapshots, even when a fork is the first file to show an
+    # older response. At equal times use file order, remembering local keys
+    # across checkpoints so another file cannot decide whether this is a reset.
+    tied = context.get("tied", []) if stamp == previous_at else []
+    group = context.get("tie_group") if stamp == previous_at else None
+    if stamp < previous_at or key.hex() in tied or (group and seen(key, group)):
+        if explicit is None and not seen(key):
+            raise ValueError("older counter without a causal baseline")
+        # An existing contribution can still gain labels. The entire total
+        # is an upper bound and cannot improve a previously inferred delta.
+        counts = explicit or current
     else:
-        counts = tuple(a - b for a, b in zip(current, previous or (0, 0, 0)))
+        if current and list(current) == previous and stamp > previous_at:
+            counts = (0, 0, 0)
+        else:
+            counts = explicit or tuple(a - b for a, b in zip(current, previous or (0, 0, 0)))
         if min(counts) < 0:
             raise ValueError("counter reset without last usage")
-
-    if not replay:
         if current is None:
             # Carry a last-only increment into the next cumulative delta.
             current = tuple(a + b for a, b in zip(previous or (0, 0, 0), counts))
-        context.update(total=list(current), total_at=stamp)
+        tied.append(key.hex())
+        context.update(total=list(current), total_at=stamp, tied=tied, tie_group=group)
         if not any(counts):
             repeats.add(key)
     if not any(counts):

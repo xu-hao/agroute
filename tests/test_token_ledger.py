@@ -2,7 +2,7 @@
 
 from datetime import datetime, timedelta, timezone
 import hashlib
-from itertools import permutations
+from itertools import combinations, permutations
 import json
 import os
 from pathlib import Path
@@ -820,3 +820,83 @@ def test_repeated_counter_validates_service_label(files, value):
     assert token_progress(config, agent="codex")["unread"] == int(value is not None)
     row, = read_token_slices(config)
     assert (row["input"], row["service_tier"]) == (80, "priority")
+
+
+@pytest.mark.parametrize("original_positions", [None, *combinations(range(5), 2)])
+@pytest.mark.parametrize("last_only", [False, True])
+def test_codex_out_of_order_explicit(files, original_positions, last_only):
+    config, _, path = files
+    a = codex(3, 100, 4, {"input_tokens": 100, "cached_input_tokens": 20, "output_tokens": 10})
+    if last_only:
+        del a["payload"]["info"]["total_token_usage"]
+    b = codex(11, 150, 5, {"input_tokens": 50, "output_tokens": 0})
+    c = codex(21, 180, 6)
+    fork = path.with_name("fork.jsonl")
+    if original_positions is None:
+        append(fork, b, a, c)
+        assert list(scan_tokens(config))
+        append(path, a, b)
+        assert list(scan_tokens(config))
+    else:
+        # All interleavings preserving each file's own order.
+        original, copied = iter((a, b)), iter((b, a, c))
+        for index in range(5):
+            if index in original_positions:
+                append(path, next(original))
+            else:
+                append(fork, next(copied))
+            assert list(scan_tokens(config))
+    assert [r["input"] for r in read_token_slices(config)] == [80, 50, 30]
+    assert token_progress(config, agent="codex")["status"] == "complete"
+
+
+@pytest.mark.parametrize("older", [80, 200])
+def test_codex_out_of_order_ambiguous(files, older):
+    config, _, path = files
+    append(path, codex(11, 150, 5), codex(3, older, 4), codex(21, 180, 6))
+    assert list(scan_tokens(config))
+    assert [r["input"] for r in read_token_slices(config)] == [130, 30]
+    assert token_progress(config, agent="codex")["unread"] == 1
+
+
+@pytest.mark.parametrize("reset", [True, False])
+def test_codex_tied_time_uses_file_order(files, reset):
+    config, _, path = files
+    a = codex(3, 100, 4)
+    b = codex(3, 50 if reset else 150, 5, {"input_tokens": 20 if reset else 50, "output_tokens": 0})
+    append(path.with_name("fork.jsonl"), b)
+    assert list(scan_tokens(config))
+    append(path, a, b)
+    assert list(scan_tokens(config))
+    append(path, a, codex(21, 80 if reset else 180, 6))
+    assert list(scan_tokens(config))
+    assert [r["input"] for r in read_token_slices(config)] == [100 if reset else 130, 30]
+    assert token_progress(config, agent="codex")["status"] == "complete"
+
+
+def test_codex_older_copy_enriches_metadata(files):
+    config, _, path = files
+    a = codex(3, 100, 4)
+    append(path, a, codex(11, 150, 5))
+    assert list(scan_tokens(config))
+    a["payload"]["info"]["model"] = "gpt-5.4"
+    append(path, a, codex(21, 180, 6))
+    assert list(scan_tokens(config))
+    assert [(r["input"], r["model"]) for r in read_token_slices(config)] == [
+        (80, "gpt-5.4"), (50, None), (30, None)]
+
+
+def test_codex_many_tied_counters_across_batches(files):
+    config, _, path = files
+    append(path, *(codex(3, value, 4) for value in range(100, 170)), codex(3, 120, 4), codex(21, 180, 6))
+    assert list(scan_tokens(config))
+    assert [r["input"] for r in read_token_slices(config)] == [149, 11]
+    assert token_progress(config, agent="codex")["status"] == "complete"
+
+
+def test_codex_repeat_advances_clock(files):
+    config, _, path = files
+    late = codex(6, 50, 5, {"input_tokens": 20, "output_tokens": 0})
+    append(path, codex(3, 100, 4), codex(11, 100, 5), late, codex(21, 130, 6))
+    assert list(scan_tokens(config))
+    assert [r["input"] for r in read_token_slices(config)] == [100, 30]
