@@ -14,7 +14,7 @@ The method assumes that
 2. replay preserves Claude message identifiers and Codex event times and counters,
 3. provider counters describe the same categories across a response,
 4. the selected login's surviving local files cover the work of interest, and
-5. Both transcript writers and the scanner share the local UTC clock.
+5. both transcript writers and the scanner share the local UTC clock.
 
 ## From one message to a slice
 
@@ -87,6 +87,34 @@ An exact copy at 12:03 cannot cancel itself. The fork still has a baseline
 of 100, so its next total of 150 adds 50. If the original never arrives,
 the scanner cannot distinguish the repeat from new work.
 
+A changed total can also arrive through a fork first. Suppose the first
+visible report at 12:11 contains 150 input including 20 cached and 10 output.
+The provisional contribution is 130 fresh, 20 cached and 10 output. A longer
+copy reveals 100 input including 20 cached and 10 output at 12:03. The
+12:11 contribution becomes 50 fresh, zero cached and zero output. Adding it
+to 12:03 restores the original total. Leaving both snapshots at their full
+values would charge 210 fresh, 40 cached and 20 output.
+
+The baseline is the preceding total used for subtraction. Each snapshot
+records whether its count was inferred. Among estimates the smallest sum of
+fresh input, cached input and output wins. For increasing counters this uses
+the largest known baseline, even if a fork lacks earlier increments. For a
+12:21 total of 180, the 12:11 baseline gives 30 new input instead of the 80
+inferred from 12:03. A direct last-response count takes precedence over
+either estimate. For example, a copy reporting 15 fresh and 2 output for
+12:11 replaces the estimate of 50 fresh. A proven unchanged snapshot still
+contributes nothing. If only a last response is present, the scanner carries
+its increment forward. After 100 input and a last-only increment of 20,
+the next total of 150 adds 30. This assumes the increment belongs to the
+same cumulative series and that predecessor timestamps follow response order.
+A fork beginning at that 20 would infer 110 fresh input from the later
+total. The longer history replaces 110 with 30. A later reset to 50 with
+explicit usage starts a new series even if a fork saw that reset first.
+Subsequent totals of 80 and 120 add 30 and 40 respectively. Incompatible
+counter histories can break this rule. Ties between estimates use the
+lexicographically smaller count tuple, and conflicting explicit counts keep
+the first observation.
+
 A session tier such as `priority` still applies when a turn specifies only
 the model. A turn can override the session default. If a fork with missing
 labels arrives first, a labeled copy moves its contribution to the matching
@@ -108,11 +136,17 @@ unsupported sources remain unmeasured.
 Parsing happens outside the SQLite write transaction. The scanner checks the
 old cursor again under the lock, then commits counts, quota imports, progress
 and cursor together. Another screen advancing the same file causes a retry
-on a later sweep. A failed commit leaves the previous cursor usable. Deleted
-files leave their counts and unread history in place.
+on a later sweep. If another scanner reaches the end of a file before
+inventory, the finishing sweep reads the durable unread sum again under the
+same write lock that publishes coverage. One malformed line therefore keeps
+coverage incomplete even when this sweep had no bytes left to read. A failed
+commit leaves the previous cursor usable. Deleted files leave their counts and unread history in place.
 
-Both providers use the same timestamp check. A sweep starting at 12:03 can see a Codex file that already contains a
-12:04 reading. The scanner commits through 12:03, leaves coverage incomplete
+Both providers require a positive UTC slice start. A record at or before
+the Unix epoch, or in the first ten minutes after it, adds one unread line
+and cannot change the counter baseline or model. Context records without a
+timestamp still supply labels. A sweep starting at 12:03 can see a Codex file
+that already contains a 12:04 reading. The scanner commits through 12:03, leaves coverage incomplete
 and retries the newer event in a later sweep. At 12:04 it can import both
 the new count and its quota reading. If that line also has a bad counter,
 the retry imports the quota and counts the damage once. A timestamp later

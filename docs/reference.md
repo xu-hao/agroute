@@ -780,7 +780,9 @@ validated model and tier labels, counter state and scan progress. It stores
 no prompt, response text, paths, project names or prices. Historical Codex
 measurements use the event time and `transcript` source. This import can add
 older rows without advancing live history, inferring removals or calibrating
-credit. Repeated files do not add the same observation again.
+credit. Repeated files do not add the same observation again. When Codex
+copies disagree on how much a changed total added, the ledger prefers a
+direct last-response count and otherwise uses the largest known baseline.
 
 The Python functions in `agroute.token_ledger` accept a router's `config`.
 

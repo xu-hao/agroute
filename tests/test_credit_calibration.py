@@ -768,7 +768,7 @@ def _session_pool(router):
     ]
 
 
-@pytest.mark.parametrize("problem", ["missing", "partial", "unread", "short", "left", "right",
+@pytest.mark.parametrize("problem", ["missing", "partial", "unread", "overlap", "short", "left", "right",
                                      "unpriced", "no-model", "priority", "fast", "stale", "replay", "login"])
 def test_unknown_interval_coverage_advances_without_learning(tmp_path, monkeypatch, problem):
     from agroute import token_ledger
@@ -784,6 +784,19 @@ def test_unknown_interval_coverage_advances_without_learning(tmp_path, monkeypat
     if problem != "missing":
         write_token_credit("2026-12-12T12:04:00Z", 0.5 if problem == "short" else 1.0)
     path = Path(os.environ["CODEX_HOME"]) / "sessions" / "calibration.jsonl"
+    if problem == "overlap":
+        # Pause the foreground sweep after it has read the old unread count.
+        # A second sweep commits both files, leaving the foreground at EOF.
+        path.with_name("unplanned.jsonl").write_bytes(b"{\n")
+        enumerate_files = token_ledger._files
+
+        def concurrent_scan(root, failed):
+            monkeypatch.setattr(token_ledger, "_files", enumerate_files)
+            assert list(token_ledger.scan_tokens(router.config, agent="codex"))
+            assert token_ledger.token_progress(router.config, agent="codex")["unread"] == 1
+            return enumerate_files(root, failed)
+
+        monkeypatch.setattr(token_ledger, "_files", concurrent_scan)
     if problem in ("partial", "unread"):
         with path.open("ab") as stream:
             stream.write(b"{" if problem == "partial" else b"bad\n")
@@ -824,6 +837,11 @@ def test_unknown_interval_coverage_advances_without_learning(tmp_path, monkeypat
         assert token_ledger.token_progress(router.config, agent="codex")["status"] == "complete"
     else:
         router.usage_set("codex", session_used_pct=15, now=end)
+    if problem == "overlap":
+        progress, rows = token_ledger.read_token_snapshot(router.config, agent="codex")
+        assert len(rows) == 1
+        assert progress["bytes_read"] == progress["bytes_total"] > 0
+        assert (progress["status"], progress["unread"]) == ("incomplete", 1)
     pool = _session_pool(router)
     assert pool["matched_intervals"] == pool["rejected_outliers"] == 0
     assert pool["last_snapshot"]["observed_at"] == end
