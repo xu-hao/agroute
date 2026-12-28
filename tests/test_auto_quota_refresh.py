@@ -432,10 +432,10 @@ def test_unrelated_success_does_not_refresh_old_availability(tmp_path):
     assert state["updated_at"] == T0
 
 
-def codex_quota_probe_router(project, allowed):
+def codex_quota_probe_router(project, allowed, **limits):
     reply = {
         "ordinaryUsageAllowed": allowed,
-        "rateLimits": {"primary": {"usedPercent": 0, "windowDurationMins": 10080}},
+        "rateLimits": {"primary": {"usedPercent": 0, "windowDurationMins": 10080}, **limits},
     }
     command = [sys.executable, "-c", f"print({json.dumps({'result': reply})!r})"]
     config = project / "agroute.toml"
@@ -489,3 +489,90 @@ def test_tui_automatically_rechecks_old_codex_denial_despite_fresh_weekly_counte
     assert not router.usage_show("codex", now=STALE)["agents"]["codex"]["eligible_as_target"]
     router.tui_probe(now=STALE)
     assert router.usage_show("codex", now=STALE)["agents"]["codex"]["eligible_as_target"]
+
+
+@pytest.mark.parametrize("boundary", ["candidates", "plan"])
+def test_codex_weekly_only_probe_retires_old_session(tmp_path, monkeypatch, boundary):
+    router = codex_quota_probe_router(
+        tmp_path, True, primary={"usedPercent": 2, "windowDurationMins": 10080}, secondary=None,
+    )
+    home = tmp_path / "codex-home"
+    monkeypatch.setenv("CODEX_HOME", str(home))
+    sessions = home / "sessions"
+    sessions.mkdir(parents=True, exist_ok=True)
+    rollout = sessions / "rollout.jsonl"
+    limits = {"primary": {"used_percent": 57, "window_minutes": 300, "resets_at": RESET}}
+    rollout.write_text(json.dumps({"timestamp": T0, "rate_limits": limits}) + "\n")
+    assert router.usage_show("codex", now=T0)["agents"]["codex"]["session_5h"]["used_pct"] == 57
+    if boundary == "plan":
+        router.usage_clear("codex")
+        router.usage_probe("codex", now=STALE)
+        assert router.plan("codex", decision(), now=STALE)["target_agent"] == "codex"
+    else:
+        router.usage_set("codex", session_used_pct=57, session_reset_at=RESET, now=T0)
+        assert router.candidates("codex", now=STALE)["candidates"]
+    state = router.usage_show("codex", now=STALE)["agents"]["codex"]
+    assert state["session_5h"]["used_pct"] is None
+    assert state["session_5h"]["reset_at"] is None
+    assert state["weekly_7d"]["used_pct"] == 2
+    assert state["probe"].get("failed_at") is None
+
+
+@pytest.mark.parametrize("limits", [
+    {},
+    {"secondary": {}},
+    {"primary": {"windowDurationMins": 10080}, "secondary": None},
+    {"primary": {"windowDurationMins": 10080, "usedPercent": 2, "used_pct": None}, "secondary": None},
+    {"primary": {"windowDurationMins": 10080, "usedPercent": 2, "used_percent": 4}, "secondary": None},
+    {"primary": {"windowDurationMins": 10080, "usedPercent": 2, "window_minutes": 1440}, "secondary": None},
+    {"primary": {"windowDurationMins": 10080, "usedPercent": 2}, "secondary": None, "weekly_7d": {}},
+    {"primary": {"usedPercent": 100, "windowDurationMins": 300},
+     "secondary": {"usedPercent": 2, "windowDurationMins": 10080}},
+])
+def test_codex_partial_or_two_window_probe_preserves_session_limit(tmp_path, limits):
+    router = codex_quota_probe_router(tmp_path, True, **limits)
+    router.usage_set("codex", session_used_pct=100, session_reset_at=RESET, now=T0)
+    router.usage_probe("codex", now=T1)
+    state = router.usage_show("codex", now=T1)["agents"]["codex"]
+    assert state["session_5h"]["used_pct"] == 100
+    assert not state["eligible_as_target"]
+
+
+@pytest.mark.parametrize("allowed, weekly", [(False, 2), (True, 100)])
+def test_codex_weekly_only_probe_still_enforces_limits(tmp_path, allowed, weekly):
+    router = codex_quota_probe_router(
+        tmp_path, allowed, primary={"usedPercent": weekly, "windowDurationMins": 10080}, secondary=None,
+    )
+    router.usage_probe("codex", now=T0)
+    assert not router.usage_show("codex", now=T0)["agents"]["codex"]["eligible_as_target"]
+
+
+def test_codex_weekly_only_report_respects_session_clock(tmp_path):
+    router = Router(project=tmp_path)
+    limits = {"primary": {"usedPercent": 2, "windowDurationMins": 10080}, "secondary": None}
+    report = {"result": {
+        "ordinaryUsageAllowed": True,
+        "rateLimits": limits,
+        "rateLimitsByLimitId": {"codex": limits},
+    }}
+    router.usage_set("codex", session_used_pct=57, now=T0)
+    router.usage_ingest("codex", json.dumps({"timestamp": T0, **report}), now=T0)
+    session = router.usage_show("codex", now=T0)["agents"]["codex"]["session_5h"]
+    assert session["used_pct"] is None
+    assert session["observed_at"] == T0
+    router.usage_set("codex", session_used_pct=100, session_reset_at=RESET, now=T1)
+    router.usage_ingest("codex", json.dumps({"timestamp": T0, **report}), now=T1)
+    assert not router.usage_show("codex", now=T1)["agents"]["codex"]["eligible_as_target"]
+
+
+def test_codex_account_reports_must_agree_before_retiring_a_session(tmp_path):
+    router = Router(project=tmp_path)
+    primary = {"usedPercent": 2, "windowDurationMins": 10080}
+    limits = {"primary": primary, "secondary": None}
+    shared = {"primary": primary, "secondary": {"usedPercent": 2, "windowDurationMins": 300}}
+    reply = {"ordinaryUsageAllowed": True, "rateLimits": limits, "rateLimitsByLimitId": {"codex": shared}}
+    router.usage_set("codex", session_used_pct=100, session_reset_at=RESET, now=T0)
+    router.usage_ingest("codex", json.dumps({"result": reply}), now=T1)
+    state = router.usage_show("codex", now=T1)["agents"]["codex"]
+    assert state["session_5h"]["used_pct"] == 100
+    assert not state["eligible_as_target"]

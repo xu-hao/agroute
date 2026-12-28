@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **Codex can route again after a switch to weekly-only limits (#424).** An explicit
+  weekly-only account response now retires the old five-hour reading, including
+  when a session log supplies it again after a refresh.
+
 ## 0.18.1 — 2026-12-26
 
 - **Agents started outside `agr` have their own numbers (#411).** The top line of `agr tui` counted them as
