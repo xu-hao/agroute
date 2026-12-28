@@ -4505,9 +4505,17 @@ def parse_native_usage(agent, raw_text, *, tier=None, now=None, claude_logged_in
     return patch
 
 
-def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pending_refresh=None):
+def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pending_refresh=None, refresh_tokens=False):
     agent_id(agent, "agent")
     now_dt = _now_utc(now)
+    sweep_at = None
+    # Only explicit usage commands sweep. TUI probes already have a separate background worker.
+    if (source in ("set", "ingest") or refresh_tokens) and any(
+        win.get("used_pct") is not None for _, win in _patch_windows(patch)
+    ):
+        from .calibration import refresh_calibration_tokens
+
+        sweep_at = refresh_calibration_tokens(config, agent, now_dt)
     with _usage_update(config, now_dt, pending_refresh, probed=agent if source == "probe" else None) as store:
         # Retain expired raw scopes as refresh obligations. Evaluation alone
         # clears them; a partial report must not forget an unrefreshed scope.
@@ -4672,7 +4680,7 @@ def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pendin
             _release_reservations_for_patch(config, agent, patch)
             from .calibration import record_usage_calibration_snapshot
 
-            record_usage_calibration_snapshot(config, agent, current, now_dt)
+            record_usage_calibration_snapshot(config, agent, current, now_dt, sweep_at=sweep_at)
         if source in ("probe", "ingest"):
             _write_shared_probe_cache(agent, current)
         return state_for_output(effective_agent_state(current, now_dt))
@@ -4840,6 +4848,7 @@ def _record_probe_failure(config, name, exc, now, *, pending_refresh=None, conta
 
 def probe_usage(
     config, agent=None, *, now=None, pending_refresh=None, contained=False, host=None, _probe_locked=False,
+    refresh_tokens=False,
 ):
     targets = [agent_id(agent, "agent")] if agent is not None else [
         name for name in registered_agents() if config.agents[name]["enabled"]
@@ -4850,7 +4859,7 @@ def probe_usage(
         if skip_lock:
             _probe_one_agent(
                 config, name, results, now=now, pending_refresh=pending_refresh,
-                contained=contained, host=host, single_agent=(agent is not None),
+                contained=contained, host=host, single_agent=(agent is not None), refresh_tokens=refresh_tokens,
             )
             continue
         with _acquire_usage_probe_locks(config, [name], accept_results=False) as locks:
@@ -4858,7 +4867,7 @@ def probe_usage(
             try:
                 failed = _probe_one_agent(
                     config, name, results, now=now, pending_refresh=pending_refresh,
-                    contained=contained, host=host, single_agent=(agent is not None),
+                    contained=contained, host=host, single_agent=(agent is not None), refresh_tokens=refresh_tokens,
                 )
             except AgRouteError as exc:
                 failed = exc
@@ -4870,7 +4879,10 @@ def probe_usage(
     return results
 
 
-def _probe_one_agent(config, name, results, *, now=None, pending_refresh=None, contained=False, host=None, single_agent=False):
+def _probe_one_agent(
+    config, name, results, *, now=None, pending_refresh=None, contained=False, host=None, single_agent=False,
+    refresh_tokens=False,
+):
     if config.agents[name]["usage_probe_cmd"]:
         require_approval(config, f"agents.{name}.usage_probe_cmd")
     try:
@@ -4916,7 +4928,9 @@ def _probe_one_agent(config, name, results, *, now=None, pending_refresh=None, c
                 if superseded_auth:
                     patch["_superseded_auth_events"] = list(dict.fromkeys(superseded_auth))
         timeout_fallback = patch.pop("_usage_timeout_fallback", None) if isinstance(patch, dict) else None
-        results[name] = apply_usage_patch(config, name, patch, source="probe", now=now, pending_refresh=pending_refresh)
+        results[name] = apply_usage_patch(
+            config, name, patch, source="probe", now=now, pending_refresh=pending_refresh, refresh_tokens=refresh_tokens,
+        )
         if timeout_fallback:
             effective_host = host if host is not None else config.default_host
             reason = routing_freshness_reason(

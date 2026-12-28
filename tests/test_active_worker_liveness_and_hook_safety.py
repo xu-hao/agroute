@@ -645,7 +645,8 @@ async def test_swarm_kill_and_subagent_kill_all_drop_routed_count_immediately_wh
         encoding="utf-8",
     )
 
-    # Now `Stop` allows clean termination (`{}`), and the next probe calibrates the whole `[00:00, 00:15]` span!
+    # Now `Stop` allows clean termination (`{}`), and the probe releases the held anchor.
+    # Antigravity has no all-session coverage, so it cannot learn a new interval.
     rc_done, resp_done = _run_hook(
         monkeypatch,
         capsys,
@@ -670,7 +671,7 @@ async def test_swarm_kill_and_subagent_kill_all_drop_routed_count_immediately_wh
     )
     cal_done = json.loads((spool / "credit_calibration.json").read_text(encoding="utf-8"))
     pool_after = cal_done["pools"]["agy:ultra-200:gemini:session_5h"]
-    assert pool_after["matched_intervals"] == 1
+    assert pool_after["matched_intervals"] == 0
     assert pool_after["last_snapshot"]["observed_at"] == "2026-12-01T00:15:00Z"
 
 

@@ -1,7 +1,7 @@
 """Empirical Bayes calibration of 5-hour and weekly quota-credit ceilings.
 
 `agroute` tracks quota snapshots per `(agent, effective_plan, quota_group, window)` across
-non-resetting windows. Completed howhard observations provide measured quota credit; accepted
+non-resetting windows. Local token counts provide credit, checked against reconciled executions. Accepted
 intervals update bounded sufficient statistics `(s_credit, s_frac)` and estimate the
 credit ceiling. Subscription cash cost is maintained separately and allocated across weekly
 pools by their calibrated credit ceilings. Explicit manual `[agents.<name>].credit`
@@ -30,6 +30,8 @@ from .files import (
     shared_spool_dir as _shared_spool_dir,
 )
 from . import observations
+from .pricing import RATE_CATEGORIES, resolve_price
+from .quota_history import _LOGIN
 from .source_reads import appended_rows, file_stamp, kept
 from .state import check, claim
 from .trust import registered_store_usable
@@ -142,13 +144,17 @@ def _empty_calibration_store() -> dict:
 
 def _validate_snapshot_entry(raw: dict, where: str) -> dict:
     table(raw, where)
-    keys(raw, ["observed_at", "used_pct", "reset_at"], where=where)
+    keys(raw, ["observed_at", "used_pct", "reset_at"], ["login_key"], where=where)
+    login = raw.get("login_key")
+    if login is not None and (not isinstance(login, str) or not _LOGIN.fullmatch(login)):
+        raise AgRouteError(f"{where}.login_key: invalid login")
     observed_at = format_timestamp(parse_timestamp(raw["observed_at"], f"{where}.observed_at"))
     used_pct = percentage(raw["used_pct"], f"{where}.used_pct")
     reset_at = raw["reset_at"]
     if reset_at is not None:
         reset_at = format_timestamp(parse_timestamp(reset_at, f"{where}.reset_at"))
     return {
+        **({"login_key": login} if login else {}),
         "observed_at": observed_at,
         "used_pct": used_pct,
         "reset_at": reset_at,
@@ -958,16 +964,71 @@ def _pool_cost_metadata(
     return result
 
 
+def refresh_calibration_tokens(config, agent_name, now_dt):
+    """Sweep outside the usage and calibration locks once there is a calibration store."""
+    if agent_name not in ("codex", "claude"):
+        return None
+    from .token_ledger import scan_tokens
+
+    with _skip_unwritable_spool(config):
+        if calibration_path(config).is_file():
+            # Honor the usage command's clock even when replaying a historical reading.
+            for _ in scan_tokens(config, now=now_dt):
+                pass
+            return now_dt
+    return None
+
+
+def _local_interval_credit(config, agent, login, state, preset, group, previous, current, sweep_at):
+    """Price a whole (previous, current] interval or return None for uncertain coverage."""
+    if sweep_at is None:
+        return None
+    from .token_ledger import read_token_snapshot
+
+    # Snapshot filters apply to slice starts. Include the buckets containing both endpoints.
+    progress, slices = read_token_snapshot(
+        config, agent=agent, login=login,
+        since=int(previous.timestamp() // 600) * 600,
+        until=(int(current.timestamp() // 600) + 1) * 600,
+    )
+    # A failed sweep can leave an earlier complete snapshot on disk.
+    if progress["status"] != "complete" or parse_timestamp(progress["sweep_at"]) != sweep_at or sweep_at < current:
+        return None
+
+    provider = {"codex": "openai", "claude": "anthropic"}[agent]
+    credits = []
+    for row in slices:
+        first, last = parse_timestamp(row["first_at"]), parse_timestamp(row["last_at"])
+        if last <= previous or first > current:
+            continue
+        model = row["model"]
+        if not model:
+            return None
+        if group not in _model_pool_groups(agent, model, state, preset):
+            continue
+        if first <= previous or last > current:
+            # There is no way to split a bucket's counts at a measurement.
+            return None
+        if row["speed"] not in (None, "standard") or row["service_tier"] not in (None, "standard", "default"):
+            return None
+        price = resolve_price(model, first)
+        if not price or price["provider"] != provider or price != resolve_price(model, last):
+            return None
+        credits.extend(row[key] * price["rates"][key] for key in RATE_CATEGORIES)
+    return math.fsum(credits) / 1_000_000 if credits else None
+
+
 def record_usage_calibration_snapshot(
     config,
     agent_name: str,
     agent_state: dict,
     now_dt: datetime,
+    *, sweep_at: datetime | None = None,
 ) -> dict | None:
     """Update empirical calibration pools for `agent_name` under `_usage_locked(config)`."""
     with _skip_unwritable_spool(config):
         with _calibration_locked(config):
-            return _record_usage_calibration_snapshot_unlocked(config, agent_name, agent_state, now_dt)
+            return _record_usage_calibration_snapshot_unlocked(config, agent_name, agent_state, now_dt, sweep_at)
     return None
 
 
@@ -976,10 +1037,12 @@ def _record_usage_calibration_snapshot_unlocked(
     agent_name: str,
     agent_state: dict,
     now_dt: datetime,
+    sweep_at: datetime | None,
 ) -> dict | None:
     """Advance snapshot anchors and match intervals (caller holds `_calibration_locked`)."""
-    from .usage import EPOCH_TIMESTAMP
+    from .usage import EPOCH_TIMESTAMP, _agent_login_key
 
+    login = _agent_login_key(agent_name)
     agent_cfg = config.agents[agent_name]
     effective_plan, preset_credit, manual_credit, _ = resolve_plan_credit_sources(
         agent_name, agent_cfg, agent_state.get("detected_plan")
@@ -1018,6 +1081,7 @@ def _record_usage_calibration_snapshot_unlocked(
         if obs_iso == EPOCH_TIMESTAMP:  # data from before a clock change has no usable time
             continue
         curr_snap = {
+            **({"login_key": login} if login else {}),
             "observed_at": format_timestamp(parse_timestamp(obs_iso, "calibration snapshot observed_at")),
             "used_pct": float(win["used_pct"]),
             "reset_at": (
@@ -1046,7 +1110,7 @@ def _record_usage_calibration_snapshot_unlocked(
             continue
 
         prev_snap = pool.get("last_snapshot")
-        if prev_snap is None:
+        if prev_snap is None or prev_snap.get("login_key") != login:
             pool["last_snapshot"] = curr_snap
             dirty = True
             continue
@@ -1167,12 +1231,16 @@ def _record_usage_calibration_snapshot_unlocked(
             and t_prev < obs["observed_dt"] <= t_curr
             and pool_group in _model_pool_groups(agent_name, obs["model"], agent_state, preset_credit)
         ]
-        if not interval_obs:
-            continue
         if any(obs["credit_usd"] is None or obs["credit_usd"] <= 0.0 for obs in interval_obs):
             continue
 
-        interval_credit_usd = sum(float(obs["credit_usd"]) for obs in interval_obs)
+        # Reconciled routes are a lower bound on local work, never an additional charge.
+        known_credit = sum(obs["credit_usd"] for obs in interval_obs)
+        interval_credit_usd = _local_interval_credit(
+            config, agent_name, login, agent_state, preset_credit, pool_group, t_prev, t_curr, sweep_at
+        )
+        if interval_credit_usd is None or round(interval_credit_usd, 9) < round(known_credit, 9):
+            continue
         delta_frac = delta_used_pct / 100.0
         implied_ceiling = interval_credit_usd / delta_frac
         if not (OUTLIER_MIN_FACTOR * prior_credit_usd <= implied_ceiling <= OUTLIER_MAX_FACTOR * prior_credit_usd):

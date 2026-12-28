@@ -7,6 +7,7 @@ import os
 from pathlib import Path
 
 import pytest
+from conftest import write_token_credit
 
 from agroute import Router
 
@@ -53,6 +54,7 @@ def _seed_repo(tmp_path: Path) -> tuple[Router, Path, Path]:
 
 
 def _observe(hh_dir: Path, obs_id: str, decision_id: str | None, observed_at: str, credit_usd: float) -> None:
+    write_token_credit(observed_at, credit_usd)
     record = {
         "id": obs_id,
         "model": "codex/gpt-6.1-sol",
@@ -148,6 +150,7 @@ def test_priced_closed_route_straddling_the_left_boundary_is_rejected(tmp_path):
     router, state_dir, _ = _seed_repo(tmp_path)
     plan = _plan(router, "dec-closed-left", "2026-11-12T11:55:00Z")
     _probe_session(router, 14.0, "2026-11-12T12:00:00Z")
+    write_token_credit("2026-11-12T12:05:00Z", 2.00)
     router.close_route(plan["route_id"], status="done", credit_usd=2.00, now="2026-11-12T12:05:00Z")
     _probe_session(router, 15.0, "2026-11-12T12:10:00Z")
 
@@ -159,6 +162,7 @@ def test_priced_closed_route_straddling_the_left_boundary_is_rejected(tmp_path):
 
     # A priced close fully inside the next interval still calibrates.
     clean = _plan(router, "dec-closed-clean", "2026-11-12T12:12:00Z")
+    write_token_credit("2026-11-12T12:15:00Z", 1.00)
     router.close_route(clean["route_id"], status="done", credit_usd=1.00, now="2026-11-12T12:15:00Z")
     _probe_session(router, 20.0, "2026-11-12T12:20:00Z")
     pool = _pool(state_dir, SESSION_POOL)

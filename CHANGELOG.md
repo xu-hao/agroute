@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Credit calibration includes work outside `agr` (#420).** Explicit usage updates
+  compare the change in an account's quota with the list price of all local Claude
+  Code or Codex work in the interval. Incomplete coverage and unsupported agents
+  leave earlier estimates intact. Routing starts no token scans.
+
 - **Local token counts survive transcript deletion (#417).** While `agr tui` is open,
   a background scan counts Claude Code and Codex work in ten-minute slices, including
   work outside `agr`. It resumes from saved offsets, reports unread lines and imports

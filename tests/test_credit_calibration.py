@@ -10,6 +10,7 @@ import time
 import tomllib
 
 import pytest
+from conftest import write_token_credit
 
 from agroute import AgRouteError, Router
 from agroute.cli import main
@@ -107,7 +108,7 @@ def _ingest_agy_tiers(
     router.usage_ingest("agy", json.dumps(payload), now=now)
 
 
-def test_empirical_bayes_shrinkage_updates_5h_and_weekly_pools_and_surfaces_metadata(tmp_path, capsys):
+def test_unsupported_agent_preserves_historical_shrinkage_and_surfaces_metadata(tmp_path, capsys):
     _seed_models()
     repo = tmp_path / "repo"
     repo.mkdir()
@@ -139,6 +140,16 @@ def test_empirical_bayes_shrinkage_updates_5h_and_weekly_pools_and_surfaces_meta
     assert m0["credit_calibration"]["session_5h"]["effective_sample_windows"] == pytest.approx(0.0)
     # cli surface (target): 10% used + 10% base session cutoff reserve -> 80% of 32.0 = 25.6
     assert m0["credit_budget"]["session_5h_remaining_credit_usd"] == pytest.approx(0.80 * 32.0)
+
+    # Seed pre-ledger statistics. No all-session source exists for Antigravity, so a new
+    # observation cannot move these totals, even with a plausible increase in both windows.
+    from agroute.calibration import read_calibration_store, write_calibration_store
+
+    historical = read_calibration_store(router.config)
+    for window, fraction in (("session_5h", 0.05), ("weekly_7d", 0.01)):
+        pool = historical["pools"][f"agy:pro-20:gemini:{window}"]
+        pool.update(s_credit=3.0, s_frac=fraction, matched_intervals=1)
+    write_calibration_store(router.config, historical)
 
     # Step 2: Record completed howhard execution (3.00 USD quota credit) at 12:10, then probe at 12:15
     # with +5.0% 5h usage (`delta_frac = 0.05`) and +1.0% weekly usage (`delta_frac = 0.01`),
@@ -281,6 +292,7 @@ def test_sub_threshold_accumulation_and_window_rollover(tmp_path):
             "cost_usd": 0.05,
         },
     )
+    write_token_credit("2026-11-12T12:04:00Z", 0.05)
     router.usage_set(
         "codex",
         session_used_pct=10.15,
@@ -303,6 +315,7 @@ def test_sub_threshold_accumulation_and_window_rollover(tmp_path):
             "cost_usd": 0.07,
         },
     )
+    write_token_credit("2026-11-12T12:08:00Z", 0.07)
     router.usage_set(
         "codex",
         session_used_pct=10.40,
@@ -326,6 +339,7 @@ def test_sub_threshold_accumulation_and_window_rollover(tmp_path):
             "cost_usd": 1.50,
         },
     )
+    write_token_credit("2026-11-12T17:01:00Z", 1.50)
     router.usage_set(
         "codex",
         session_used_pct=20.0,  # Higher number, but `reset_at` shifted by +5h (>=600s)!
@@ -394,6 +408,7 @@ def test_amends_measurement_corrections_and_execution_usage_fallback(tmp_path):
     )
 
     # Total cost = 2.00 over +10.0% (`delta_frac = 0.10`) -> implied $20.0
+    write_token_credit("2026-11-12T12:15:00Z", 2.00, agent="claude")
     router.usage_set(
         "claude",
         session_used_pct=15.0,
@@ -442,6 +457,7 @@ def test_a_correction_of_a_correction_counts_in_calibration(tmp_path):
         "execution_usage": {"provenance": {"completed": True}, "segments": [{"estimated_cost": {"usd": 0.80}}]},
     })
 
+    write_token_credit("2026-11-12T12:15:00Z", 2.00, agent="claude")
     router.usage_set(
         "claude", session_used_pct=15.0, session_reset_at="2026-11-12T17:00:00Z", now="2026-11-12T12:25:00Z",
     )
@@ -480,6 +496,7 @@ def test_a_correction_read_before_its_row_counts_in_calibration(tmp_path):
         "execution_usage": {"provenance": {"completed": True}, "segments": [{"estimated_cost": {"usd": 0.80}}]},
     })
 
+    write_token_credit("2026-11-12T12:15:00Z", 2.00, agent="claude")
     router.usage_set("claude", session_used_pct=15.0, session_reset_at="2026-11-12T17:00:00Z", now="2026-11-12T12:30:00Z")
     shown = router.usage_show(agent="claude", now="2026-11-12T12:30:00Z")
     s5 = shown["agents"]["claude"]["credit_calibration"]["shared"]["session_5h"]
@@ -530,6 +547,7 @@ def test_straddling_routes_unpriced_observations_and_outliers_are_skipped(tmp_pa
             "cost_usd": 1.00,
         },
     )
+    write_token_credit("2026-11-12T12:06:00Z", 1.00)
     router.usage_set(
         "codex",
         session_used_pct=10.0,
@@ -557,6 +575,7 @@ def test_straddling_routes_unpriced_observations_and_outliers_are_skipped(tmp_pa
             "cost_usd": 50.0,
         },
     )
+    write_token_credit("2026-11-12T12:12:00Z", 50.00)
     router.usage_set(
         "codex",
         session_used_pct=11.0,
@@ -581,6 +600,7 @@ def test_straddling_routes_unpriced_observations_and_outliers_are_skipped(tmp_pa
             "cost_usd": None,
         },
     )
+    write_token_credit("2026-11-12T12:20:00Z", 1.00)
     router.usage_set(
         "codex",
         session_used_pct=16.0,
@@ -613,7 +633,7 @@ def test_exponential_forgetting_cap_manual_override_and_clear_preservation(tmp_p
     router = Router(cfg, project=repo, state_directory=state_dir, include_user_config=False)
 
     # Feed 6 weekly intervals of +50% each (`3.0` windows > `F_max = 2.0`), with true ceiling $100 ($50 per 50%):
-    base_dt = datetime(2026, 11, 12, tzinfo=timezone.utc)
+    base_dt = datetime(2026, 11, 12, 3, tzinfo=timezone.utc)
     for window_idx in range(3):
         day_dt = base_dt + timedelta(days=7 * window_idx)
         w_reset = (day_dt + timedelta(days=7)).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -641,6 +661,7 @@ def test_exponential_forgetting_cap_manual_override_and_clear_preservation(tmp_p
                     "cost_usd": 50.0,
                 },
             )
+            write_token_credit(obs_time, 50.0)
             router.usage_set(
                 "codex",
                 session_used_pct=10.0 + 10.0 * step,
@@ -650,7 +671,7 @@ def test_exponential_forgetting_cap_manual_override_and_clear_preservation(tmp_p
                 now=probe_time,
             )
 
-    u = router.usage_show(agent="codex", now="2026-11-26T03:00:00Z")["agents"]["codex"]
+    u = router.usage_show(agent="codex", now="2026-11-26T06:00:00Z")["agents"]["codex"]
     m_cal = u["models"]["gpt-6.1-sol"]["credit_calibration"]
 
     # Manual `session_5h_credit_usd = 42.0` stays exact and uncalibrated
@@ -721,4 +742,191 @@ def test_unplanned_session_cannot_lower_the_weekly_ceiling(tmp_path):
     router.usage_set("claude", weekly_used_pct=10.25, weekly_reset_at=reset, now=now)
     shown = router.usage_show(agent="claude", now=now)["agents"]["claude"]
     weekly = shown["credit_calibration"]["shared"]["weekly_7d"]
+    from agroute.calibration import posterior_ceiling_credit_usd
+
+    assert 0.75 / 0.0025 == 300
+    assert posterior_ceiling_credit_usd(900, 0.75, 0.0025) == 892.592593
     assert weekly["calibrated_credit_usd"] == 900.0
+    assert weekly["matched_intervals"] == 1
+    assert weekly["effective_sample_windows"] == 0.0025
+    assert weekly["remaining_credit_usd"] == pytest.approx(900 * (1 - 0.1025) - weekly["reserve_credit_usd"])
+    assert weekly["cost_per_credit"] == pytest.approx((200 * 7 / 30) / (900 + 300))
+
+
+def _coverage_router(tmp_path):
+    _seed_models()
+    cfg = tmp_path / "agroute.toml"
+    cfg.write_text('[agents.codex]\nplan = "plus-20"\n', encoding="utf-8")
+    router = Router(cfg, project=tmp_path, state_directory=tmp_path / "state", include_user_config=False)
+    router.usage_set("codex", session_used_pct=10, now="2026-12-12T12:02:00Z")
+    return router
+
+
+def _session_pool(router):
+    return json.loads((router.config.state_root / "credit_calibration.json").read_text())["pools"][
+        "codex:plus-20:shared:session_5h"
+    ]
+
+
+@pytest.mark.parametrize("problem", ["missing", "partial", "unread", "short", "left", "right",
+                                     "unpriced", "no-model", "priority", "fast", "stale", "replay", "login"])
+def test_unknown_interval_coverage_advances_without_learning(tmp_path, monkeypatch, problem):
+    from agroute import token_ledger
+
+    router = _coverage_router(tmp_path)
+    route = router.plan("codex", {
+        "decision_id": "planned", "chosen": {"model": "codex/gpt-6.1-sol", "effort": "high"},
+        "cap_met": True, "needs_review": False,
+    }, prompt="planned", now="2026-12-12T12:03:00Z")
+    router.close_route(route["route_id"], status="done", credit_usd=1.0, now="2026-12-12T12:05:00Z")
+    if problem == "login":
+        monkeypatch.setenv("CODEX_HOME", str(tmp_path / "another-login"))
+    if problem != "missing":
+        write_token_credit("2026-12-12T12:04:00Z", 0.5 if problem == "short" else 1.0)
+    path = Path(os.environ["CODEX_HOME"]) / "sessions" / "calibration.jsonl"
+    if problem in ("partial", "unread"):
+        with path.open("ab") as stream:
+            stream.write(b"{" if problem == "partial" else b"bad\n")
+    if problem in ("left", "right"):
+        minute = "02" if problem == "left" else "09"
+        write_token_credit(f"2026-12-12T12:{minute}:00Z", 1.0)
+    if problem in ("unpriced", "no-model", "priority", "fast"):
+        info = {"model": "gpt-6.1-sol", "last_token_usage": {"input_tokens": 1, "output_tokens": 2}}
+        if problem == "unpriced":
+            info["model"] = "not-priced"
+        elif problem == "no-model":
+            del info["model"]
+        elif problem == "priority":
+            info["service_tier"] = "priority"
+        else:
+            info["speed"] = "fast"
+        _append_jsonl(path, {"timestamp": "2026-12-12T12:06:00Z", "type": "event_msg",
+                             "payload": {"type": "token_count", "info": info}})
+    end = "2026-12-12T12:08:00Z"
+    if problem in ("stale", "replay"):
+        # Replaying the same command clock must not reuse an older complete sweep.
+        stamp = datetime.fromisoformat(end) if problem == "replay" else None
+        list(token_ledger.scan_tokens(router.config, now=stamp))
+        write_token_credit("2026-12-12T12:06:00Z", 1)
+        monkeypatch.setattr(token_ledger, "scan_tokens", lambda config, **kwargs: iter(()))
+    if problem == "right":
+        # The sweep completes after the later response. It is the reading that splits a slice.
+        report = {"timestamp": end, "type": "event_msg", "payload": {
+            "type": "token_count", "rate_limits": {"primary": {"used_percent": 15}},
+        }}
+        router.usage_ingest("codex", json.dumps(report), now="2026-12-12T12:10:00Z")
+        assert token_ledger.token_progress(router.config, agent="codex")["status"] == "complete"
+    else:
+        router.usage_set("codex", session_used_pct=15, now=end)
+    pool = _session_pool(router)
+    assert pool["matched_intervals"] == pool["rejected_outliers"] == 0
+    assert pool["last_snapshot"]["observed_at"] == end
+
+
+def test_unrouted_work_uses_actual_bounds_and_recovers_after_ambiguity(tmp_path):
+    router = _coverage_router(tmp_path)
+    write_token_credit("2026-12-12T12:02:00Z", 1.0)
+    write_token_credit("2026-12-12T12:03:00Z", 1.0)
+    router.usage_set("codex", session_used_pct=15, now="2026-12-12T12:08:00Z")
+    assert _session_pool(router)["matched_intervals"] == 0
+    write_token_credit("2026-12-12T12:10:00Z", 1.5)
+    router.usage_set("codex", session_used_pct=20, now="2026-12-12T12:10:00Z")
+    pool = _session_pool(router)
+    assert (pool["matched_intervals"], pool["s_credit"], pool["s_frac"]) == (1, 1.5, 0.05)
+    write_token_credit("2026-12-12T12:11:00Z", 1.0)
+    router.usage_set("codex", session_used_pct=25, now="2026-12-12T12:15:00Z")
+    pool = _session_pool(router)
+    # 12:10 and 12:11 now share a slice across the left boundary. Preserve the first match.
+    assert (pool["matched_intervals"], pool["s_credit"], pool["s_frac"]) == (1, 1.5, 0.05)
+
+
+def test_claude_cache_categories_and_overlapping_pools(tmp_path):
+    cfg = tmp_path / "agroute.toml"
+    cfg.write_text('[agents.claude]\nplan = "max-20x"\n', encoding="utf-8")
+    router = Router(cfg, project=tmp_path, state_directory=tmp_path / "state", include_user_config=False)
+    router.usage_set("claude", weekly_used_pct=10, tier="fable-weekly", tier_used_pct=20,
+                     now="2026-12-12T12:02:00Z")
+    path = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / "claude.jsonl"
+    _append_jsonl(path, {"type": "assistant", "timestamp": "2026-12-12T12:03:00Z", "message": {
+        "id": "fable", "model": "claude-fable-5-2", "usage": {
+            "speed": "standard", "service_tier": "standard",
+            "input_tokens": 100000, "output_tokens": 10000, "cache_read_input_tokens": 100000,
+            "cache_creation_input_tokens": 60000,
+            "cache_creation": {"ephemeral_5m_input_tokens": 20000, "ephemeral_1h_input_tokens": 30000},
+        },
+    }})
+    write_token_credit("2026-12-12T12:04:00Z", 1.0, agent="claude")
+    router.usage_set("claude", weekly_used_pct=10.5, tier="fable-weekly", tier_used_pct=21,
+                     now="2026-12-12T12:08:00Z")
+    pools = json.loads((router.config.state_root / "credit_calibration.json").read_text())["pools"]
+    # 0.8 + 0.4 + 0.02 + 0.10 + 0.20 + 0.48 = 2.00, plus Sonnet solely in shared.
+    assert pools["claude:max-20x:fable:weekly_7d"]["s_credit"] == 2
+    assert pools["claude:max-20x:shared:weekly_7d"]["s_credit"] == 3
+
+
+@pytest.mark.parametrize("boundary", ["candidates", "inventory", "plan"])
+def test_routing_refresh_does_not_scan_transcripts_for_calibration(tmp_path, monkeypatch, boundary):
+    from agroute import token_ledger
+    from agroute.adapters import get_adapter
+
+    router = _coverage_router(tmp_path)
+    write_token_credit("2026-12-12T12:04:00Z", 1.5)
+
+    def no_scan(*args, **kwargs):
+        pytest.fail("routing started a transcript sweep")
+
+    monkeypatch.setattr(token_ledger, "scan_tokens", no_scan)
+    monkeypatch.setattr(get_adapter("codex"), "probe_usage", lambda cwd: {"session_5h": {"used_pct": 15, "reset_at": None}})
+    options = {}
+    if boundary == "plan":
+        options["decision"] = {
+            "decision_id": "route", "chosen": {"model": "codex/gpt-6.1-sol", "effort": "high"},
+            "cap_met": True, "needs_review": False,
+        }
+    getattr(router, boundary)("codex", include_agents=["codex"], now="2026-12-12T13:02:00Z", **options)
+    pool = _session_pool(router)
+    assert pool["last_snapshot"]["used_pct"] == 15
+    assert pool["matched_intervals"] == 0
+
+
+def test_direct_probe_and_ingest_include_local_work_and_skip_incomplete_sweep(tmp_path, monkeypatch):
+    from agroute.adapters import get_adapter
+
+    router = _coverage_router(tmp_path)
+    write_token_credit("2026-12-12T12:04:00Z", 1.5)
+    monkeypatch.setattr(get_adapter("codex"), "probe_usage", lambda cwd: {"session_5h": {"used_pct": 15, "reset_at": None}})
+    router.usage_probe("codex", now="2026-12-12T12:05:00.123456Z")
+    assert _session_pool(router)["s_credit"] == 1.5
+    write_token_credit("2026-12-12T12:12:00Z", 1)
+    router.usage_ingest("codex", '{"rate_limits":{"primary":{"used_percent":20}}}', now="2026-12-12T12:15:00Z")
+    good = _session_pool(router)
+    assert (good["matched_intervals"], good["s_credit"], good["s_frac"]) == (2, 2.5, 0.1)
+    write_token_credit("2026-12-12T12:24:00Z", 1)
+    path = Path(os.environ["CODEX_HOME"]) / "sessions" / "partial.jsonl"
+    path.write_bytes(b"{")
+    router.usage_set("codex", session_used_pct=25, now="2026-12-12T12:25:00Z")
+    pool = _session_pool(router)
+    assert (pool["matched_intervals"], pool["s_credit"], pool["s_frac"]) == (2, 2.5, 0.1)
+    assert pool["last_snapshot"]["used_pct"] == 25
+
+
+@pytest.mark.parametrize("boundary", ["tui-auto", "tui-manual", "list", "hook"])
+def test_monitoring_and_hooks_do_not_start_an_extra_calibration_sweep(tmp_path, monkeypatch, boundary):
+    from agroute import token_ledger
+    from agroute.adapters import get_adapter
+    from agroute.hooks import run_hook
+
+    router = _coverage_router(tmp_path)
+    write_token_credit("2026-12-12T12:04:00Z", 1.5)
+    scans = []
+    monkeypatch.setattr(token_ledger, "scan_tokens", lambda *args, **kwargs: scans.append(True) or iter(()))
+    monkeypatch.setattr(get_adapter("codex"), "probe_usage", lambda cwd: {"session_5h": {"used_pct": 15, "reset_at": None}})
+    now = "2026-12-12T13:02:00.123456Z"
+    if boundary == "hook":
+        assert run_hook(router.config, "stop", json.dumps({"cwd": str(tmp_path)}), host="codex", now=now) == {}
+    elif boundary == "list":
+        router.list_routes(all_repos=False, now=now)
+    else:
+        router.tui_probe(manual=boundary == "tui-manual", now=now)
+        assert _session_pool(router)["last_snapshot"]["used_pct"] == 15
+    assert not scans

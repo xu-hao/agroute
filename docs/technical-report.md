@@ -229,24 +229,64 @@ sessions, guarantee that a task finishes before a provider limit, or cover every
 possible retry. The {ref}`credit contract <remaining-credit-budgets>` defines the
 emitted fields and policy behavior.
 
+(credit-coverage)=
 ## 6 Empirical credit calibration
 
-### Matching quota consumption to executions
+### What the estimate should predict
 
-Credit calibration is separate from howhard's learning about task suitability.
-It estimates the quota-credit ceiling for a full native quota window from recorded
-execution credit measurements. Its state is keyed by agent, effective plan, pool group and
-window. Because subscription quotas are shared by all of an account's repositories,
+The objective is to minimize error in the estimated list-price credit, in USD,
+that would consume one full quota window. The coverage check trades sample
+count and explicit update time for less downward bias from missing sessions.
+The estimator assumes that
+
+1. the login's local history captures the account activity behind a reading,
+2. the token counts have a known price and can be assigned to one interval,
+3. changes in used percentage are proportional to spend within a window.
+
+The estimate is keyed by agent, effective plan, pool group and window. Because subscription quotas are shared by all of an account's repositories,
 calibration state is by default one store in the user spool, updated under a cross-process
 lock; an explicitly selected state directory keeps an isolated store. The
 {ref}`calibration store contract <credit-calibration-store>` defines location, locking and
 seeding from earlier per-repository stores. Subscription cash cost is reported separately and
 is not used as the credit budget.
 
-A qualifying interval joins two non-resetting quota snapshots and completed
-howhard observations for the same agent and consumed pool. It must have a quota
-increase of at least 0.25 percentage points, positive measured credit for all matched
-observations, and every relevant route execution must lie wholly inside the interval.
+### From one session to the whole interval
+
+Consider Claude Code on Max 20x. Between 12:00 and 12:10 UTC, weekly usage
+rises from 10% to 10.25%. That is 0.25 percentage points, or 0.0025 of a
+window. A planned Sonnet 4.6 session produces 50,000 output tokens. At 15 USD
+per million, its credit is 50,000 × 15 / 1,000,000 = 0.75 USD. Another session
+outside `agr` produces 100,000 more, worth 1.50 USD. Both contribute to the
+same reading. Divide the total credit by the consumed fraction to get the
+**implied ceiling**, the number of USD that would consume the whole window
+at that rate.
+
+| Evidence used | Credit (USD) | Implied ceiling (USD) | Estimate with prior (USD) |
+| --- | ---: | ---: | ---: |
+| Planned session alone | 0.75 | 300 | 892.592593 |
+| Both local sessions | 2.25 | 900 | 900 |
+
+The **prior** is the preset starting estimate, here 900 USD. Giving it the
+weight of 0.20 windows gives (0.20 × 900 + 2.25) / (0.20 + 0.0025) = 900.
+The planned session already appears in the [ledger](token-ledger.md). Its
+reconciled credit is a lower bound, so a local total below 0.75 would skip the
+interval. Adding the close to the ledger would charge that session twice.
+
+For each relevant slice, multiply each token class by its built-in price per
+million, sum and divide by one million. A Fable 5.2 example has 100,000 fresh
+inputs, 10,000 outputs, 100,000 cached reads and 60,000 cache writes. Of those
+writes, 20,000 last five minutes and 30,000 last an hour, leaving 10,000
+unspecified. The six contributions in USD are 0.80 + 0.40 + 0.02 + 0.10 +
+0.20 + 0.48 = 2.00. With 1.00 of Sonnet work in the same interval the shared
+pool sees 3.00 and the Fable pool sees 2.00.
+
+### When to skip or wait
+
+The first reading sets an **anchor**, the earlier boundary of the interval.
+A rise below 0.25 percentage points holds the anchor so small steps accumulate.
+Each relevant route must lie wholly inside the interval and every matched
+observation must have positive credit. An interval with only local, unrouted
+work can qualify.
 While an execution is still running at the later snapshot, the earlier boundary is held,
 so periodic probes during a run do not split it; the first snapshot after the run ends
 evaluates the whole span. An execution that began before the earlier snapshot is only
@@ -257,10 +297,28 @@ interval. Reset changes, declining usage and missing measurements prevent an ina
 interval update. Apart from held boundaries, each interval boundary is advanced so the
 interval is not reused and an abandoned route cannot block later intervals.
 
-This matching depends on observation coverage. Consumption from other activity,
-delayed reports, coarse counters or changing price bases can affect the inferred
-relationship. Retaining interval and support metadata makes those assumptions
-available for evaluation.
+The snapshot query includes the ten-minute buckets containing both endpoints.
+It examines actual response times because a bucket can include work on either
+side of a reading. Here are three successive decisions on a Codex session pool.
+
+| Readings (UTC) | Response times within candidate buckets | Decision |
+| --- | --- | --- |
+| 12:02 to 12:08 | 12:02 and 12:03 together | Skip. The earlier endpoint is excluded and these counts cannot be split. |
+| 12:08 to 12:10 | Previous bucket ends at 12:03. A new bucket starts at 12:10. | Count the 1.50 USD at the included right endpoint. |
+| 12:10 to 12:15 | 12:10 and 12:11 together | Skip. Preserve the previous match. |
+
+A single unread line can hide spend at any time and invalidate a whole sweep.
+A fresh complete sweep can qualify the next clean interval. Persistent unread
+history can prevent learning indefinitely. Deleted histories, off-machine use,
+late appends and login directories shared by different accounts can still
+escape the check. A change in the login key starts a new anchor but earlier
+statistics remain pooled. The list-price approximation ignores custom route
+prices. It skips unsupported providers, models without a known built-in price
+and nonstandard speed or tier. Repeated noisy percentages may pass the minimum
+increase and outlier checks even when the proportionality assumption fails.
+
+Run `python -m pytest tests/test_credit_calibration.py` through the
+[contributor checks](contributing.md) to reproduce these examples.
 
 ### Prior shrinkage estimator
 

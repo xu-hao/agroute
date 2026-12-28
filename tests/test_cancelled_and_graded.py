@@ -13,6 +13,7 @@ import sys
 import time
 
 import pytest
+from conftest import write_token_credit
 
 from agroute import AgRouteError, Router
 from agroute.cli import main
@@ -647,6 +648,7 @@ def test_calibration_counts_cancelled_and_graded_run_once_and_does_not_drop_meas
     r_a = router.plan("codex", _decision(dec_a, model="codex/gpt-5.4"), prompt="mistakenly cancelled", now="2026-12-01T00:05:00Z")["route_id"]
     router.close_route(r_a, status="cancelled", now="2026-12-01T00:06:00Z")
     _append_obs(hh_dir, id="obs-single-cancelled", decision_id=dec_a, model="codex/gpt-5.4", outcome="clean", needed_credit_usd=2.0, observed_at="2026-12-01T00:20:00+00:00")
+    write_token_credit("2026-12-01T00:20:00+00:00", 2.0)
     _set_usage(router, "codex", 20.0, "2026-12-01T00:25:00Z", weekly=15.0)
     cal_a = _cal_5h(router, "codex", "2026-12-01T00:25:00Z")
     assert cal_a["matched_intervals"] == 1
@@ -659,11 +661,13 @@ def test_calibration_counts_cancelled_and_graded_run_once_and_does_not_drop_meas
     r_old = router.plan("codex", _decision(dec_b, model="codex/gpt-5.4"), prompt="old abandoned", now="2026-12-01T00:26:00Z")["route_id"]
     router.close_route(r_old, status="cancelled", now="2026-12-01T00:27:00Z")
     _append_obs(hh_dir, id="obs-anchor-step", decision_id="4" * 64, model="codex/gpt-5.4", outcome="clean", needed_credit_usd=1.0, observed_at="2026-12-01T00:30:00+00:00")
+    write_token_credit("2026-12-01T00:30:00+00:00", 1.0)
     _set_usage(router, "codex", 25.0, "2026-12-01T00:35:00Z", weekly=17.0)
     assert _cal_5h(router, "codex", "2026-12-01T00:35:00Z")["matched_intervals"] == 2
 
     append_route_records(state_dir, [_raw_plan_rec("route-legacy000002", dec_b, agent="codex", model="gpt-5.4", at="2026-12-01T00:40:00Z", repo=repo)])
     _append_obs(hh_dir, id="obs-reused-decision", decision_id=dec_b, model="codex/gpt-5.4", outcome="clean", needed_credit_usd=2.0, observed_at="2026-12-01T00:45:00+00:00")
+    write_token_credit("2026-12-01T00:45:00+00:00", 2.0)
     _set_usage(router, "codex", 35.0, "2026-12-01T00:50:00Z", weekly=20.0)
     assert _cal_5h(router, "codex", "2026-12-01T00:50:00Z")["matched_intervals"] == 3
 
@@ -677,6 +681,7 @@ def test_calibration_non_cancelled_decisions_scoped_to_agent_pool_and_unlinked_r
     router.close_route(r_codex, status="cancelled", now="2026-12-01T00:02:00Z")
     _set_usage(router, "codex", 12.0, "2026-12-01T00:10:00Z", weekly=11.0)
     _append_obs(hh_dir, id="obs-p6-cx", decision_id=dec_6, model="codex/gpt-5.4", outcome="clean", needed_credit_usd=2.0, observed_at="2026-12-01T00:20:00+00:00")
+    write_token_credit("2026-12-01T00:20:00+00:00", 2.0)
     append_route_records(router.config.state_root, [_raw_plan_rec("route-p6c600000001", dec_6, agent="claude", model="claude-opus-4-6", at="2026-12-01T00:15:00Z")])
     router.close_route("route-p6c600000001", status="done", now="2026-12-01T00:25:00Z")
     _set_usage(router, "codex", 22.0, "2026-12-01T00:30:00Z", weekly=15.0)
@@ -688,7 +693,9 @@ def test_calibration_non_cancelled_decisions_scoped_to_agent_pool_and_unlinked_r
     router.close_route(r_c7, status="cancelled", now="2026-12-01T00:36:00Z")
     _set_usage(router, "codex", 24.0, "2026-12-01T00:40:00Z", weekly=16.0)
     _append_obs(hh_dir, id="obs-p6-dec7", decision_id=dec_7, model="codex/gpt-5.4", outcome="clean", needed_credit_usd=2.0, observed_at="2026-12-01T00:45:00+00:00")
+    write_token_credit("2026-12-01T00:45:00+00:00", 2.0)
     _append_obs(hh_dir, id="obs-p6-raw7", decision_id=None, model="codex/gpt-5.4", outcome="clean", needed_credit_usd=1.0, observed_at="2026-12-01T00:46:00+00:00")
+    write_token_credit("2026-12-01T00:46:00+00:00", 1.0)
     append_route_records(router.config.state_root, [_raw_plan_rec("route-p6d700000001", dec_7, agent="codex", model="gpt-5.4", at="2026-12-01T00:42:00Z")])
     router.close_route("route-p6d700000001", status="done", obs="obs-p6-raw7", now="2026-12-01T00:47:00Z")
     _set_usage(router, "codex", 39.0, "2026-12-01T00:50:00Z", weekly=20.0)
