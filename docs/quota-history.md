@@ -56,6 +56,15 @@ a floating-point percentage. Alternating these reports at minutes 0 through
 starts another row at 18.765500000001% used, even though neither live
 value changes. Digits lost when parsing the input cannot be recovered.
 
+Antigravity also gives a pool two names. Its table says `Gemini Models`
+or `Claude and GPT models`, while its status line uses the bucket prefixes
+`gemini` or `3p`. With a session and weekly window for each pool, the first
+report creates 2 × 2 = 4 rows. Alternating the formats at minutes 0 through
+5 extends those four rows to minute 5. Each keeps the spelling that opened
+it. A changed counter starts a row with the new report's spelling.
+`Gemini 4 Argon` and `gemini-argon-wtu` also identify one pool.
+`Gemini 4 Argon Preview` remains separate even if routing groups them together.
+
 ## Combining partial reports
 
 A partial report leaves sibling windows alone. A named window with just an
@@ -188,6 +197,6 @@ clock in one-second intervals for another 1,000 calls with `99.9`. Measure
 the file returned by `quota_history_path` after each block. Row lengths,
 number of series, and SQLite page size affect the result.
 
-Run `python -m pytest tests/test_quota_history.py` to verify the worked
+Run `python -m pytest tests/test_quota_history.py tests/test_agy_unstarted_and_bucket_isolation.py` to verify the worked
 cases and the public boundaries. The [reference](reference.md#quota-history-store)
 describes location, row fields, and the read filters.

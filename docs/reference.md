@@ -676,6 +676,10 @@ even when routing uses the same normalized tier name. A valid provider label
 can still identify a pool in history when its routing alias would be too long.
 Routing omits derived tier keys longer than 64 characters.
 
+Antigravity history matches `Gemini Models` to `gemini`, `Claude and GPT models` to `3p`, and
+`Gemini 4 Argon` to `gemini-argon-wtu`. Each row keeps the pool spelling
+from its first reading. The `pool` filter matches that spelling.
+
 A lone Codex `primary` or `secondary` slot leaves the other slot unchanged.
 A shared report with both slots can explicitly set one to null. Shared quota
 slots alone cannot establish that another pool disappeared. A Codex RPC can do so

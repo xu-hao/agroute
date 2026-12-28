@@ -183,20 +183,42 @@ def _same_plan(agent, previous, incoming):
     return True
 
 
+# Only these Antigravity table labels and bucket IDs identify the same pool.
+# Keep each row's original spelling. Routing aliases can combine unrelated groups.
+_AGY_POOLS = (
+    ("gemini", "Gemini Models"),
+    ("3p", "Claude and GPT models"),
+    ("gemini-argon-wtu", "Gemini 4 Argon"),
+)
+
+
+def _pool_labels(agent, pool):
+    if agent == "agy":
+        for pair in _AGY_POOLS:
+            if pool in pair:
+                return pair
+    return (pool,)
+
+
 def _last_stated(db, report, reading, previous, column, now):
     value = previous[column]
     if value is not None:
         return value
-    rows = _history_rows(
-        db,
-        f"SELECT {_READING_COLUMNS} FROM quota_readings "
-        f"WHERE agent = ? AND login IS ? AND pool IS ? AND window IS ? "
-        f"AND first_measured_at <= ? AND {column} IS NOT NULL "
-        "ORDER BY id DESC",
-        (report.agent, report.login, reading.pool, reading.window, now),
-    )
-    row = next(rows, None)
-    return None if row is None else row[column]
+    # Keep each lookup ordered by the series index, including for aliases.
+    newest = None
+    for pool in _pool_labels(report.agent, reading.pool):
+        rows = _history_rows(
+            db,
+            f"SELECT {_READING_COLUMNS} FROM quota_readings "
+            f"WHERE agent = ? AND login IS ? AND pool IS ? AND window IS ? "
+            f"AND first_measured_at <= ? AND {column} IS NOT NULL "
+            "ORDER BY id DESC",
+            (report.agent, report.login, pool, reading.window, now),
+        )
+        row = next(rows, None)
+        if row is not None and (newest is None or row["id"] > newest["id"]):
+            newest = row
+    return None if newest is None else newest[column]
 
 
 def _same_provenance(first, second):
@@ -210,13 +232,16 @@ def _measurement_rows(db, previous):
     if type(link) is int and 0 < link < previous["id"]:
         rows = _history_rows(
             db, f"SELECT {_READING_COLUMNS} FROM quota_readings "
-            "WHERE id = ? AND agent = ? AND login IS ? AND pool IS ? AND window IS ? "
+            "WHERE id = ? AND agent = ? AND login IS ? AND window IS ? "
             "AND present IS ? AND latest = 0 AND last_measured_at <= ?",
-            (link, previous["agent"], previous["login"], previous["pool"], previous["window"],
+            (link, previous["agent"], previous["login"], previous["window"],
              previous["present"], previous["seen_at"]),
         )
         companion = next(rows, None)
-        if companion is not None and not _same_provenance(previous["source"], companion["source"]):
+        if companion is not None and (
+            companion["pool"] not in _pool_labels(previous["agent"], previous["pool"])
+            or not _same_provenance(previous["source"], companion["source"])
+        ):
             companion = None
     pct, status = (previous, companion) if previous["used_pct"] is not None else (companion, previous)
     if pct is not None and pct["used_pct"] is None:
@@ -304,7 +329,7 @@ def _record(db, report, reading, previous, now):
 
 def _latest_rows(db, report):
     return {
-        (row["pool"], row["window"]): row
+        (_pool_labels(report.agent, row["pool"])[0], row["window"]): row
         for row in _history_rows(
             db, f"SELECT {_READING_COLUMNS}, seen_at, rejection_active, companion_id FROM quota_readings "
             "WHERE latest = 1 AND agent = ? AND login IS ? ORDER BY id",
@@ -315,7 +340,8 @@ def _latest_rows(db, report):
     }
 
 
-def _series_key(latest, pool, window, now):
+def _series_key(agent, latest, pool, window, now):
+    pool = _pool_labels(agent, pool)[0]
     if pool is not None and window is None:
         # Bare tiers default to weekly unless history identifies a single
         # session window. Never borrow evidence across logins or clock rollbacks.
@@ -333,8 +359,8 @@ def _record_report(db, report, now):
     if report.measured_at.timestamp() > now:
         return
     latest = _latest_rows(db, report)
-    series = {_series_key(latest, r.pool, r.window, now): r for r in report.readings}
-    reported_series = {_series_key(latest, pool, window, now) for pool, window in report.reported_series}
+    series = {_series_key(report.agent, latest, r.pool, r.window, now): r for r in report.readings}
+    reported_series = {_series_key(report.agent, latest, pool, window, now) for pool, window in report.reported_series}
     for key, reading in series.items():
         if key[1] != reading.window:
             reading = replace(reading, window=key[1])
@@ -350,7 +376,8 @@ def _record_report(db, report, now):
                 and row["seen_at"] <= report.measured_at.timestamp()
                 and key not in reported_series
             ):
-                _record(db, report, QuotaReading(*key, report.measured_at, present=False), row, now)
+                missing = QuotaReading(row["pool"], row["window"], report.measured_at, present=False)
+                _record(db, report, missing, row, now)
                 removed = True
         account = latest.get((None, None))
         if report.source == "clear" and (not removed or account is not None and account["rate_limited"] is not None):
