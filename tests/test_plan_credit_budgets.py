@@ -748,12 +748,15 @@ def test_explicit_plan_overrides_detected_plan_and_empty_plan_disables_preset(tm
     assert snap_co["models"]["gemini-4-carbon-high"]["credit_budget"]["available_credit_usd"] == 20.0
 
 
-@pytest.mark.parametrize("plan_tier, stored", [("Google AI Ultra", "ultra-200"), ("free-tier", "free")])
-def test_agy_and_claude_adapter_probe_plan_tier_in_isolated_tmp_path(tmp_path, monkeypatch, plan_tier, stored):
+@pytest.mark.parametrize("plan_tier, stored, reported", [
+    ("Google AI Ultra", "ultra-200", None), ("free-tier", "free", "free-tier"), ("Preview_Promo", None, "Preview_Promo"),
+])
+def test_agy_and_claude_adapter_probe_plan_tier_in_isolated_tmp_path(tmp_path, monkeypatch, plan_tier, stored, reported):
     import subprocess
     import sys
     from types import MethodType
     from agroute.adapters import AgyAdapter, ClaudeAdapter, get_adapter
+    from agroute.quota_history import read_quota_history
 
     bindir = tmp_path / "fake-bin"
     bindir.mkdir()
@@ -825,6 +828,7 @@ def test_agy_and_claude_adapter_probe_plan_tier_in_isolated_tmp_path(tmp_path, m
     router = Router(project=tmp_path)
     probed_agy = router.usage_probe("agy", now=NOW)["probed"]["agy"]
     assert probed_agy["detected_plan"] == stored
+    assert {row["plan_reported"] for row in read_quota_history(router.config, agent="agy")} == {reported}
 
     probed_claude = router.usage_probe("claude", now=NOW)["probed"]["claude"]
     assert probed_claude["detected_plan"] == "max-20x"

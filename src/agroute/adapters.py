@@ -599,6 +599,10 @@ class AgyAdapter(AgentAdapter):
         return _read_shared_probe_cache(self.name)
 
     def probe_plan_tier(self, cwd: Path) -> str | None:
+        report = self._probe_plan_report(cwd)
+        return report["detected_plan"] if report is not None else None
+
+    def _probe_plan_report(self, cwd: Path) -> dict | None:
         import json
         import os
         import selectors
@@ -615,8 +619,9 @@ class AgyAdapter(AgentAdapter):
             return None
 
         from .config import reported_plan_slug
+        from .quota_history import quota_history_label
 
-        def _extract_plan(lines: list[str]) -> str | None:
+        def _extract_plan(lines: list[str]) -> dict | None:
             for line in lines:
                 brace = line.find("{")
                 if brace < 0:
@@ -628,7 +633,7 @@ class AgyAdapter(AgentAdapter):
                 if isinstance(obj, dict) and isinstance(obj.get("plan_tier"), str) and obj["plan_tier"].strip():
                     canonical = reported_plan_slug("agy", obj["plan_tier"])
                     if canonical is not None:
-                        return canonical
+                        return {"detected_plan": canonical, "_history_plan": quota_history_label(obj["plan_tier"])}
             return None
 
         try:
@@ -727,9 +732,9 @@ class AgyAdapter(AgentAdapter):
                     from .usage import parse_native_usage
                     patch = parse_native_usage("agy", combined)
                     if patch and patch.get("detected_plan") is None:
-                        detected = self.probe_plan_tier(cwd)
-                        if detected is not None:
-                            patch["detected_plan"] = detected
+                        plan_report = self._probe_plan_report(cwd)
+                        if plan_report is not None:
+                            patch.update(plan_report)
                     return patch
             except (OSError, subprocess.TimeoutExpired) as exc:
                 raise AgRouteError(f"usage probe: Antigravity command failed: {exc}") from exc
@@ -1101,7 +1106,7 @@ class ClaudeAdapter(AgentAdapter):
         if not combined:
             return None
         import json
-        from .usage import _claude_auth_status_from_obj, _extract_claude_detected_plan
+        from .usage import _claude_auth_status_from_obj, _claude_plan_report
 
         obj = None
         for candidate in [combined, *combined.splitlines()]:
@@ -1146,7 +1151,7 @@ class ClaudeAdapter(AgentAdapter):
             return {
                 "logged_in": True,
                 "auth_method": obj.get("authMethod"),
-                "detected_plan": _extract_claude_detected_plan(obj),
+                **_claude_plan_report(obj),
             }
         return None
 
@@ -1164,12 +1169,15 @@ class ClaudeAdapter(AgentAdapter):
                 auth_status=auth_info["status"],
                 auth_reason=auth_info["error"],
             )
-        if auth_info is not None and auth_info.get("detected_plan") == FREE_PLAN:
-            return {"detected_plan": FREE_PLAN}
+        plan_report = {
+            key: auth_info[key] for key in ("detected_plan", "_history_plan") if auth_info is not None and key in auth_info
+        }
+        if plan_report.get("detected_plan") == FREE_PLAN:
+            return plan_report
         try:
             return self._probe_quota(cwd, now, auth_info)
         except AgRouteError as exc:
-            exc.plan_report = {"detected_plan": auth_info.get("detected_plan")} if auth_info is not None else None
+            exc.plan_report = plan_report or None
             raise
 
     def _probe_quota(self, cwd: Path, now, auth_info) -> dict:
@@ -1207,6 +1215,8 @@ class ClaudeAdapter(AgentAdapter):
                 detected = auth_info.get("detected_plan")
             if detected is not None:
                 patch["detected_plan"] = detected
+                if auth_info is not None and auth_info.get("detected_plan") == detected and "_history_plan" in auth_info:
+                    patch.setdefault("_history_plan", auth_info["_history_plan"])
         return patch
 
     def _run_quota_command(self, argv, cwd: Path, timeout: float, now, auth_info) -> dict:

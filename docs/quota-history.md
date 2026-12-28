@@ -10,8 +10,8 @@ A series combines the agent, login, pool, and window. For example, shared
 Codex usage for the default login has separate series for the session and
 weekly windows. The percentage measures how much of the window was used.
 The reported plan comes from the input, while the effective plan reflects
-agroute's settings and its accepted plan evidence. For example, a Codex Pro
-report can accompany Plus settings, so the row carries `pro-200` and `plus-20`.
+agroute's settings and its accepted plan evidence. For example, a Codex `pro`
+report can accompany Plus settings, so the row carries `pro` and `plus-20`.
 
 ## Worked cases
 
@@ -47,8 +47,11 @@ History reflects what agroute accepts from quota checks, ingests, and its
 bounded scan of live transcripts. A reported change may have happened between
 observations. These records supply no estimate of capacity or reason for a
 change. The first value and the last-seen time in a compressed row cannot tell
-when intermediate observations arrived. Unrecognized plan and pool labels use
-opaque identifiers to keep their distinctions without storing arbitrary input.
+when intermediate observations arrived. Valid provider labels retain their
+spelling and case even if agroute has no preset for them. For example, a pool
+reported as `fable` and a window reported as `Burst_Preview` remain readable.
+Reported labels must pass the short-label validation. A path or email address
+is discarded.
 
 The writer uses one short SQLite transaction for a batch. Concurrent writers
 can add distinct readings without replacing one another's rows. If SQLite

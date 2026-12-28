@@ -1,20 +1,18 @@
 """Best-effort history of accepted subscription quota readings."""
 
-import hashlib
 import sqlite3
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
-from .calibration import RESET_JITTER_TOLERANCE_SECONDS, calibration_path
-from .config import OTHER_PLAN, reported_plan_slug
+from .files import shared_spool_dir
 from .route_store import _is_non_regular_file, open_sqlite_readonly
 from .source_reads import connect_db
-from .validation import AgRouteError, format_timestamp, parse_timestamp
+from .validation import AgRouteError, format_timestamp, parse_timestamp, text
 
 SCHEMA_VERSION = 1
+RESET_JITTER_TOLERANCE_SECONDS = 600.0
 _BUSY_SECONDS = 0.010
 _MANUAL = frozenset({"set", "clear"})
-_KNOWN_POOLS = frozenset({"shared", "gemini", "3p", "argon", "carbon", "hydrogen", "opus", "sonnet", "haiku"})
 
 _SCHEMA = """
 CREATE TABLE quota_readings (
@@ -25,6 +23,7 @@ CREATE TABLE quota_readings (
     plan_used TEXT,
     pool TEXT,
     window TEXT,
+    window_reported TEXT,
     window_minutes REAL,
     used_pct REAL,
     reset_at REAL,
@@ -53,6 +52,7 @@ class QuotaReading:
     present: bool | None = True
     source: str | None = None
     rate_limited: bool | None = None
+    window_reported: str | None = None
 
 
 @dataclass(frozen=True)
@@ -70,25 +70,18 @@ class QuotaReport:
 
 
 def quota_history_path(config):
-    return calibration_path(config).with_name("quota_history.sqlite3")
-
-def quota_plan_label(agent, raw):
-    plan = reported_plan_slug(agent, raw)
-    if plan == OTHER_PLAN:
-        label = raw.strip().lower().encode("utf-8", errors="surrogatepass")
-        return "other:" + hashlib.sha256(label).hexdigest()
-    return plan
+    spool = shared_spool_dir(config)
+    return (config.state_root if spool is None else spool) / "quota_history.sqlite3"
 
 
-
-def _pool_key(pool: str | None) -> str | None:
-    # Arbitrary tier labels can carry private input. Keep known pool names and stable
-    # opaque identifiers for other pools, with the same mapping on reads and writes.
-    if pool is None or pool in _KNOWN_POOLS:
-        return pool
-    if pool.startswith("pool:") and len(pool) == 69 and all(c in "0123456789abcdef" for c in pool[5:]):
-        return pool
-    return "pool:" + hashlib.sha256(pool.encode("utf-8", errors="surrogatepass")).hexdigest()
+def quota_history_label(value: object) -> str | None:
+    """Keep a provider label verbatim when it meets the history's label rules."""
+    if value is not None:
+        try:
+            return text(value, "quota history label", label=True, max_length=64)
+        except AgRouteError:
+            pass
+    return None
 
 
 def _epoch(value):
@@ -117,6 +110,7 @@ def _record(db, report, reading, previous, now):
             measured >= last
             and previous["present"] == reading.present
             and previous["window_minutes"] == reading.window_minutes
+            and previous["window_reported"] == reading.window_reported
             and previous["used_pct"] == reading.used_pct
             and previous["rate_limited"] == reading.rate_limited
             and previous["plan_reported"] == report.plan_reported
@@ -131,12 +125,12 @@ def _record(db, report, reading, previous, now):
         db.execute("UPDATE quota_readings SET latest = 0 WHERE id = ?", (previous["id"],))
     db.execute(
         """INSERT INTO quota_readings (
-            agent, login, plan_reported, plan_used, pool, window, window_minutes, used_pct,
+            agent, login, plan_reported, plan_used, pool, window, window_reported, window_minutes, used_pct,
             reset_at, first_measured_at, last_measured_at, source, present, rate_limited, latest
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)""",
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)""",
         (
-            report.agent, report.login, report.plan_reported, report.plan_used, _pool_key(reading.pool),
-            reading.window, reading.window_minutes, reading.used_pct, _epoch(reading.reset_at),
+            report.agent, report.login, report.plan_reported, report.plan_used, reading.pool,
+            reading.window, reading.window_reported, reading.window_minutes, reading.used_pct, _epoch(reading.reset_at),
             measured, measured, source, reading.present, reading.rate_limited,
         ),
     )
@@ -156,13 +150,13 @@ def _record_report(db, report, now):
     if report.measured_at.timestamp() > now:
         return
     latest = _latest_rows(db, report)
-    series = {(_pool_key(reading.pool), reading.window): reading for reading in report.readings}
+    series = {(reading.pool, reading.window): reading for reading in report.readings}
     for key, reading in series.items():
         _record(db, report, reading, latest.get(key), now)
     if report.complete or report.source == "clear":
         if series:
             latest = _latest_rows(db, report)
-        reported_series = {(_pool_key(pool), window) for pool, window in report.reported_series}
+        reported_series = set(report.reported_series)
         removed = False
         for key, row in latest.items():
             if (
@@ -211,7 +205,7 @@ def read_quota_history(config, *, agent=None, login=..., pool=None, window=None,
     clauses = ["first_measured_at <= ?"]
     cutoff = datetime.now(timezone.utc).timestamp() if now is None else _epoch(now)
     params = [cutoff]
-    for column, value in (("agent", agent), ("pool", _pool_key(pool)), ("window", window)):
+    for column, value in (("agent", agent), ("pool", pool), ("window", window)):
         if value is not None:
             clauses.append(f"{column} = ?")
             params.append(value)

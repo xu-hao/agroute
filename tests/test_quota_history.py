@@ -57,9 +57,9 @@ def test_repeat_reset_boundary_length_plan_and_window_changes(router):
         (at(0), at(1)), (at(2), at(2)), (at(3), at(3)), (at(4), at(4)), (at(5), at(5)),
     ]
     assert [(r["window_minutes"], r["used_pct"], r["reset_at"], r["plan_reported"]) for r in session] == [
-        (300, 10, at(290), "plus-20"), (300, 10, at(280), "plus-20"),
-        (270, 10, at(280), "plus-20"), (270, 10, at(280), "pro-200"),
-        (270, 9, at(280), "pro-200"),
+        (300, 10, at(290), "plus"), (300, 10, at(280), "plus"),
+        (270, 10, at(280), "plus"), (270, 10, at(280), "pro"),
+        (270, 9, at(280), "pro"),
     ]
     weekly = read_quota_history(router.config, window=WEEK)
     assert [(r["first_measured_at"], r["present"], r["used_pct"]) for r in weekly] == [
@@ -80,16 +80,15 @@ def test_partial_report_leaves_the_unreported_window_alone(router):
 
 def test_unpreset_free_and_unpriced_readings_keep_reported_and_used_plan(router):
     # Credit and preset selection do not control which provider readings survive.
-    secret = "account@example.invalid"
     router.usage_ingest("codex", json.dumps({
         "rate_limits": {
-            "plan_type": secret,
-            "tiers": {"private-account-5h": {"used_pct": 13, "window_minutes": 295}},
+            "plan_type": "Business_Preview",
+            "tiers": {"beta-5h": {"used_pct": 13, "window_minutes": 295}},
         },
         "text": "private transcript",
     }), now=at(0))
     router.usage_ingest("codex", json.dumps({
-        "rate_limits": {"plan_type": "another-unknown", "tiers": {"private-account-5h": {"used_pct": 13}}},
+        "rate_limits": {"plan_type": "another-unknown", "tiers": {"beta-5h": {"used_pct": 13}}},
     }), now=at(1))
     router.usage_ingest("codex", '{"rate_limits":{"plan_type":"free"}}', now=at(2))
     config_file = Path("agroute.toml")
@@ -97,16 +96,62 @@ def test_unpreset_free_and_unpriced_readings_keep_reported_and_used_plan(router)
     fixed = Router(config_file)
     ingest(fixed, 3, plan="pro")
 
-    rows = read_quota_history(router.config, pool="private-account")
+    rows = read_quota_history(router.config, pool="beta")
     assert len(rows) == 2
     assert [row["used_pct"] for row in rows] == [13, 13]
-    assert rows[0]["plan_reported"] != rows[1]["plan_reported"]
-    assert all(row["plan_used"] is None and row["plan_reported"].startswith("other:") for row in rows)
+    assert [row["plan_reported"] for row in rows] == ["Business_Preview", "another-unknown"]
+    assert all(row["plan_used"] is None for row in rows)
     all_rows = read_quota_history(router.config)
     assert (all_rows[2]["plan_reported"], all_rows[2]["plan_used"], all_rows[2]["present"]) == ("free", "free", None)
-    assert {(r["plan_reported"], r["plan_used"]) for r in all_rows[3:]} == {("pro-200", "plus-20")}
-    for forbidden in (secret, "private-account", "private transcript", str(Path.cwd())):
+    assert {(r["plan_reported"], r["plan_used"]) for r in all_rows[3:]} == {("pro", "plus-20")}
+    for forbidden in ("private transcript", str(Path.cwd())):
         assert forbidden not in json.dumps(all_rows)
+
+
+def test_claude_pool_and_reported_plan_preserve_only_valid_labels(router):
+    router.usage_ingest("claude", json.dumps({
+        "planTier": "Research_Preview",
+        "usage_report": {"rate_limits": {"limits": [
+            {"kind": "Burst_Preview", "group": "session", "scope": "fable", "used_pct": 10},
+            {"kind": "five_hour", "scope": "Beta_Pool", "used_pct": 20},
+            {"kind": "five_hour", "scope": "account@example.invalid", "used_pct": 30},
+        ]}},
+    }), now=at(0))
+    router.usage_ingest("claude", json.dumps({
+        "planTier": "/private/account-name",
+        "usage_report": {"rate_limits": {"limits": [
+            {"kind": "invalid/window-name", "group": "session", "scope": "fable", "used_pct": 40},
+        ]}},
+    }), now=at(1))
+    fable = read_quota_history(router.config, pool="fable", window=SESSION)
+    assert [(row["plan_reported"], row["used_pct"]) for row in fable] == [("Research_Preview", 10), (None, 40)]
+    assert [row["window_reported"] for row in fable] == ["Burst_Preview", None]
+    all_rows = read_quota_history(router.config, agent="claude")
+    assert {row["pool"] for row in all_rows} == {"fable", "Beta_Pool"}
+    assert all(row["used_pct"] != 30 for row in all_rows)
+    with sqlite3.connect(quota_history_path(router.config)) as db:
+        stored = "\n".join(db.iterdump())
+    assert "account@example.invalid" not in stored
+    assert "/private/account-name" not in stored
+    assert "invalid/window-name" not in stored
+
+
+def test_claude_probe_keeps_the_name_reported_by_auth_status(router, monkeypatch, tmp_path):
+    fake_claude = tmp_path / "claude"
+    auth = json.dumps({"loggedIn": True, "authMethod": "claude.ai", "planTier": "Preview_Pro"})
+    report = json.dumps({"usage_report": {"rate_limits": {"limits": [{"kind": "five_hour", "used_pct": 23}]}}})
+    fake_claude.write_text(
+        f"#!{sys.executable}\nimport sys\n"
+        f"print({auth!r} if sys.argv[1:3] == ['auth', 'status'] else {report!r})\n"
+    )
+    fake_claude.chmod(0o700)
+    monkeypatch.setenv("PATH", str(tmp_path) + os.pathsep + os.environ["PATH"])
+    subprocess.run(
+        [sys.executable, "-m", "agroute", "usage", "probe", "--agent", "claude", "--now", at(0)],
+        capture_output=True, text=True, check=True, timeout=10,
+    )
+    (row,) = read_quota_history(router.config, agent="claude")
+    assert (row["plan_reported"], row["plan_used"], row["source"]) == ("Preview_Pro", None, "probe")
 
 
 def test_cli_probe_set_clear_and_status_line_keep_provenance(router, monkeypatch, tmp_path):

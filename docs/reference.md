@@ -649,17 +649,19 @@ put it in `state_root`. SQLite's `user_version` is 1.
 Each row records the agent, a short login hash (null for the default login), the
 reported and effective plan, the pool and window, any reported length in minutes,
 percent used, reset time, first and last measurement times, and source. Sources
-are `probe`, `transcript`, `status_line`, `ingest`, `set`, and `clear`. Known plan
-and pool identifiers use their normalized names. Unrecognized plan and pool labels
-use stable opaque identifiers. The store carries no account names, addresses, paths,
-or free-form text. It also accepts free plans, plans without presets, and pools
-without credit amounts.
+are `probe`, `transcript`, `status_line`, `ingest`, `set`, and `clear`. Plan
+and pool labels are kept as reported, including names without a preset. The
+`window_reported` field keeps the provider's window label when supplied. Labels
+must be at most 64 characters and use only letters, digits, underscores, or hyphens.
+Invalid reported plan and window labels are omitted, and readings with invalid pool
+labels are skipped. The store carries no account names, addresses, paths, or free-form
+text. It also accepts free plans and pools without credit amounts.
 
 The series is the agent, login, pool, and window (`session_5h` or `weekly_7d`).
 `present = false` records an omission from a complete report or a manual clear.
 Account-level facts, such as a free-plan report with no windows or a manual cooldown,
 have a null pool, window, and presence flag. A repeat in the same series extends only
-the last measurement time. Percent, presence, window length, both plans, and manual
+the last measurement time. Percent, presence, window label and length, both plans, and manual
 provenance must match. Reset times less than 600 seconds apart match, as in calibration.
 The row keeps the first reading's reset time and source. A partial report supplies no
 evidence that a window disappeared.

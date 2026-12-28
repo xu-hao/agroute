@@ -22,7 +22,7 @@ import uuid
 from . import usage_process
 from .adapters import get_adapter
 from .files import atomic_write, locked, parse_json, read_regular, spool_root
-from .quota_history import QuotaReading, QuotaReport, quota_plan_label, record_quota_history
+from .quota_history import QuotaReading, QuotaReport, quota_history_label, record_quota_history
 from .source_reads import file_stamp, kept
 from .route_store import append_route_records, read_reservation_snapshot
 from .state import StoreWriteError, _is_writable_dir, check, claim, identity_locked, store_write_error
@@ -55,7 +55,7 @@ AUTOMATIC_CHECK_MAX_SECONDS = 1800.0
 # Patch marker: the report covers every quota window the agent currently has.
 COMPLETE_REPORT = "complete_report"
 _HISTORY_COMPLETE = "_history_complete"
-_HISTORY_WINDOW_FIELDS = ("window_minutes", "_history_source")
+_HISTORY_WINDOW_FIELDS = ("window_minutes", "_history_source", "_history_pool", "_history_window")
 # `plan_reported_at` is stored as this scope without evidence, because an older release refuses a new key.
 PLAN_REPORT = "plan-report"
 # `seen_until` is stored in the same way: evidence dated up to this future time was known to the last good probe.
@@ -590,7 +590,7 @@ def _claude_live_patch(files: list[Path], now_dt=None) -> tuple[dict, datetime |
                         previous = _get_window(patch, key)
                         _put_window(patch, key, _merge_window(previous, win))
                     _take_history_completeness(patch, event_patch, format_timestamp(line_time))
-                    if event_patch.get("_history_plan") and (
+                    if "_history_plan" in event_patch and (
                         not patch.get("plan_reported_at") or line_time >= parse_timestamp(patch["plan_reported_at"])
                     ):
                         patch["_history_plan"] = event_patch["_history_plan"]
@@ -1268,6 +1268,9 @@ def _quota_history_windows(name, windows):
                 window = "session_5h" if minutes is not None and minutes <= 360 else "weekly_7d"
         else:
             continue
+        pool = quota_history_label(win.get("_history_pool", pool))
+        if pool is None:
+            continue
         if win.get("status") == "invalid" or (
             win.get("used_pct") is None and win.get("reset_at") is None and minutes is None
         ):
@@ -1276,10 +1279,11 @@ def _quota_history_windows(name, windows):
 
 
 def _quota_history_report(config, name, state, patch, accepted, source, now_dt):
-    from .config import FREE_PLAN, normalize_plan_slug, reported_plan_slug
+    from .config import FREE_PLAN, normalize_plan_slug
 
     plan_at = patch.get("plan_reported_at")
-    reported = patch.get("_history_plan") or reported_plan_slug(name, patch.get("detected_plan"))
+    reported = quota_history_label(patch.get("_history_plan", patch.get("detected_plan")))
+    names_plan = "_history_plan" in patch or patch.get("detected_plan") is not None
     plan_unusable = plan_at and (plan_at == EPOCH_TIMESTAMP or parse_timestamp(plan_at) > now_dt)
     if plan_unusable:
         reported = None
@@ -1289,7 +1293,9 @@ def _quota_history_report(config, name, state, patch, accepted, source, now_dt):
         state["plan_reported_at"] == EPOCH_TIMESTAMP or parse_timestamp(state["plan_reported_at"]) > now_dt
     ):
         detected = None
-    used = FREE_PLAN if detected == FREE_PLAN else normalize_plan_slug(name, detected if configured == "auto" else configured)
+    used = quota_history_label(
+        FREE_PLAN if detected == FREE_PLAN else normalize_plan_slug(name, detected if configured == "auto" else configured)
+    )
     readings = {}
     for pool, window, win, minutes in _quota_history_windows(name, accepted):
         clock = (win.get("measured_at") if win.get("used_pct") is not None else None) or win.get("observed_at")
@@ -1299,6 +1305,7 @@ def _quota_history_report(config, name, state, patch, accepted, source, now_dt):
         readings[pool, window] = QuotaReading(
             pool, window, measured, minutes, win.get("used_pct"), win.get("reset_at"),
             source="status_line" if source == "ingest" and win.get("_history_source") == "status_line" else None,
+            window_reported=quota_history_label(win.get("_history_window")),
         )
     report_clock = _latest(patch.get("updated_at"), plan_at, _window_time(patch))
     measured = parse_timestamp(report_clock) if report_clock else now_dt
@@ -1307,10 +1314,15 @@ def _quota_history_report(config, name, state, patch, accepted, source, now_dt):
     complete = (
         (patch.get(COMPLETE_REPORT) or patch.get(_HISTORY_COMPLETE))
         and complete_at <= now_dt
-        and not any(_future_keys(win, now_dt) or win.get("status") == "invalid" for _, win in _patch_windows(patch))
+        and not any(
+            _future_keys(win, now_dt)
+            or win.get("status") == "invalid"
+            or "_history_pool" in win and win["_history_pool"] is None
+            for _, win in _patch_windows(patch)
+        )
     )
     reported_windows = dict(_patch_windows(patch))
-    if reported is not None and not any(_quota_history_windows(name, reported_windows)) and (
+    if names_plan and not plan_unusable and not any(_quota_history_windows(name, reported_windows)) and (
         parse_timestamp(EPOCH_TIMESTAMP) < measured <= now_dt
     ):
         readings[None, None] = QuotaReading(None, None, measured, present=None)
@@ -3065,6 +3077,8 @@ def _extract_window_dict(obj, where, *, strict_duration=False):
     result = {"used_pct": used, "reset_at": reset_at}
     if (minutes := _extract_window_minutes(obj, where, strict=strict_duration)) is not None:
         result["window_minutes"] = minutes
+    if "window" in obj:
+        result["_history_window"] = quota_history_label(obj["window"])
     for key in ("observed_at", "measured_at"):
         if obj.get(key) is not None:
             result[key] = format_timestamp(parse_timestamp(obj[key], f"{where}.{key}"))
@@ -3080,12 +3094,13 @@ def _apply_rate_limits_dict(rl_obj, patch, where="rate_limits"):
         canonical = reported_plan_slug("codex", raw_plan_type)
         if canonical is not None:
             patch["detected_plan"] = newer_plan(patch.get("detected_plan"), canonical)
-            patch["_history_plan"] = quota_plan_label("codex", raw_plan_type)
+            patch["_history_plan"] = quota_history_label(raw_plan_type)
             changed = canonical == FREE_PLAN  # evidence also without any quota window
     for slot in ("primary", "secondary", "session_5h", "weekly_7d"):
         if slot in rl_obj and isinstance(rl_obj[slot], dict):
             sub = rl_obj[slot]
             win = _extract_window_dict(sub, f"{where}.{slot}", strict_duration=True)
+            win.setdefault("_history_window", slot)
             win_mins = win.get("window_minutes")
             if slot == "session_5h" or (slot == "primary" and (win_mins is None or win_mins <= 360)):
                 patch["session_5h"] = win
@@ -3193,6 +3208,15 @@ def _put_agy_group_window(patch: dict, grp_name: str, bid: str, window: str, win
                         tiers[tok] = win
 
 
+def _bucket_pool_label(value):
+    label = quota_history_label(value)
+    if label is not None:
+        for suffix in ("-5h", "-weekly"):
+            if label.lower().endswith(suffix):
+                return quota_history_label(label[:-len(suffix)])
+    return label
+
+
 def _apply_agy_usage_command(cmd_data: dict, patch: dict, *, successful: bool = False) -> bool:
     """Normalize an Antigravity `/usage` report.
 
@@ -3252,6 +3276,8 @@ def _apply_agy_usage_command(cmd_data: dict, patch: dict, *, successful: bool = 
                 continue
             changed = True
             saw_valid = True
+            win["_history_pool"] = _bucket_pool_label(bkt.get("id") or grp.get("name"))
+            win["_history_window"] = quota_history_label(bkt.get("window"))
             _put_agy_group_window(patch, grp_name, bid, window, win)
     if saw_valid:
         patch.setdefault("rate_limited", False)
@@ -3331,6 +3357,8 @@ def _apply_agy_usage_response(raw_text: str, patch: dict, *, successful: bool = 
             continue
         changed = True
         saw_valid = True
+        win["_history_pool"] = quota_history_label(m.group("group"))
+        win["_history_window"] = quota_history_label(m.group("window"))
         _put_agy_group_window(patch, grp_name, "", window, win)
     if saw_valid:
         patch.setdefault("rate_limited", False)
@@ -3339,7 +3367,7 @@ def _apply_agy_usage_response(raw_text: str, patch: dict, *, successful: bool = 
     return changed
 
 
-def _claude_scope(scope):
+def _claude_scope_label(scope):
     if scope is None or scope == "":
         return None
     if isinstance(scope, dict):
@@ -3356,27 +3384,40 @@ def _claude_scope(scope):
         scope = model + ("-" + surface if surface and surface.strip() else "")
     if not isinstance(scope, str):
         raise AgRouteError("claude scope: expected a model name or structured scope")
-    slug = re.sub(r"[^a-z0-9_-]+", "-", scope.lower()).strip("-_")
+    return scope
+
+
+def _claude_scope(scope):
+    label = _claude_scope_label(scope)
+    if label is None:
+        return None
+    slug = re.sub(r"[^a-z0-9_-]+", "-", label.lower()).strip("-_")
     text(slug, "claude scope", label=True, max_length=57)
     return slug
 
 
 def _claude_window_type(kind, group=""):
-    kind, group = str(kind or "").lower(), str(group or "").lower()
+    raw_kind = str(kind or "")
+    kind, group = raw_kind.lower(), str(group or "").lower()
     if kind in ("session", "five_hour", "session_5h", "5h") or group == "session":
         return "session_5h", None
     if kind in ("weekly_all", "weekly", "seven_day", "weekly_7d", "7d") or group == "weekly":
         return "weekly_7d", None
     for prefix in ("weekly_", "seven_day_", "five_hour_"):
         if kind.startswith(prefix):
-            return ("session_5h" if prefix == "five_hour_" else "weekly_7d"), _claude_scope(kind[len(prefix):])
+            return ("session_5h" if prefix == "five_hour_" else "weekly_7d"), raw_kind[len(prefix):]
     raise AgRouteError(f"claude limit: unrecognized window {kind!r}")
 
 
 def _claude_put(patch, kind, scope, win, group=""):
     slot, inferred_scope = _claude_window_type(kind, group)
-    scope_key = _claude_scope(scope) or inferred_scope
+    # Routing recognizes normalized aliases. History retains the provider's label
+    # only if the original text itself is a valid label.
+    scope_label = _claude_scope_label(scope)
+    scope_key = _claude_scope(scope_label) or _claude_scope(inferred_scope)
+    win["_history_window"] = quota_history_label(kind if kind is not None else group)
     if scope_key:
+        win["_history_pool"] = quota_history_label(scope_label or inferred_scope)
         suffix = "5h" if slot == "session_5h" else "weekly"
         tiers = patch.setdefault("tiers", {})
         # Keep the legacy bare tier alias while reconciling availability by window.
@@ -3475,7 +3516,7 @@ def _apply_agy_status_line(obj: dict, patch: dict) -> bool:
         canonical = reported_plan_slug("agy", raw_plan)
         if canonical is not None:
             patch["detected_plan"] = canonical
-            patch["_history_plan"] = quota_plan_label("agy", raw_plan)
+            patch["_history_plan"] = quota_history_label(raw_plan)
     quota_obj = obj.get("quota")
     if not isinstance(quota_obj, dict) or not quota_obj:
         return False
@@ -3530,6 +3571,8 @@ def _apply_agy_status_line(obj: dict, patch: dict) -> bool:
         changed = True
         saw_valid = True
         win["_history_source"] = "status_line"
+        win["_history_pool"] = _bucket_pool_label(raw_bid)
+        win["_history_window"] = quota_history_label(bkt.get("window"))
         tiers[bid] = win
         if bid == "gemini-5h":
             patch["session_5h"] = win
@@ -3563,6 +3606,21 @@ def _extract_claude_detected_plan(obj: dict) -> str | None:
     if OTHER_PLAN in plans:
         return OTHER_PLAN
     return FREE_PLAN if plans and method == "claude.ai" else None
+
+
+def _claude_plan_report(obj):
+    from .config import reported_plan_slug
+
+    detected = _extract_claude_detected_plan(obj)
+    if detected is None:
+        return {}
+    report = {"detected_plan": detected}
+    for key in ("planTier", "subscriptionType"):
+        value = obj.get(key)
+        if reported_plan_slug("claude", value) == detected:
+            report["_history_plan"] = quota_history_label(value)
+            break
+    return report
 
 
 _AUTH_ERROR_PHRASES = (
@@ -3771,13 +3829,17 @@ def _parse_json_events(raw_text, patch, *, agent=None, now_dt=None, claude_logge
             observed = format_timestamp(parse_timestamp(observed, "usage event timestamp"))
             last_observed = observed
         known_at = patch.get("plan_reported_at")
-        if event_patch.get("detected_plan") and not (
+        if (event_patch.get("detected_plan") or "_history_plan" in event_patch) and not (
             observed and known_at and parse_timestamp(observed) < parse_timestamp(known_at)
         ):
             from .config import newer_plan
-            patch["detected_plan"] = newer_plan(patch.get("detected_plan"), event_patch["detected_plan"])
+            if event_patch.get("detected_plan"):
+                patch["detected_plan"] = newer_plan(patch.get("detected_plan"), event_patch["detected_plan"])
             patch["plan_reported_at"] = observed
-            patch["_history_plan"] = event_patch.get("_history_plan")
+            if "_history_plan" in event_patch:
+                patch["_history_plan"] = event_patch["_history_plan"]
+            else:
+                patch.pop("_history_plan", None)
         if observed is not None:
             if recognized:
                 for _, win in _patch_windows(event_patch):
@@ -3927,7 +3989,10 @@ def _parse_json_object(obj, patch, *, agent=None, now_dt=None):
                     continue
                 sub_patch: dict = {}
                 if _apply_rate_limits_dict(lobj, sub_patch, f"result.rateLimitsByLimitId.{lid}"):
-                    slug = str(lobj.get("normalModelSlug") or lobj.get("limitName") or lid).strip().lower()
+                    raw_pool = lobj.get("normalModelSlug") or lobj.get("limitName") or lid
+                    slug = str(raw_pool).strip().lower()
+                    for _, win in _patch_windows(sub_patch):
+                        win["_history_pool"] = quota_history_label(raw_pool)
                     if "session_5h" in sub_patch:
                         tiers[f"{slug}-5h"] = sub_patch["session_5h"]
                         tiers.setdefault(slug, sub_patch["session_5h"])
@@ -3946,15 +4011,8 @@ def _parse_json_object(obj, patch, *, agent=None, now_dt=None):
             changed = True
     if _apply_agy_status_line(obj, patch):
         changed = True
-    claude_plan = _extract_claude_detected_plan(obj) if agent == "claude" else None
-    if claude_plan is not None:
-        patch["detected_plan"] = claude_plan
-        from .config import reported_plan_slug
-
-        for key in ("planTier", "subscriptionType"):
-            if reported_plan_slug("claude", obj.get(key)) == claude_plan:
-                patch["_history_plan"] = quota_plan_label("claude", obj[key])
-                break
+    if agent == "claude":
+        patch.update(_claude_plan_report(obj))
     usage_rep = obj.get("usage_report")
     if isinstance(usage_rep, dict):
         if _apply_claude_usage_report(usage_rep, patch, obj.get("timestamp")):
@@ -4131,9 +4189,10 @@ def _parse_text_usage(raw_text, patch, *, agent=None):
         win = {"used_pct": used_pct, "reset_at": reset_iso}
 
         # Check model tier lines first (e.g. "Current week (Opus): 80% used", "tier pro: 75% used", or "pro: 97% used")
-        tier_match = _TIER_LINE_RE.search(lower)
+        tier_match = _TIER_LINE_RE.search(line)
         if tier_match:
-            tier_token = (tier_match.group(1) or tier_match.group(2) or tier_match.group(3) or "").strip()
+            reported_tier = tier_match.group(1) or tier_match.group(2) or tier_match.group(3)
+            tier_token = reported_tier.lower()
             if tier_token and tier_token not in (
                 "all",
                 "session",
@@ -4150,6 +4209,7 @@ def _parse_text_usage(raw_text, patch, *, agent=None):
                 "quota",
             ):
                 tiers = patch.setdefault("tiers", {})
+                win["_history_pool"] = _bucket_pool_label(reported_tier)
                 tiers[tier_token] = win
                 changed = True
                 continue

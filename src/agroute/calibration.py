@@ -27,8 +27,10 @@ from .adapters import get_adapter
 from .config import resolve_plan_credit_sources, resolve_plan_monthly_cost
 from .files import (
     atomic_write, expand_path, locked, parse_json, read_regular, repository_is_open, resolve_path, same_name_in_utf8,
+    shared_spool_dir as _shared_spool_dir,
 )
 from . import observations
+from .quota_history import RESET_JITTER_TOLERANCE_SECONDS
 from .source_reads import appended_rows, file_stamp, kept
 from .state import check, claim
 from .trust import registered_store_usable
@@ -65,7 +67,6 @@ WINDOWS = ("session_5h", "weekly_7d")
 PRIOR_STRENGTH_F0 = 0.20
 MAX_SAMPLE_WINDOWS_FMAX = 2.0
 MIN_DELTA_USED_PCT = 0.25
-RESET_JITTER_TOLERANCE_SECONDS = 600.0
 OUTLIER_MIN_FACTOR = 0.1
 OUTLIER_MAX_FACTOR = 10.0
 UNOBSERVED_ROUTE_TTL_SECONDS = 18000.0
@@ -81,15 +82,6 @@ _SPOOL_THREAD_LOCK = threading.RLock()
 _HELD_SPOOL_LOCKS: set[Path] = set()
 
 _OBS_CACHE: dict[str, tuple[tuple[int, int] | None, tuple[int, int] | None, tuple[dict[str, dict], list[dict]]]] = {}
-
-
-def _shared_spool_dir(config) -> Path | None:
-    """Return the spool holding the account-wide store, or None for a `state_root` store."""
-    if getattr(config, "explicit_state", False):
-        return None
-    from .routes import _spool_dir
-
-    return _spool_dir()
 
 
 def calibration_path(config) -> Path:
