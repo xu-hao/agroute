@@ -36,7 +36,7 @@ def _count(row, key, default=None):
     return value
 
 
-def _claude(event):
+def _claude(event, now):
     message = event["message"]
     if message.get("type") == "error" or message.get("model") == "<synthetic>":
         return
@@ -53,7 +53,7 @@ def _claude(event):
     if other < 0:
         raise ValueError("cache creation")
     return Response(
-        digest(identity), parse_timestamp(event["timestamp"]).timestamp(), label(message.get("model")),
+        digest(identity), _event_time(event, now).timestamp(), label(message.get("model")),
         label(usage.get("speed") or message.get("speed") or event.get("speed")),
         label(usage.get("service_tier") or message.get("service_tier") or event.get("service_tier")),
         (_count(usage, "input_tokens"), _count(usage, "output_tokens"),
@@ -69,17 +69,25 @@ def _codex_counts(row):
     return fresh, _count(row, "output_tokens"), cached
 
 
-def _codex(payload, info, when, context, seen):
+def _codex(payload, info, when, context, seen, repeats):
     total = info.get("total_token_usage")
     last = info.get("last_token_usage")
     current = _codex_counts(total) if total else None
     previous = context.get("total")
-    if current and previous and list(current) == previous:
-        return
-    # A fork can start with a known response and still needs its baseline.
-    # Only a counter decrease requires distinguishing replay from a reset.
-    if current and previous and any(a < b for a, b in zip(current, previous)):
-        if seen(digest(when.timestamp(), current)):
+    if current:
+        stamp = when.timestamp()
+        key = digest(stamp, current)
+        if previous and list(current) == previous:
+            repeats.add(key)
+            return
+        # A replay after a reset can increase every counter. A fork still
+        # needs a baseline when it starts with a known snapshot.
+        if previous and (stamp <= context.get("total_at", 0)
+                         or any(a < b for a, b in zip(current, previous))):
+            if seen(key):
+                return
+        if seen(key, repeats_only=True):
+            context.update(total=list(current), total_at=stamp)
             return
     if last:
         counts = _codex_counts(last)
@@ -90,7 +98,9 @@ def _codex(payload, info, when, context, seen):
     else:
         raise ValueError("missing counters")
     if current:
-        context["total"] = list(current)
+        context.update(total=list(current), total_at=stamp)
+        if not any(counts):
+            repeats.add(key)
     if not any(counts):
         return
 
@@ -108,7 +118,17 @@ class AfterSweep(Exception):
     """The cursor must stop before this event until the clock catches up."""
 
 
-def parse_line(config, agent, raw, context, now, seen):
+def _event_time(event, now):
+    when = parse_timestamp(event["timestamp"])
+    if when > now:
+        # Local writers can append between sweep start and this read.
+        if when > datetime.now(timezone.utc):
+            raise ValueError("timestamp beyond read time")
+        raise AfterSweep
+    return when
+
+
+def parse_line(config, agent, raw, context, now, seen, repeats):
     """Return (response, quota report, unread). Independent evidence survives a bad sibling."""
     report = response = None
     unread = 0
@@ -116,7 +136,7 @@ def parse_line(config, agent, raw, context, now, seen):
         event = json.loads(raw.decode("utf-8"))
         if agent == "claude":
             if event.get("type") == "assistant":
-                response = _claude(event)
+                response = _claude(event, now)
         elif event.get("type") in ("turn_context", "session_meta"):
             payload = event["payload"]
             for field in ("model", "speed", "service_tier"):
@@ -129,12 +149,7 @@ def parse_line(config, agent, raw, context, now, seen):
             limits = payload.get("rate_limits") or info.get("rate_limits") or event.get("rate_limits")
             tokens = payload.get("type") == "token_count" and info
             if limits or tokens:
-                when = parse_timestamp(event["timestamp"])
-                if when > now:
-                    # Local writers can append between sweep start and this read.
-                    if when > datetime.now(timezone.utc):
-                        raise ValueError("timestamp beyond read time")
-                    raise AfterSweep
+                when = _event_time(event, now)
                 if limits:
                     try:
                         patch = {}
@@ -150,7 +165,7 @@ def parse_line(config, agent, raw, context, now, seen):
                         report = None
                         unread = 1
                 if tokens:
-                    response = _codex(payload, info, when, context, seen)
+                    response = _codex(payload, info, when, context, seen, repeats)
     except _INVALID:
         unread = 1
     return response, report, unread

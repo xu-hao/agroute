@@ -390,3 +390,36 @@ def test_post_watermark_quota_survives_bad_counter(files):
     assert [r["used_pct"] for r in read_quota_history(config)] == [4, 5]
     assert token_progress(config, agent="codex")["unread"] == 1
     assert not list(scan_tokens(config))
+
+
+@pytest.mark.parametrize("mode", ["batch", "checkpoint", "fork", "reset"])
+def test_codex_unchanged_snapshot_replay(files, mode):
+    config, _, path = files
+    repeat = codex(4, 100, 5, {"input_tokens": 80, "output_tokens": 10})
+    append(path, codex(3, 100, 4), repeat, codex(11, 150, 6))
+    if mode != "batch":
+        assert list(scan_tokens(config))
+    if mode == "fork":
+        path = path.with_name("fork.jsonl")
+        append(path, codex(11, 150, 6))
+    if mode == "reset":
+        append(path, codex(15, 50, 7, {"input_tokens": 30, "output_tokens": 2}))
+    append(path, repeat, codex(21, 80 if mode == "reset" else 180, 8))
+    assert list(scan_tokens(config))
+    assert [(r["input"], r["last_at"]) for r in read_token_slices(config)] == [
+        (80, at(3)), (80, at(15)) if mode == "reset" else (50, at(11)), (30, at(21))]
+    assert token_progress(config, agent="codex")["unread"] == 0
+
+
+def test_claude_clock_guard(files):
+    config, path, _ = files
+    append(path, dict(claude(), timestamp="9999-01-01T00:00:00Z"), claude("good"), claude("later", minute=10))
+    assert list(scan_tokens(config, now=datetime.fromisoformat(at(8))))
+    progress = token_progress(config, agent="claude")
+    assert progress["unread"] == 1 and progress["status"] == "incomplete"
+    assert progress["last_at"] == at(8) and progress["bytes_read"] < progress["bytes_total"]
+    assert list(scan_tokens(config, now=datetime.fromisoformat(at(10))))
+    progress = token_progress(config, agent="claude")
+    assert progress["last_at"] == at(10) and progress["bytes_read"] == progress["bytes_total"]
+    assert progress["unread"] == 1 and progress["status"] == "incomplete"
+    assert [r["output"] for r in read_token_slices(config)] == [7, 7]
