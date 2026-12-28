@@ -754,7 +754,9 @@ with the same spool selection, busy timeout and best-effort writes. It retains
 counts across deletion, digests of file and response identities, positions,
 validated model and tier labels, counter state and scan progress. It stores
 no prompt, response text, paths, project names or prices. Historical Codex
-measurements use the `transcript` source and each window's own measurement
+measurements include `rate_limits` on `turn_context` and `session_meta` lines,
+whether on the event, its `payload` or `payload.info`. They use the
+`transcript` source and each window's own measurement
 or observation time, falling back to the event time. This import can add
 older rows without advancing live history, inferring removals or calibrating
 credit. Repeated files do not add the same observation again. For a Codex

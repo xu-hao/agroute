@@ -1161,3 +1161,41 @@ def test_codex_split_fork_labels_survive_repeated_total(files, model_first):
     assert list(scan_tokens(config))
     assert [(r["input"], r["model"], r["speed"], r["service_tier"])
             for r in read_token_slices(config, since=at(20))] == [(50, "gpt-5.4", "fast", "priority")]
+
+
+@pytest.mark.parametrize("kind", ["turn_context", "session_meta"])
+@pytest.mark.parametrize("background_first", [True, False])
+@pytest.mark.parametrize("location", ["event", "payload", "info"])
+def test_codex_context_quota(files, kind, background_first, location):
+    config, _, path = files
+    router = Router(state_directory=config.state_root)
+    payload = dict(TURN["payload"], info={})
+    event = {"type": kind, "timestamp": at(2), "payload": payload}
+    source = {"event": event, "payload": payload, "info": payload["info"]}[location]
+    source["rate_limits"] = {
+        "primary": {"used_percent": 3, "window_minutes": 300},
+        "secondary": {"used_percent": 9, "observed_at": at(1)},
+    }
+    append(path, event, codex(3, 100, 4))
+    if not background_first:
+        router.usage_show("codex", now=at(6))
+    assert list(scan_tokens(config, now=datetime.fromisoformat(at(6))))
+    if background_first:
+        router.usage_show("codex", now=at(6))
+    rows = read_quota_history(config, agent="codex")
+    assert [(r["window"], r["first_measured_at"], r["used_pct"]) for r in rows] == [
+        ("weekly_7d", at(1), 9), ("session_5h", at(2), 3), ("session_5h", at(3), 4)]
+    assert token_progress(config, agent="codex")["unread"] == 0
+    assert [(r["model"], r["input"]) for r in read_token_slices(config)] == [("gpt-5.4", 80)]
+
+
+@pytest.mark.parametrize("damage", [{"info": []}, {"info": {"rate_limits": {"secondary": []}}}])
+def test_codex_context_quota_survives_nested_damage(files, damage):
+    config, _, path = files
+    event = dict(TURN, timestamp=at(2), payload={**TURN["payload"], **damage},
+                 rate_limits={"primary": {"used_percent": 3}})
+    append(path, event, codex(3, 100, 4))
+    assert list(scan_tokens(config))
+    assert [r["used_pct"] for r in read_quota_history(config)] == [3, 4]
+    assert token_progress(config, agent="codex")["unread"] == 1
+    assert read_token_slices(config)[0]["model"] == "gpt-5.4"

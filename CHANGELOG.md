@@ -5,7 +5,8 @@
 - **Local token counts survive transcript deletion (#417).** While `agr tui` is open,
   a background scan counts Claude Code and Codex work in ten-minute slices, including
   work outside `agr`. It resumes from saved offsets, reports unread lines and imports
-  earlier Codex quota readings with each window’s own timestamp. A longer
+  earlier Codex quota readings with each window’s own timestamp, including
+  readings on turn and session context lines. A longer
   transcript corrects provisional counts from a fork even when a reset shares
   a timestamp with the previous total. Restored counts keep model, speed and
   tier labels from deleted forks. A detected shrink restarts the file

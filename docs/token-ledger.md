@@ -145,6 +145,14 @@ own time, including the 5% and 7% rows. In the test a live 80% reading at
 12:50 already exists. The earlier observations become history without moving
 the live series or changing calibration.
 
+A Codex line can supply both labels and quota evidence. For example, a
+`turn_context` or `session_meta` at 12:02 reports 3% session use and a
+weekly observation of 9% at 12:01. A token event at 12:03 reports 4%
+session use. Live discovery can see only the latest report in this file.
+The background scan fills in the earlier readings, leaving 3% then 4%
+in session history and 9% in weekly history. Only the token event adds
+counts. An undated context can still supply labels.
+
 The session and weekly windows can have different clocks in one event.
 For a percentage, both readers use the window's `measured_at`, then its
 `observed_at` if the measurement time is absent, then the event timestamp.

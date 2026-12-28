@@ -164,41 +164,46 @@ def parse_line(config, agent, raw, context, now):
         if agent == "claude":
             if event.get("type") == "assistant":
                 response = _claude(event, now, field, recover)
-        elif event.get("type") in ("turn_context", "session_meta"):
-            if "timestamp" in event:
-                _event_time(event, now)
-            payload = event["payload"]
-            for name in ("model", "speed", "service_tier"):
-                value = field(name, payload)
-                if event["type"] == "session_meta":
-                    context["session_" + name] = value
-                context[name] = value if name in payload else context.get("session_" + name)
         else:
-            payload = event.get("payload", {})
+            is_context = event.get("type") in ("turn_context", "session_meta")
+            payload = event.get("payload", None if is_context else {})
+            valid_payload = isinstance(payload, dict)
+            if not valid_payload:
+                unread = 1
+                payload = {}
             info = payload.get("info")
-            tokens = payload.get("type") == "token_count" and info is not None
+            if info is not None and not isinstance(info, dict):
+                unread = 1
+                info = None
+            tokens = not is_context and payload.get("type") == "token_count" and info is not None
             limits = limits_from(event)
             payload_limits = limits_from(payload)
-            info_limits = limits_from(info) if isinstance(info, dict) else None
+            info_limits = limits_from(info) if info is not None else None
             has_limits = limits or payload_limits or info_limits
-            if has_limits or tokens:
+            if tokens or (is_context and "timestamp" in event) or (has_limits and not is_context):
                 when = _event_time(event, now)
-                if has_limits:
-                    try:
-                        # Share discovery's clock and pool rules, without sending transcript
-                        # content through parsers for other kinds of usage evidence.
-                        quota = {"timestamp": event["timestamp"], "rate_limits": limits,
-                                 "payload": {"rate_limits": payload_limits, "info": {"rate_limits": info_limits}}}
-                        patch = {}
-                        if _parse_json_objects([quota], patch):
-                            windows = dict(_patch_windows(patch))
-                            report = _quota_history_report(config, "codex", patch, patch, windows,
-                                                           "transcript", now)
-                    except _INVALID:
-                        report = None
-                        unread = 1
-                if tokens:
-                    response = _codex(payload, info, when, context, field, recover)
+            if is_context and valid_payload:
+                for name in ("model", "speed", "service_tier"):
+                    value = field(name, payload)
+                    if event["type"] == "session_meta":
+                        context["session_" + name] = value
+                    context[name] = value if name in payload else context.get("session_" + name)
+            if has_limits:
+                try:
+                    # Share discovery's clock and pool rules, without sending transcript
+                    # content through parsers for other kinds of usage evidence.
+                    quota = {"timestamp": event["timestamp"], "rate_limits": limits,
+                             "payload": {"rate_limits": payload_limits, "info": {"rate_limits": info_limits}}}
+                    patch = {}
+                    if _parse_json_objects([quota], patch):
+                        windows = dict(_patch_windows(patch))
+                        report = _quota_history_report(config, "codex", patch, patch, windows,
+                                                       "transcript", now)
+                except _INVALID:
+                    report = None
+                    unread = 1
+            if tokens:
+                response = _codex(payload, info, when, context, field, recover)
     except _INVALID:
         unread = 1
     return response, report, unread
