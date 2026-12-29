@@ -328,18 +328,16 @@ def _has_dir_component(name: str) -> bool:
 
 def _match_dir_entry(directory: str, candidate_name: str) -> str | None:
     """Return path with on-disk filename casing if a regular file matches case-insensitively."""
-    direct = os.path.join(directory, candidate_name)
-    if os.path.isfile(direct):
-        return direct
     target = candidate_name.lower()
     try:
         with os.scandir(directory) as entries:
             for entry in entries:
                 if entry.name.lower() == target and entry.is_file():
                     return entry.path
-    except OSError:
         return None
-    return None
+    except OSError:
+        direct = os.path.join(directory, candidate_name)
+        return direct if os.path.isfile(direct) else None
 
 
 def resolve_executable(
@@ -476,7 +474,8 @@ def _quote_cmd_shim_arg(arg: str, *, label: str = "argument") -> str:
     # Double trailing backslashes so they do not escape the closing double quote under CommandLineToArgvW.
     stripped = arg.rstrip("\\")
     trailing = len(arg) - len(stripped)
-    return f'"{stripped}{"\\" * (trailing * 2)}"'
+    escaped_trailing = "\\" * (trailing * 2)
+    return f'"{stripped}{escaped_trailing}"'
 
 
 def _build_cmd_shim_command_line(
