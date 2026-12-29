@@ -1679,6 +1679,7 @@ def build_app(
                 yield Static("Enter close", markup=False, id="show-keys", classes="status")
 
         def on_mount(self) -> None:
+            self.set_class(self.app._view == "credits", "credit-view")
             if self.wide:
                 self.query_one("#show", Vertical).styles.height = "94%"
                 self.query_one("#show-scroll", VerticalScroll).styles.height = "1fr"
@@ -1841,6 +1842,7 @@ def build_app(
                 )
 
         def on_mount(self) -> None:
+            self.set_class(self.app._view == "credits", "credit-view")
             self._render_options("")
             self.query_one("#filter-query", Input).focus()
 
@@ -1997,7 +1999,8 @@ def build_app(
         .credit-view #show-scroll, .credit-view #show-body, .credit-view #show-keys {
             background: white; color: black; }
         .credit-view #show { border: double black; }
-        #credits, .credit-view #detail-pane, .credit-view #show-scroll {
+        #credits, .credit-view #detail-pane, .credit-view #show-scroll,
+        .credit-view #filter-options {
             scrollbar-color: black; scrollbar-color-hover: black; scrollbar-color-active: black;
             scrollbar-background: white; scrollbar-background-hover: white; scrollbar-background-active: white; }
 
@@ -2010,6 +2013,20 @@ def build_app(
         #filter-options { height: 1fr; margin: 0 1; background: #ffffff;
                           color: #111111; }
         #filter-keys { height: 1; }
+        .credit-view #filter-picker, .credit-view #filter-title, .credit-view #filter-keys,
+        .credit-view #filter-query, .credit-view #filter-options,
+        .credit-view #filter-query > .input--placeholder,
+        .credit-view #filter-query > .input--cursor,
+        .credit-view #filter-query > .input--selection,
+        .credit-view #filter-options > .option-list--option-hover,
+        .credit-view #filter-options > .option-list--option-highlighted {
+            background: white; color: black; background-tint: transparent; }
+        .credit-view #filter-picker { border: double black; }
+        .credit-view #filter-query, .credit-view #filter-options { border: solid black; }
+        .credit-view #filter-query:focus, .credit-view #filter-options:focus { border: heavy black; }
+        .credit-view #filter-query > .input--cursor { text-style: underline; }
+        .credit-view #filter-query > .input--selection,
+        .credit-view #filter-options > .option-list--option-highlighted { text-style: bold underline; }
         #trace-body { height: auto; background: #ffffff; color: #000000; }
         """
         ENABLE_COMMAND_PALETTE = False
@@ -2850,7 +2867,6 @@ def build_app(
             if event.data_table.id == "credits":
                 if credit := self._selected_credit():
                     modal = Show("Credit history", _credit_detail(credit, self._credit_caveats), wide=True)
-                    modal.add_class("credit-view")
                     self.push_screen(modal)
                 return
             if event.data_table.id == "quotas":

@@ -2371,7 +2371,9 @@ and target directory) that correct it (`--status done` if the route actually ran
       when inspecting a single route.
   - **Credit history (`c`).** The table shows the local [work per subscription
     window](usage-history.md) from `agr usage history`, newest first. Open `a` to
-    choose an agent and `l` to choose a pool and window. Account-wide plan changes
+    choose an agent and `l` to choose a pool and window. Type to narrow either list,
+    press `Tab` to move to the choices and use ↑/↓ to move the underline.
+    `Enter` applies the selection and `Esc` keeps the current filter. Account-wide plan changes
     remain visible across window filters. Use ↑/↓ to select a row and ←/→
     to scroll its explanation. Press
     `Enter` for the full explanation, including login, plan, time span, price

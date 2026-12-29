@@ -2471,9 +2471,45 @@ async def test_credit_visible_ink_and_long_detail(view):
             assert any(segment.style.underline for line in app.screen._compositor.render_strips()
                        for segment in line if "lower" in segment.text)
         assert "lower" in "\n".join(_screen_lines(app))
-        for line in app.screen._compositor.render_strips():
-            for segment in line:
-                if segment.style and segment.text:
-                    assert segment.style.bgcolor.name == "#ffffff", segment
-                    if segment.text.strip():
-                        assert segment.style.color.name == "#000000", segment
+        _assert_credit_ink(app)
+
+
+def _assert_credit_ink(app):
+    for line in app.screen._compositor.render_strips():
+        for segment in line:
+            if segment.style and segment.text:
+                assert segment.style.bgcolor.name == "#ffffff", segment
+                if segment.text.strip():
+                    assert segment.style.color.name == "#000000", segment
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("key,title", [("a", "Target agent filter"), ("l", "Pool and window"), ("?", "Keys")])
+async def test_credit_picker_ink_and_editing(monkeypatch, key, title):
+    report = _credit_report()
+    report["periods"] = [dict(report["periods"][0], pool=f"sample-{i:02}") for i in range(20)]
+    monkeypatch.setattr(tui_mod, "registered_agents", lambda: [f"sample-{i:02}" for i in range(20)])
+    app = build_app(_make_snapshot, credit_factory=lambda progress: report, refresh_interval=60)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await settle(app, pilot)
+        await pilot.press("c")
+        await settle(app, pilot)
+        await pilot.press(key)
+        await settle(app, pilot)
+        assert title in "\n".join(_screen_lines(app))
+        _assert_credit_ink(app)
+        if key == "?":
+            return
+        options = app.screen.query_one("#filter-options", OptionList)
+        assert options.show_vertical_scrollbar and options.max_scroll_y > 0
+        assert "Type to narrow choices" in "\n".join(_screen_lines(app))
+        await pilot.press(*"samx", "backspace", "p")
+        assert app.screen.query_one(Input).value == "samp"
+        _assert_credit_ink(app)
+        await pilot.press("tab", "down")
+        assert options.highlighted == 2
+        assert any(segment.style.underline for line in app.screen._compositor.render_strips()
+                   for segment in line if "sample-01" in segment.text)
+        _assert_credit_ink(app)
+        await pilot.press("enter")
+        assert app.query_one("#credits", DataTable).display
