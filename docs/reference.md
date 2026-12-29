@@ -845,7 +845,9 @@ Both filters are optional. Use `5h` for session windows and `7d` for weekly ones
 `--now` selects the reading cutoff and the price evaluation time. The ledger
 uses the latest available sweep even for a historical cutoff. Model-specific
 tiers apply only to token slices bracketed by readings in one tier period
-on the same account, plan and window.
+on the same account, plan and window. If a window returns with the same reset,
+each segment remains visible. Only the eligible segment with the most used
+points participates in comparisons, with ties going to the earliest.
 
 The read-only Python function
 `agroute.usage_history.read_usage_history(config, *, agent=None, window=None, now=None, progress=None)`

@@ -4,7 +4,8 @@
 
 - **Compare measured work per subscription window (#418).** `agr usage history`
   shows local work at list prices, its rounding range and changes from comparable
-  periods. It lists plan changes, missing windows and early resets. The report
+  periods. It lists plan changes, missing windows and early resets. A returning
+  window counts only once per reported reset in comparisons. The report
   supports `--agent`, `--window 5h|7d` and `--json`. It leaves routing, budgets
   and credit calibration unchanged.
 

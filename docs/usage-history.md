@@ -68,6 +68,20 @@ a new period. The reader also splits at the stated expiry or after one
 window length from the first observation. A missing duration defaults to
 300 minutes or 10,080 minutes according to the slot.
 
+An interruption can split one reset into several segments. Keep their
+measurements and the event visible, since work during the gap may belong
+to a different plan or pool. Within each series, link neighboring reported
+reset times up to 60 seconds apart. Only the eligible segment spanning the
+most used points participates in comparisons. Ties favor the earliest
+segment. This avoids counting one reset twice in later medians.
+
+For example, a counter rises from 10% to 40% for USD 150, disappears,
+then returns with the same reset and rises from 40% to 70% for USD 75.
+The estimates are USD 500 and USD 250. Comparing them would suggest a
+50% drop within one reset. Both span 30 points, so the next reset has
+one baseline of USD 500. Without a stated reset time the reader cannot
+link segments this way.
+
 Choose the first and last measurements that do not divide a matching token
 slice. Include work strictly after the start through the end, inclusive.
 A response at the opening measurement is already accounted for. If two

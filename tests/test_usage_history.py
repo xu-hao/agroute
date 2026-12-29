@@ -573,3 +573,50 @@ def test_exact_replay_boundary():
     assert output["rule"]["min_change_pct"] == 20
     assert output["held_out"]["detected"]["20"] == 1
     assert output["observed"] == {"not enough data": 1, "lower": 1}
+
+
+@pytest.mark.parametrize(("event", "reset", "points"), [
+    ("window absent", 300, 30), ("cleared", 301, 30), ("plan changed", 299, 40),
+    ("window absent", 302, 30),
+])
+def test_returning_window_baselines(router, capsys, monkeypatch, event, reset, points):
+    def ingest(minute, **limits):
+        router.usage_ingest("codex", json.dumps({"rate_limits": limits}), now=at(minute))
+
+    def span(start, first, delta, expiry, credit):
+        for minute, pct in [(start, first), (start + 20, first + delta)]:
+            ingest(minute, plan_type="plus", primary=dict(used_percent=pct, window_minutes=300,
+                                                         reset_at=at(expiry)))
+        path = Path(os.environ["CODEX_HOME"]) / "sessions" / f"{start}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        turns = [
+            dict(type="turn_context", payload=dict(model="gpt-6.1-sol")),
+            dict(type="event_msg", timestamp=at(start + 10), payload=dict(type="token_count", info=dict(
+                total_token_usage=dict(input_tokens=credit * 500_000, output_tokens=0)))),
+        ]
+        path.write_text("".join(json.dumps(turn) + "\n" for turn in turns))
+
+    span(0, 10, 30, 300, 150)
+    if event == "cleared":
+        with monkeypatch.context() as patch:
+            patch.setattr("agroute.usage._now_utc", lambda: datetime.fromisoformat(at(25)))
+            router.usage_clear("codex")
+    elif event == "plan changed":
+        ingest(25, plan_type="pro", primary=dict(used_percent=40, reset_at=at(300)))
+    else:
+        ingest(25, plan_type="plus", primary=None, secondary=dict(used_percent=5, window_minutes=10080))
+    span(30, 40, points, reset, 75)
+    span(310, 10, 30, 610, 150)
+    list(scan_tokens(router.config))
+    report = history(router, capsys, "--window", "5h")
+    assert event in {e["event"] for e in report["events"]}
+    later, returned, first = [r for r in report["periods"] if r["plan_reported"] == "plus"]
+    assert [first["credit_usd"], returned["credit_usd"]] == [150, 75]
+    if reset == 302:
+        assert returned["change_pct"] == -50
+        assert later["baseline_count"] == 2
+    else:
+        assert returned["result"] == "not enough data"
+        assert returned["change_pct"] is None
+        assert later["baseline_count"] == 1
+        assert later["baseline_usd"] == (500 if points == 30 else 187.5)

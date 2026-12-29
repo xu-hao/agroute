@@ -109,12 +109,13 @@ def _periods(rows, window):
             continue
         if current is None:
             current = dict(identity, first=at, reset=reset, window_minutes=duration or _DURATION[row["window"]],
-                           points=[])
+                           points=[], resets=[])
             active[key] = current
             periods.append(current)
         current["last"] = at
         if reset:
             current["reset"] = reset
+            current["resets"].append(reset)
         if pct is not None:
             current["points"].append((at, pct))
     return periods, events
@@ -247,7 +248,7 @@ def _estimate(row, counts):
         return
     delta = row["used_points"]
     row.update(full_usd=100 * credit / delta, low_usd=100 * credit / (delta + 1),
-               high_usd=100 * credit / (delta - 1), reason="No earlier comparable period.")
+               high_usd=100 * credit / (delta - 1))
 
 
 def _mix_distance(left, right):
@@ -288,6 +289,30 @@ def _compare(row, previous, rule):
     row.update(baseline_usd=center, baseline_count=len(baseline), change_pct=change)
 
 
+def _representatives(series):
+    """Select one eligible measurement per reset, even across interruptions."""
+    # A fragment may drift by a few seconds at each reading. Include intermediate
+    # reset times when linking neighboring timestamps, just as in replay.
+    groups = {}
+    last = None
+    for reset in sorted({t for period, _ in series for t in period["resets"]}):
+        if last is None or (reset - last).total_seconds() > RESET_JITTER_TOLERANCE_SECONDS:
+            group = reset
+        groups[reset] = group
+        last = reset
+
+    candidates = defaultdict(list)
+    for index, (period, row) in enumerate(series):
+        if row["full_usd"] is None or row["used_points"] < _RULE.min_points:
+            _compare(row, [], _RULE)
+            continue
+        # Without a reset timestamp retain the counter-based period boundaries.
+        key = groups.get(period["reset"], index)
+        candidates[key].append(index)
+        row["reason"] = "Another segment represents this reset in comparisons."
+    return {max(indices, key=lambda i: series[i][1]["used_points"]) for indices in candidates.values()}
+
+
 def read_usage_history(config, *, agent=None, window=None, now=None, progress=None):
     """Compute a local report. The callback may raise to cancel between periods."""
     now = _now_utc(now)
@@ -319,7 +344,7 @@ def read_usage_history(config, *, agent=None, window=None, now=None, progress=No
         if p["pool"] != "shared":
             pools[scope(p)][p["pool"].lower()].append((p["first"], p["last"]))
     results = []
-    baselines = defaultdict(list)
+    series = defaultdict(list)
     for p in periods:
         account = p["agent"], p["login"]
         if account not in accounts:
@@ -327,13 +352,20 @@ def read_usage_history(config, *, agent=None, window=None, now=None, progress=No
         row = _measure(p, *accounts[account], pools[scope(p)])
         key = (*account, _plan_key(p["agent"], p["plan_reported"], p["plan_used"]),
                p["pool"], p["window"], p["window_minutes"])
-        previous = baselines[key]
-        _compare(row, previous, _RULE)
-        if row["full_usd"] is not None and row["used_points"] >= _RULE.min_points:
-            previous.append(row)
+        series[key].append((p, row))
         results.append(row)
-        if progress:
-            progress(len(results), len(periods))
+    done = 0
+    for entries in series.values():
+        representatives = _representatives(entries)
+        previous = []
+        for index, (_, row) in enumerate(entries):
+            if index in representatives:
+                row["reason"] = "No earlier comparable period."
+                _compare(row, previous, _RULE)
+                previous.append(row)
+            done += 1
+            if progress:
+                progress(done, len(periods))
     # Baselines share these rows. Keep exact ratios until every comparison is done.
     for row in results:
         for key, value in row.items():
