@@ -201,7 +201,7 @@ def _read_store(path: Path) -> list[dict]:
     try:
         try:
             os.lstat(path)
-        except FileNotFoundError:
+        except (FileNotFoundError, NotADirectoryError):
             return []
         try:
             fd = open_regular_file(path, follow_symlinks=False)
