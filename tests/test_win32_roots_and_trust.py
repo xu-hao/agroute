@@ -602,20 +602,20 @@ def test_native_win32_inaccessible_storage_and_files(tmp_path):
     locked_dir.mkdir()
     assert fb.can_write_dir(locked_dir)
     try:
-        _run_icacls(locked_dir, "/deny", f"*{user_sid}:(W)")
+        _run_icacls(locked_dir, "/deny", f"*{user_sid}:(WD)")
         assert not fb.can_write_dir(locked_dir)
     finally:
-        _run_icacls(locked_dir, "/remove:d", f"*{user_sid}")
+        _run_icacls(locked_dir, "/reset")
     assert fb.can_write_dir(locked_dir)
 
     secret = tmp_path / "no-read.json"
     secret.write_text("{}\n", encoding="utf-8")
     assert fb.can_read_file(secret)
     try:
-        _run_icacls(secret, "/deny", f"*{user_sid}:(R)")
+        _run_icacls(secret, "/deny", f"*{user_sid}:(RD)")
         assert not fb.can_read_file(secret)
     finally:
-        _run_icacls(secret, "/remove:d", f"*{user_sid}")
+        _run_icacls(secret, "/reset")
     assert fb.can_read_file(secret)
 
 
