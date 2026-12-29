@@ -14,6 +14,16 @@ import tempfile
 import threading
 import time
 
+from .file_boundary import (
+    ERROR_SHARING_VIOLATION,
+    can_read_file,
+    can_traverse_dir,
+    canonical_path_key,
+    harden_private_file,
+    is_windows,
+    local_data_home,
+    read_regular_file,
+)
 from .proc_locks import lock_file, unlock_file
 from .validation import AgRouteError
 
@@ -25,22 +35,9 @@ _HELD_LOCKS: dict[tuple[object, ...], int] = {}  # file identity of each file lo
 _NO_WAIT_AFTER: ContextVar[float] = ContextVar("agroute_no_wait_after", default=math.inf)
 
 
-def read_regular(path, *, limit: int | None = None) -> bytes:
+def read_regular(path, *, limit: int | None = None, follow_symlinks: bool = True) -> bytes:
     """The content of a regular file. A FIFO or a device gives an `OSError`, and never a wait."""
-    def require(mode):
-        if not stat.S_ISREG(mode):
-            raise OSError(errno.EINVAL, "not a regular file", str(path))
-
-    require(os.stat(path).st_mode)
-    flags = (
-        os.O_RDONLY
-        | getattr(os, "O_NONBLOCK", 0)
-        | getattr(os, "O_CLOEXEC", 0)
-        | getattr(os, "O_BINARY", 0)
-    )
-    with open(os.open(path, flags), "rb") as handle:
-        require(os.fstat(handle.fileno()).st_mode)
-        return handle.read() if limit is None else handle.read(limit)
+    return read_regular_file(path, limit=limit, follow_symlinks=follow_symlinks)
 
 
 def parse_json(data):
@@ -84,7 +81,7 @@ def _lock_key(handle, path) -> tuple[object, ...]:
     info = os.fstat(handle.fileno())
     if info.st_ino:
         return (info.st_dev, info.st_ino)
-    return ("path", os.path.normcase(os.path.realpath(os.fspath(path))))
+    return ("path", canonical_path_key(os.path.realpath(os.fspath(path))))
 
 
 @contextmanager
@@ -180,13 +177,15 @@ def repository_is_open(capture_root, state_root) -> bool:
     journals = (checkout / ".git/howhard", checkout / ".howhard", store.parent / "howhard")
     for place in (checkout, checkout / ".git", store, *journals):
         try:
-            os.stat(os.path.join(place, "."))  # also fails for a directory that cannot be entered
+            st = os.stat(os.path.join(place, "."))  # also fails for a directory that cannot be entered
+            if stat.S_ISDIR(st.st_mode) and not can_traverse_dir(place):
+                return False
         except (PermissionError, ValueError):  # the latter for a name that no file can have
             return False
         except OSError:
             pass
     files = [store / "routes.sqlite3", *(place / name for place in journals for name in ("outcomes.jsonl", "pending.jsonl"))]
-    return all(os.access(name, os.R_OK) for name in files if os.path.exists(name))
+    return all(can_read_file(name) for name in files if os.path.exists(name))
 
 
 def spool_root() -> Path:
@@ -194,9 +193,7 @@ def spool_root() -> Path:
     env = os.environ.get("AGROUTE_SPOOL_DIR")
     if env:
         return resolve_path(expand_path(env, "AGROUTE_SPOOL_DIR"), "AGROUTE_SPOOL_DIR", denied_ok=True)
-    xdg = os.environ.get("XDG_DATA_HOME")
-    base = expand_path(xdg, "XDG_DATA_HOME") if xdg else Path.home() / ".local" / "share"
-    return resolve_path(base / "agroute", "shared data directory", denied_ok=True)
+    return resolve_path(local_data_home() / "agroute", "shared data directory", denied_ok=True)
 
 
 def shared_spool_dir(config=None) -> Path | None:
@@ -225,9 +222,13 @@ def append_jsonl(path, item):
         os.fsync(handle.fileno())
 
 
-def atomic_write(path, data, *, durable=True):
+_WIN32_REPLACE_RETRY_DELAYS = (0.005, 0.01, 0.02, 0.05)
+
+
+def atomic_write(path, data, *, durable=True, private=False):
     """Replace `path` with `data` in one step. `durable=False` skips the flush to disk, for a file
-    whose loss in a power failure only costs reading its source again."""
+    whose loss in a power failure only costs reading its source again. `private=True` restricts
+    the replacement file's permissions to the current user before moving it into place."""
     path = Path(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     if isinstance(data, str):
@@ -240,7 +241,26 @@ def atomic_write(path, data, *, durable=True):
             handle.flush()
             if durable:
                 os.fsync(handle.fileno())
-        os.replace(name, path)
+        if private:
+            harden_private_file(name)
+        retries = _WIN32_REPLACE_RETRY_DELAYS if is_windows() else ()
+        attempt = 0
+        while True:
+            try:
+                os.replace(name, path)
+                break
+            except PermissionError as exc:
+                if (
+                    attempt < len(retries)
+                    and getattr(exc, "winerror", None) == ERROR_SHARING_VIOLATION
+                ):
+                    time.sleep(retries[attempt])
+                    attempt += 1
+                    continue
+                raise
     finally:
         if name and os.path.exists(name):
-            os.unlink(name)
+            try:
+                os.unlink(name)
+            except FileNotFoundError:
+                pass

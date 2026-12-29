@@ -15,6 +15,19 @@
   inaccessible processes, and run real native Win32 tests in the `windows-latest`
   CI job alongside an injectable Linux seam.
 
+- **Windows user-data roots and file/trust security boundary (#440).** On Windows,
+  user configuration and approvals now resolve under `%APPDATA%\agroute` (falling
+  back to `<home>\AppData\Roaming\agroute`) while the shared spool and local data
+  resolve under `%LOCALAPPDATA%\agroute` (falling back to `<home>\AppData\Local\agroute`),
+  preserving explicit overrides, repository and linked-worktree identity, and
+  case/prefix-safe path comparisons. A new stdlib-only `agroute.file_boundary`
+  layer provides Win32 `ctypes` security-descriptor ownership and DACL checks,
+  protected owner-only DACL hardening on private atomic writes, opened-handle type
+  and reparse-point validation, real NTFS ACL access probes, portable positional
+  reads for SQLite database and sidecar files, and no-follow directory traversal
+  for `trust.py`, `files.py`, `state.py`, `source_reads.py`, and `token_ledger.py`.
+  GitHub Actions runs the native Windows roots and security tests on `windows-latest`.
+
 - **Native Windows file locks and Windows lock CI (#438).** State, identity, spool,
   and usage-probe lock acquisition now goes through a cross-platform API in
   `agroute.proc_locks` backed by POSIX `flock` on Linux and macOS and stdlib `ctypes`

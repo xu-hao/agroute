@@ -10,6 +10,7 @@ import sys
 import tomllib
 
 from .adapters import CLAUDE_PERMISSION_MODES, get_adapter
+from .file_boundary import paths_equal
 from .files import atomic_write, expand_path, names_are_utf8, resolve_path, spool_root
 from .pricing import RATE_CATEGORIES
 from .state import roots, validate_selected_store
@@ -754,7 +755,7 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
             shortened = selected.parent.resolve()
         except RuntimeError:  # a link that leads back to itself
             shortened = None
-        if shortened != path.parent.resolve():
+        if shortened is None or not paths_equal(shortened, path.parent.resolve()):
             selected = path.parent.resolve() / path.name
     selected_dir = selected.parent if explicit and project is None else base_dir
     override = {}
@@ -786,7 +787,7 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
                     f"It is allowed only in your user configuration ({user_path}), "
                     "and no user configuration was loaded here"
                 )
-            elif config_path == user_path:
+            elif paths_equal(config_path, user_path):
                 remedy = "This is your user configuration file: " + (
                     "run agr without --config" if explicit else "keep it apart from the project file"
                 ) + " to use the setting"

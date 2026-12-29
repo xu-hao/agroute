@@ -22,6 +22,15 @@ import threading
 import time
 from typing import Any, TypeVar
 
+from .file_boundary import (
+    active_win32_file_api,
+    canonical_path_key,
+    is_reparse_point,
+    open_regular_file,
+    pread_fd,
+    release_pread_lock,
+)
+
 T = TypeVar("T")
 
 _MISSING = object()
@@ -92,7 +101,7 @@ _HELD_DBS: dict[str, list[Any]] = {}  # resolved db path -> [open_connections, {
 
 
 def _db_key(path: Path) -> str:
-    resolved = os.path.realpath(path)
+    resolved = canonical_path_key(os.path.realpath(path))
     return resolved[:-4] if resolved.endswith("-shm") else resolved
 
 
@@ -100,8 +109,8 @@ def _pread(fd: int, head: int, tail: int) -> tuple[os.stat_result, bytes, bytes]
     st = os.fstat(fd)
     return (
         st,
-        os.pread(fd, head, 0) if head else b"",
-        os.pread(fd, tail, max(0, st.st_size - tail)) if tail and st.st_size else b"",
+        pread_fd(fd, head, 0) if head else b"",
+        pread_fd(fd, tail, max(0, st.st_size - tail)) if tail and st.st_size else b"",
     )
 
 
@@ -121,6 +130,7 @@ def hold_db(path: Path):
                 _HELD_DBS.pop(key)
                 # Close under _DB_LOCK so every fd closes before any new connection can take a lock.
                 for fd in (*entry[1].values(), *entry[2]):
+                    release_pread_lock(fd)
                     try:
                         os.close(fd)
                     except OSError:
@@ -140,8 +150,21 @@ def connect_db(path: Path, database: str | Path | None = None, **kwargs):
 
 @contextmanager
 def _db_fd(path: Path, *, follow_symlinks: bool = False):
+    if active_win32_file_api() is not None:
+        # Win32 byte-range locks are per-handle, so closing a direct read handle never drops
+        # a SQLite connection's locks and avoids holding sidecar files open past con.close().
+        fd = open_regular_file(path, follow_symlinks=follow_symlinks)
+        try:
+            yield fd
+        finally:
+            release_pread_lock(fd)
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        return
     st = os.stat(path) if follow_symlinks else os.lstat(path)
-    if not follow_symlinks and stat.S_ISLNK(st.st_mode):
+    if not follow_symlinks and is_reparse_point(st):
         raise OSError(errno.ELOOP, "symbolic link", str(path))
     if not stat.S_ISREG(st.st_mode):
         raise OSError(errno.EINVAL, "not a regular file", str(path))
@@ -150,12 +173,9 @@ def _db_fd(path: Path, *, follow_symlinks: bool = False):
         with _DB_LOCK:
             fd = entry[1].get(ino_key)
         if fd is None:
-            flags = os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC | (0 if follow_symlinks else getattr(os, "O_NOFOLLOW", 0))
-            fd = os.open(path, flags)
+            fd = open_regular_file(path, follow_symlinks=follow_symlinks)
             try:
                 fst = os.fstat(fd)
-                if not stat.S_ISREG(fst.st_mode):
-                    raise OSError(errno.EINVAL, "not a regular file", str(path))
             except BaseException:
                 os.close(fd)
                 raise
@@ -177,10 +197,10 @@ def read_db_file(
 
 
 def copy_db_file(src: Path, dst: Path) -> None:
-    """Copy a regular DB/sidecar file via `pread` without closing `src` while a connection is open."""
+    """Copy a regular DB/sidecar file via positional reads without closing `src` while a connection is open."""
     with _db_fd(src, follow_symlinks=False) as fd, open(dst, "wb") as out:
         offset = 0
-        while chunk := os.pread(fd, 65536, offset):
+        while chunk := pread_fd(fd, 65536, offset):
             out.write(chunk)
             offset += len(chunk)
 
@@ -239,7 +259,7 @@ def file_stamp(path: Path | str) -> tuple | None:
         st = os.lstat(path)
     except OSError:
         return None
-    if stat.S_ISLNK(st.st_mode):
+    if is_reparse_point(st):
         return None
     return _stat_stamp(st)
 
@@ -291,7 +311,8 @@ def appended_rows(key: Hashable, path: Path | str, fields: Callable[[dict], Any]
     rows: list = []
     consumed = 0
     try:
-        with open(path, "rb") as handle:
+        fd = open_regular_file(path, follow_symlinks=True)
+        with os.fdopen(fd, "rb") as handle:
             if held is not None and held[0][:2] == stamp[:2]:
                 was_consumed, fingerprint, was_rows, _ = held[1]
                 if 0 < was_consumed <= st.st_size and _fingerprint_before(handle, was_consumed) == fingerprint:
