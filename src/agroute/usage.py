@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 import fcntl
 from fractions import Fraction
 import hashlib
+from http import HTTPStatus
 import inspect
 import json
 import os
@@ -50,6 +51,7 @@ USAGE_STORE_FORMAT = "agroute-usage-store-v1"
 RESERVATIONS_STORE_FORMAT = "agroute-reservations-v1"
 RESERVATION_TTL_SECONDS = 18000.0
 PROBE_TIMEOUT_SECONDS = 15
+CODEX_RENEWAL_SECONDS = 1
 REFRESH_ATTEMPTS = 2
 AUTOMATIC_CHECK_SECONDS = 60.0
 AUTOMATIC_CHECK_MAX_SECONDS = 1800.0
@@ -4716,9 +4718,103 @@ def clear_usage(config, agent=None):
         return state_for_output(store["agents"][agent] if agent is not None else store["agents"])
 
 
+def _codex_limits_error(error) -> AgRouteError:
+    """Only report known reasons. The RPC message can include raw HTTP headers and bodies."""
+    code = error.get("code") if isinstance(error, dict) else None
+    message = error.get("message") if isinstance(error, dict) else error
+    message = message if isinstance(message, str) else ""
+    data = error.get("data") if isinstance(error, dict) else None
+    data_code = data.get("code") if isinstance(data, dict) else None
+    if code == "token_expired" or data_code == "token_expired" or re.search(r"\btoken_expired\b", message, re.I):
+        reason = "Codex login expired (token_expired). Login required. Run 'codex login' to sign in again"
+        return AgRouteAuthError(f"usage probe: {reason}", auth_reason=reason)
+
+    if type(code) is not int or not -2**31 <= code < 2**31:
+        code = None
+    status = re.search(r"(?:^|\bHTTP(?: status)?[ :]+|\bstatus(?: code)?[ :]+)([45][0-9]{2})\b", message, re.I)
+    number = int(status[1]) if status else code
+    if number is not None and 400 <= number < 600:
+        reason = f"HTTP {number}"
+        with suppress(ValueError):
+            reason += " " + HTTPStatus(number).phrase
+    else:
+        reason = {
+            -32700: "parse error", -32600: "invalid request", -32601: "method not found",
+            -32602: "invalid params", -32603: "internal error",
+        }.get(code, "server error")
+        detail = re.search(
+            r"\b(?:(?:backend|service|upstream|server|rate limits) (?:unavailable|busy|overloaded)|"
+            r"connection (?:refused|reset)|network error|timed out|too many requests)\b", message, re.I | re.ASCII,
+        )
+        if detail:
+            reason = detail[0]
+    suffix = f" (RPC {code})" if code is not None else ""
+    return AgRouteError(f"usage probe: Codex account/rateLimits/read failed: {reason}{suffix}")
+
+
+def _codex_renewal_delay(remaining):
+    """Reserve at least half the remaining time for the reply."""
+    return min(CODEX_RENEWAL_SECONDS, max(0, remaining) / 2)
+
+
+def _read_codex_limits(proc, request, plan):
+    """Read one quota reply, allowing one renewal on this connection within the original deadline."""
+    deadline = time.monotonic() + PROBE_TIMEOUT_SECONDS
+    pending = b""
+    expired = retry_at = None
+    with selectors.DefaultSelector() as selector:
+        selector.register(proc.stdout, selectors.EVENT_READ)
+        while True:
+            now = time.monotonic()
+            if now >= deadline:
+                raise expired or AgRouteError(f"usage probe: Codex RPC timed out after {PROBE_TIMEOUT_SECONDS} seconds")
+            if retry_at is not None and now >= retry_at:
+                request = {**request, "id": 3}
+                try:
+                    proc.stdin.write(json.dumps(request) + "\n")
+                    proc.stdin.flush()
+                except BrokenPipeError:
+                    raise expired from None
+                retry_at = None
+            if not selector.select((retry_at if retry_at is not None else deadline) - now):
+                continue
+            chunk = os.read(proc.stdout.fileno(), 65536)
+            if not chunk:
+                raise expired or AgRouteError("usage probe: Codex RPC ended without a quota response")
+            pending += chunk
+            if len(pending) > 1024 * 1024:
+                raise AgRouteError("usage probe: Codex RPC response exceeded 1 MiB")
+            while b"\n" in pending:
+                raw_line, pending = pending.split(b"\n", 1)
+                line = raw_line.decode("utf-8", errors="replace")
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if not isinstance(obj, dict):
+                    continue
+                if obj.get("method") == "account/updated":
+                    params = obj.get("params")
+                    if isinstance(params, dict):
+                        _apply_rate_limits_dict({"planType": params.get("planType")}, plan)
+                    continue
+                if retry_at is not None or obj.get("id") != request["id"]:
+                    continue
+                if obj.get("error") is None:
+                    return plan | parse_native_usage("codex", line)
+                error = _codex_limits_error(obj["error"])
+                if expired or not isinstance(error, AgRouteAuthError):
+                    raise error
+                expired = error
+                # Keep reading notifications. A plan update alone does not prove renewal.
+                now = time.monotonic()
+                retry_at = now + _codex_renewal_delay(deadline - now)
+
+
 def _probe_codex_app_server(cwd: Path) -> dict | None:
     if not shutil.which("codex"):
         return None
+    plan = {}
     try:
         with usage_process.Command(
             ["codex", "app-server"],
@@ -4730,6 +4826,7 @@ def _probe_codex_app_server(cwd: Path) -> dict | None:
         ) as cmd:
             proc = cmd.proc
             assert proc.stdin is not None and proc.stdout is not None
+            request = {"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}}
             messages = (
                 {
                     "jsonrpc": "2.0",
@@ -4738,41 +4835,23 @@ def _probe_codex_app_server(cwd: Path) -> dict | None:
                     "params": {"clientInfo": {"name": "agroute", "version": "0.2.0"}},
                 },
                 {"jsonrpc": "2.0", "method": "initialized", "params": {}},
-                {"jsonrpc": "2.0", "id": 2, "method": "account/rateLimits/read", "params": {}},
+                request,
             )
             # A `codex` that has already ended reads nothing. The end of its output then says so.
             with suppress(BrokenPipeError):
                 for msg in messages:
                     proc.stdin.write(json.dumps(msg) + "\n")
                     proc.stdin.flush()
-            deadline = time.monotonic() + PROBE_TIMEOUT_SECONDS
-            pending = b""
-            with selectors.DefaultSelector() as selector:
-                selector.register(proc.stdout, selectors.EVENT_READ)
-                while True:
-                    remaining = deadline - time.monotonic()
-                    if remaining <= 0 or not selector.select(remaining):
-                        raise AgRouteError("usage probe: Codex RPC timed out after 15 seconds")
-                    chunk = os.read(proc.stdout.fileno(), 65536)
-                    if not chunk:
-                        break
-                    pending += chunk
-                    if len(pending) > 1024 * 1024:
-                        raise AgRouteError("usage probe: Codex RPC response exceeded 1 MiB")
-                    while b"\n" in pending:
-                        raw_line, pending = pending.split(b"\n", 1)
-                        line = raw_line.decode("utf-8", errors="replace")
-                        try:
-                            obj = json.loads(line)
-                        except ValueError:
-                            continue
-                        if isinstance(obj, dict) and obj.get("id") == 2:
-                            patch = parse_native_usage("codex", line)
-                            cmd.settle()
-                            return patch
-            raise AgRouteError("usage probe: Codex RPC ended without a quota response")
+            patch = _read_codex_limits(proc, request, plan)
+            cmd.settle()
+            return patch
+    except AgRouteError as exc:
+        exc.plan_report = plan | (getattr(exc, "plan_report", None) or {})
+        raise
     except OSError as exc:
-        raise AgRouteError(f"usage probe: Codex RPC failed: {exc}") from exc
+        error = AgRouteError(f"usage probe: Codex RPC failed: {exc}")
+        error.plan_report = plan
+        raise error from exc
 
 
 def _builtin_probe_patch(name: str, cwd: Path, *, now=None) -> dict | None:
