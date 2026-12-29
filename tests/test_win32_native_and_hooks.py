@@ -908,12 +908,17 @@ def test_win32_hook_subprocess_unicode_and_pwsh_stop_command(tmp_path, monkeypat
             f"| ConvertTo-Json -Compress | Set-Content -LiteralPath {hooks._ps_quote(str(capture))} -Encoding utf8 }}; "
             f"{cancel_cmd}"
         )
-        script_file = base / f"probe-{idx}.ps1"
+        # Keep the harness script path free of `[` / `]` because Windows PowerShell 5.1's
+        # `-File` argument loader mishandles brackets; `repo`, `state_dir`, and `capture`
+        # all stay inside `base` with brackets, `$`, non-cp1252 Unicode, and smart quotes.
+        script_file = tmp_path / f"probe-{idx}.ps1"
         script_file.write_text(probe_script, encoding="utf-8-sig")
         pw_res = subprocess.run(
             [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script_file)],
             capture_output=True,
             text=True,
+            encoding="utf-8",
+            errors="replace",
             timeout=20,
             check=False,
         )
@@ -941,12 +946,14 @@ def test_win32_hook_subprocess_unicode_and_pwsh_stop_command(tmp_path, monkeypat
         f"Push-Location -LiteralPath {hooks._ps_quote(str(repo))} -ErrorAction Stop; try {{ {raw_finished} }} finally {{ Pop-Location }}"
     )
     fin_script = fin_script.replace("<TASK>", "t").replace("<clean|loud|silent|interrupted>", "clean").replace("<EXECUTION_ID>", "e1").replace("<ORIGINAL_TASK_FILE>", "f").replace("<ORIGINAL_CONTEXT_JSON>", "c")
-    fin_file = base / "probe-fin.ps1"
+    fin_file = tmp_path / "probe-fin.ps1"
     fin_file.write_text(fin_script, encoding="utf-8-sig")
     pw_fin = subprocess.run(
         [pwsh, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(fin_file)],
         capture_output=True,
         text=True,
+        encoding="utf-8",
+        errors="replace",
         timeout=20,
         check=False,
     )
