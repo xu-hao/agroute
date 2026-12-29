@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Graph credit history in `agr tui` (#436).** Press `c` to compare remaining
+  credit, daily work and quota used per USD 10. Inspect readings with ←/→,
+  press `End` for the latest reading or `Enter` to switch to the log and back.
+  Gaps in the dollar traces show where an interval could not be priced.
+
 ## 0.20.0 — 2026-12-29
 
 - **Inspect credit history in `agr tui` (#419).** Press `c` to compare periods,

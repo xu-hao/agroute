@@ -55,7 +55,7 @@ def _observations(rows):
     return sorted(observations, key=lambda pair: pair[0])
 
 
-def _periods(rows, window):
+def _periods(rows, window, *, graph=False):
     periods, events = [], []
     active, plans = {}, {}
     for at, row in _observations(rows):
@@ -83,6 +83,7 @@ def _periods(rows, window):
         pct = row["used_pct"]
         duration = row["window_minutes"]
         changes = []
+        boundary = None
         if not row["present"]:
             active.pop(key, None)
             if row["source"] == "clear":
@@ -101,6 +102,11 @@ def _periods(rows, window):
             if shifted and at < old:
                 changes.append(("early reset", "The reset time moved before the expected reset."))
             if shifted or expired or changes or (dropped and old is None):
+                boundary = "break"
+                if shifted and at < old:
+                    boundary = "early reset"
+                elif old and at >= old:
+                    boundary = "reset"
                 current = None
             elif dropped:
                 current["retracted"] = True
@@ -110,13 +116,16 @@ def _periods(rows, window):
             continue
         if current is None:
             current = dict(identity, pool_key=pool, first=at, reset=reset,
-                           window_minutes=duration or _DURATION[row["window"]], points=[], resets=[])
+                           window_minutes=duration or _DURATION[row["window"]], points=[], resets=[],
+                           samples=[], boundary=boundary)
             active[key] = current
             periods.append(current)
         current["last"] = at
         if reset:
             current["reset"] = reset
             current["resets"].append(reset)
+        if graph:
+            current["samples"].append((at, pct))
         if pct is not None:
             current["points"].append((at, pct))
     return periods, events
@@ -314,13 +323,74 @@ def _representatives(series):
     return {max(indices, key=lambda i: series[i][1]["used_points"]) for indices in candidates.values()}
 
 
-def read_usage_history(config, *, agent=None, window=None, now=None, progress=None):
+def _graph_samples(period, status, rows, pools):
+    """Keep observations and price disjoint intervals between clean endpoints."""
+    readings = period["samples"]
+
+    # Price local work on the day recorded, even when the quota hardly moved.
+    by_day = defaultdict(list)
+    if status["status"] == "complete" and parse_timestamp(status["sweep_at"]) >= period["last"]:
+        for count in _interval(period, rows, period["first"], period["last"], pools):
+            if count["first"] > period["first"] and count["last"] <= period["last"]:
+                by_day[count["last"].date()].append(count["credit"])
+    daily = {day: float(sum(costs)) if None not in costs else None for day, costs in by_day.items()}
+
+    samples = []
+    previous = None
+    anchor = 0
+    gap = timedelta(hours=36)
+    for i, (at, pct) in enumerate(readings):
+        boundary = None if i else period["boundary"]
+        if i and at - readings[i - 1][0] > gap:
+            boundary = "break"
+        sample = dict(at=at, left=None if pct is None else 100 - pct, boundary=boundary)
+        samples.append(sample)
+        if not i or boundary or pct is None or readings[i - 1][1] is None:
+            previous = None
+            anchor = i
+            continue
+        start, initial = readings[anchor]
+        # When a single step is below the rounding floor, aim for ten
+        # points and flush any remainder at the end of the continuous run.
+        target = 10 if i > anchor + 1 else _RULE.min_points
+        if (pct - initial < target and i + 1 < len(readings)
+                and readings[i + 1][1] is not None and readings[i + 1][0] - at <= gap):
+            continue
+        part = dict(period, points=[readings[anchor], readings[i]])
+        opening = anchor
+        anchor = i
+        measured = _measure(part, status, rows, pools)
+        if not measured["full_usd"] or measured["used_points"] < _RULE.min_points:
+            # A later interval may still price this closing observation.
+            # Record missing evidence on each incoming edge independently.
+            for reading in samples[opening + 1:i + 1]:
+                reading["unpriced_interval"] = True
+            previous = None
+            continue
+        for reading in samples[opening:i]:
+            if "full" not in reading:
+                reading["opening"] = float(measured["full_usd"])
+        sample.update(start=start, full=float(measured["full_usd"]), points=float(measured["used_points"]),
+                      work=float(measured["credit_usd"]), hours=(at - start).total_seconds() / 3600)
+        if previous:
+            _compare(measured, [previous], _RULE)
+            if measured["result"] in ("lower", "higher"):
+                sample["prior"] = float(previous["full_usd"])
+                sample["change"] = float(measured["change_pct"])
+                sample["burn_change"] = float(100 * (previous["full_usd"] / measured["full_usd"] - 1))
+            elif measured["result"] == "other models":
+                sample["mix_changed"] = True
+        previous = measured
+    return samples, daily
+
+
+def read_usage_history(config, *, agent=None, window=None, now=None, progress=None, graph=False):
     """Compute a local report. The callback may raise to cancel between periods."""
     now = _now_utc(now)
     selected = _WINDOWS.get(window, window)
     if selected is not None and selected not in _DURATION:
         raise AgRouteError("history window must be 5h or 7d")
-    periods, events = _periods(read_quota_history(config, agent=agent, now=now), selected)
+    periods, events = _periods(read_quota_history(config, agent=agent, now=now), selected, graph=graph)
     caveats = list(_CAVEATS)
     if progress:
         progress(0, len(periods))
@@ -359,7 +429,10 @@ def read_usage_history(config, *, agent=None, window=None, now=None, progress=No
     for entries in series.values():
         representatives = _representatives(entries)
         previous = []
-        for index, (_, row) in enumerate(entries):
+        for index, (p, row) in enumerate(entries):
+            if graph:
+                account = p["agent"], p["login"]
+                row["samples"], row["daily"] = _graph_samples(p, *accounts[account], pools[scope(p)])
             if index in representatives:
                 row["reason"] = "No earlier comparable period."
                 _compare(row, previous, _RULE)

@@ -2369,14 +2369,27 @@ and target directory) that correct it (`--status done` if the route actually ran
       row's detail pane and `Enter` modal in `agr tui`). Specifically, `forecasts`, `invocation`,
       `note`, and `task_text` are omitted from the rows of `agr list --json` and loaded on demand
       when inspecting a single route.
-  - **Credit history (`c`).** The table shows the local [work per subscription
-    window](usage-history.md) from `agr usage history`, newest first. Open `a` to
+  - **Credit history (`c`).** The graph opens on one agent, login, pool and window.
+    Use ←/→ to inspect readings, `End` for the latest and `Enter` to switch
+    between the graph and the period log. When a plan change and reading
+    coincide, ← from the reading selects the plan marker. Select a different login or period
+    in the log and press `Enter` to graph it. Times are UTC. The solid line shows
+    remaining credit and the dashed line the estimated full allowance. Select
+    a gap to read any observed percentage. If the visible history has no
+    dollar estimates, the graph uses a percentage scale. The log keeps
+    the selected reset event and the graph keeps its pool and window
+    when you return from an account-wide plan marker.
+    The bars show local work at list prices per day. A higher step below them
+    means more quota consumed for the same USD 10 of work.
+    See [work per subscription window](usage-history.md)
+    for gaps, reset marks, uncertainty and a worked example. The log shows
+    `agr usage history` periods newest first. Open `a` to
     choose an agent and `l` to choose a pool and window. Type to narrow either list,
     press `Tab` to move to the choices and use ↑/↓ to move the underline.
     `Enter` applies the selection and `Esc` keeps the current filter. Account-wide plan changes
     remain visible across window filters. Use ↑/↓ to select a row and ←/→
     to scroll its explanation. Press
-    `Enter` for the full explanation, including login, plan, time span, price
+    `d` for the full explanation, including login, plan, time span, price
     range, model mix and missing prices. `USED` is the change in percentage
     points during the measurement. `FULL` estimates the list price of a full
     limit. The longest bar represents the largest estimate in the filtered list.
