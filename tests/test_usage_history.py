@@ -24,7 +24,7 @@ def work(minute, credit, model="claude-opus-4-6", speed="standard", tier="standa
     path = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / "test" / "example.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
     message = dict(id=f"response-{minute}", model=model, usage=dict(
-        input_tokens=int(credit * 200_000), output_tokens=0, speed=speed, service_tier=tier))
+        input_tokens=round(credit * 200_000), output_tokens=0, speed=speed, service_tier=tier))
     with path.open("a") as stream:
         print(json.dumps(dict(timestamp=at(minute), type="assistant", message=message)), file=stream)
 
@@ -441,3 +441,58 @@ def test_tier_slice_crossing_first_reading_prevents_estimate(router, capsys):
     row, = history(router, capsys)["periods"]
     assert row["full_usd"] is None
     assert "slice" in row["reason"]
+
+
+@pytest.mark.parametrize(("credit", "expected"), [
+    (0.40, "lower"), (0.60, "higher"),
+    (0.400005, "same"), (0.599995, "same"),
+])
+def test_fractional_materiality(router, capsys, credit, expected):
+    period(router, 0, 0.50, 50)
+    period(router, 300, credit, 50)
+    list(scan_tokens(router.config))
+    latest, first = history(router, capsys)["periods"]
+    assert latest["baseline_usd"] == first["full_usd"] == 1
+    assert latest["full_usd"] == pytest.approx(2 * credit)
+    assert latest["result"] == expected
+    if expected == "lower":
+        text = history(router, capsys, structured=False)
+        assert "Measured work per full limit was 20.0% lower" in text
+        for cause in ("another machine", "on the web", "other models", "fast mode", "models without a price"):
+            assert cause in text
+
+
+@pytest.mark.parametrize("field", ["plan_reported", "pool", "window", "window_minutes", "login"])
+def test_unpaired_periods_have_no_baseline(router, capsys, field, tmp_path, monkeypatch):
+    for start, tokens in [(0, 100_000), (300, 50_000)]:
+        changed = field if start else None
+        if changed == "login":
+            monkeypatch.setenv("CODEX_HOME", str(tmp_path / "second"))
+        for offset, pct in [(0, 10), (20, 60)]:
+            duration = 295 if changed == "window_minutes" else 300
+            reading = dict(used_percent=pct, window_minutes=duration, reset_at=at(start + duration))
+            limits = {"plan_type": "pro" if changed == "plan_reported" else "plus"}
+            if changed == "pool":
+                limits["tiers"] = {"sol-5h": reading}
+            else:
+                # Keep reported minutes fixed even when the named slot changes.
+                limits["weekly_7d" if changed == "window" else "session_5h"] = reading
+            router.usage_ingest("codex", json.dumps({"rate_limits": limits}), now=at(start + offset))
+        path = Path(os.environ["CODEX_HOME"]) / "sessions" / f"{start}.jsonl"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        turns = [
+            {"type": "turn_context", "payload": {"model": "gpt-6.1-sol"}},
+            {"type": "event_msg", "timestamp": at(start + 10), "payload": {"type": "token_count", "info": {
+                "total_token_usage": {"input_tokens": tokens, "output_tokens": 0}}}},
+        ]
+        path.write_text("".join(json.dumps(event) + "\n" for event in turns))
+        list(scan_tokens(router.config))
+    latest, first = history(router, capsys)["periods"]
+    keys = ("agent", "login", "plan_reported", "pool", "window", "window_minutes")
+    assert [k for k in keys if first[k] != latest[k]] == [field]
+    assert first["mix"] == latest["mix"]
+    assert first["used_points"] == latest["used_points"] == 50
+    assert first["full_usd"] == 2 * latest["full_usd"] > 0
+    assert latest["baseline_usd"] is latest["change_pct"] is None
+    assert latest["baseline_count"] == 0
+    assert latest["reason"] == "No earlier comparable period."

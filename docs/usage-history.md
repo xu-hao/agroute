@@ -136,6 +136,11 @@ normal speed gives a baseline of USD 500. USD 190 at normal speed plus
 USD 10 at fast speed gives USD 400. Fast work contributes 5% of credit,
 exactly the allowed mix distance. The ranges are disjoint and the change
 is exactly −20%, so the second period is `lower`.
+The floor includes both directions. For a \$1.00 baseline, \$0.80 is
+`lower` and \$1.20 is `higher` when the ranges are disjoint. Binary
+arithmetic can put either change one representable step below 20%.
+The comparison includes that step. At \$0.80001 the decrease is
+19.999%, which still displays as 20.0% but stays `same`.
 
 ## Replay design
 

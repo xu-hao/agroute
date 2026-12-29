@@ -270,6 +270,10 @@ def _compare(row, previous, rule):
     baseline = matched or previous
     center = median(r["full_usd"] for r in baseline)
     change = 100 * (row["full_usd"] - center) / center
+    # Subtracting 1.0 from 0.8 or 1.2 leaves the magnitude one float
+    # below 20%. Include that neighbor without rounding to display precision.
+    if abs(change) == math.nextafter(rule.min_change_pct, -math.inf):
+        change = math.copysign(rule.min_change_pct, change)
     overlap = (row["low_usd"] <= median(r["high_usd"] for r in baseline)
                and row["high_usd"] >= median(r["low_usd"] for r in baseline))
     if overlap:
