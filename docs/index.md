@@ -33,7 +33,8 @@ skills
 ## Technical deep dive
 
 - [Technical report](technical-report.md) — the complete routing pipeline, overlapping
-  quota pools, price provenance, credit calibration and feedback ownership.
+  quota pools, {ref}`Codex login renewal <codex-renewal>`, price provenance, credit
+  calibration and feedback ownership.
 - [Subscription quota history](quota-history.md) — how readings, repeated measurements,
   and changes to windows are stored.
 - [Local token ledger](token-ledger.md) — counting responses once across replay and interruption.

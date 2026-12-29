@@ -26,6 +26,10 @@
   Claude fragments with zero tokens preserve the time and labels of a later
   count without extending measured coverage on their own.
   Antigravity remains unmeasured.
+- **Codex gets a chance to renew an expired login (#421).** The quota check asks
+  the same app server once more, keeps plan updates and recommends `codex login`
+  if the token stays expired. The next successful check clears the login warning.
+  Other server errors now show a safe reason.
 
 ## 0.19.0 — 2026-12-28
 

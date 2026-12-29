@@ -134,6 +134,45 @@ can produce a different eligible set after a new report, rejection, plan change
 or reset. The {ref}`quota contract <native-quota-tracking>` defines freshness,
 partial reports, expiry and rejection supersession.
 
+(codex-renewal)=
+### Giving Codex time to renew a login
+
+The goal is to minimize unnecessary login prompts per expired-token check while
+keeping the existing 15-second response deadline. Waiting costs up to one second
+before a second limits request. Three assumptions explain that choice.
+
+1. The app server can renew a token while it stays alive. Stopping it after
+   the first error can interrupt renewal.
+2. Renewal can finish quickly. One second is a heuristic. A slower renewal
+   can still leave the second request with an expired token.
+3. A limits reply identifies its request. A plan notification can arrive at
+   any time and tells us nothing about whether a request succeeded.
+
+A probe sends request 2. Only an explicit `token_expired` starts the wait.
+The probe splits the remaining seconds in half so the next reply has at least
+as much time as the wait. It caps the wait at one second to avoid spending
+half a full deadline just waiting. With 15 seconds left the smaller of
+1 and 7.5 is 1. At 2 seconds both choices give 1. With 1 second left the
+wait falls to 0.5. At zero the probe ends without another request. The
+deadline uses elapsed time, so a busy machine can miss the chance to retry.
+
+| Replies and notifications | Limits requests in this probe | Result |
+| --- | --- | --- |
+| First check, valid limits | 2 | Use the counters immediately |
+| HTTP 503 | 2 | Report service unavailability without a login prompt |
+| Expiry, plan `plus`, weekly usage 2% | 2 then 3 | Use the weekly reading and the new plan |
+| Expiry, plan `plus`, expiry again | 2 then 3 | Keep the plan and require login |
+| Expiry, then only a late reply to 2 | 2 then 3 | Ignore the old reply and require login at the deadline |
+| First check after login, valid limits | 2 | Clear the login failure immediately |
+
+The numbers in the middle column are request IDs. Request 3 runs on the same
+connection. A plan update alone cannot admit a route. A persistent expiry
+ends the routing attempt and the next check can try again, even one second
+later. An intermittent login can therefore alternate between success and
+failure. There is no estimate based on earlier failures. Run
+`python -m pytest tests/test_codex_auth_expiry.py` to verify the examples
+against a fake app server and the delay calculation.
+
 ### Every consumed pool matters
 
 An adapter can identify multiple pools consumed by one model. A route may need
