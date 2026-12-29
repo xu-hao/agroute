@@ -2204,3 +2204,185 @@ async def test_quota_table_resize_100_to_60_and_back_matches_fresh_widths():
         assert quotas.virtual_size.width <= quotas.scrollable_content_region.width
         assert quotas.max_scroll_x == 0
         assert [(str(c.label), c.width) for c in quotas.ordered_columns] == cols_100
+
+
+def _credit_report():
+    base = dict(agent="codex", login=None, plan_used="plus-20", plan_reported="plus",
+                pool="shared", window="weekly_7d")
+    periods = []
+    for day, result in enumerate(("lower", "higher", "same", "not measured", "other models", "not enough data")):
+        periods.append(dict(base, start=f"2026-11-{19-day:02}T00:00:00Z", end=f"2026-11-{20-day:02}T00:00:00Z",
+                            window_minutes=10080, used_points=100, full_usd=50, low_usd=49.5, high_usd=50.51,
+                            result=result, reason="Measured work changed.", change_pct=(-50, 25, 0, None, None, None)[day],
+                            baseline_usd=100, baseline_count=2, unpriced_pct=0,
+                            mix=[dict(model="mini", speed="fast", service_tier="standard", share_pct=100)]))
+    return dict(periods=periods, events=[dict(base, agent="claude", login="abc123", at="2026-11-10T00:00:00Z",
+                                             event="window absent", reason="The window is no longer reported.")],
+                caveats=["Web use can change the estimate."])
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("width", [80, 120])
+async def test_credit_history_render_and_navigation(width):
+    report = _credit_report()
+    snap = _make_snapshot()
+    snap["agents"]["codex"]["effective_plan"] = "plus-20"
+    app = build_app(lambda: snap, credit_factory=lambda progress: report, refresh_interval=60)
+    async with app.run_test(size=(width, 32)) as pilot:
+        await settle(app, pilot)
+        await pilot.press("?")
+        assert "credit history" in str(app.screen.query_one("#show-body", Static).render())
+        await pilot.press("escape", "c")
+        await settle(app, pilot)
+        table = app.query_one("#credits", DataTable)
+        lines = _drawn_lines(table)
+        assert "CREDIT HISTORY" in str(app.query_one("#route-subject", Static).render())
+        assert "11-19" in lines[1] and "100%" in lines[1] and "$50" in lines[1] and "█" in lines[1]
+        for line, label in zip(lines[1:8], ("▼ lower -50.0%", "▲ higher +25.0%", "= same",
+                                             "not measured", "other models", "not enough data", "window absent"),
+                               strict=True):
+            assert label in line
+        assert table.max_scroll_x == 0
+        if width == 120:
+            assert "plus-20" in lines[1] and "49.50–50.51" in lines[1]
+        detail = str(app.query_one("#route-detail", Static).render())
+        for term in ("default", "plus-20", "shared", "7d", "mini", "fast", "standard", "$100.00", "0.0%", "Web"):
+            assert term in detail
+        await pilot.press("down", "enter")
+        assert "11-18" in str(app.screen.query_one("#show-body", Static).render())
+        await pilot.press("escape", "a", *"claude", "enter")
+        await settle(app, pilot)
+        assert table.row_count == 1
+        assert "abc123" in str(app.query_one("#route-detail", Static).render())
+        await pilot.press("u")
+        await settle(app, pilot)
+        quotas = app.query_one("#quotas", DataTable)
+        assert "7d ▼ lower" in "\n".join(_drawn_lines(quotas))
+        report["periods"][0]["result"] = "not measured"
+        await pilot.press("r")
+        await settle(app, pilot)
+        assert "▼ lower" not in "\n".join(_drawn_lines(quotas))
+        await pilot.press("tab")
+        assert app.query_one("#routes", DataTable).display
+
+
+@pytest.mark.asyncio
+async def test_credit_progress_and_leave_cancels_count():
+    import threading
+
+    release = threading.Event()
+    cancelled = threading.Event()
+    loop_thread = threading.get_ident()
+
+    def count(progress):
+        assert threading.get_ident() != loop_thread
+        progress(2, 7)
+        release.wait(5)
+        try:
+            progress(3, 7)
+        except asyncio.CancelledError:
+            cancelled.set()
+            raise
+        return _credit_report()
+
+    app = build_app(_make_snapshot, credit_factory=count, refresh_interval=60)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await settle(app, pilot)
+        try:
+            await pilot.press("c")
+            await pilot.pause()
+            assert "2/7" in str(app.query_one("#route-status", Static).render())
+            await pilot.press("c")
+            assert app.query_one("#routes", DataTable).display
+        finally:
+            release.set()
+        await settle(app, pilot)
+        assert cancelled.is_set()
+
+
+def test_cli_tui_credit_reader_receives_clock_and_progress(monkeypatch):
+    from agroute import cli, usage_history
+
+    calls = []
+
+    def load(config, *, now, progress):
+        calls.append((config, now))
+        progress(1, 1)
+        return _credit_report()
+
+    def run(snapshot, **kwargs):
+        progress = []
+        assert kwargs["credit_factory"](lambda *args: progress.append(args)) == _credit_report()
+        assert progress == [(1, 1)]
+        assert calls == [(kwargs["token_config"], "2026-11-09T12:00:00Z")]
+        return 0
+
+    monkeypatch.setattr(usage_history, "read_usage_history", load)
+    monkeypatch.setattr(cli.tui, "run", run)
+    assert cli.main(["tui", "--no-probe", "--now", "2026-11-09T12:00:00Z"]) == 0
+
+
+@pytest.mark.asyncio
+async def test_credit_limits_login_plan_and_withdrawal():
+    snap = _make_snapshot()
+    snap["agents"]["codex"]["effective_plan"] = "plus-20"
+    report = _credit_report()
+    weekly = report["periods"][0]
+    session = dict(report["periods"][1], window="session_5h", window_minutes=300, unpriced_pct=12.5)
+    report["periods"] = [dict(weekly, login="111111111111", result="higher"), weekly, session,
+                         dict(weekly, pool="other", result="same")]
+    app = build_app(lambda: snap, credit_factory=lambda progress: report, refresh_interval=60,
+                    initial_agent_filter="codex")
+    async with app.run_test(size=(80, 30)) as pilot:
+        await settle(app, pilot)
+        await pilot.press("u")
+        await settle(app, pilot)
+        table = app.query_one("#quotas", DataTable)
+        drawn = "\n".join(_drawn_lines(table))
+        assert "5h ▲ higher" in drawn and "7d ▼ lower" in drawn and table.max_scroll_x == 0
+        await pilot.press("c")
+        await settle(app, pilot)
+        await pilot.press("l", "5", "h", "enter")
+        await settle(app, pilot)
+        assert app.query_one("#credits", DataTable).row_count == 1
+        assert "12.5% of tokens" in str(app.query_one("#route-detail", Static).render())
+        weekly["plan_used"] = "old"
+        report["events"].append(dict(report["events"][0], agent="codex", login=None, window="session_5h",
+                                     at="2026-11-21T00:00:00Z"))
+        await pilot.press("u")
+        await settle(app, pilot)
+        drawn = "\n".join(_drawn_lines(table))
+        assert "▲ higher" not in drawn and "▼ lower" not in drawn
+
+
+@pytest.mark.asyncio
+async def test_credit_read_failure_empty_and_refresh_preserve_period():
+    report = _credit_report()
+    empty = dict(periods=[], events=[], caveats=[])
+    refreshed = deepcopy(report)
+    refreshed["periods"][1]["reason"] = "Updated measurement."
+    refreshed["periods"].insert(0, dict(report["periods"][0], end="2026-11-22T00:00:00Z",
+                                        start="2026-11-21T00:00:00Z"))
+    answers = iter([AgRouteError("locked"), empty, report, refreshed])
+
+    def read(progress):
+        answer = next(answers)
+        if isinstance(answer, AgRouteError):
+            raise answer
+        return answer
+
+    app = build_app(_make_snapshot, credit_factory=read, refresh_interval=60)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await settle(app, pilot)
+        await pilot.press("c")
+        await settle(app, pilot)
+        detail = app.query_one("#route-detail", Static)
+        assert "unavailable" in str(detail.render())
+        await pilot.press("r")
+        await settle(app, pilot)
+        assert "No quota history" in str(detail.render())
+        await pilot.press("r")
+        await settle(app, pilot)
+        await pilot.press("down", "r")
+        await settle(app, pilot)
+        assert "Updated measurement" in str(detail.render())
