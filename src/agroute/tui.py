@@ -12,7 +12,7 @@ import time
 from typing import Any, Callable
 import unicodedata
 
-from . import frame, usage_process
+from . import credit_graph, frame, usage_process
 from .adapters import get_adapter
 from .config import FREE_PLAN
 from .decision_trace import build_decision_trace, render_decision_inputs, render_decision_trace
@@ -1970,8 +1970,22 @@ def build_app(
             *DataTable.BINDINGS[1:],
         ]
 
+    class CreditGraph(Static, can_focus=True):
+        BINDINGS = [
+            Binding("left", "app.inspect_credit(-1)", show=False),
+            Binding("right", "app.inspect_credit(1)", show=False),
+            Binding("end", "app.inspect_credit(0)", show=False),
+            Binding("enter", "app.toggle_log", show=False),
+            Binding("tab", "app.toggle_view", show=False),
+        ]
+
+        def on_resize(self, event):
+            self.app._draw_graph()
+
     class CreditTable(QuotaTable):
         BINDINGS = [
+            Binding("enter", "app.toggle_log", show=False),
+            Binding("d", "select_cursor", show=False),
             Binding("left", "detail(-1)", show=False),
             Binding("right", "detail(1)", show=False),
         ]
@@ -1982,6 +1996,7 @@ def build_app(
     class RouterApp(App):
         TITLE = "AGRoute"
         CSS = frame.CSS + """
+        #credit-graph { height: 1fr; background: white; color: black; }
         #credits:focus, #credits:focus > .datatable--header { background-tint: transparent; }
         #credits > .datatable--header-hover, #credits > .datatable--header-cursor,
         #credits > .datatable--header, #credits > .datatable--cursor, #credits > .datatable--hover {
@@ -2056,6 +2071,10 @@ def build_app(
             self._snapshot_factory = snapshot_factory
             self._view: str = "routes"
             self._rows: dict[str, dict] = {}
+            self._graph = False
+            self._points = []
+            self._daily = {}
+            self._cursor = 0
             self._credit_rows = []
             self._visible_credits = []
             self._credit_caveats = []
@@ -2095,6 +2114,7 @@ def build_app(
                 )
                 yield RouteTable(id="routes", cursor_type="row")
                 yield QuotaTable(id="quotas", cursor_type="row")
+                yield CreditGraph("", markup=False, id="credit-graph")
                 yield CreditTable(id="credits", cursor_type="row")
                 yield Static("", markup=False, classes="detail-rule", id="route-rule")
                 with VerticalScroll(id="detail-pane", can_focus=False):
@@ -2148,6 +2168,7 @@ def build_app(
             for label, width in _route_columns(_table_width(table, 0)):
                 table.add_column(label, width=width)
             credits = self.query_one("#credits", QuotaTable)
+            self.query_one("#credit-graph").display = False
             credits.display = False
             credits.resize_callback = self._render_credits
             quotas.display = False
@@ -2577,8 +2598,11 @@ def build_app(
                 subject = self._main_widget("#route-subject", Static)
                 status = self._main_widget("#route-status", Static)
                 if subject is not None and status is not None:
+                    if self._graph:
+                        self._draw_graph()
+                        return
                     subject.update(f"CREDIT HISTORY · {self._agent_filter or 'all agents'} · "
-                                   f"{self._limit_filter or 'all limits'} · a agent · l limit · Enter details")
+                                   f"{self._limit_filter or 'all limits'} · a agent · l limit · d details")
                     status.update(self._credit_status or "Newest first · r refresh · u quotas · c routes")
                 return
             if self._read_error is not None:
@@ -2649,6 +2673,16 @@ def build_app(
                 credit = self._selected_credit()
                 body = (_credit_detail(credit, self._credit_caveats) if credit else
                         self._credit_status or "No quota history available for this selection.")
+                if credit and not self._graph and self._points:
+                    point = self._points[self._cursor]
+                    if self._visible_credits[point["index"]] is credit and credit.get("samples"):
+                        lines = list(credit_graph.describe(point, self._daily))
+                        if "start" in point:
+                            lines.append(f"Interval {point['start'].isoformat()} – {point['at'].isoformat()}")
+                        if "prior" in point:
+                            lines.append(f"Prior interval {1000/point['prior']:.2f} pts/$10 · "
+                                         f"ceiling ${point['prior']:.2f}")
+                        body = "\n".join((*lines, body))
                 if body != detail_widget.content:
                     detail_widget.update(body)
                     detail_widget.parent.scroll_home(animate=False)
@@ -2758,15 +2792,21 @@ def build_app(
 
             self.run_worker(work(), group="credits", exclusive=True)
 
-        def _render_credits(self):
+        def _render_credits(self, selected=None):
             table = self._main_widget("#credits", DataTable)
             if table is None or self._view != "credits":
                 return
-            selected = self._selected_credit()
+            selected = selected or self._selected_credit()
             rows = [row for row in self._credit_rows if not self._agent_filter or row["agent"] == self._agent_filter]
             if self._limit_filter:
                 rows = [row for row in rows if _credit_limit_key(row) == self._limit_filter or row["pool"] is None]
+            if not self._graph and self._points and rows != self._visible_credits:
+                self._points = []
             self._visible_credits = rows
+            if self._graph:
+                self._set_series(selected)
+                self._update_detail()
+                return
             columns, cells = _credit_table(rows, _table_width(table, len(rows)))
             table.clear()
             _sync_columns(table, columns)
@@ -2783,7 +2823,86 @@ def build_app(
                         break
             self._update_detail()
 
+        def _set_series(self, selected):
+            prior = self._points[self._cursor] if self._points else {}
+            old = prior.get("at")
+            limit = prior.get("pool"), prior.get("window")
+            rows = self._visible_credits
+            if selected and not any(r["agent"] == selected["agent"] and r["login"] == selected["login"]
+                                    and _credit_limit_key(r) == _credit_limit_key(selected) for r in rows):
+                selected = None
+            self._points, self._daily = credit_graph.timeline(rows, selected or (rows and rows[0]), limit)
+            self._cursor = max(0, len(self._points)-1)
+            if selected:
+                for i, point in enumerate(self._points):
+                    row = rows[point["index"]]
+                    if all(row.get(k) == selected.get(k) for k in ("start", "at", "event", "plan_used")):
+                        self._cursor = i
+                        if point["at"] == old:
+                            break
+            self._draw_graph()
+
+        def action_inspect_credit(self, direction):
+            if self._points:
+                last = len(self._points)-1
+                self._cursor = min(last, max(0, self._cursor + direction)) if direction else last
+                self._draw_graph()
+
+        def _draw_graph(self):
+            graph = self._main_widget("#credit-graph")
+            if not self._graph or graph is None:
+                return
+            subject = "CREDIT HISTORY"
+            status = ""
+            if self._points:
+                point = self._points[self._cursor]
+                row = self._visible_credits[point["index"]]
+                subject += (f" · {row['agent']} / {row['login'] or 'default'} · "
+                            f"{row['plan_used'] or row['plan_reported'] or 'unknown'} · {_credit_limit(row if row['pool'] else point)}")
+                graph.update(credit_graph.render(self._points, self._daily, self._cursor,
+                                                 graph.size.width, graph.size.height))
+                if "change" in point:
+                    status = (f"vs prior  {point['burn_change']:+.0f}% quota/$10 ≡ "
+                              f"{point['change']:+.0f}% ceiling")
+                elif point.get("mix_changed"):
+                    status = "Other models or speeds"
+                else:
+                    status = point.get("boundary") or "Period " + _credit_change(row)
+                status += " · Other devices can skew rates"
+            else:
+                graph.update(self._credit_status or "No quota history available for this selection.")
+            self._main_widget("#route-subject").update(subject)
+            self._main_widget("#route-status").update(self._credit_status or status)
+
+        def _show_graph(self, show):
+            self._graph = show
+            graph = self.query_one("#credit-graph")
+            graph.display = show
+            self.query_one("#route-rule").display = not show
+            self.query_one("#detail-pane").display = not show
+            self.query_one("#credit-keys").update(
+                " ←/→ inspect · End latest · Enter log · a agent · l limit · r refresh · ? keys"
+                if show else " ←/→ scroll explanation · ↑/↓ period · Enter graph · d details · ? keys")
+            if show:
+                self.query_one("#credits").display = False
+                graph.focus()
+
+        def action_toggle_log(self):
+            selected = self._selected_credit()
+            if self._graph:
+                self._show_graph(False)
+                table = self.query_one("#credits")
+                table.display = True
+                table.focus()
+                self._render_credits(selected)
+            else:
+                self._show_graph(True)
+                self._set_series(selected)
+            self._update_subject_and_status(self._snapshot or {})
+
         def _selected_credit(self):
+            if self._graph:
+                return self._visible_credits[self._points[self._cursor]["index"]] if self._points else None
             table = self._main_widget("#credits", DataTable)
             if table is not None and 0 <= table.cursor_row < len(self._visible_credits):
                 return self._visible_credits[table.cursor_row]
@@ -2824,6 +2943,7 @@ def build_app(
                 table.display = name == view
                 if table.display:
                     table.focus()
+            self._show_graph(view == "credits")
             if view == "routes":
                 self._cancel_credits()
                 if self._needs_history() != self._history:
@@ -3113,7 +3233,9 @@ def build_app(
             lines = [
                 f"{key:14} {description}"
                 for key, description in [
-                    ("enter", "show selected route details, quota breakdown or credit period"),
+                    ("enter", "show selected route details, quota breakdown or switch credit graph/log"),
+                    ("←/→ · End", "inspect a reading · latest (log arrows scroll explanation)"),
+                    ("d in log", "full credit period details"),
                     ("g", "show selected agent message log"),
                     ("u / tab", "toggle routes / quotas view"),
                     *((b.key, b.description) for b in self.BINDINGS if b.key != "u"),
