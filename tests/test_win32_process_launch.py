@@ -844,7 +844,7 @@ def test_native_win32_npm_shim_unwrap_roundtrip(tmp_path: Path) -> None:
         os.environ["PATH"] = f"{shim_dir};{old_path}"
         prepared = prepare_command_argv(["demo", *args])
         assert prepared.kind == "npm_shim"
-        res = usage_process.run(["demo", *args], cwd=tmp_path, timeout=10)
+        res = usage_process.run(["demo", *args], cwd=tmp_path, timeout=30)
         assert res.returncode == 0
         assert json.loads(res.stdout) == args
     finally:

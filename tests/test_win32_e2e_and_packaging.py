@@ -219,6 +219,31 @@ def test_routes_and_exec_channel_win32_seam_helpers(tmp_path: Path) -> None:
     }
     assert exec_channel._other_runtime(tmp_path, "route-1", meta, None, is_win32=True) is None
 
+    # Windows CRT raises OSError(EINVAL) when writing to a closed child stdin pipe;
+    # ExecSupervisor must classify it as WorkerInputBroken so fast-exiting workers drain cleanly.
+    import errno
+    import types
+
+    class _MinChannel:
+        def bind(self, fn):
+            self._write = fn
+
+    class _BrokenStdin:
+        def write(self, data):
+            raise OSError(errno.EINVAL, "Invalid argument")
+
+        def flush(self):
+            pass
+
+    proc = types.SimpleNamespace(stdin=_BrokenStdin())
+    sup_win = exec_channel.ExecSupervisor(_MinChannel(), proc, io.BytesIO(), None, is_win32=True, win32_api=object())
+    with pytest.raises(exec_channel.WorkerInputBroken):
+        sup_win._write_input(b"hi\n")
+    sup_posix = exec_channel.ExecSupervisor(_MinChannel(), proc, io.BytesIO(), None, is_win32=False)
+    with pytest.raises(exec_channel.AgRouteError) as exc_info:
+        sup_posix._write_input(b"hi\n")
+    assert not isinstance(exc_info.value, exec_channel.WorkerInputBroken)
+
 
 def test_check_plugins_cli_offline_exits_zero() -> None:
     res = subprocess.run(

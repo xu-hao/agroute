@@ -14,6 +14,7 @@ Process tracking (attach/ended records) stays in `routes.exec_plan_route`.
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import math
@@ -999,7 +1000,14 @@ class ExecSupervisor:
             self.proc.stdin.flush()
         except BrokenPipeError as exc:
             raise WorkerInputBroken(f"worker input is closed: {exc}") from exc
-        except (ValueError, OSError) as exc:
+        except OSError as exc:
+            if (self._win32_api is not None or sys.platform == "win32") and (
+                exc.errno == errno.EINVAL
+                or getattr(exc, "winerror", None) in (_wp.ERROR_BROKEN_PIPE, 232)
+            ):
+                raise WorkerInputBroken(f"worker input is closed: {exc}") from exc
+            raise AgRouteError(f"worker input is closed: {exc}") from exc
+        except ValueError as exc:
             raise AgRouteError(f"worker input is closed: {exc}") from exc
 
     def _close_input(self) -> None:
