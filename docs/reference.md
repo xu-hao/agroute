@@ -2106,6 +2106,11 @@ stops with an error after two minutes (ten for `pre_plan.lock`, which another pl
 hooks run). State, project-identity, price, spool, and route locks use POSIX `flock` on Linux and
 macOS and Win32 `LockFileEx`/`UnlockFileEx` on Windows, preserving same-file alias rejection and
 read-only project-identity locking when Git metadata becomes read-only (see {doc}`file-locks`).
+On Windows, provider CLI resolution (`claude.exe`/`claude.cmd`, `codex`, `agy`), command-shim
+argument boundaries, and usage-probe teardown go through `agroute.process_launch` (`PATH`/`PATHEXT`
+without implicit CWD lookup, direct `node.exe` unwrapping for standard npm `.cmd` shims,
+fail-closed `cmd.exe /d /v:off /s /c` wrapping for arbitrary `.cmd`/`.bat` shims, Win32 Job
+Objects, UTF-8 decoding, and dynamic termination signals; see {doc}`process-launch`).
 `agr hook` waits at most four seconds for all locks together, then goes on without
 what it could not record, because the host stops a hook after ten. The database `routes.sqlite3` holds only the tables
 that `agr` and the statistics command of SQLite create. `agr` refuses one with a view, a trigger or any

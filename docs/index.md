@@ -47,6 +47,9 @@ skills
 - [Windows user-data roots and file security](file-security.md) — `%APPDATA%` vs
   `%LOCALAPPDATA%` roots, Win32 security descriptor checks, reparse-point refusal,
   and portable positional/traversal helpers.
+- [Cross-platform provider CLI launch and probe supervision](process-launch.md) —
+  Windows `PATH`/`PATHEXT` resolution, npm `.cmd` unwrapping, hardened `cmd.exe`
+  shim quoting, Win32 Job Object teardown modes, and signal/encoding handling.
 - [Windows native-agent trackers and session hooks](native-trackers-and-hooks.md) —
   per-tracker Windows evidence sources, why unverified lock/handle observers stay
   unknown instead of emitting `owner_gone`, reparse-point refusal, UTF-8 hook stdin,
@@ -65,6 +68,7 @@ usage-history
 file-locks
 process-liveness
 file-security
+process-launch
 native-trackers-and-hooks
 evaluation
 ```

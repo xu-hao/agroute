@@ -18,6 +18,20 @@
   `pwsh`). GitHub Actions runs native Windows tracker, junction, WAL SQLite,
   hook subprocess, and `pwsh` checks on `windows-latest`.
 
+- **Native Windows provider CLI launcher and usage-probe supervision (#441).** Added
+  stdlib-only `agroute.process_launch` providing Windows `PATH`/`PATHEXT` executable
+  resolution (without implicit CWD lookup or `.ps1` auto-launch), direct `node.exe`
+  unwrapping for standard npm `.cmd` shims, fail-closed `cmd.exe /d /v:off /s /c`
+  quoting for arbitrary `.cmd`/`.bat` shims (rejecting `\x00`, `\r`, `\n`, `"`, `%`,
+  `!`, and lines over `8,191` chars), and suspended-launch Win32 Job Object containment
+  (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` for supervised workers, `kill_on_close=False`
+  with `TerminateJobObject` on timeout/interrupt for usage probes so settled probes
+  preserve surviving descendants). Wired Windows resolution into `adapters.py`,
+  `discovery.py`, `usage.py`, and `usage_process.py`; fixed Windows `SIGHUP` absence,
+  `SIGINT` pass-through, UTF-8 pipe encoding and `ERROR_NO_DATA` handling in the Codex
+  app-server probe, and added native Win32 behavioral tests on `windows-latest` while
+  keeping POSIX behavior and logical `build_cli_invocation` formats unchanged.
+
 - **Native Windows process identity, liveness, and ancestry (#439).** Process
   identity, liveness, owner discovery, attach classification, and CLI worker discovery
   in `agroute.liveness` now support native Windows via stdlib `ctypes` (`OpenProcess`

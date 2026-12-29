@@ -7,12 +7,12 @@ import json
 import os
 from pathlib import Path
 import re
-import shutil
 import subprocess
 import time
 
 from . import usage_process
 from .files import atomic_write, expand_path, resolve_path, spool_root
+from .process_launch import resolve_executable
 
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[A-Za-z]|\r")
 _MODEL_SLUG = re.compile(r"^[a-z0-9][a-z0-9._-]{1,120}$")
@@ -405,7 +405,7 @@ def discover_agy_cli_candidates(*, refresh: bool = False, timeout: float | None 
         except (OSError, ValueError):
             pass
 
-    if shutil.which("agy") is None:
+    if resolve_executable("agy") is None:
         return []
     try:
         proc = usage_process.run(
