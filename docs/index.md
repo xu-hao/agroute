@@ -41,6 +41,9 @@ skills
 - [Work per subscription window](usage-history.md) — estimating and comparing measured work.
 - [Cross-platform file locks](file-locks.md) — POSIX `flock` and Win32 `LockFileEx`
   sentinel-byte locking, error classification, and concurrent probe-record reads.
+- [Windows user-data roots and file security](file-security.md) — `%APPDATA%` vs
+  `%LOCALAPPDATA%` roots, Win32 security descriptor checks, reparse-point refusal,
+  and portable positional/traversal helpers.
 - [Evaluating routing and credit estimates](evaluation.md) — measure quota decisions,
   budget estimates, execution fidelity and total cost on genuine work.
 
@@ -53,6 +56,7 @@ quota-history
 token-ledger
 usage-history
 file-locks
+file-security
 evaluation
 ```
 
