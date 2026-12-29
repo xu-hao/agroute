@@ -29,8 +29,10 @@ import time
 
 from .files import atomic_write, locked, parse_json, read_regular, resolve_path
 from .liveness import capture_process_identity, is_process_alive
+from .process_launch import launch_process
 from .trust import _shell_word
 from .validation import AgRouteError
+from . import win32_pipe as _wp
 
 EXEC_CHANNEL_FORMAT = "agroute-exec-channel-v1"
 CONTROL_FORMAT = "agroute-exec-control-v1"
@@ -735,7 +737,13 @@ def build_channel(channel_cls, argv: list[str], *, prompt: str | None, resume_se
     return channel_cls(new_argv, text, options=options, resume_session=resume_session), None
 
 
-def read_stdin_prompt(stream=None, *, wait_s: float = _STDIN_PROMPT_WAIT_S) -> str | None:
+def read_stdin_prompt(
+    stream=None,
+    *,
+    wait_s: float = _STDIN_PROMPT_WAIT_S,
+    is_win32: bool | None = None,
+    win32_api: _wp.Win32PipeApi | None = None,
+) -> str | None:
     """Read a piped prompt from stdin; `None` for a terminal or a pipe with nothing within `wait_s`."""
     stream = stream if stream is not None else sys.stdin
     try:
@@ -744,12 +752,33 @@ def read_stdin_prompt(stream=None, *, wait_s: float = _STDIN_PROMPT_WAIT_S) -> s
         fd = stream.fileno()
     except (AttributeError, OSError, ValueError):
         return None
-    try:
-        ready, _, _ = select.select([fd], [], [], wait_s)
-    except (OSError, ValueError):
-        return None
-    if not ready:
-        return None
+    api = _wp.active_win32_pipe_api(win32_api, is_win32=is_win32)
+    if api is not None:
+        try:
+            handle = api.get_osfhandle(fd)
+            ftype = api.get_file_type(handle)
+        except OSError:
+            return None
+        if ftype == _wp.FILE_TYPE_PIPE:
+            deadline = time.monotonic() + max(0.0, wait_s)
+            while True:
+                ok, avail, err = api.peek_named_pipe(handle)
+                if not ok:
+                    return None
+                if avail > 0:
+                    break
+                if time.monotonic() >= deadline:
+                    return None
+                time.sleep(min(0.01, max(0.0, deadline - time.monotonic())))
+        elif ftype != _wp.FILE_TYPE_DISK:
+            return None
+    else:
+        try:
+            ready, _, _ = select.select([fd], [], [], wait_s)
+        except (OSError, ValueError):
+            return None
+        if not ready:
+            return None
     chunks = []
     while True:
         chunk = os.read(fd, 65536)
@@ -762,13 +791,27 @@ def read_stdin_prompt(stream=None, *, wait_s: float = _STDIN_PROMPT_WAIT_S) -> s
 
 # -- control socket and state ----------------------------------------------------------------
 
-def channel_paths(state_root: Path, route_id: str, *, runtime: str | None = None) -> tuple[Path, Path | None]:
+def win32_pipe_name(state_root: Path, route_id: str) -> str:
+    digest = hashlib.sha256(os.fsencode(Path(state_root).resolve())).hexdigest()[:16]
+    return rf"\\.\pipe\agroute-{digest}-{route_id}"
+
+
+def channel_paths(
+    state_root: Path,
+    route_id: str,
+    *,
+    runtime: str | None = None,
+    is_win32: bool | None = None,
+) -> tuple[Path, Path | None]:
     """Return `(metadata_path, socket_path)`; the socket moves to `runtime`, by default `$XDG_RUNTIME_DIR`,
-    when too long."""
+    when too long. On Windows, returns a private local Named Pipe path."""
     if not route_id or route_id != Path(route_id).name or "\0" in route_id:
         raise AgRouteError(f"exec: route ID {route_id!r} is not a plain file name")
     run_dir = Path(state_root) / "exec"
     meta = run_dir / f"{route_id}.json"
+    use_win32 = sys.platform == "win32" if is_win32 is None else is_win32
+    if use_win32:
+        return meta, Path(win32_pipe_name(state_root, route_id))
     sock = run_dir / f"{route_id}.sock"
     if len(os.fsencode(str(sock))) < _SOCKET_PATH_LIMIT:
         return meta, sock
@@ -830,10 +873,77 @@ def prepare_channel_meta(state_root: Path, route_id: str, meta: dict) -> tuple[P
     return prepared, record
 
 
-def control_request(socket_path: str | Path | None, request: dict, *, timeout: float = 30.0) -> dict | None:
-    """Send one control request; `None` when no live `agr exec` serves the socket."""
+def _win32_control_request(
+    pipe_name: str,
+    request: dict,
+    *,
+    timeout: float,
+    api: _wp.Win32PipeApi,
+) -> dict | None:
+    deadline = time.monotonic() + max(0.0, timeout)
+    handle = _wp.INVALID_HANDLE_VALUE
+    while True:
+        handle, err = api.create_file(
+            pipe_name,
+            _wp.GENERIC_READ | _wp.GENERIC_WRITE,
+            0,
+            _wp.OPEN_EXISTING,
+            _wp.FILE_ATTRIBUTE_NORMAL | _wp.SECURITY_SQOS_PRESENT | _wp.SECURITY_IDENTIFICATION,
+        )
+        if _wp.is_valid_handle(handle):
+            break
+        if err == _wp.ERROR_PIPE_BUSY:
+            remaining_ms = int(max(1.0, (deadline - time.monotonic()) * 1000.0))
+            if time.monotonic() >= deadline:
+                return None
+            api.wait_named_pipe(pipe_name, min(remaining_ms, 500))
+            continue
+        return None
+    try:
+        try:
+            expected_sid = api.current_user_sid()
+        except OSError:
+            return None
+        if not api.verify_pipe_owner(handle, expected_sid):
+            return None
+        payload = json.dumps({"format": CONTROL_FORMAT, **request}).encode("utf-8") + b"\n"
+        offset = 0
+        while offset < len(payload):
+            written, err = api.write_file(handle, payload[offset:])
+            if written <= 0:
+                raise AgRouteError(f"agr exec did not answer: win32 error {err}")
+            offset += written
+        data = b""
+        while not data.endswith(b"\n") and len(data) < _MAX_REQUEST_BYTES:
+            chunk, err = api.read_file(handle, 65536)
+            if not chunk:
+                if err not in (0, _wp.ERROR_BROKEN_PIPE, _wp.ERROR_NO_DATA):
+                    raise AgRouteError(f"agr exec did not answer: win32 error {err}")
+                break
+            data += chunk
+    finally:
+        api.close_handle(handle)
+    try:
+        reply = json.loads(data)
+    except ValueError:
+        raise AgRouteError("agr exec returned an unreadable control response") from None
+    return reply if isinstance(reply, dict) else None
+
+
+def control_request(
+    socket_path: str | Path | None,
+    request: dict,
+    *,
+    timeout: float = 30.0,
+    is_win32: bool | None = None,
+    win32_api: _wp.Win32PipeApi | None = None,
+) -> dict | None:
+    """Send one control request; `None` when no live `agr exec` serves the socket or pipe."""
     if not socket_path:
         return None
+    api = _wp.active_win32_pipe_api(win32_api, is_win32=is_win32)
+    if api is not None:
+        return _win32_control_request(str(socket_path), request, timeout=timeout, api=api)
     client = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
     client.settimeout(timeout)
     try:
@@ -864,14 +974,20 @@ class ExecSupervisor:
     """Pump a worker's stdout through its channel and serve the route's control socket."""
 
     def __init__(self, channel: WorkerChannel, proc: subprocess.Popen, output, socket_path: Path | None,
-                 on_session=None):
+                 on_session=None, *, is_win32: bool | None = None,
+                 win32_api: _wp.Win32PipeApi | None = None):
         self.channel = channel
         self.proc = proc
         self.output = output
         self.socket_path = socket_path
         self.on_session = on_session
+        self._win32_api = _wp.active_win32_pipe_api(win32_api, is_win32=is_win32)
         self._stop = threading.Event()
         self._server: socket.socket | None = None
+        self._pipe_handle: int = _wp.INVALID_HANDLE_VALUE
+        self._pipe_event: int = 0
+        self._pipe_sa_cleanup: Callable[[], None] | None = None
+        self._pipe_sa: Any = None
         self._threads: list[threading.Thread] = []
         self._out_lock = threading.Lock()
         self._known_session: str | None = None
@@ -910,8 +1026,48 @@ class ExecSupervisor:
             except (OSError, ValueError):
                 pass
 
+    def _create_pipe_instance(self, *, first: bool) -> int:
+        api = self._win32_api
+        assert api is not None and self.socket_path is not None
+        open_mode = _wp.PIPE_ACCESS_DUPLEX | _wp.FILE_FLAG_OVERLAPPED
+        if first:
+            open_mode |= _wp.FILE_FLAG_FIRST_PIPE_INSTANCE
+        pipe_mode = _wp.PIPE_TYPE_BYTE | _wp.PIPE_READMODE_BYTE | _wp.PIPE_WAIT | _wp.PIPE_REJECT_REMOTE_CLIENTS
+        handle, err = api.create_named_pipe(
+            str(self.socket_path),
+            open_mode,
+            pipe_mode,
+            8,
+            65536,
+            65536,
+            0,
+            self._pipe_sa,
+        )
+        if not _wp.is_valid_handle(handle):
+            if first and err == _wp.ERROR_ACCESS_DENIED:
+                raise AgRouteError("exec: this route already has a live agr exec")
+            raise AgRouteError(f"exec: failed to create control pipe (win32 error {err})")
+        return handle
+
     def bind_socket(self) -> None:
         if self.socket_path is None:
+            return
+        if self._win32_api is not None:
+            api = self._win32_api
+            if control_request(
+                self.socket_path, {"op": "ping"}, timeout=2.0, is_win32=True, win32_api=api
+            ) is not None:
+                raise AgRouteError("exec: this route already has a live agr exec")
+            sid = api.current_user_sid()
+            sa, cleanup = api.private_security_attributes(sid)
+            self._pipe_sa = sa
+            self._pipe_sa_cleanup = cleanup
+            try:
+                self._pipe_handle = self._create_pipe_instance(first=True)
+                self._pipe_event = api.create_event(True, False)
+            except BaseException:
+                self._cleanup_pipe_resources()
+                raise
             return
         _private_dir(self.socket_path.parent)
         if control_request(self.socket_path, {"op": "ping"}, timeout=2.0) is not None:
@@ -934,7 +1090,7 @@ class ExecSupervisor:
     def start(self) -> None:
         reader = threading.Thread(target=self._read_loop, name="agr-exec-reader", daemon=True)
         self._threads.append(reader)
-        if self._server is not None:
+        if self._server is not None or _wp.is_valid_handle(self._pipe_handle):
             serve = threading.Thread(target=self._serve_loop, name="agr-exec-control", daemon=True)
             self._threads.append(serve)
             serve.start()
@@ -985,6 +1141,9 @@ class ExecSupervisor:
                     self._close_input()
 
     def _serve_loop(self) -> None:
+        if self._win32_api is not None:
+            self._serve_pipe_loop()
+            return
         while not self._stop.is_set():
             try:
                 conn, _ = self._server.accept()
@@ -993,6 +1152,63 @@ class ExecSupervisor:
             except OSError:
                 break
             threading.Thread(target=self._handle_conn, args=(conn,), daemon=True).start()
+
+    def _serve_pipe_loop(self) -> None:
+        api = self._win32_api
+        assert api is not None
+        while not self._stop.is_set() and _wp.is_valid_handle(self._pipe_handle):
+            handle = self._pipe_handle
+            ov = _wp._OVERLAPPED()
+            ov.hEvent = self._pipe_event
+            ok, err = api.connect_named_pipe(handle, ov)
+            if not ok:
+                if err == _wp.ERROR_PIPE_CONNECTED:
+                    pass
+                elif err == _wp.ERROR_IO_PENDING:
+                    while not self._stop.is_set():
+                        rc = api.wait_for_single_object(self._pipe_event, 200)
+                        if rc == _wp.WAIT_OBJECT_0:
+                            break
+                    if self._stop.is_set():
+                        api.cancel_io_ex(handle, ov)
+                        break
+                    done, _, _ = api.get_overlapped_result(handle, ov, False)
+                    if not done:
+                        continue
+                else:
+                    break
+            try:
+                next_handle = self._create_pipe_instance(first=False)
+            except AgRouteError:
+                next_handle = _wp.INVALID_HANDLE_VALUE
+            self._pipe_handle = next_handle
+            threading.Thread(target=self._handle_pipe_conn, args=(handle,), daemon=True).start()
+
+    def _handle_pipe_conn(self, handle: int) -> None:
+        api = self._win32_api
+        assert api is not None
+        try:
+            data = b""
+            while not data.endswith(b"\n") and len(data) < _MAX_REQUEST_BYTES:
+                chunk, err = api.read_file(handle, 65536)
+                if not chunk:
+                    break
+                data += chunk
+            try:
+                reply = self._dispatch(json.loads(data))
+            except (OSError, ValueError) as exc:
+                reply = {"ok": False, "error": f"bad control request: {exc}"}
+            payload = json.dumps(reply).encode("utf-8") + b"\n"
+            offset = 0
+            while offset < len(payload):
+                written, _ = api.write_file(handle, payload[offset:])
+                if written <= 0:
+                    break
+                offset += written
+            api.flush_file_buffers(handle)
+        finally:
+            api.disconnect_named_pipe(handle)
+            api.close_handle(handle)
 
     def _handle_conn(self, conn: socket.socket) -> None:
         with conn:
@@ -1046,8 +1262,28 @@ class ExecSupervisor:
                 thread.join(timeout=10)
         return self.channel.exit_code(self.proc.returncode)
 
+    def _cleanup_pipe_resources(self) -> None:
+        api = self._win32_api
+        if api is None:
+            return
+        if _wp.is_valid_handle(self._pipe_handle):
+            api.close_handle(self._pipe_handle)
+            self._pipe_handle = _wp.INVALID_HANDLE_VALUE
+        if _wp.is_valid_handle(self._pipe_event):
+            api.set_event(self._pipe_event)
+            api.close_handle(self._pipe_event)
+            self._pipe_event = 0
+        if self._pipe_sa_cleanup is not None:
+            self._pipe_sa_cleanup()
+            self._pipe_sa_cleanup = None
+        self._pipe_sa = None
+
     def shutdown(self) -> None:
         self._stop.set()
+        if self._win32_api is not None:
+            if _wp.is_valid_handle(self._pipe_event):
+                self._win32_api.set_event(self._pipe_event)
+            self._cleanup_pipe_resources()
         if self._server is not None:
             try:
                 self._server.close()
@@ -1217,11 +1453,22 @@ def deliver(config, target: dict, op: str, message: str | None, *, exec_command:
         meta_path = Path(meta_path_for(state_root, route_id))
         error_log = meta_path.with_suffix(".resume.stderr.log")
         with open(meta_path.with_suffix(".resume.log"), "ab") as log_handle, open(error_log, "ab") as error_handle:
-            child = subprocess.Popen(
+            popen_kwargs: dict[str, object] = {
+                "stdin": subprocess.PIPE,
+                "stdout": log_handle,
+                "stderr": error_handle,
+                "cwd": project_cwd,
+            }
+            if sys.platform == "win32":
+                popen_kwargs["creationflags"] = 0x00000008  # DETACHED_PROCESS
+            else:
+                popen_kwargs["start_new_session"] = True
+            launched = launch_process(
                 [*exec_command, "exec", route_id, "--resume", "--state-dir", str(state_root), *resume_args],
-                stdin=subprocess.PIPE, stdout=log_handle, stderr=error_handle,
-                cwd=project_cwd, start_new_session=True,
+                kill_on_close=False,
+                **popen_kwargs,
             )
+            child = launched.proc
         child.stdin.write(message.encode("utf-8"))
         child.stdin.close()
         start_deadline = time.monotonic() + wait_s

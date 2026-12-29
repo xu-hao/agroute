@@ -32,6 +32,7 @@ jobs:
             'tests/test_proc_locks.py',
             'tests/test_win32_liveness.py',
             'tests/test_win32_roots_and_trust.py',
-            'tests/test_win32_process_launch.py'
+            'tests/test_win32_process_launch.py',
+            'tests/test_win32_exec_channel.py'
           )
           python -m pytest -ra @tests

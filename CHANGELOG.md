@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+- Support `agr exec`, `agr send`, `agr interrupt`, and `--resume` on native Windows using `process_launch.launch_process`, Win32 pipe readiness (`PeekNamedPipe`), and a private owner-verified Named Pipe control endpoint.
+
 - **Native Windows provider CLI launcher and usage-probe supervision (#441).** Added
   stdlib-only `agroute.process_launch` providing Windows `PATH`/`PATHEXT` executable
   resolution (without implicit CWD lookup or `.ps1` auto-launch), direct `node.exe`
