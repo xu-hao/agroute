@@ -11,6 +11,7 @@ import subprocess
 import sys
 
 import pytest
+from conftest import write_token_credit
 
 from agroute import AgRouteError, Router
 from agroute.calibration import read_calibration_store, write_calibration_store
@@ -194,6 +195,7 @@ def test_calibration_interval_spans_two_repositories(tmp_path, monkeypatch, spoo
 
     _set_session(router_a, 10.0, "2026-11-12T12:00:00Z")
     _append_observation(repo_b, "obs-b-1", "2026-11-12T12:10:00Z", 1.50)
+    write_token_credit("2026-11-12T12:10:00Z", 1.50)
     _set_session(router_b, 15.0, "2026-11-12T12:15:00Z")
 
     # plus-20 session prior $20: (0.20 * 20 + 1.50) / (0.20 + 0.05) = 22.0

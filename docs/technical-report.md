@@ -134,6 +134,45 @@ can produce a different eligible set after a new report, rejection, plan change
 or reset. The {ref}`quota contract <native-quota-tracking>` defines freshness,
 partial reports, expiry and rejection supersession.
 
+(codex-renewal)=
+### Giving Codex time to renew a login
+
+The goal is to minimize unnecessary login prompts per expired-token check while
+keeping the existing 15-second response deadline. Waiting costs up to one second
+before a second limits request. Three assumptions explain that choice.
+
+1. The app server can renew a token while it stays alive. Stopping it after
+   the first error can interrupt renewal.
+2. Renewal can finish quickly. One second is a heuristic. A slower renewal
+   can still leave the second request with an expired token.
+3. A limits reply identifies its request. A plan notification can arrive at
+   any time and tells us nothing about whether a request succeeded.
+
+A probe sends request 2. Only an explicit `token_expired` starts the wait.
+The probe splits the remaining seconds in half so the next reply has at least
+as much time as the wait. It caps the wait at one second to avoid spending
+half a full deadline just waiting. With 15 seconds left the smaller of
+1 and 7.5 is 1. At 2 seconds both choices give 1. With 1 second left the
+wait falls to 0.5. At zero the probe ends without another request. The
+deadline uses elapsed time, so a busy machine can miss the chance to retry.
+
+| Replies and notifications | Limits requests in this probe | Result |
+| --- | --- | --- |
+| First check, valid limits | 2 | Use the counters immediately |
+| HTTP 503 | 2 | Report service unavailability without a login prompt |
+| Expiry, plan `plus`, weekly usage 2% | 2 then 3 | Use the weekly reading and the new plan |
+| Expiry, plan `plus`, expiry again | 2 then 3 | Keep the plan and require login |
+| Expiry, then only a late reply to 2 | 2 then 3 | Ignore the old reply and require login at the deadline |
+| First check after login, valid limits | 2 | Clear the login failure immediately |
+
+The numbers in the middle column are request IDs. Request 3 runs on the same
+connection. A plan update alone cannot admit a route. A persistent expiry
+ends the routing attempt and the next check can try again, even one second
+later. An intermittent login can therefore alternate between success and
+failure. There is no estimate based on earlier failures. Run
+`python -m pytest tests/test_codex_auth_expiry.py` to verify the examples
+against a fake app server and the delay calculation.
+
 ### Every consumed pool matters
 
 An adapter can identify multiple pools consumed by one model. A route may need
@@ -229,24 +268,68 @@ sessions, guarantee that a task finishes before a provider limit, or cover every
 possible retry. The {ref}`credit contract <remaining-credit-budgets>` defines the
 emitted fields and policy behavior.
 
+(credit-coverage)=
 ## 6 Empirical credit calibration
 
-### Matching quota consumption to executions
+### What the estimate should predict
 
-Credit calibration is separate from howhard's learning about task suitability.
-It estimates the quota-credit ceiling for a full native quota window from recorded
-execution credit measurements. Its state is keyed by agent, effective plan, pool group and
-window. Because subscription quotas are shared by all of an account's repositories,
+The objective is to minimize error in the estimated list-price credit, in USD,
+that would consume one full quota window. The coverage check trades sample
+count and explicit update time for less downward bias from missing sessions.
+The estimator assumes that
+
+1. the login's local history captures the account activity behind a reading,
+2. the token counts have a known price and can be assigned to one interval,
+3. changes in used percentage are proportional to spend within a window.
+
+The estimate is keyed by agent, effective plan, pool group and window. Because subscription quotas are shared by all of an account's repositories,
 calibration state is by default one store in the user spool, updated under a cross-process
 lock; an explicitly selected state directory keeps an isolated store. The
 {ref}`calibration store contract <credit-calibration-store>` defines location, locking and
 seeding from earlier per-repository stores. Subscription cash cost is reported separately and
 is not used as the credit budget.
 
-A qualifying interval joins two non-resetting quota snapshots and completed
-howhard observations for the same agent and consumed pool. It must have a quota
-increase of at least 0.25 percentage points, positive measured credit for all matched
-observations, and every relevant route execution must lie wholly inside the interval.
+### From one session to the whole interval
+
+Consider Claude Code on Max 20x. Between 12:00 and 12:10 UTC, weekly usage
+rises from 10% to 10.25%. That is 0.25 percentage points, or 0.0025 of a
+window. A planned Sonnet 4.6 session produces 50,000 output tokens. At 15 USD
+per million, its credit is 50,000 × 15 / 1,000,000 = 0.75 USD. Another session
+outside `agr` produces 100,000 more, worth 1.50 USD. Both contribute to the
+same reading. Divide the total credit by the consumed fraction to get the
+**implied ceiling**, the number of USD that would consume the whole window
+at that rate.
+
+| Evidence used | Credit (USD) | Implied ceiling (USD) | Estimate with prior (USD) |
+| --- | ---: | ---: | ---: |
+| Planned session alone | 0.75 | 300 | 892.592593 |
+| Both local sessions | 2.25 | 900 | 900 |
+
+The **prior** is the preset starting estimate, here 900 USD. Giving it the
+weight of 0.20 windows gives (0.20 × 900 + 2.25) / (0.20 + 0.0025) = 900.
+The planned session already appears in the [ledger](token-ledger.md). Its
+reconciled credit is a lower bound, so a local total below 0.75 would skip the
+interval. Adding the close to the ledger would charge that session twice.
+
+An explicit percentage update scans only the selected agent's transcripts.
+For example, a Claude Code update leaves Codex token counts and historical
+quota readings untouched. The TUI background worker still scans both providers.
+
+For each relevant slice, multiply each token class by its built-in price per
+million, sum and divide by one million. A Fable 5.2 example has 100,000 fresh
+inputs, 10,000 outputs, 100,000 cached reads and 60,000 cache writes. Of those
+writes, 20,000 last five minutes and 30,000 last an hour, leaving 10,000
+unspecified. The six contributions in USD are 0.80 + 0.40 + 0.02 + 0.10 +
+0.20 + 0.48 = 2.00. With 1.00 of Sonnet work in the same interval the shared
+pool sees 3.00 and the Fable pool sees 2.00.
+
+### When to skip or wait
+
+The first reading sets an **anchor**, the earlier boundary of the interval.
+A rise below 0.25 percentage points holds the anchor so small steps accumulate.
+Each relevant route must lie wholly inside the interval and every matched
+observation must have positive credit. An interval with only local, unrouted
+work can qualify.
 While an execution is still running at the later snapshot, the earlier boundary is held,
 so periodic probes during a run do not split it; the first snapshot after the run ends
 evaluates the whole span. An execution that began before the earlier snapshot is only
@@ -257,10 +340,42 @@ interval. Reset changes, declining usage and missing measurements prevent an ina
 interval update. Apart from held boundaries, each interval boundary is advanced so the
 interval is not reused and an abandoned route cannot block later intervals.
 
-This matching depends on observation coverage. Consumption from other activity,
-delayed reports, coarse counters or changing price bases can affect the inferred
-relationship. Retaining interval and support metadata makes those assumptions
-available for evaluation.
+The snapshot query includes the ten-minute buckets containing both endpoints.
+It examines actual response times because a bucket can include work on either
+side of a reading. Here are three successive decisions on a Codex session pool.
+
+| Readings (UTC) | Response times within candidate buckets | Decision |
+| --- | --- | --- |
+| 12:02 to 12:08 | 12:02 and 12:03 together | Skip. The earlier endpoint is excluded and these counts cannot be split. |
+| 12:08 to 12:10 | Previous bucket ends at 12:03. A new bucket starts at 12:10. | Count the 1.50 USD at the included right endpoint. |
+| 12:10 to 12:15 | 12:10 and 12:11 together | Skip. Preserve the previous match. |
+
+A scan and a quota reading write to the same SQLite database. A writer
+waits only 10 ms for SQLite. If a sweep holds a transaction for 300 ms,
+a concurrent reading could lose both its session and weekly records.
+Explicit scans therefore take the same project usage lock as the reading
+before each write transaction. They release it between batches, so walking
+files and parsing transcripts leave the project available. The background
+scanner and other projects still use SQLite's bounded wait independently,
+so these sources of contention can still leave gaps.
+
+A single unread line can hide spend at any time and invalidate a whole sweep.
+For example, suppose a scan finds 100,000 output tokens for a planned
+Codex response and a symbolic link to a second transcript. The scanner
+leaves the link alone. The first response covers the planned 1 USD, but
+the second session's cost is unknown, so calibration skips the interval.
+A malformed speed or service tier also leaves the price uncertain.
+A fresh complete sweep can qualify the next clean interval. Persistent unread
+history can prevent learning indefinitely. Deleted histories, off-machine use,
+late appends and login directories shared by different accounts can still
+escape the check. A change in the login key starts a new anchor but earlier
+statistics remain pooled. The list-price approximation ignores custom route
+prices. It skips unsupported providers, models without a known built-in price
+and nonstandard speed or tier. Repeated noisy percentages may pass the minimum
+increase and outlier checks even when the proportionality assumption fails.
+
+Run `python -m pytest tests/test_credit_calibration.py` through the
+[contributor checks](contributing.md) to reproduce these examples.
 
 (prior-shrinkage-estimator)=
 ### Prior shrinkage estimator

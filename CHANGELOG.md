@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+- **Credit calibration includes work outside `agr` (#420).** Explicit usage updates
+  compare the change in an account's quota with the list price of all local Claude
+  Code or Codex work in the interval. Each update scans only the selected agent's
+  transcripts. Concurrent explicit updates in one project coordinate database
+  writes to preserve quota history. Incomplete coverage and unsupported agents
+  leave earlier estimates intact. Routing starts no token scans.
+
 - **Local token counts survive transcript deletion (#417).** While `agr tui` is open,
   a background scan counts Claude Code and Codex work in ten-minute slices, including
   work outside `agr`. It resumes from saved offsets, reports unread lines and imports
@@ -19,6 +26,10 @@
   Claude fragments with zero tokens preserve the time and labels of a later
   count without extending measured coverage on their own.
   Antigravity remains unmeasured.
+- **Codex gets a chance to renew an expired login (#421).** The quota check asks
+  the same app server once more, keeps plan updates and recommends `codex login`
+  if the token stays expired. The next successful check clears the login warning.
+  Other server errors now show a safe reason.
 
 - **`agr exec` counts all requests in a Codex turn (#423).** Since #195 the app-server
   channel reported just the last request. Multi-request turns recorded from those streams

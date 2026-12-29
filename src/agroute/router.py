@@ -695,7 +695,7 @@ class Router:
         return {"agent": agent, "usage": updated}
 
     def usage_probe(self, agent=None, *, now=None):
-        probed = probe_usage(self.config, agent, now=now)
+        probed = probe_usage(self.config, agent, now=now, refresh_tokens=True)
         return {"probed": probed, "warnings": [warning for state in probed.values() for warning in state.get("probe", {}).get("warnings", [])]}
 
     def tui_probe(self, manual=False, *, now=None):

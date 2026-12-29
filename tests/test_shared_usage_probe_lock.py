@@ -805,7 +805,7 @@ def test_tui_probe_manual_false_shares_success_and_failure(tmp_path: Path, monke
                 usage_mod._record_probe_failure(config, agent, exc, now, pending_refresh=pending_refresh)
                 raise exc
             now_iso = usage_mod.format_timestamp(usage_mod._now_utc(now))
-            with usage_mod._usage_update(config, usage_mod._now_utc(now), pending_refresh, probed=agent) as store:
+            with usage_mod._usage_update(config, usage_mod._now_utc(now), pending_refresh, agent, probed=True) as store:
                 ag = store["agents"][agent]
                 ag["session_5h"] = {"used_pct": 10.0, "reset_at": "2099-01-01T00:00:00Z", "observed_at": now_iso}
                 ag["weekly_7d"] = {"used_pct": 20.0, "reset_at": "2099-01-02T00:00:00Z", "observed_at": now_iso}

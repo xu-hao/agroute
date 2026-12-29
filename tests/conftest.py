@@ -317,3 +317,22 @@ sys.stdin.read()
         return proc
 
     return start
+
+
+def write_token_credit(at: str, credit_usd: float, *, agent="codex") -> None:
+    """One synthetic local response, at a catalog rate of 10 USD per million output tokens."""
+    tokens = round(credit_usd * 100_000)
+    usage = {"input_tokens": 0, "output_tokens": tokens}
+    if agent == "codex":
+        path = Path(os.environ["CODEX_HOME"]) / "sessions" / "calibration.jsonl"
+        row = {"timestamp": at, "type": "event_msg", "payload": {
+            "type": "token_count", "info": {"model": "gpt-6.1-sol", "last_token_usage": usage},
+        }}
+    else:
+        path = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / "calibration.jsonl"
+        row = {"timestamp": at, "type": "assistant", "message": {
+            "id": at, "model": "claude-sonnet-5-5", "usage": usage,
+        }}
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open("a", encoding="utf-8") as stream:
+        stream.write(json.dumps(row) + "\n")
