@@ -229,23 +229,24 @@ def test_agy_win32_seam_reads_transcript_without_posix_dir_fd_and_keeps_locks_un
     )
     real_open = os.open
 
-    def no_posix_open(path, flags, *args, **kwargs):
-        assert "dir_fd" not in kwargs, "Win32 transcript read must not use dir_fd"
-        assert not (flags & getattr(os, "O_DIRECTORY", 0) and getattr(os, "O_DIRECTORY", 0)), (
-            "Win32 transcript read must not use O_DIRECTORY"
-        )
-        return real_open(path, flags, *args, **kwargs)
+    with monkeypatch.context() as mp:
+        def no_posix_open(path, flags, *args, **kwargs):
+            assert kwargs.get("dir_fd") is None, "Win32 transcript read must not use dir_fd"
+            assert not (flags & getattr(os, "O_DIRECTORY", 0) and getattr(os, "O_DIRECTORY", 0)), (
+                "Win32 transcript read must not use O_DIRECTORY"
+            )
+            return real_open(path, flags, *args, **kwargs)
 
-    monkeypatch.setattr(os, "open", no_posix_open)
+        mp.setattr(os, "open", no_posix_open)
 
-    tracker = AgyNativeTracker(state_dir)
-    # No presence lock file exists on Windows, yet unavailable lock observer MUST stay unknown (never owner_gone).
-    assert tracker.scan_live([( [root_id], [root_id], None)]) is None
-    assert tracker._owner_alive(root_id, None) is None
-    assert tracker._transcript_head(active_id) == ("route-0123456789ab", "gemini-4-carbon-high")
-    assert tracker._transcript_bytes("../escape", 1024) == b""
+        tracker = AgyNativeTracker(state_dir)
+        # No presence lock file exists on Windows, yet unavailable lock observer MUST stay unknown (never owner_gone).
+        assert tracker.scan_live([([root_id], [root_id], None)]) is None
+        assert tracker._owner_alive(root_id, None) is None
+        assert tracker._transcript_head(active_id) == ("route-0123456789ab", "gemini-4-carbon-high")
+        assert tracker._transcript_bytes("../escape", 1024) == b""
 
-    events = {ev["agent_id"]: ev for ev in tracker.scan([root_id])}
+        events = {ev["agent_id"]: ev for ev in tracker.scan([root_id])}
     assert active_id not in events  # active row without lock observer stays unknown
     assert events[killed_id]["event"] == "ended" and events[killed_id]["reason"] == "killed"
     assert events[idle_id]["event"] == "ended" and events[idle_id]["reason"] == "completed"
@@ -268,38 +269,55 @@ def test_agy_win32_seam_refuses_reparse_points_pipes_and_reports_unreadable_as_u
     tracker = AgyNativeTracker(state_dir)
     real_lstat = os.lstat
 
-    def reparse_logs(path):
-        st = real_lstat(path)
-        if Path(path) == logs_dir:
-            return _make_stat_with_reparse(st, tag=fb.IO_REPARSE_TAG_MOUNT_POINT)
-        return st
+    with monkeypatch.context() as mp:
+        def reparse_logs(path, *args, **kwargs):
+            st = real_lstat(path, *args, **kwargs)
+            if not kwargs.get("dir_fd") and Path(path) == logs_dir:
+                return _make_stat_with_reparse(st, tag=fb.IO_REPARSE_TAG_MOUNT_POINT)
+            return st
 
-    monkeypatch.setattr(os, "lstat", reparse_logs)
-    assert tracker._transcript_bytes(cid, 1024) == b""
+        mp.setattr(os, "lstat", reparse_logs)
+        assert tracker._transcript_bytes(cid, 1024) == b""
 
-    def reparse_sub(path):
-        st = real_lstat(path)
-        if Path(path) == sub_dir:
-            return _make_stat_with_reparse(st, tag=fb.IO_REPARSE_TAG_MOUNT_POINT)
-        return st
+    with monkeypatch.context() as mp:
+        def reparse_sub(path, *args, **kwargs):
+            st = real_lstat(path, *args, **kwargs)
+            if not kwargs.get("dir_fd") and Path(path) == sub_dir:
+                return _make_stat_with_reparse(st, tag=fb.IO_REPARSE_TAG_MOUNT_POINT)
+            return st
 
-    monkeypatch.setattr(os, "lstat", reparse_sub)
-    assert tracker.subagent_states("owner-1") == {}
+        mp.setattr(os, "lstat", reparse_sub)
+        assert tracker.subagent_states("owner-1") == {}
 
-    monkeypatch.setattr(os, "lstat", real_lstat)
     _enable_win32_seam(monkeypatch, _make_fake_win32_api(file_type=fb.FILE_TYPE_PIPE))
     assert tracker._transcript_bytes(cid, 1024) == b""
     assert tracker.subagent_states("owner-1") == {}
 
-    _enable_win32_seam(monkeypatch, _make_fake_win32_api(file_index=999999999999))
-    assert tracker._transcript_bytes(cid, 1024) == b""
+    _enable_win32_seam(monkeypatch)
+    real_fstat = os.fstat
+    with monkeypatch.context() as mp:
+        def swapped_fstat(fd):
+            st = real_fstat(fd)
+            return types.SimpleNamespace(
+                st_mode=st.st_mode,
+                st_ino=st.st_ino + 1,
+                st_dev=st.st_dev,
+                st_size=st.st_size,
+                st_mtime=st.st_mtime,
+                st_mtime_ns=st.st_mtime_ns,
+                st_ctime=st.st_ctime,
+                st_ctime_ns=st.st_ctime_ns,
+            )
+
+        mp.setattr(os, "fstat", swapped_fstat)
+        assert tracker._transcript_bytes(cid, 1024) == b""
 
     def denied_open(*args, **kwargs):
         raise PermissionError(errno.EACCES, "Access denied")
 
-    _enable_win32_seam(monkeypatch)
-    monkeypatch.setattr("agroute.native_agy.open_regular_file", denied_open)
-    assert tracker._transcript_bytes(cid, 1024) is None
+    with monkeypatch.context() as mp:
+        mp.setattr("agroute.native_agy.open_regular_file", denied_open)
+        assert tracker._transcript_bytes(cid, 1024) is None
 
 
 def test_claude_win32_seam_tasks_root_unknown_liveness_and_reparse_refusal(tmp_path, monkeypatch):
@@ -309,9 +327,12 @@ def test_claude_win32_seam_tasks_root_unknown_liveness_and_reparse_refusal(tmp_p
     assert default_tasks_root() == tmp_path / "custom-tmp" / "claude"
 
     monkeypatch.delenv("CLAUDE_CODE_TMPDIR", raising=False)
-    monkeypatch.setenv("TEMP", str(tmp_path / "win-temp"))
+    monkeypatch.delenv("TMP", raising=False)
+    win_temp = tmp_path / "win-temp"
+    win_temp.mkdir()
+    monkeypatch.setenv("TEMP", str(win_temp))
     monkeypatch.setattr("tempfile.tempdir", None)
-    assert default_tasks_root() == Path(tmp_path / "win-temp") / "claude"
+    assert default_tasks_root() == win_temp / "claude"
 
     projects = tmp_path / "claude-café" / "projects"
     session = "sess-win-1"
@@ -366,14 +387,15 @@ def test_claude_win32_seam_tasks_root_unknown_liveness_and_reparse_refusal(tmp_p
     # Reparse point on subagents directory is ignored.
     real_lstat = os.lstat
 
-    def reparse_sub(path):
-        st = real_lstat(path)
-        if Path(path) == sub_dir:
-            return _make_stat_with_reparse(st, tag=fb.IO_REPARSE_TAG_MOUNT_POINT)
-        return st
+    with monkeypatch.context() as mp:
+        def reparse_sub(path, *args, **kwargs):
+            st = real_lstat(path, *args, **kwargs)
+            if not kwargs.get("dir_fd") and Path(path) == sub_dir:
+                return _make_stat_with_reparse(st, tag=fb.IO_REPARSE_TAG_MOUNT_POINT)
+            return st
 
-    monkeypatch.setattr(os, "lstat", reparse_sub)
-    assert tracker.scan([session]) == []
+        mp.setattr(os, "lstat", reparse_sub)
+        assert tracker.scan([session]) == []
 
 
 def test_claude_zero_inode_does_not_poison_route_cache(tmp_path, monkeypatch):
@@ -444,15 +466,15 @@ def test_codex_win32_seam_path_attribution_reparse_and_unknown_lock(tmp_path, mo
 
     real_lstat = os.lstat
 
-    def reparse_sessions(path):
-        st = real_lstat(path)
-        if Path(path) == sessions_dir:
-            return _make_stat_with_reparse(st, tag=fb.IO_REPARSE_TAG_MOUNT_POINT)
-        return st
+    with monkeypatch.context() as mp:
+        def reparse_sessions(path, *args, **kwargs):
+            st = real_lstat(path, *args, **kwargs)
+            if not kwargs.get("dir_fd") and Path(path) == sessions_dir:
+                return _make_stat_with_reparse(st, tag=fb.IO_REPARSE_TAG_MOUNT_POINT)
+            return st
 
-    monkeypatch.setattr(os, "lstat", reparse_sessions)
-    assert not _safe_file_within(rollout, state_dir)
-    monkeypatch.setattr(os, "lstat", real_lstat)
+        mp.setattr(os, "lstat", reparse_sessions)
+        assert not _safe_file_within(rollout, state_dir)
 
     parent_id = "parent-win-1"
     spawn_src = json.dumps({"subagent": {"thread_spawn": {"parent_thread_id": parent_id, "agent_path": "/root/a_cccccccccccc"}}})
@@ -482,14 +504,15 @@ def test_codex_win32_seam_path_attribution_reparse_and_unknown_lock(tmp_path, mo
     wal_sidecar = state_dir / "state_1.sqlite-wal"
     wal_sidecar.write_bytes(b"")
 
-    def reparse_wal(path):
-        st = real_lstat(path)
-        if Path(path) == wal_sidecar:
-            return _make_stat_with_reparse(st, attrs=fb.FILE_ATTRIBUTE_REPARSE_POINT)
-        return st
+    with monkeypatch.context() as mp:
+        def reparse_wal(path, *args, **kwargs):
+            st = real_lstat(path, *args, **kwargs)
+            if not kwargs.get("dir_fd") and Path(path) == wal_sidecar:
+                return _make_stat_with_reparse(st, attrs=fb.FILE_ATTRIBUTE_REPARSE_POINT)
+            return st
 
-    monkeypatch.setattr(os, "lstat", reparse_wal)
-    assert tracker._read_threads() is None
+        mp.setattr(os, "lstat", reparse_wal)
+        assert tracker._read_threads() is None
 
 
 def test_hooks_win32_seam_lf_env_powershell_rendering_repo_dedup_and_cmd_matching(tmp_path, monkeypatch):
@@ -566,7 +589,9 @@ def test_hooks_win32_seam_lf_env_powershell_rendering_repo_dedup_and_cmd_matchin
     assert seen_reconfigure == [((), {"encoding": "utf-8", "errors": "surrogateescape"})]
 
 
-def test_hooks_posix_rendering_unchanged_and_plugin_manifests_shell_free(monkeypatch):
+def test_hooks_posix_rendering_unchanged_and_plugin_manifests_shell_free(tmp_path, monkeypatch):
+    import shlex
+
     monkeypatch.setattr(fb, "_PLATFORM_OVERRIDE", "linux")
     monkeypatch.setattr(fb, "_WIN32_FILE_API", None)
     route = {
@@ -581,10 +606,10 @@ def test_hooks_posix_rendering_unchanged_and_plugin_manifests_shell_free(monkeyp
     monkeypatch.setattr(hooks, "_resolve_howhard_root", lambda p, s: p / ".git" / "howhard")
     monkeypatch.setattr(hooks, "_observation_root", lambda p, j: j)
     monkeypatch.setattr(hooks, "_linked_route_ids_for", lambda sr, rids: set())
-    proj = Path("/tmp/my repo")
+    proj = tmp_path / "my repo"
     sr = proj / ".git" / "agroute"
     reminder = hooks._stop_reminder([(proj, sr, route)], closing="Done.")
-    assert "(cd '/tmp/my repo' && " in reminder
+    assert f"(cd {shlex.quote(str(proj))} && " in reminder
     assert "Push-Location" not in reminder
 
     root = Path(__file__).resolve().parents[1]
@@ -685,7 +710,7 @@ def test_win32_native_trackers_unicode_wal_and_junctions(tmp_path):
     )
     flipped_repo = str(repo_dir).swapcase().replace("\\", "/")
     spawn = json.dumps({"subagent": {"thread_spawn": {"parent_thread_id": "cx-parent", "agent_path": "/root/w"}}})
-    state_con_db, _ = _write_codex_dbs(
+    state_con_db, hist_db = _write_codex_dbs(
         codex_state,
         [
             ("cx-parent", "", "2026-12-20T10:00:00Z", "2026-12-20T10:00:00Z", "{}", "gpt-6.2-sol", 0, None, flipped_repo),
@@ -695,6 +720,7 @@ def test_win32_native_trackers_unicode_wal_and_junctions(tmp_path):
         [
             ("cx-open", 1, "inProgress", "2026-12-20T10:01:00Z", None, "t1"),
             ("cx-done", 1, "completed", "2026-12-20T10:01:00Z", "2026-12-20T10:02:00Z", "t2"),
+            ("cx-wal", 1, "inProgress", "2026-12-20T10:01:00Z", None, "t3"),
         ],
         wal=True,
     )
@@ -722,7 +748,9 @@ def test_win32_native_trackers_unicode_wal_and_junctions(tmp_path):
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="requires native Windows subprocess and pwsh")
-def test_win32_hook_subprocess_unicode_and_pwsh_stop_command(tmp_path):
+def test_win32_hook_subprocess_unicode_and_pwsh_stop_command(tmp_path, monkeypatch):
+    for var in ("AGROUTE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CLAUDE_SESSION_ID"):
+        monkeypatch.delenv(var, raising=False)
     base = tmp_path / "O'Brien [café] $x"
     repo, _, state_dir = _init_repo(base, "repo")
     spool = base / "spool"
@@ -739,6 +767,7 @@ def test_win32_hook_subprocess_unicode_and_pwsh_stop_command(tmp_path):
         "agy",
         {"decision_id": "9" * 64, "chosen": {"model": "agy/gemini-4-carbon-high", "effort": "high"}},
         prompt="win native test",
+        session_id="win-sess-unicode",
         now="2026-12-20T10:01:00Z",
     )
 
@@ -773,9 +802,9 @@ def test_win32_hook_subprocess_unicode_and_pwsh_stop_command(tmp_path):
         "agy",
         {"decision_id": "8" * 64, "chosen": {"model": "agy/gemini-4-carbon-high", "effort": "high"}},
         prompt="win backfill",
-        session_id="",
         now="2026-12-20T10:01:30Z",
     )
+    assert unowned.get("owner_session") is None
     assert run_hook_proc(
         "post-tool",
         "agy",
