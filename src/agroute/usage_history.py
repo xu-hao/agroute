@@ -12,7 +12,7 @@ from .adapters import get_adapter
 from .config import OTHER_PLAN, reported_plan_slug
 from .price_store import read_effective_snapshot
 from .pricing import GUESS_VERSION, RATE_CATEGORIES, resolve_price
-from .quota_history import RESET_JITTER_TOLERANCE_SECONDS, read_quota_history
+from .quota_history import RESET_JITTER_TOLERANCE_SECONDS, pool_identity, read_quota_history
 from .token_ledger import read_token_snapshot
 from .usage import _now_utc
 from .validation import AgRouteError, format_timestamp, parse_timestamp
@@ -76,7 +76,8 @@ def _periods(rows, window):
         if not row["pool"] or (window and window != row["window"]):
             continue
         identity.update(pool=row["pool"], window=row["window"])
-        key = (*account, row["pool"], row["window"])
+        pool = pool_identity(row["agent"], row["pool"])
+        key = (*account, pool, row["window"])
         current = active.get(key)
         reset = parse_timestamp(row["reset_at"]) if row["reset_at"] else None
         pct = row["used_pct"]
@@ -108,8 +109,8 @@ def _periods(rows, window):
         if not row["present"]:
             continue
         if current is None:
-            current = dict(identity, first=at, reset=reset, window_minutes=duration or _DURATION[row["window"]],
-                           points=[], resets=[])
+            current = dict(identity, pool_key=pool, first=at, reset=reset,
+                           window_minutes=duration or _DURATION[row["window"]], points=[], resets=[])
             active[key] = current
             periods.append(current)
         current["last"] = at
@@ -153,7 +154,7 @@ def _interval(period, rows, start, end, pools):
     # Starts are ordered, but responses in different slices of one bucket can interleave.
     left = bisect_left(rows, start - timedelta(minutes=10), key=lambda r: r["start"])
     right = bisect_right(rows, end, key=lambda r: r["start"])
-    slug = period["pool"].lower()
+    slug = period["pool_key"].lower()
     # Tier periods for each name are disjoint and ordered by first observation.
     # Only count a tier when its observations bracket this response slice.
     suffix = "-5h" if period["window"] == "session_5h" else "-weekly"
@@ -341,8 +342,8 @@ def read_usage_history(config, *, agent=None, window=None, now=None, progress=No
         account = p["agent"], p["login"]
         since, until = bounds.get(account, (p["first"], p["last"]))
         bounds[account] = min(since, p["first"]), max(until, p["last"])
-        if p["pool"] != "shared":
-            pools[scope(p)][p["pool"].lower()].append((p["first"], p["last"]))
+        if p["pool_key"] != "shared":
+            pools[scope(p)][p["pool_key"].lower()].append((p["first"], p["last"]))
     results = []
     series = defaultdict(list)
     for p in periods:
@@ -351,7 +352,7 @@ def read_usage_history(config, *, agent=None, window=None, now=None, progress=No
             accounts[account] = _load(config, account, now, snapshot, *bounds[account])
         row = _measure(p, *accounts[account], pools[scope(p)])
         key = (*account, _plan_key(p["agent"], p["plan_reported"], p["plan_used"]),
-               p["pool"], p["window"], p["window_minutes"])
+               p["pool_key"], p["window"], p["window_minutes"])
         series[key].append((p, row))
         results.append(row)
     done = 0

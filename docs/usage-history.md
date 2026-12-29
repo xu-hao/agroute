@@ -50,8 +50,15 @@ routing overrides. A later price correction can revise the whole history.
 ## Which work belongs in a period?
 
 Read [quota history](quota-history.md) in measurement order, including both
-ends of compressed runs. Keep agent, login, pool and window separate. Follow
-reported and effective plans, preserving unstated fields and treating known
+ends of compressed runs. Keep agent, login, pool and window separate.
+Use the same pool aliases as quota history. For example, 90% remaining in
+Antigravity’s `Gemini Models` table and 80% in `gemini-5h` a minute later
+with the same reset give one 10-point period named `Gemini Models`.
+Without token counts the result stays `not measured`. If the reset moves
+from minute 290 to minute 310 at minute 1, the second reading starts a new
+period and reports an early reset under `gemini`.
+
+Follow reported and effective plans, preserving unstated fields and treating known
 aliases alike. Only the start of a compressed run supplies plan evidence.
 For example, if a 10% Plus reading at minute 0 repeats at minute 10 with
 no plan stated, a Pro report at minute 5 still applies at minute 10.

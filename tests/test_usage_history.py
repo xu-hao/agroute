@@ -620,3 +620,28 @@ def test_returning_window_baselines(router, capsys, monkeypatch, event, reset, p
         assert returned["change_pct"] is None
         assert later["baseline_count"] == 1
         assert later["baseline_usd"] == (500 if points == 30 else 187.5)
+
+
+@pytest.mark.parametrize("label, bucket, reset", [
+    ("Gemini Models", "gemini", 290),
+    ("Gemini Models", "gemini", 310),
+    ("Claude and GPT models", "3p", 290),
+    ("Gemini 4 Argon", "gemini-argon-wtu", 290),
+    ("Gemini 4 Argon Preview", "gemini-argon-wtu", 310),
+])
+def test_agy_pool_identity_across_reports(router, capsys, label, bucket, reset):
+    group = dict(name=label, buckets=[dict(window="5h", remaining_fraction=0.9, reset_time=at(290))])
+    table = dict(status="SUCCESS", command=dict(name="usage", data=dict(groups=[group])))
+    status = {"quota": {bucket + "-5h": dict(remaining_fraction=0.8, reset_time=at(reset))}}
+    router.usage_ingest("agy", json.dumps(table), now=at(0))
+    router.usage_ingest("agy", json.dumps(status), now=at(1))
+
+    result = history(router, capsys, "--agent", "agy", "--window", "5h")
+    events = [(r["event"], r["pool"]) for r in result["events"]]
+    periods = [(r["pool"], r["used_points"], r["result"]) for r in result["periods"]]
+    if reset == 290:
+        assert periods == [(label, 10, "not measured")]
+        assert events == []
+    else:
+        assert events == ([("window absent", label)] if label.endswith("Preview") else [("early reset", bucket)])
+        assert periods == [(bucket, 0, "not measured"), (label, 0, "not measured")]
