@@ -142,6 +142,11 @@ def _build_parser():
     _add_common_flags(p_usage)
     usage_sub = p_usage.add_subparsers(dest="usage_command")
 
+    p_u_history = usage_sub.add_parser("history", help="Compare measured work per subscription window")
+    p_u_history.add_argument("--agent", help="Filter by agent")
+    p_u_history.add_argument("--window", choices=("5h", "7d"))
+    _add_common_flags(p_u_history)
+
     p_u_show = usage_sub.add_parser("show", help="Show effective quota and eligibility per agent")
     p_u_show.add_argument("--agent", default=None, help="Filter to a single agent (codex|claude|agy)")
     _add_common_flags(p_u_show)
@@ -597,6 +602,12 @@ def main(argv=None):
 
         if args.command == "usage":
             sub = args.usage_command or "show"
+            if sub == "history":
+                from .usage_history import format_usage_history, read_usage_history
+
+                report = read_usage_history(router.config, agent=args.agent, window=args.window, now=args.now)
+                _emit(report if args.json else format_usage_history(report), as_json=args.json)
+                return 0
             if sub == "show":
                 _emit(router.usage_show(getattr(args, "agent", None), now=args.now), as_json=True)
                 return 0

@@ -201,6 +201,11 @@ def _pool_labels(agent, pool):
     return (pool,)
 
 
+def pool_identity(agent, pool):
+    """Group readings by the writer's exact aliases while retaining their display labels."""
+    return _pool_labels(agent, pool)[0]
+
+
 def _last_stated(db, report, reading, previous, column, now):
     value = previous[column]
     if value is not None:
@@ -343,7 +348,7 @@ def _record(db, report, reading, previous, now):
 
 def _latest_rows(db, report):
     return {
-        (_pool_labels(report.agent, row["pool"])[0], row["window"]): row
+        (pool_identity(report.agent, row["pool"]), row["window"]): row
         for row in _history_rows(
             db, f"SELECT {_READING_COLUMNS}, seen_at, rejection_active, companion_id FROM quota_readings "
             "WHERE latest = 1 AND agent = ? AND login IS ? ORDER BY id",
@@ -355,7 +360,7 @@ def _latest_rows(db, report):
 
 
 def _series_key(agent, latest, pool, window, now):
-    pool = _pool_labels(agent, pool)[0]
+    pool = pool_identity(agent, pool)
     if pool is not None and window is None:
         # Bare tiers default to weekly unless history identifies a single
         # session window. Never borrow evidence across logins or clock rollbacks.
