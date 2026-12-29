@@ -169,7 +169,23 @@ measurement is known to have happened before the new clock time.
 
 ## Limits
 
-History reflects what agroute accepts from quota checks, ingests, and its
+The [token ledger](token-ledger.md) also imports past Codex measurements as
+dated transcript rows, without requiring them to arrive in order. This
+historical import does not retire windows or advance the live series.
+Both readers use the same pool mapping, including the shared pool for a
+primary counter with a custom limit ID. When a live scan accepts the same
+measurement later, it takes over the historical copy in one transaction.
+A subsequent clear can then retire the live window.
+
+For example, live observations of 4%, 4% and 5% at 12:03, 12:04 and 12:05
+leave two rows. The first spans 12:03 through 12:04. The importer checks
+both endpoints even after the 5% reading replaces it as the latest row.
+Replaying those three events leaves two rows. Only the endpoints have
+known times, so a newly discovered intermediate observation can still add
+a dated row. The ledger test `test_replay_retired_compressed_quota`
+verifies this example.
+
+Live history reflects what agroute accepts from quota checks, ingests, and its
 bounded scan of live transcripts. A reported change may have happened between
 observations. These records supply no estimate of capacity or reason for a
 change. The first value and the last-seen time in a compressed row cannot tell

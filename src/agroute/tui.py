@@ -2834,6 +2834,7 @@ def build_app(
 def run(
     snapshot_factory: Callable[[], dict],
     *,
+    token_config=None,
     decision_loader: Callable[[dict], dict | None] | None = None,
     refresh_interval: float = 1.0,
     probe_factory: Callable[[bool], Any] | None = None,
@@ -2861,7 +2862,11 @@ def run(
         detail_loader=detail_loader,
     )
     try:
-        app.run()
+        from contextlib import nullcontext
+        from .token_ledger import background_tokens
+
+        with background_tokens(token_config) if token_config is not None else nullcontext():
+            app.run()
     finally:
         app.usage_screen.close()  # the checks of a closed screen end with their children (#375)
     return 0
