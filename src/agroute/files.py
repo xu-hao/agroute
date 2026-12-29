@@ -3,7 +3,6 @@
 from contextlib import contextmanager
 from contextvars import ContextVar
 import errno
-import fcntl
 import json
 import math
 import os
@@ -15,13 +14,14 @@ import tempfile
 import threading
 import time
 
+from .proc_locks import lock_file, unlock_file
 from .validation import AgRouteError
 
 # The name `atomic_write` gives its temporary file. A killed process can leave one; nothing reads it.
 TEMPORARY_NAME = re.compile(r"tmp[a-z0-9_]{8}")
 JSON_DEPTH = 100  # far more than agroute writes, and far less than Python can read
 LOCK_SECONDS = 120.0
-_HELD_LOCKS: dict[tuple[int, int], int] = {}  # (device, inode) of each file locked here -> thread
+_HELD_LOCKS: dict[tuple[object, ...], int] = {}  # file identity of each file locked here -> thread
 _NO_WAIT_AFTER: ContextVar[float] = ContextVar("agroute_no_wait_after", default=math.inf)
 
 
@@ -32,7 +32,13 @@ def read_regular(path, *, limit: int | None = None) -> bytes:
             raise OSError(errno.EINVAL, "not a regular file", str(path))
 
     require(os.stat(path).st_mode)
-    with open(os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_CLOEXEC), "rb") as handle:
+    flags = (
+        os.O_RDONLY
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    with open(os.open(path, flags), "rb") as handle:
         require(os.fstat(handle.fileno()).st_mode)
         return handle.read() if limit is None else handle.read(limit)
 
@@ -74,11 +80,17 @@ def allowed_wait(seconds) -> float:
     return max(0.0, min(seconds, _NO_WAIT_AFTER.get() - time.monotonic()))
 
 
+def _lock_key(handle, path) -> tuple[object, ...]:
+    info = os.fstat(handle.fileno())
+    if info.st_ino:
+        return (info.st_dev, info.st_ino)
+    return ("path", os.path.normcase(os.path.realpath(os.fspath(path))))
+
+
 @contextmanager
 def locked(handle, path, seconds=None):
     """Hold the exclusive lock of an open lock file. The wait for another holder ends with an error."""
-    info = os.fstat(handle.fileno())
-    key, thread = (info.st_dev, info.st_ino), threading.get_ident()
+    key, thread = _lock_key(handle, path), threading.get_ident()
     if _HELD_LOCKS.get(key) == thread:
         # Waiting would never end: this very command holds the lock under another name.
         raise AgRouteError(f"{path} is the same file as another lock file that this command holds; delete it and try again")
@@ -86,7 +98,7 @@ def locked(handle, path, seconds=None):
     pause = 0.002
     while True:
         try:
-            fcntl.flock(handle, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            lock_file(handle, shared=False)
             break
         except BlockingIOError:
             if time.monotonic() > give_up:
@@ -97,8 +109,9 @@ def locked(handle, path, seconds=None):
     try:
         yield
     finally:
-        _HELD_LOCKS.pop(key, None)
-        fcntl.flock(handle, fcntl.LOCK_UN)
+        if _HELD_LOCKS.get(key) == thread:
+            _HELD_LOCKS.pop(key, None)
+        unlock_file(handle)
 
 from .validation import AgRouteError
 

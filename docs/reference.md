@@ -1080,7 +1080,10 @@ shared live usage cache (`$XDG_DATA_HOME/agroute/live_usage_cache.json` or
 `live_usage_cache-<agent>-<key>.json`).
 
 Concurrent `agr` commands for the same agent, login, and project share one usage check using
-mode `0600` `flock` lock files next to `live_usage_cache.json`. Waiters poll without holding
+per-key lock files next to `live_usage_cache.json` (mode `0600` `flock` locks on POSIX;
+non-blocking Win32 `LockFileEx` locks on the 1-byte sentinel at offset `0x40000000` on Windows,
+leaving the bounded `65,536`-byte result record at bytes `0..65535` readable while locked; see
+{doc}`file-locks`). Waiters poll without holding
 any lock and reuse fresh evidence or a final failure record as soon as a holder finishes, printing
 one short notice on stderr after waiting longer than two seconds (never on stdout, and not from
 hooks or `agr tui`). A failure caused by the settings of the other command is shared too. If the
@@ -2091,7 +2094,10 @@ identify the store holding the route.
 
 The files that `agr` reads in a state directory must be regular files, and a command that waits for the lock of a state directory
 stops with an error after two minutes (ten for `pre_plan.lock`, which another plan holds while its
-hooks run). `agr hook` waits at most four seconds for all locks together, then goes on without
+hooks run). State, project-identity, price, spool, and route locks use POSIX `flock` on Linux and
+macOS and Win32 `LockFileEx`/`UnlockFileEx` on Windows, preserving same-file alias rejection and
+read-only project-identity locking when Git metadata becomes read-only (see {doc}`file-locks`).
+`agr hook` waits at most four seconds for all locks together, then goes on without
 what it could not record, because the host stops a hook after ten. The database `routes.sqlite3` holds only the tables
 that `agr` and the statistics command of SQLite create. `agr` refuses one with a view, a trigger or any
 other addition, because these can change a stored command. A newer version of `agr` can have added a

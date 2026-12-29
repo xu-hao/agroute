@@ -4,7 +4,6 @@ from contextlib import contextmanager, nullcontext, suppress
 from contextvars import ContextVar
 from copy import deepcopy
 from datetime import datetime, timedelta, timezone
-import fcntl
 from fractions import Fraction
 import hashlib
 from http import HTTPStatus
@@ -24,6 +23,7 @@ import uuid
 from . import usage_process
 from .adapters import get_adapter
 from .files import atomic_write, locked, parse_json, read_regular, spool_root
+from .proc_locks import lock_file, unlock_file
 from .quota_history import QuotaCoverage, QuotaReading, QuotaReport, quota_history_label, record_quota_history
 from .source_reads import file_stamp, kept
 from .route_store import append_route_records, read_reservation_snapshot
@@ -730,13 +730,79 @@ def _probe_wait_seconds(config, agent_name: str) -> float:
     return float(REFRESH_ATTEMPTS * _probe_attempt_timeout_seconds(config, agent_name))
 
 
+_LOCK_RECORD_MAX_BYTES = 65536
+
+
+def _open_usage_probe_lock_no_nofollow(lock_path: Path):
+    """Open or create a writable regular lock file without O_NOFOLLOW, refusing links and non-regular files."""
+    extra = (
+        getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | getattr(os, "O_BINARY", 0)
+    )
+    for _ in range(4):
+        try:
+            lst = os.lstat(lock_path)
+        except FileNotFoundError:
+            try:
+                fd = os.open(lock_path, os.O_CREAT | os.O_EXCL | os.O_RDWR | extra, 0o600)
+            except FileExistsError:
+                continue
+            except OSError:
+                return None
+            try:
+                if not stat.S_ISREG(os.fstat(fd).st_mode):
+                    os.close(fd)
+                    return None
+                return os.fdopen(fd, "rb")
+            except OSError:
+                with suppress(OSError):
+                    os.close(fd)
+                return None
+        except OSError:
+            return None
+
+        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+            return None
+        try:
+            fd = os.open(lock_path, os.O_RDWR | extra)
+        except FileNotFoundError:
+            continue
+        except OSError:
+            return None
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                os.close(fd)
+                return None
+            if lst.st_ino and (fst.st_dev, fst.st_ino) != (lst.st_dev, lst.st_ino):
+                os.close(fd)
+                continue
+            return os.fdopen(fd, "rb")
+        except OSError:
+            with suppress(OSError):
+                os.close(fd)
+            return None
+    return None
+
+
 def _open_usage_probe_lock(lock_path: Path | None):
     """Open a writable regular lock file (mode 0600) without blocking or following symlinks."""
     if lock_path is None:
         return None
     with suppress(OSError):
         lock_path.parent.mkdir(parents=True, exist_ok=True)
-    flags = os.O_CREAT | os.O_RDWR | os.O_NONBLOCK | os.O_CLOEXEC | getattr(os, "O_NOFOLLOW", 0)
+    o_nofollow = getattr(os, "O_NOFOLLOW", 0)
+    if not o_nofollow:
+        return _open_usage_probe_lock_no_nofollow(lock_path)
+    flags = (
+        os.O_CREAT
+        | os.O_RDWR
+        | getattr(os, "O_NONBLOCK", 0)
+        | getattr(os, "O_CLOEXEC", 0)
+        | o_nofollow
+        | getattr(os, "O_BINARY", 0)
+    )
     try:
         fd = os.open(lock_path, flags, 0o600)
     except OSError:
@@ -756,7 +822,7 @@ def _read_lock_record(handle) -> dict:
     try:
         fd = handle.fileno()
         os.lseek(fd, 0, os.SEEK_SET)
-        data = os.read(fd, 65536)
+        data = os.read(fd, _LOCK_RECORD_MAX_BYTES)
         obj = parse_json(data.decode("utf-8"))
         return obj if isinstance(obj, dict) else {}
     except (OSError, ValueError):
@@ -766,14 +832,23 @@ def _read_lock_record(handle) -> dict:
 def _write_lock_record(handle, failure: str | None, *, final: bool, wait: dict | None = None) -> None:
     record = {"id": uuid.uuid4().hex, "failure": failure, "final": final, **(wait or {})}
     payload = json.dumps(record).encode("utf-8")
-    if len(payload) > 65536:
+    if len(payload) > _LOCK_RECORD_MAX_BYTES:
         record["failure"] = failure[:4096] if failure else None
+        payload = json.dumps(record).encode("utf-8")
+    if len(payload) > _LOCK_RECORD_MAX_BYTES:
+        record = {"id": record["id"], "failure": None, "final": final}
         payload = json.dumps(record).encode("utf-8")
     with suppress(OSError):
         fd = handle.fileno()
         os.lseek(fd, 0, os.SEEK_SET)
         os.ftruncate(fd, 0)
-        os.write(fd, payload)
+        view = memoryview(payload)
+        written = 0
+        while written < len(view):
+            step = os.write(fd, view[written:])
+            if step <= 0:
+                break
+            written += step
 
 
 def _emit_wait_notice(agent_name: str) -> None:
@@ -821,10 +896,31 @@ def read_usage_probe_record(config, name: str) -> dict:
     """The record of the usage check lock of `name`, read without creating the lock file; {} if none is read."""
     try:
         path = _usage_probe_lock_path(config, name)
-        if path is None or not stat.S_ISREG(os.lstat(path).st_mode):
+        if path is None:
             return {}
-        with open(path, "rb") as handle:
-            return _read_lock_record(handle)
+        lst = os.lstat(path)
+        if stat.S_ISLNK(lst.st_mode) or not stat.S_ISREG(lst.st_mode):
+            return {}
+        flags = (
+            os.O_RDONLY
+            | getattr(os, "O_NONBLOCK", 0)
+            | getattr(os, "O_CLOEXEC", 0)
+            | getattr(os, "O_NOFOLLOW", 0)
+            | getattr(os, "O_BINARY", 0)
+        )
+        fd = os.open(path, flags)
+        try:
+            fst = os.fstat(fd)
+            if not stat.S_ISREG(fst.st_mode):
+                return {}
+            if lst.st_ino and (fst.st_dev, fst.st_ino) != (lst.st_dev, lst.st_ino):
+                return {}
+            with os.fdopen(fd, "rb") as handle:
+                fd = -1
+                return _read_lock_record(handle)
+        finally:
+            if fd >= 0:
+                os.close(fd)
     except OSError:
         return {}
 
@@ -849,7 +945,7 @@ class _UsageProbeLocks:
 def _unlock_and_remove(handles: dict[str, object], locked_names: list[str], name: str) -> None:
     if name in locked_names:
         with suppress(OSError):
-            fcntl.flock(handles[name], fcntl.LOCK_UN)
+            unlock_file(handles[name])
         locked_names.remove(name)
 
 
@@ -891,7 +987,7 @@ def _acquire_usage_probe_locks(
             busy = False
             for name in list(remaining):
                 try:
-                    fcntl.flock(handles[name], fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    lock_file(handles[name], shared=False)
                 except BlockingIOError:
                     busy = True
                     break
@@ -904,7 +1000,7 @@ def _acquire_usage_probe_locks(
             if busy:
                 for name in reversed(taken):
                     with suppress(OSError):
-                        fcntl.flock(handles[name], fcntl.LOCK_UN)
+                        unlock_file(handles[name])
             else:
                 locked_names = taken
 
@@ -951,7 +1047,7 @@ def _acquire_usage_probe_locks(
             if now_mono > give_up:
                 for name in reversed(locked_names):
                     with suppress(OSError):
-                        fcntl.flock(handles[name], fcntl.LOCK_UN)
+                        unlock_file(handles[name])
                 locked_names = []
                 break
             time.sleep(0.05)
@@ -961,7 +1057,7 @@ def _acquire_usage_probe_locks(
     finally:
         for name in reversed(locked_names):
             with suppress(OSError):
-                fcntl.flock(handles[name], fcntl.LOCK_UN)
+                unlock_file(handles[name])
         for handle in handles.values():
             with suppress(OSError):
                 handle.close()

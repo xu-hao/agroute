@@ -228,14 +228,33 @@ def identity_locked(config):
             f"state: cannot create project identity at {config.identity_path}; "
             "make the project Git metadata writable to establish its identity before writing state"
         )
-    # Linux flock permits an exclusive lock on a read-only descriptor. Existing
-    # writers keep using the same project lock when Git metadata becomes read-only.
+    # Both POSIX flock and Win32 LockFileEx (with GENERIC_READ) permit an exclusive lock
+    # on a read-only descriptor/handle. Existing writers keep using the same project lock
+    # when Git metadata becomes read-only.
     read_only_lock = not writable_identity_dir and identity_lock.exists()
     path = identity_lock if writable_identity_dir or read_only_lock else config.state_root / "project.lock"
     try:
         if not read_only_lock:
             path.parent.mkdir(parents=True, exist_ok=True)
-        handle = path.open("rb" if read_only_lock else "a+b")
+        try:
+            handle = path.open("rb" if read_only_lock else "a+b")
+        except OSError as open_exc:
+            if (
+                not read_only_lock
+                and config.project_identity
+                and path == identity_lock
+                and (isinstance(open_exc, PermissionError) or open_exc.errno in (errno.EACCES, errno.EPERM, errno.EROFS))
+            ):
+                if identity_lock.is_file() and identity_lock.parent != config.state_root:
+                    handle = identity_lock.open("rb")
+                elif not identity_lock.exists() and identity_lock != config.state_root / "project.lock":
+                    path = config.state_root / "project.lock"
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    handle = path.open("a+b")
+                else:
+                    raise
+            else:
+                raise
     except OSError as exc:
         # Another store does not help when the place of the identity cannot be used.
         place = config.identity_path.parent

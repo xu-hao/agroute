@@ -39,6 +39,8 @@ skills
   and changes to windows are stored.
 - [Local token ledger](token-ledger.md) — counting responses once across replay and interruption.
 - [Work per subscription window](usage-history.md) — estimating and comparing measured work.
+- [Cross-platform file locks](file-locks.md) — POSIX `flock` and Win32 `LockFileEx`
+  sentinel-byte locking, error classification, and concurrent probe-record reads.
 - [Evaluating routing and credit estimates](evaluation.md) — measure quota decisions,
   budget estimates, execution fidelity and total cost on genuine work.
 
@@ -50,6 +52,7 @@ technical-report
 quota-history
 token-ledger
 usage-history
+file-locks
 evaluation
 ```
 
