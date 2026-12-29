@@ -280,7 +280,7 @@ def test_native_win32_cli_e2e_usage_plan_exec_send_close_list_hooks(tmp_path: Pa
     monkeypatch.setenv("PATH", f"{fake_bin}{os.pathsep}{os.environ.get('PATH', '')}")
 
     router = Router(cfg, project=repo, include_user_config=False)
-    for agent in ("agy", "claude"):
+    for agent in ("agy", "claude", "codex"):
         router.usage_set(
             agent,
             session_used_pct=10.0,
@@ -326,7 +326,7 @@ def test_native_win32_cli_e2e_usage_plan_exec_send_close_list_hooks(tmp_path: Pa
             raise AssertionError("Timed out waiting for Win32 agr exec worker turn start")
 
         live = router.send_route(route_id, "pytest win32 live steer", exec_args=["--config", str(cfg), "--no-user-config"])
-        assert live["mode"] == "live" and live["steered"] is True
+        assert live["mode"] == "live" and live["delivery"] == "stdin" and live["protocol"] == "claude-stream-json"
         proc.wait(timeout=20)
         assert proc.returncode == 0
 

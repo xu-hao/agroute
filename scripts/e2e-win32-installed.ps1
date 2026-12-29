@@ -48,13 +48,22 @@ function Invoke-Agr {
     param(
         [Parameter(Mandatory = $true)][string[]]$Arguments
     )
-    $output = & agr @Arguments 2>&1
-    $exitCode = $LASTEXITCODE
-    $text = ($output | ForEach-Object { $_.ToString() }) -join "`n"
-    if ($exitCode -ne 0) {
-        throw "agr $($Arguments -join ' ') failed (exit $exitCode):`n$text"
+    $errFile = Join-Path $tmpRoot ("agr-stderr-" + [Guid]::NewGuid().ToString('N') + '.log')
+    try {
+        $output = & agr @Arguments 2>$errFile
+        $exitCode = $LASTEXITCODE
+        $text = (@($output) | ForEach-Object { $_.ToString() }) -join "`n"
+        $errText = if (Test-Path -LiteralPath $errFile) { Get-Content -LiteralPath $errFile -Raw } else { '' }
+        if ($exitCode -ne 0) {
+            throw "agr $($Arguments -join ' ') failed (exit $exitCode):`nSTDOUT:`n$text`nSTDERR:`n$errText"
+        }
+        return $text
     }
-    return $text
+    finally {
+        if (Test-Path -LiteralPath $errFile) {
+            Remove-Item -LiteralPath $errFile -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 function Invoke-AgrHook {
@@ -64,13 +73,22 @@ function Invoke-AgrHook {
         [Parameter(Mandatory = $true)][hashtable]$Payload
     )
     $json = $Payload | ConvertTo-Json -Depth 10 -Compress
-    $output = $json | & agr hook $EventName --host $HostName --no-user-config 2>&1
-    $exitCode = $LASTEXITCODE
-    $text = ($output | ForEach-Object { $_.ToString() }) -join "`n"
-    if ($exitCode -ne 0) {
-        throw "agr hook $EventName failed (exit $exitCode):`n$text"
+    $errFile = Join-Path $tmpRoot ("agr-hook-stderr-" + [Guid]::NewGuid().ToString('N') + '.log')
+    try {
+        $output = $json | & agr hook $EventName --host $HostName --no-user-config 2>$errFile
+        $exitCode = $LASTEXITCODE
+        $text = (@($output) | ForEach-Object { $_.ToString() }) -join "`n"
+        $errText = if (Test-Path -LiteralPath $errFile) { Get-Content -LiteralPath $errFile -Raw } else { '' }
+        if ($exitCode -ne 0) {
+            throw "agr hook $EventName failed (exit $exitCode):`nSTDOUT:`n$text`nSTDERR:`n$errText"
+        }
+        return ($text | ConvertFrom-Json)
     }
-    return ($text | ConvertFrom-Json)
+    finally {
+        if (Test-Path -LiteralPath $errFile) {
+            Remove-Item -LiteralPath $errFile -Force -ErrorAction SilentlyContinue
+        }
+    }
 }
 
 $resolvedWheel = (Resolve-Path -LiteralPath $WheelPath).Path
@@ -81,6 +99,7 @@ Assert-True (Test-Path -LiteralPath $fakeWorkerSource) "Missing fixture: $fakeWo
 $baseTemp = [System.IO.Path]::GetTempPath()
 $tmpRoot = Join-Path $baseTemp ("agroute-win32-e2e-" + [Guid]::NewGuid().ToString('N'))
 New-Item -ItemType Directory -Path $tmpRoot -Force | Out-Null
+$tmpRoot = (& python -c "import pathlib, sys; print(pathlib.Path(sys.argv[1]).resolve())" $tmpRoot).Trim()
 
 $envNames = @(
     'PATH', 'PYTHONPATH', 'VIRTUAL_ENV',
@@ -170,11 +189,11 @@ try {
     $pushed = $true
 
     # Verify paths stay strictly inside the isolated Windows roots.
-    $paths = (Invoke-Agr @('paths', '--no-user-config', '--json')) | ConvertFrom-Json
-    Assert-True ($paths.user_config.StartsWith($appdata, [System.StringComparison]::OrdinalIgnoreCase)) `
-        "Expected user_config under $appdata, got $($paths.user_config)"
-    Assert-True ($paths.spool_dir.StartsWith($spoolDir, [System.StringComparison]::OrdinalIgnoreCase)) `
-        "Expected spool_dir under $spoolDir, got $($paths.spool_dir)"
+    $paths = (Invoke-Agr @('paths', '--json')) | ConvertFrom-Json
+    Assert-True ($paths.user_config_path.StartsWith($appdata, [System.StringComparison]::OrdinalIgnoreCase)) `
+        "Expected user_config_path under $appdata, got $($paths.user_config_path)"
+    Assert-True ($paths.capture_root.StartsWith($repo, [System.StringComparison]::OrdinalIgnoreCase)) `
+        "Expected capture_root under $repo, got $($paths.capture_root)"
     Assert-True ($paths.state_root.StartsWith($repo, [System.StringComparison]::OrdinalIgnoreCase)) `
         "Expected state_root under $repo, got $($paths.state_root)"
 
@@ -372,7 +391,8 @@ raise SystemExit(fake_host_worker.main('claude'))
     # Live steer over the owner-verified Win32 Named Pipe.
     $liveSend = (Invoke-Agr @('send', $cliRouteId, 'live followup over named pipe', '--no-user-config')) | ConvertFrom-Json
     Assert-True ($liveSend.mode -eq 'live') "Expected live send mode, got $($liveSend.mode)"
-    Assert-True ($liveSend.steered -eq $true) "Expected steered=true on live Named Pipe send"
+    Assert-True ($liveSend.delivery -eq 'stdin' -and $liveSend.protocol -eq 'claude-stream-json') `
+        "Expected claude-stream-json stdin delivery on live Named Pipe send"
 
     Assert-True ($execProc.WaitForExit(20000)) "Timed out waiting for first agr exec turn to exit"
     Assert-True ($execProc.ExitCode -eq 0) "First agr exec exited with $($execProc.ExitCode)"
@@ -441,6 +461,7 @@ raise SystemExit(fake_host_worker.main('claude'))
     }
     Assert-True ($stopOut.decision -eq 'block') "Expected stop hook to remind about open route"
     Assert-True ($stopOut.reason.Contains($nativeRouteId)) "Stop reminder missing native route id"
+    Assert-True ($stopOut.reason.Contains('launch linked')) "Stop reminder did not reflect linked native launch"
     Assert-True ($stopOut.reason.Contains('Push-Location -LiteralPath')) "Expected PowerShell Stop reminder on Windows"
 
     $null = Invoke-AgrHook -EventName 'subagent-stop' -HostName 'claude' -Payload @{
@@ -478,7 +499,7 @@ raise SystemExit(fake_host_worker.main('claude'))
 
     # 7. agr list & agr show
     $listed = (Invoke-Agr @('list', '--no-user-config', '--json')) | ConvertFrom-Json
-    Assert-True ($listed.routes.Count -eq 2) "Expected 2 recorded routes, got $($listed.routes.Count)"
+    Assert-True (@($listed.routes).Count -eq 2) "Expected 2 recorded routes, got $(@($listed.routes).Count)"
     $listText = Invoke-Agr @('list', '--no-user-config')
     Assert-True ($listText.Contains($cliRouteId) -and $listText.Contains($nativeRouteId)) "Plain agr list missing routes"
 
