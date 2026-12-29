@@ -773,14 +773,39 @@ def test_win32_hook_subprocess_unicode_and_pwsh_stop_command(tmp_path, monkeypat
 
     def run_hook_proc(event: str, host: str, payload: dict, *, use_agr_bin: bool = False) -> dict:
         cmd = (
-            [agr_bin, "hook", event, "--host", host, "--config", str(repo / "agroute.toml"), "--no-user-config"]
+            [
+                agr_bin,
+                "hook",
+                event,
+                "--host",
+                host,
+                "--config",
+                str(repo / "agroute.toml"),
+                "--state-dir",
+                str(state_dir),
+                "--no-user-config",
+            ]
             if use_agr_bin
-            else [sys.executable, "-m", "agroute", "hook", event, "--host", host, "--config", str(repo / "agroute.toml"), "--no-user-config"]
+            else [
+                sys.executable,
+                "-m",
+                "agroute",
+                "hook",
+                event,
+                "--host",
+                host,
+                "--config",
+                str(repo / "agroute.toml"),
+                "--state-dir",
+                str(state_dir),
+                "--no-user-config",
+            ]
         )
         proc = subprocess.run(
             cmd,
             input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
             capture_output=True,
+            cwd=repo,
             env=env,
             timeout=20,
             check=False,
