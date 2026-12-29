@@ -309,8 +309,9 @@ use whole periods.
 
 1. **Remaining credit** is the observed fraction left times the estimated
    ceiling, before reserves. The solid line and dashed ceiling share one
-   dollar scale. With insufficient estimates the graph uses observed
-   percentages. `R` marks the first reading after an announced reset and
+   dollar scale. An unpriced reading leaves a gap on that scale.
+   Select it to see the percentage. If no visible reading has a dollar
+   estimate, the whole plot uses percentages. `R` marks the first reading after an announced reset and
    `E` a reset time that moved early. A plan change (`P`) or interruption
    (`×`) also breaks the line. Neither a reset nor a gap establishes a
    change in the allowance.
@@ -340,12 +341,25 @@ the display at 80 and 120 columns.
 ### When to trust a step
 
 To keep the terminal legible, the graph shows up to 21 days around the
-cursor. It keeps the weekly opening and daily closing observations, and
-retains individual readings for shorter windows. Lines guide the eye
-between observations. The first interval supplies its opening estimate
-retrospectively. Where a later reading has only a whole-period ceiling,
-the cursor labels it `period` and withholds the interval rate. No interval is drawn across periods, missing readings
-or a gap longer than 24 hours. Avoid reading a step as the exact time a
+cursor. It retains individual observations, including several on one UTC
+day. Lines guide the eye between readings. A missing percentage or a new
+period ends an interval. So does a gap longer than 36 hours between actual
+observations. This heuristic allows a daily check to drift by half a day.
+For example, two readings 25 hours apart can still yield an estimate. A
+check at 18:00 followed by checks at 09:00 and 19:00 the next day gives
+two spans of 15 and 10 hours. Dropping the morning check would hide
+when the work happened.
+
+A change below two points gives little evidence after rounding. When
+that happens, the graph groups consecutive changes until they total at
+least ten points or the continuous run ends. It still requires two points
+and clean endpoints. This trades speed for a smaller relative rounding
+error. For example, ten one-point increases with USD 1 of work each in
+a five-hour window give ten points per USD 10 and a USD 100 ceiling.
+No individual increase would qualify. The graph applies the estimate
+back to the opening and intermediate readings and shows the rate at the
+close. Where only a whole-period estimate is available, the cursor labels
+it `period` and withholds the interval rate. Avoid reading a step as the exact time a
 rate changed. Adjacent intervals use the same coverage, pricing, rounding,
 minimum points, mix and materiality checks as the period comparison.
 A `Δ` marks the later observation only when that comparison supports a

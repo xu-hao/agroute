@@ -2824,12 +2824,14 @@ def build_app(
             self._update_detail()
 
         def _set_series(self, selected):
-            old = self._points[self._cursor]["at"] if self._points else None
+            prior = self._points[self._cursor] if self._points else {}
+            old = prior.get("at")
+            limit = prior.get("pool"), prior.get("window")
             rows = self._visible_credits
             if selected and not any(r["agent"] == selected["agent"] and r["login"] == selected["login"]
                                     and _credit_limit_key(r) == _credit_limit_key(selected) for r in rows):
                 selected = None
-            self._points, self._daily = credit_graph.timeline(rows, selected or (rows and rows[0]))
+            self._points, self._daily = credit_graph.timeline(rows, selected or (rows and rows[0]), limit)
             self._cursor = max(0, len(self._points)-1)
             if selected:
                 for i, point in enumerate(self._points):
@@ -2856,7 +2858,7 @@ def build_app(
                 point = self._points[self._cursor]
                 row = self._visible_credits[point["index"]]
                 subject += (f" · {row['agent']} / {row['login'] or 'default'} · "
-                            f"{row['plan_used'] or row['plan_reported'] or 'unknown'} · {_credit_limit(row)}")
+                            f"{row['plan_used'] or row['plan_reported'] or 'unknown'} · {_credit_limit(row if row['pool'] else point)}")
                 graph.update(credit_graph.render(self._points, self._daily, self._cursor,
                                                  graph.size.width, graph.size.height))
                 if "change" in point:

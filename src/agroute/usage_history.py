@@ -324,14 +324,8 @@ def _representatives(series):
 
 
 def _graph_samples(period, status, rows, pools):
-    """Keep the opening and daily closing readings, including explicit gaps."""
-    readings = []
-    for at, pct in period["samples"]:
-        if (len(readings) >= 2 and period["window"] == "weekly_7d" and pct is not None
-                and readings[-1][1] is not None and readings[-2][1] is not None
-                and at.date() == readings[-1][0].date()):
-            readings.pop()
-        readings.append((at, pct))
+    """Keep observations and price disjoint intervals between clean endpoints."""
+    readings = period["samples"]
 
     # Price local work on the day recorded, even when the quota hardly moved.
     by_day = defaultdict(list)
@@ -343,22 +337,35 @@ def _graph_samples(period, status, rows, pools):
 
     samples = []
     previous = None
+    anchor = 0
+    gap = timedelta(hours=36)
     for i, (at, pct) in enumerate(readings):
-        sample = dict(at=at, left=None if pct is None else 100 - pct,
-                      boundary=None if i else period["boundary"])
+        boundary = None if i else period["boundary"]
+        if i and at - readings[i - 1][0] > gap:
+            boundary = "break"
+        sample = dict(at=at, left=None if pct is None else 100 - pct, boundary=boundary)
         samples.append(sample)
-        if not i or pct is None or readings[i - 1][1] is None:
+        if not i or boundary or pct is None or readings[i - 1][1] is None:
             previous = None
+            anchor = i
             continue
-        start = readings[i - 1][0]
-        if at - start > timedelta(days=1):
-            previous = None
+        start, initial = readings[anchor]
+        # When a single step is below the rounding floor, aim for ten
+        # points and flush any remainder at the end of the continuous run.
+        target = 10 if i > anchor + 1 else _RULE.min_points
+        if (pct - initial < target and i + 1 < len(readings)
+                and readings[i + 1][1] is not None and readings[i + 1][0] - at <= gap):
             continue
-        part = dict(period, points=readings[i - 1:i + 1])
+        part = dict(period, points=[readings[anchor], readings[i]])
+        opening = anchor
+        anchor = i
         measured = _measure(part, status, rows, pools)
         if not measured["full_usd"] or measured["used_points"] < _RULE.min_points:
             previous = None
             continue
+        for reading in samples[opening:i]:
+            if "full" not in reading:
+                reading["opening"] = float(measured["full_usd"])
         sample.update(start=start, full=float(measured["full_usd"]), points=float(measured["used_points"]),
                       work=float(measured["credit_usd"]), hours=(at - start).total_seconds() / 3600)
         if previous:

@@ -2373,8 +2373,11 @@ and target directory) that correct it (`--status done` if the route actually ran
     Use ←/→ to inspect readings, `End` for the latest and `Enter` to switch
     between the graph and the period log. Select a different login or period
     in the log and press `Enter` to graph it. Times are UTC. The solid line shows
-    remaining credit and the dashed line the estimated full allowance. If
-    dollar evidence is missing, read the remaining percentage instead.
+    remaining credit and the dashed line the estimated full allowance. Select
+    a gap to read any observed percentage. If the visible history has no
+    dollar estimates, the graph uses a percentage scale. The log keeps
+    the selected reset event and the graph keeps its pool and window
+    when you return from an account-wide plan marker.
     The bars show local work at list prices per day. A higher step below them
     means more quota consumed for the same USD 10 of work.
     See [work per subscription window](usage-history.md)

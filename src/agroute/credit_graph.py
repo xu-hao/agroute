@@ -6,14 +6,16 @@ from .quota_history import pool_identity
 from .validation import parse_timestamp
 
 
-def timeline(rows, selected):
+def timeline(rows, selected, prior_limit=None):
     """Associate each observation with its original log row, including plan events."""
     if not rows:
         return [], {}
     account = selected["agent"], selected["login"]
     limit = selected
     if not limit["pool"]:
-        limit = next((r for r in rows if r["pool"] and (r["agent"], r["login"]) == account), selected)
+        candidates = [r for r in rows if r["pool"] and (r["agent"], r["login"]) == account]
+        limit = next((r for r in candidates if (r["pool"], r["window"]) == prior_limit),
+                     candidates[0] if candidates else selected)
     points, daily = [], {}
     plan_changes = set()
     for index, row in enumerate(rows):
@@ -28,11 +30,8 @@ def timeline(rows, selected):
             daily[day] = None if cost is None or daily.get(day, 0) is None else daily.get(day, 0) + cost
         samples = row.get("samples") or [dict(at=parse_timestamp(row.get("at") or row["end"]),
                                               left=None, boundary=row.get("event"))]
-        for i, sample in enumerate(samples):
-            point = dict(sample, index=index)
-            # Only the first measured interval supplies a retrospective opening estimate.
-            if i == 0 and len(samples) > 1:
-                point["opening"] = samples[1].get("full")
+        for sample in samples:
+            point = dict(sample, index=index, series=index, pool=limit["pool"], window=limit["window"])
             if (not point.get("opening") and "full" not in point and row.get("full_usd") and point["left"] is not None
                     and parse_timestamp(row["start"]) <= point["at"] <= parse_timestamp(row["end"])):
                 point["period"] = row["full_usd"]
@@ -41,8 +40,16 @@ def timeline(rows, selected):
         daily.pop(day, None)
     points.sort(key=lambda p: p["at"])
     # The reader also emits a log event for an early reset. Show one cursor stop.
-    starts = {p["at"] for p in points if p["boundary"] == "early reset" and "event" not in rows[p["index"]]}
-    return [p for p in points if p["at"] not in starts or rows[p["index"]].get("event") != "early reset"], daily
+    starts = {p["at"]: p for p in points if p["boundary"] == "early reset" and "event" not in rows[p["index"]]}
+    merged = []
+    for point in points:
+        row = rows[point["index"]]
+        if point["at"] in starts and row.get("event") == "early reset":
+            if row == selected:
+                starts[point["at"]]["index"] = point["index"]
+        else:
+            merged.append(point)
+    return merged, daily
 
 
 def _money(value):
@@ -100,9 +107,7 @@ def render(points, daily, cursor, width, height):
 
     caps = [p.get("full") or p.get("opening") or p.get("period") for p in visible]
     rates = [1000/p["full"] if "full" in p else None for p in visible]
-    dollars = any(caps) and all(cap or p["left"] is None for p, cap in zip(visible, caps))
-    if not dollars:
-        caps = [None] * len(visible)
+    dollars = any(caps)
     ceiling = max(filter(None, caps), default=100)
     peak = max(filter(None, rates), default=1)
     credit, work, burn = ([[" "] * n for _ in range(size)] for size in (h, 3, 3))
@@ -130,10 +135,11 @@ def render(points, daily, cursor, width, height):
             if value is None:
                 last = None
                 continue
-            if i and (p["index"] != visible[i-1]["index"] or p["at"] - visible[i-1]["at"] > timedelta(days=1)):
+            if i and (p["series"] != visible[i-1]["series"] or p["boundary"]):
                 last = None
             y = round((1 - value / maximum) * (len(grid)-1))
-            if "start" in p:
+            # Preserve intermediate observations on the solid trace.
+            if "start" in p and (ink != "─" or last is None or last[0] == x(p["start"])):
                 # The interval's estimate applies from its opening reading.
                 # The marker stays at the close, when the evidence became available.
                 left = max(0, x(p["start"]))

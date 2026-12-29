@@ -2378,10 +2378,10 @@ async def test_credit_read_failure_empty_and_refresh_preserve_period():
         await pilot.press("c")
         await settle(app, pilot)
         detail = app.query_one("#route-detail", Static)
-        assert "unavailable" in str(detail.render())
+        assert "unavailable" in "\n".join(_screen_lines(app))
         await pilot.press("r")
         await settle(app, pilot)
-        assert "No quota history" in str(detail.render())
+        assert "No quota history" in "\n".join(_screen_lines(app))
         await pilot.press("r")
         await settle(app, pilot)
         await pilot.press("enter", "down", "r")
@@ -2632,3 +2632,109 @@ async def test_credit_graph_volume_and_speed(tmp_path):
         lines = _screen_lines(app)
         assert "Day $20.00" in lines[21] and "10.00 pts/$10" in lines[21]
         assert "Ceiling $100.00" in lines[20]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("case", ["mixed", "frequent", "midday", "drift", "missing", "late"])
+async def test_credit_graph_sampling(case, tmp_path):
+    from agroute.token_ledger import scan_tokens
+    from agroute.usage_history import read_usage_history
+    from test_usage_history import at, work
+
+    router = Router(state_directory=tmp_path / "state")
+    readings = {
+        "mixed": [(0, 0), (1440, 10), (2880, 25)],
+        "frequent": [(20*i, i) for i in range(11)],
+        "midday": [(1080, 0), (1980, 10), (2580, 20)],
+        "drift": [(1080, 0), (2580, 10)],
+        "missing": [(0, 0), (60, 10), (120, None), (180, 20)],
+        "late": [(0, 0), (2160, 10), (4321, 20)],
+    }[case]
+    for minute, used in readings:
+        if case == "frequent":
+            router.usage_set("claude", session_used_pct=used, session_reset_at=at(300), now=at(minute))
+        elif used is None:
+            # A bare repeat of the reset timestamp is compressed by the history writer.
+            limit = dict(kind="weekly_all", status="rejected", resets_at=at(10080))
+            report = dict(timestamp=at(minute), usage_report=dict(rate_limits=dict(limits=[limit])))
+            router.usage_ingest("claude", json.dumps(report), now=at(minute))
+        else:
+            router.usage_set("claude", weekly_used_pct=used, weekly_reset_at=at(10080), now=at(minute))
+        if used:
+            work(minute-10, 1 if case == "frequent" else 10)
+    if case == "mixed":
+        router.usage_set("claude", weekly_used_pct=0, weekly_reset_at=at(20160), now=at(10080))
+    list(scan_tokens(router.config))
+
+    def load(progress):
+        return read_usage_history(router.config, progress=progress, graph=True)
+
+    app = build_app(_make_snapshot, credit_factory=load, refresh_interval=60)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await settle(app, pilot)
+        await pilot.press("c")
+        await settle(app, pilot)
+        lines = _screen_lines(app)
+        assert "$100" in lines[3] and "┄" in lines[3]
+        assert "━" in "".join(lines[16:19])
+        if case in ("missing", "late"):
+            assert "No measured rate" in lines[21]
+            assert all(line[65] == " " for line in lines[3:11] + lines[16:19])
+            await pilot.press("left")
+            if case == "missing":
+                assert "unknown left" in _screen_lines(app)[20]
+            else:
+                assert "36.00h" in _screen_lines(app)[21]
+        elif case == "mixed":
+            assert "100% left" in lines[20] and "Ceiling —" in lines[20]
+            assert all(line[55] == " " for line in lines[3:11])
+            await pilot.press("left")
+            assert "Ceiling $66.67" in _screen_lines(app)[20]
+            await pilot.press("right")
+            assert "100% left" in _screen_lines(app)[20]
+        else:
+            assert "10 pts / $10.00" in lines[21] and "10.00 pts/$10" in lines[21]
+            assert "━" in lines[16][40:45]
+            if case == "midday":
+                await pilot.press("left")
+                assert "09:00" in _screen_lines(app)[20]
+                assert "15.00h" in _screen_lines(app)[21]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("event", ["plan changed", "early reset"])
+async def test_credit_graph_event_selection(event):
+    from agroute.validation import parse_timestamp
+
+    report = _credit_report()
+    latest, weekly = report["periods"][:2]
+    at = weekly["start"]
+    weekly.update(pool="special", samples=[dict(at=parse_timestamp(at), left=97, boundary=event if event == "early reset" else None),
+                           dict(at=parse_timestamp(weekly["end"]), left=86, boundary=None)],
+                  daily={parse_timestamp(weekly["end"]).date(): 7})
+    other = dict(weekly, daily={parse_timestamp(weekly["end"]).date(): 99},
+                 samples=[dict(at=parse_timestamp(weekly["end"]), left=1, boundary="reset")])
+    report["periods"] = [dict(latest, window="session_5h"), weekly,
+                         dict(other, login="other"), dict(other, agent="claude")]
+    marker = dict(report["events"][0], agent="codex", login=None, pool="special", event=event, at=at)
+    if event == "plan changed":
+        marker.update(pool=None, window=None)
+    report["events"] = [marker]
+    app = build_app(_make_snapshot, credit_factory=lambda progress: report, refresh_interval=60)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await settle(app, pilot)
+        await pilot.press("c")
+        await settle(app, pilot)
+        await pilot.press("enter", "down", "enter")
+        lines = _screen_lines(app)
+        assert "86%" in lines[20] and "Day $7.00" in lines[21]
+        assert "R" not in lines[2] and "$7" in lines[12]
+        if event == "plan changed":
+            await pilot.press("left")
+        else:
+            await pilot.press("enter", "down", "down", "down", "enter")
+        assert event in _screen_lines(app)[22]
+        await pilot.press("enter")
+        assert app.query_one("#credits", DataTable).cursor_row == 4
+        await pilot.press("enter", "end")
+        assert "special 7d" in _screen_lines(app)[0] and "86%" in _screen_lines(app)[20]
