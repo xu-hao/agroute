@@ -490,6 +490,7 @@ def _split_win32_command_line(cmd_line: str) -> list[str]:
                     if bs % 2 == 0:
                         if in_quotes and i + 1 < n and cmd_line[i + 1] == '"':
                             cur.append('"')
+                            in_quotes = False
                             i += 2
                         else:
                             in_quotes = not in_quotes
@@ -502,6 +503,7 @@ def _split_win32_command_line(cmd_line: str) -> list[str]:
             elif ch == '"':
                 if in_quotes and i + 1 < n and cmd_line[i + 1] == '"':
                     cur.append('"')
+                    in_quotes = False
                     i += 2
                 else:
                     in_quotes = not in_quotes

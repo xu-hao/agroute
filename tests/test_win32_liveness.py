@@ -554,6 +554,13 @@ def test_win32_seam_windows_agent_wrapper_naming_and_command_line_parsing() -> N
         'fix "quote" in C:\\Jöhn Dœ\\',
     ]
     assert liveness._split_win32_command_line('"C:\\My App\\" -p') == ["C:\\My App\\", "-p"]
+    assert liveness._split_win32_command_line('codex.exe exec -- "" "a""b" c\\\\\\"') == [
+        "codex.exe",
+        "exec",
+        "--",
+        "",
+        'a"b c\\"',
+    ]
     # Tested both cmd.exe /d /s /c and nested cmd.exe /s /c ""C:\win bin\codex.cmd" ... "fix bug"" forms.
     assert liveness._split_win32_process_argv(
         'cmd.exe /s /c ""C:\\win bin\\codex.cmd" exec --model gpt-6.2-sol -- "fix bug""',
@@ -992,7 +999,7 @@ def test_windows_native_real_wrapper_ancestry_and_cli_worker_binding(tmp_path: P
         _stop_proc(owner)
         _stop_proc(unrelated)
 
-    # Child running under `cmd.exe /c` skips the transient cmd wrapper when discovering owner.
+    # Child running under `cmd.exe /c` skips the transient cmd wrapper when discovering owner from ppid.
     wrapper_probe = subprocess.run(
         [
             "cmd.exe",
@@ -1001,7 +1008,7 @@ def test_windows_native_real_wrapper_ancestry_and_cli_worker_binding(tmp_path: P
             "-c",
             (
                 "import json, os; from agroute.liveness import discover_owner_process; "
-                "print(json.dumps({'ppid': os.getppid(), 'owner': discover_owner_process()}))"
+                "print(json.dumps({'ppid': os.getppid(), 'owner': discover_owner_process(os.getppid())}))"
             ),
         ],
         capture_output=True,
