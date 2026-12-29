@@ -168,7 +168,8 @@ def test_shared_and_tier_windows(router, capsys):
         ("shared", "session_5h"): 80, ("shared", "weekly_7d"): 80, ("opus", "weekly_7d"): 50}
 
 
-def test_codex_current_card_uses_all_categories_and_coalesced_endpoint(router, capsys):
+@pytest.mark.parametrize("scenario", ["future", "new plan", "overlap"])
+def test_codex_current_card_uses_all_categories_and_coalesced_endpoint(router, capsys, scenario):
     for minute, pct in [(0, 10), (15, 60), (20, 60)]:
         router.usage_set("codex", session_used_pct=pct, now=at(minute))
     path = Path(os.environ["CODEX_HOME"]) / "sessions" / "a.jsonl"
@@ -188,6 +189,21 @@ def test_codex_current_card_uses_all_categories_and_coalesced_endpoint(router, c
     prior, = history(router, capsys, "--now", at(15))["periods"]
     assert prior["end"] == at(15)
     assert prior["full_usd"] is None
+
+    if scenario == "new plan":
+        router.usage_ingest("codex", json.dumps({"rate_limits": {"plan_type": "free"}}), now=at(21))
+    start = {"future": 305, "new plan": 22, "overlap": 5}[scenario]
+    for minute, pct in [(start, 10), (start + 15, 60)]:
+        router.usage_set("codex", tier="sol-5h", tier_used_pct=pct, now=at(minute))
+    report = history(router, capsys, "--window", "5h")
+    pools = {p["pool"]: p for p in report["periods"]}
+    if scenario == "overlap":
+        assert pools["sol"]["credit_usd"] == pytest.approx(12.1)
+        assert pools["shared"]["full_usd"] is None
+    else:
+        assert pools["shared"] == row
+        if scenario == "new plan":
+            assert any(event["event"] == "plan changed" for event in report["events"])
 
 
 def test_discard_only_ambiguous_endpoints(router, capsys):
@@ -231,6 +247,7 @@ def test_replay_public_script():
                     rows=[[j, j, 1, True, amount, 100] for j, amount in enumerate([100, 20, 20, 60], 1)])
                for i in range(3)]
     output = replay(periods + [dict(periods[-1], reset_rel_seconds=2060)])
+    assert len(output["evidence"]["candidates"]) == 150
     assert output["training_resets"] == 2
     assert output["observed"] == {"not enough data": 1, "same": 2}
     assert output["groups"] == output["resets"] == 3
@@ -370,3 +387,57 @@ def test_minimum_points_and_materiality(router, capsys, points, credit, expected
     list(scan_tokens(router.config))
     latest, _ = history(router, capsys)["periods"]
     assert latest["result"] == expected
+
+
+def test_recompute_replay_tables():
+    import runpy
+    from dataclasses import asdict
+    from itertools import product
+    from statistics import median
+
+    from agroute.usage_history import _RULE
+
+    tune = runpy.run_path(str(Path(__file__).parents[1] / "scripts" / "replay_usage_history.py"))["tune"]
+    evidence = json.loads(Path(__file__).with_name("usage_history_scores.json").read_text())
+    training, held = evidence["training_pairs"], evidence["held_out_pairs"]
+    assert (training, held) == (10, 5)
+    grid = list(product([2, 4, 8, 16, 32], [0, 5, 10, 20, 40, 80], [0, 5, 10, 15, 20]))
+    winners = []
+    for name in ("1", "1.5", "2", "persistence"):
+        rows = evidence["persistence" if name == "persistence" else "candidates"]
+        assert [tuple(row[:3]) for row in rows] == grid
+        weight = 1.5 if name == "persistence" else float(name)
+        rule = tune(rows, training, weight)
+        evaluation = evidence["evaluations"][name]
+        assert asdict(rule) == evaluation["rule"]
+        values = list(asdict(rule).values())
+        row = next(row for row in rows if row[:3] == values)
+        covered, alerts, _, *hits = row[3:]
+        misses = 3 * training - sum(hits)
+        winners.append((*values, covered, alerts, misses, 4.5 * alerts + misses,
+                        evaluation["covered"], evaluation["alerts"]))
+        if name == "1.5":
+            assert rule == _RULE
+            delays = []
+            for cut, detected in zip(("20", "30", "50"), hits, strict=True):
+                samples = [points for points, count in evaluation["histograms"][cut] for _ in range(count)]
+                delays.append((detected, len(samples), held - len(samples), median(samples)))
+            assert delays == [(3, 1, 4, 15), (5, 2, 3, 19), (5, 3, 2, 15)]
+    assert winners == [
+        (2, 40, 20, 8, 4, 9, 27, 5, 2),
+        (2, 5, 20, 5, 2, 17, 26, 3, 0),
+        (32, 0, 20, 1, 0, 27, 27, 0, 0),
+        (32, 0, 20, 1, 0, 27, 27, 0, 0),
+    ]
+
+
+def test_tier_slice_crossing_first_reading_prevents_estimate(router, capsys):
+    for minute, pct in [(1, 10), (20, 60)]:
+        router.usage_set("claude", tier="opus-weekly", tier_used_pct=pct, now=at(minute))
+    work(0, 10)
+    work(2, 10)
+    work(11, 50)
+    list(scan_tokens(router.config))
+    row, = history(router, capsys)["periods"]
+    assert row["full_usd"] is None
+    assert "slice" in row["reason"]

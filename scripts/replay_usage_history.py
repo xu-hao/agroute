@@ -90,24 +90,30 @@ def score(controls, rule, *, persist=False):
                     break
     misses = sum(len(controls) - len(values) for values in delays.values())
     return dict(pairs=len(controls), alerts=alerts, misses=misses, covered=covered,
+                histograms={cut: sorted(Counter(values).items()) for cut, values in delays.items()},
                 detected={cut: len(values) for cut, values in delays.items()},
                 median_points={cut: median(values) if values else None for cut, values in delays.items()},
                 total_points=sum(map(sum, delays.values())))
 
 
-def tune(controls, weight, *, persist=False):
-    # Search a geometric grid of sample sizes and mix distances. Include the
-    # smallest injected effect as the largest materiality floor.
-    def rank(rule):
-        stats = score(controls, rule, persist=persist)
-        loss = 3 * weight * stats["alerts"] + stats["misses"]
-        hits = 3 * stats["pairs"] - stats["misses"]
-        return (loss, stats["total_points"]/hits if hits else float("inf"), -stats["covered"],
-                rule.max_mix_distance, -rule.min_change_pct, -rule.min_points)
+def candidate_scores(controls, *, persist=False):
+    """One aggregate row per rule, with no measurement or account identifiers."""
+    rows = []
+    for values in product([2, 4, 8, 16, 32], [0, 5, 10, 20, 40, 80], [0, 5, 10, 15, 20]):
+        stats = score(controls, ComparisonRule(*values), persist=persist)
+        rows.append([*values, stats["covered"], stats["alerts"], stats["total_points"],
+                     *stats["detected"].values()])
+    return rows
 
-    rules = (ComparisonRule(*values) for values in product(
-        [2, 4, 8, 16, 32], [0, 5, 10, 20, 40, 80], [0, 5, 10, 15, 20]))
-    return min(rules, key=rank)
+
+def tune(rows, pairs, weight):
+    def rank(row):
+        points, mix, change, covered, alerts, delay, *detections = row
+        hits = sum(detections)
+        loss = 3 * weight * alerts + 3 * pairs - hits
+        return (loss, delay / hits if hits else float("inf"), -covered, mix, -change, -points)
+
+    return ComparisonRule(*min(rows, key=rank)[:3])
 
 
 def reset_groups(periods):
@@ -171,12 +177,20 @@ def replay(periods):
     split = max(1, len(resets)*2//3)
     train = [pair for key in resets[:split] for pair in controls[key]]
     test = [pair for key in resets[split:] for pair in controls[key]]
-    def evaluate(weight, persist=False):
-        rule = tune(train, weight, persist=persist)
-        return dict(rule=asdict(rule), training=score(train, rule, persist=persist),
-                    held_out=score(test, rule, persist=persist), observed=observed(groups, rule))
+    evidence = dict(training_pairs=len(train), held_out_pairs=len(test),
+                    candidates=candidate_scores(train), persistence=candidate_scores(train, persist=True),
+                    evaluations={})
 
-    return dict(periods=len(periods), groups=len(groups), resets=len(resets), training_resets=split,
+    def evaluate(weight, persist=False):
+        key = "persistence" if persist else "candidates"
+        rule = tune(evidence[key], len(train), weight)
+        held = score(test, rule, persist=persist)
+        evidence["evaluations"]["persistence" if persist else str(weight)] = dict(
+            rule=asdict(rule), covered=held["covered"], alerts=held["alerts"], histograms=held["histograms"])
+        return dict(rule=asdict(rule), training=score(train, rule, persist=persist),
+                    held_out=held, observed=observed(groups, rule))
+
+    return dict(evidence=evidence, periods=len(periods), groups=len(groups), resets=len(resets), training_resets=split,
                 **evaluate(1.5), equal=evaluate(1), conservative=evaluate(2), persistence=evaluate(1.5, True),
                 unrestricted=score(test, ComparisonRule(2, 100, 0)))
 

@@ -843,7 +843,9 @@ open for a background sweep if counts are missing. The command never starts a
 scan, probes a provider, or changes routing, calibration, reservations or budgets.
 Both filters are optional. Use `5h` for session windows and `7d` for weekly ones.
 `--now` selects the reading cutoff and the price evaluation time. The ledger
-uses the latest available sweep even for a historical cutoff.
+uses the latest available sweep even for a historical cutoff. Model-specific
+tiers apply only to token slices bracketed by readings in one tier period
+on the same account, plan and window.
 
 The read-only Python function
 `agroute.usage_history.read_usage_history(config, *, agent=None, window=None, now=None, progress=None)`

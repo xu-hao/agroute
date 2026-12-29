@@ -73,6 +73,13 @@ a slice covering minutes 0 and 1 rules out the first reading. USD 250 at
 minute 11 then corresponds to 50 points, again USD 500 per window.
 
 For a named pool the agent's pool resolver matches models to observed tiers.
+A tier supplies evidence only within one observed span on the same agent,
+login, reported and effective plan, and window. Its first and last readings
+must bracket the token slice. For example, a Codex Sol response worth
+USD 12.10 at minute 18 counts toward Sol with Sol readings at minutes 5
+and 20. If the first Sol reading comes at minute 305, that same response
+stays in the shared pool. Sparse tier readings can leave work in shared
+even if a separate tier existed.
 A Claude response can count toward a model pool and the shared pool, and
 toward both weekly and session windows. Each question has its own denominator.
 Never add those estimates together. The ledger has no direct per-response
@@ -216,6 +223,21 @@ cannot validate the error rate for real changes across periods.
 
 ### Repeating the calculation
 
+The aggregate fixture `tests/usage_history_scores.json` preserves the
+`evidence` object from the replay. Each of the two searches contains
+150 rows. In order, each row gives minimum points, maximum mix distance,
+minimum change, covered controls, alerts, total delay across detections
+in points, then detection counts for 20%, 30% and 50%. Subtract their
+sum from 30 to recover misses. Divide total delay by their sum for the
+mean delay, treating no detections as infinite delay for ranking.
+
+Each winner has held-out alert and coverage counts and a histogram of
+delay in points paired with frequency for each reduction. For example,
+the two 30% detections took 15 and 23 points. Their median is 19,
+and the remaining three trials were misses. The fixture lets readers
+rerank the grid and recompute both tables. It cannot verify the original
+control selection or recreate the measurements.
+
 For an equivalent private sample, run
 `PYTHONPATH=src python scripts/replay_usage_history.py FILE` locally.
 Supply JSON with `units` set to `seconds` and a `periods` list. Each entry
@@ -225,8 +247,7 @@ to each reset for the ordered `readings` pairs (time, percent) and
 `rows` arrays (first time, last time, mix ID, priced boolean, list credit,
 token count). A mix ID fixes model, speed and service tier. Use a single
 evaluation price list. The script prints aggregates only. Private records
-are excluded from the repository, so the synthetic test reproduces the
-method and worked examples, not the private sample.
+are excluded from the repository.
 
 ## Interpretation and limits
 
@@ -251,4 +272,4 @@ method and worked examples, not the private sample.
 
 See [the command and JSON reference](reference.md#comparing-measured-work-per-subscription-window).
 Run `python -m pytest -q tests/test_usage_history.py` to recompute the
-worked examples and synthetic replay.
+worked examples, synthetic replay and aggregate tables.

@@ -153,13 +153,24 @@ def _interval(period, rows, start, end, pools):
     left = bisect_left(rows, start - timedelta(minutes=10), key=lambda r: r["start"])
     right = bisect_right(rows, end, key=lambda r: r["start"])
     slug = _slug(period["pool"])
-    state = {"session_5h": {}, "weekly_7d": {}, "tiers": {pool+"-weekly": {} for pool in pools}}
+    # Tier periods for each name are disjoint and ordered by first observation.
+    # Only count a tier when its observations bracket this response slice.
+    suffix = "-5h" if period["window"] == "session_5h" else "-weekly"
+    state = {"session_5h": {}, "weekly_7d": {}}
     adapter = get_adapter(period["agent"])
     counts = []
     for row in rows[left:right]:
         if row["last"] <= start or row["first"] > end:
             continue
         if row["model"] and pools:
+            # Keep the period's own tier for boundary checks. A slice
+            # straddling an endpoint must invalidate that endpoint.
+            tiers = {} if slug == "shared" else {slug + suffix: {}}
+            for name, spans in pools.items():
+                index = bisect_right(spans, row["first"], key=lambda span: span[0])
+                if index and spans[index - 1][1] >= row["last"]:
+                    tiers[name + suffix] = {}
+            state["tiers"] = tiers
             groups = adapter.resolve_quota_pools(row["model"], {}, state)
             if not any(group == slug for group, *_ in groups):
                 continue
@@ -295,20 +306,25 @@ def read_usage_history(config, *, agent=None, window=None, now=None, progress=No
         caveats.append("Some saved prices could not be read.")
     accounts = {}
     bounds = {}
-    pools = defaultdict(set)
+    pools = defaultdict(lambda: defaultdict(list))
+
+    def scope(p):
+        return (p["agent"], p["login"], _plan_key(p["agent"], p["plan_reported"], p["plan_used"]),
+                p["window"])
+
     for p in periods:
         account = p["agent"], p["login"]
         since, until = bounds.get(account, (p["first"], p["last"]))
         bounds[account] = min(since, p["first"]), max(until, p["last"])
         if p["pool"] != "shared":
-            pools[p["agent"], p["login"], p["window"]].add(_slug(p["pool"]))
+            pools[scope(p)][_slug(p["pool"])].append((p["first"], p["last"]))
     results = []
     baselines = defaultdict(list)
     for p in periods:
         account = p["agent"], p["login"]
         if account not in accounts:
             accounts[account] = _load(config, account, now, snapshot, *bounds[account])
-        row = _measure(p, *accounts[account], pools[(*account, p["window"])])
+        row = _measure(p, *accounts[account], pools[scope(p)])
         key = (*account, _plan_key(p["agent"], p["plan_reported"], p["plan_used"]),
                p["pool"], p["window"], p["window_minutes"])
         previous = baselines[key]
