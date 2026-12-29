@@ -6,8 +6,11 @@ Two sources feed `agroute-agent-event-v1` records (see `docs/reference.md`):
   translated by `agroute.hooks`; and
 * runtime-written session state that `ClaudeNativeTracker.scan` reads on demand to backstop
   missed hooks: `<projects>/<project>/<session>/subagents/agent-<id>.meta.json`, runtime task
-  notifications in the parent transcript, and the open `tasks` directory handle each live
-  `claude` process holds under `$TMPDIR/claude-<uid>/<project>/<session>/tasks`.
+  notifications in the parent transcript, and (on POSIX) the open `tasks` directory handle each
+  live `claude` process holds under `$TMPDIR/claude-<uid>/<project>/<session>/tasks`. On Windows,
+  default task roots use `CLAUDE_CODE_TMPDIR` or `%TEMP%` (`<tmp>/claude`), and open-handle
+  liveness inspection is unavailable so active subagents without a finish signal stay running
+  (unknown) instead of emitting a false `owner_gone`.
 
 Only runtime-written fields are read, except for the first `user` record of `agent-<id>.jsonl`
 when reading its route token. A format the tracker does not recognize yields no events.
@@ -22,10 +25,18 @@ import json
 import os
 from pathlib import Path
 import re
+import stat
 import tempfile
 import time
 from typing import BinaryIO
 
+from .file_boundary import (
+    active_win32_file_api,
+    is_reparse_point,
+    is_windows,
+    open_regular_file,
+    read_regular_file,
+)
 from .files import atomic_write, expand_path, resolve_path
 from .liveness import _binary_base, _list_live_entries, process_start_time
 from .route_token import extract_route_token
@@ -111,6 +122,9 @@ def default_state_root() -> Path | None:
 
 
 def default_tasks_root() -> Path:
+    if is_windows():
+        base = os.environ.get("CLAUDE_CODE_TMPDIR") or tempfile.gettempdir()
+        return expand_path(base, "CLAUDE_CODE_TMPDIR") / "claude"
     uid = os.getuid() if hasattr(os, "getuid") else 0
     return Path(os.environ.get("TMPDIR") or tempfile.gettempdir()) / f"claude-{uid}"
 
@@ -130,7 +144,10 @@ def _session_ids(owner_sessions: Iterable[object] | None) -> list[str]:
 def _read_meta(path: Path) -> dict | None:
     """Return the parsed `agent-<id>.meta.json`, or `None` when absent or not a recognized shape."""
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        if active_win32_file_api() is not None:
+            raw = json.loads(read_regular_file(path, follow_symlinks=False).decode("utf-8"))
+        else:
+            raw = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError):
         return None
     if not isinstance(raw, dict):
@@ -145,8 +162,13 @@ def _read_meta(path: Path) -> dict | None:
 def _first_message_route_id(transcript: Path) -> tuple[str | None] | None:
     """Return `(route_id,)` from the first complete `user` record of `transcript`, or `None` if unreadable/incomplete."""
     try:
-        with transcript.open("rb") as handle:
-            raw = handle.readline(_FIRST_LINE_MAX_BYTES)
+        if active_win32_file_api() is not None:
+            fd = open_regular_file(transcript, follow_symlinks=False)
+            with os.fdopen(fd, "rb") as handle:
+                raw = handle.readline(_FIRST_LINE_MAX_BYTES)
+        else:
+            with transcript.open("rb") as handle:
+                raw = handle.readline(_FIRST_LINE_MAX_BYTES)
     except OSError:
         return None
     if not raw:
@@ -233,6 +255,7 @@ class ClaudeNativeTracker:
     ) -> None:
         self.projects_dir = Path(projects_dir) if projects_dir is not None else default_projects_dir()
         self.tasks_root = Path(tasks_root) if tasks_root is not None else default_tasks_root()
+        self._explicit_proc_root = proc_root is not None
         self.proc_root = Path(proc_root) if proc_root is not None else None
         state_root = state_root if state_root is not None else default_state_root()
         self.state_dir = Path(state_root) / TRACKER_STATE_DIR if state_root is not None else None
@@ -299,7 +322,12 @@ class ClaudeNativeTracker:
         saved = entry["offset"]
         window = b""  # the last bytes read before the offset, which the saved digest covers
         try:
-            with transcript.open("rb", buffering=_READ_BUFFER_BYTES) as handle:
+            if active_win32_file_api() is not None:
+                fd = open_regular_file(transcript, follow_symlinks=True)
+                handle_cm = os.fdopen(fd, "rb", buffering=_READ_BUFFER_BYTES)
+            else:
+                handle_cm = transcript.open("rb", buffering=_READ_BUFFER_BYTES)
+            with handle_cm as handle:
                 window = _unchanged_block(handle, entry)
                 if window is None:
                     entry, saved, window = _new_state(transcript), -1, b""  # -1: replace the stale file
@@ -346,6 +374,10 @@ class ClaudeNativeTracker:
         `None` when one of their start times cannot be read. The whole result is `None` when the
         live processes are unknowable.
         """
+        if not self._explicit_proc_root and is_windows():
+            # Windows lacks /proc/<pid>/fd and an unprivileged read-only API for another
+            # process's open directory handles; return unknown rather than fabricating owner_gone.
+            return None
         proc = self.proc_root if self.proc_root is not None else Path("/proc")
         try:
             if not proc.is_dir():
@@ -463,7 +495,14 @@ class ClaudeNativeTracker:
             if names[project] is not None and session not in names[project]:
                 continue  # no such session here; the listing is of the project directory itself
             sub_dir = project / session / "subagents"
-            if not sub_dir.is_dir():
+            if active_win32_file_api() is not None:
+                try:
+                    sub_st = os.lstat(sub_dir)
+                except OSError:
+                    continue
+                if is_reparse_point(sub_st) or not stat.S_ISDIR(sub_st.st_mode):
+                    continue
+            elif not sub_dir.is_dir():
                 continue
             notes = self._notifications(project / f"{session}.jsonl")
             sub_names = listing(sub_dir)
@@ -486,7 +525,9 @@ class ClaudeNativeTracker:
                 transcript_path = sub_dir / f"agent-{agent_id}.jsonl"
                 try:
                     st = transcript_path.stat()
-                    file_id: tuple[int, int] | None = (st.st_dev, st.st_ino)
+                    file_id: tuple[int, int] | None = (
+                        None if st.st_dev == 0 and st.st_ino == 0 else (st.st_dev, st.st_ino)
+                    )
                 except OSError:
                     file_id = None
                 kept_route = kept(

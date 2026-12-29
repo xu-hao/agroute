@@ -2,6 +2,22 @@
 
 ## Unreleased
 
+- **Windows native-agent trackers and session hook handling (#443).**
+  `AgyNativeTracker`, `ClaudeNativeTracker`, and `CodexNativeTracker` now run
+  read-only on native Windows without POSIX `dir_fd`/`O_DIRECTORY`/`O_NOFOLLOW`,
+  `/proc`, or `os.getuid()` assumptions: reads refuse NTFS junctions and non-disk
+  handles through `file_boundary`, preserve repository attribution across
+  drive-letter case, slash direction, and `\\?\` extended prefixes, resolve
+  Claude's Windows task root under `CLAUDE_CODE_TMPDIR` / `%TEMP%`, and keep
+  unvalidated Windows lock/handle observers `unknown` (`None`) instead of
+  emitting false `owner_gone` verdicts while still reporting explicit kills,
+  completions, and archives. `agr hook` now forces UTF-8 `stdin` on Windows,
+  writes `LF`-only `CLAUDE_ENV_FILE` exports, recognizes `agr.exe`/`agr.cmd`
+  route-creation commands, deduplicates Windows repository paths, and renders
+  PowerShell-safe Stop-reminder commands (compatible with PowerShell 5.1 and
+  `pwsh`). GitHub Actions runs native Windows tracker, junction, WAL SQLite,
+  hook subprocess, and `pwsh` checks on `windows-latest`.
+
 - **Native Windows process identity, liveness, and ancestry (#439).** Process
   identity, liveness, owner discovery, attach classification, and CLI worker discovery
   in `agroute.liveness` now support native Windows via stdlib `ctypes` (`OpenProcess`

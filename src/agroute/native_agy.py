@@ -10,14 +10,17 @@ Antigravity writes, for every conversation tree it runs, state that no model aut
 - `brain/<coordinator>/.system_generated/swarm/members.json`: swarm roster name -> `conversation_id`,
   `phase`, `killed` and `applied_model`;
 - `presence/<root conversation>.lock`: `flock`ed by the live `agy` process that owns the tree and
-  released when it exits (read through `/proc/locks`, never by taking the lock);
+  released when it exits (read through `/proc/locks` on Linux, never by taking the lock; on
+  Windows, lock observation is currently unavailable and treated as unknown so active rows never
+  emit a false `owner_gone`);
 - `brain/<child>/.system_generated/logs/transcript.jsonl`: the launch prompt, model, and runtime
   background-task starts and notifications.
 
 A child is running when it is not killed, its row is active or its transcript shows an uncompleted
 background task, and its root conversation's owning process still holds the presence lock; the row
-alone goes stale when that process exits. Unreadable or unrecognized state yields no event unless
-the roster or DB provides explicit kill evidence.
+alone goes stale when that process exits. Unreadable or unrecognized state (including unavailable
+lock observation on Windows) yields no event unless the roster or DB provides explicit kill
+evidence.
 """
 
 from __future__ import annotations
@@ -33,6 +36,14 @@ import sqlite3
 import stat
 from typing import Iterable
 
+from .file_boundary import (
+    active_win32_file_api,
+    is_reparse_point,
+    is_windows,
+    iter_dir_nofollow,
+    open_regular_file,
+    strip_win32_extended_prefix,
+)
 from .files import expand_path
 from .proc_locks import ProcLocksSnapshot, lock_held, read_proc_locks
 from .routes import AGENT_EVENT_FORMAT, ScanTime
@@ -183,11 +194,35 @@ def _subagent_state(path: Path) -> tuple:
     return ()
 
 
+def _is_link_or_reparse(path: Path) -> bool:
+    if active_win32_file_api() is None:
+        return path.is_symlink()
+    try:
+        return is_reparse_point(os.lstat(path))
+    except OSError:
+        return False
+
+
+def _sqlite_ro_uri(db_path: Path) -> str:
+    resolved = db_path.resolve()
+    if is_windows():
+        resolved = Path(strip_win32_extended_prefix(str(resolved)))
+    return f"{resolved.as_uri()}?mode=ro"
+
+
 def _read_json(path: Path) -> dict | None:
     try:
-        if path.is_symlink() or not path.is_file():
-            return None
-        data = json.loads(path.read_text(encoding="utf-8"))
+        if active_win32_file_api() is not None:
+            st = os.lstat(path)
+            if is_reparse_point(st) or not stat.S_ISREG(st.st_mode):
+                return None
+            fd = open_regular_file(path, follow_symlinks=False, expected_stat=st)
+            with os.fdopen(fd, "rb") as handle:
+                data = json.loads(handle.read().decode("utf-8"))
+        else:
+            if path.is_symlink() or not path.is_file():
+                return None
+            data = json.loads(path.read_text(encoding="utf-8"))
     except (OSError, ValueError, UnicodeError):
         return None
     return data if isinstance(data, dict) else None
@@ -216,16 +251,22 @@ class AgyNativeTracker:
 
     def __init__(self, state_dir: Path | None = None, *, proc_root: Path | None = None) -> None:
         self.state_dir = Path(state_dir) if state_dir is not None else default_state_dir()
+        self._explicit_proc_root = proc_root is not None
         self.proc_root = Path(proc_root) if proc_root is not None else Path("/proc")
+
+    def _locks_unavailable(self) -> bool:
+        # Windows exposes no validated read-only observer for Antigravity's presence lock
+        # (byte range, sharing mode, and unlink-on-exit are unverified and Win32 has no /proc/locks).
+        return not self._explicit_proc_root and is_windows()
 
     # -- runtime state readers -------------------------------------------------
 
     def _summaries(self) -> dict[str, dict] | None:
         db_path = self.state_dir / "conversation_summaries.db"
         try:
-            if db_path.is_symlink() or not db_path.is_file():
+            if _is_link_or_reparse(db_path) or not db_path.is_file():
                 return None
-            with connect_db(db_path, f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0) as db:
+            with connect_db(db_path, _sqlite_ro_uri(db_path), uri=True, timeout=2.0) as db:
                 columns = {row[1] for row in db.execute("PRAGMA table_info(conversation_summaries)")}
                 if not _REQUIRED_COLUMNS <= columns:
                     return None
@@ -271,7 +312,11 @@ class AgyNativeTracker:
         out: dict[str, str] = {}
         directory = self._system_dir(owner) / "subagents"
         try:
-            entries = sorted(directory.iterdir()) if directory.is_dir() and not directory.is_symlink() else []
+            if active_win32_file_api() is not None:
+                with iter_dir_nofollow(directory) as scanned:
+                    entries = sorted(directory / entry.name for entry in scanned)
+            else:
+                entries = sorted(directory.iterdir()) if directory.is_dir() and not directory.is_symlink() else []
         except OSError:
             return out
         for path in entries:
@@ -336,11 +381,19 @@ class AgyNativeTracker:
         return out
 
     def _transcript_bytes(self, conversation_id: str, limit: int) -> bytes | None:
-        """Read at most limit + 1 bytes without following symlinks below the state directory.
+        """Read at most limit + 1 bytes without following symlinks or junctions below the state directory.
 
-        Missing paths, symlinks, and non-regular files supply no evidence; other read failures
-        are unknown. Opening each directory by descriptor also prevents symlink races.
+        Missing paths, symlinks, junctions, and non-regular files supply no evidence; other read
+        failures are unknown. On POSIX, opening each directory by descriptor prevents symlink races;
+        on Windows, each component is checked for reparse points and the opened handle is validated
+        through `file_boundary.open_regular_file`.
         """
+        if not valid_conversation_id(conversation_id):
+            return b""
+        if active_win32_file_api() is not None or not (
+            hasattr(os, "O_DIRECTORY") and hasattr(os, "O_NOFOLLOW")
+        ):
+            return self._transcript_bytes_win32(conversation_id, limit)
         directory_fd = None
         file_fd = None
         try:
@@ -365,13 +418,37 @@ class AgyNativeTracker:
             if directory_fd is not None:
                 os.close(directory_fd)
 
+    def _transcript_bytes_win32(self, conversation_id: str, limit: int) -> bytes | None:
+        try:
+            if not stat.S_ISDIR(os.stat(self.state_dir).st_mode):
+                return b""
+            current = self.state_dir
+            for part in ("brain", conversation_id, ".system_generated", "logs"):
+                current = current / part
+                st = os.lstat(current)
+                if is_reparse_point(st) or not stat.S_ISDIR(st.st_mode):
+                    return b""
+            transcript = current / "transcript.jsonl"
+            st = os.lstat(transcript)
+            if is_reparse_point(st) or not stat.S_ISREG(st.st_mode):
+                return b""
+            file_fd = open_regular_file(transcript, follow_symlinks=False, expected_stat=st)
+            with os.fdopen(file_fd, "rb") as handle:
+                return handle.read(limit + 1)
+        except OSError as exc:
+            if exc.errno in (errno.ENOENT, errno.ENOTDIR, errno.ELOOP, errno.EISDIR, errno.EINVAL):
+                return b""
+            return None
+
     def _transcript_stamp(self, conversation_id: str) -> tuple | None:
         """What identifies one state of a conversation's transcript file, or None when it has none.
 
         A stamp that matches an earlier one only reuses what a full, symlink-safe read of that state
         produced: a path swapped for a symlink or another file shows another inode or time.
         """
-        return file_stamp(f"{self.state_dir}/brain/{conversation_id}/.system_generated/logs/transcript.jsonl")
+        return file_stamp(
+            self.state_dir / "brain" / conversation_id / ".system_generated" / "logs" / "transcript.jsonl"
+        )
 
     def _transcript_head(
         self, conversation_id: str, reads: SourceReads | None = None, stamp: tuple | None = None
@@ -486,6 +563,8 @@ class AgyNativeTracker:
         return None
 
     def _owner_alive(self, root: str, locks: ProcLocksSnapshot | None) -> bool | None:
+        if self._locks_unavailable() and locks is None:
+            return None
         return lock_held(self.state_dir / "presence" / f"{root}.lock", locks)
 
     # -- public API -------------------------------------------------------------
@@ -521,6 +600,8 @@ class AgyNativeTracker:
         whose root's lock is held or cannot be told (`live`). `None` when `/proc/locks` cannot be read.
         """
         reads = reads if reads is not None else SourceReads()
+        if self._locks_unavailable():
+            return None
         locks = reads.once(("proc-locks", str(self.proc_root)), lambda: read_proc_locks(self.proc_root))
         if locks is None:
             return None
@@ -620,6 +701,8 @@ class AgyNativeTracker:
     def _owner_events(self, owner: str, summaries: dict[str, dict], reads: SourceReads, scan_at: str) -> list[dict]:
         """The events of every native child of one owning conversation."""
         def locks() -> ProcLocksSnapshot | None:
+            if self._locks_unavailable():
+                return None
             return reads.once(("proc-locks", str(self.proc_root)), lambda: read_proc_locks(self.proc_root))
 
         events: list[dict] = []

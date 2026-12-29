@@ -478,7 +478,7 @@ def console_main():
         for stream in filter(None, (sys.stdout, sys.stderr)):
             stream.reconfigure(encoding=encoding, errors="backslashreplace")
         _process_name(name)
-    elif sys.getfilesystemencoding().lower() != "utf-8" and sys.executable and _started_as_agr():
+    elif sys.platform != "win32" and sys.getfilesystemencoding().lower() != "utf-8" and sys.executable and _started_as_agr():
         encoding = next((s.encoding for s in (sys.stdout, sys.stderr) if s is not None), "ascii")
         options = ["-X", "utf8", "-X", f"agroute_restart={encoding},{_process_name()}"]
         try:
@@ -513,7 +513,13 @@ def main(argv=None):
     try:
         if args.command == "hook":
             if hasattr(sys.stdin, "reconfigure"):
-                sys.stdin.reconfigure(errors="surrogateescape")  # a payload can hold a path that is not UTF-8
+                from .file_boundary import is_windows
+
+                if is_windows():
+                    # Host hook payloads are UTF-8 JSON; avoid cp1252 mojibake on Unicode Windows paths.
+                    sys.stdin.reconfigure(encoding="utf-8", errors="surrogateescape")
+                else:
+                    sys.stdin.reconfigure(errors="surrogateescape")  # a payload can hold a path that is not UTF-8
             raw_in = sys.stdin.read()
             try:
                 from .config import load_cli_config

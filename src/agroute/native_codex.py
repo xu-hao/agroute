@@ -11,7 +11,9 @@ Codex records runtime state for every spawned subagent thread without relying on
   `task_complete`, `turn_aborted`) in the child's `rollout_path` JSONL when `thread_history_*.sqlite`
   is absent or has no row for the child;
 - `thread-writer-locks/<thread_id>.lock`: `flock`ed by the live Codex process owning that thread
-  and inspected read-only through `/proc/locks` and `/proc/<pid>/fdinfo` (never by taking a lock).
+  and inspected read-only through `/proc/locks` and `/proc/<pid>/fdinfo` on Linux (never by taking
+  a lock; on Windows, lock observation is currently unavailable and treated as unknown so open
+  non-archived turns never emit a false `owner_gone`).
 
 Finished (`completed`), interrupted/aborted (`killed`), and failed (`failed`) turns end at their
 turn timestamp (falling back to `threads.updated_at`, then `started_at`) even when an idle daemon
@@ -28,13 +30,22 @@ from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
-from pathlib import Path
+from pathlib import Path, PureWindowsPath
 import re
 import sqlite3
 import stat
 import tempfile
 from typing import BinaryIO, TypeVar
 
+from .file_boundary import (
+    active_win32_file_api,
+    is_reparse_point,
+    is_windows,
+    open_regular_file,
+    path_is_relative_to,
+    paths_equal,
+    strip_win32_extended_prefix,
+)
 from .files import expand_path
 from .proc_locks import ProcLocksSnapshot, lock_held, read_proc_locks
 from .routes import AGENT_EVENT_FORMAT, ScanTime
@@ -229,6 +240,22 @@ def _highest_numbered_sqlite(directory: Path, pattern: re.Pattern[str]) -> Path 
     return best[2] if best is not None else None
 
 
+def _is_link_path(path: Path) -> bool:
+    if active_win32_file_api() is None:
+        return path.is_symlink()
+    try:
+        return is_reparse_point(os.lstat(path))
+    except OSError:
+        return False
+
+
+def _sqlite_uri(db_path: Path, query: str) -> str:
+    resolved = db_path.resolve()
+    if is_windows():
+        resolved = Path(strip_win32_extended_prefix(str(resolved)))
+    return f"{resolved.as_uri()}?{query}"
+
+
 def _file_version_stamp(path: Path, *, head_bytes: int, tail_bytes: int = 0) -> tuple[object, ...] | None:
     """Capture `(dev, ino, size, mtime_ns, head, tail)` of a regular non-symlink file."""
     try:
@@ -250,7 +277,7 @@ def _sqlite_state_fingerprint(
     shm_present = False
     for suffix in ("-wal", "-shm", "-journal"):
         sidecar = db_path.with_name(db_path.name + suffix)
-        if sidecar.is_symlink():
+        if _is_link_path(sidecar):
             return None
         try:
             exists = sidecar.is_file()
@@ -296,7 +323,7 @@ def _query_sqlite_zero_write(
 
         if not active_sidecars:
             try:
-                with connect_db(db_path, f"{db_path.resolve().as_uri()}?mode=ro&immutable=1", uri=True, timeout=2.0) as con:
+                with connect_db(db_path, _sqlite_uri(db_path, "mode=ro&immutable=1"), uri=True, timeout=2.0) as con:
                     result = query_fn(con)
             except (sqlite3.Error, OSError):
                 return None
@@ -310,7 +337,7 @@ def _query_sqlite_zero_write(
         active_suffixes = {suffix for suffix, _, _ in active_sidecars}
         if active_suffixes == {"-wal"} and shm_present:
             try:
-                with connect_db(db_path, f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0) as con:
+                with connect_db(db_path, _sqlite_uri(db_path, "mode=ro"), uri=True, timeout=2.0) as con:
                     con.execute("PRAGMA query_only = ON")
                     return query_fn(con)
             except sqlite3.OperationalError:
@@ -334,7 +361,7 @@ def _query_sqlite_zero_write(
             if "-wal" in active_suffixes:
                 return None
             try:
-                with connect_db(db_path, f"{db_path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0) as con:
+                with connect_db(db_path, _sqlite_uri(db_path, "mode=ro"), uri=True, timeout=2.0) as con:
                     con.execute("PRAGMA query_only = ON")
                     return query_fn(con)
             except (sqlite3.Error, OSError):
@@ -359,7 +386,7 @@ def _query_sqlite_zero_write(
                 continue
 
             try:
-                with connect_db(snap_db, f"{snap_db.as_uri()}?mode=ro", uri=True, timeout=2.0) as con:
+                with connect_db(snap_db, _sqlite_uri(snap_db, "mode=ro"), uri=True, timeout=2.0) as con:
                     con.execute("PRAGMA query_only = ON")
                     return query_fn(con)
             except (sqlite3.Error, OSError):
@@ -368,12 +395,33 @@ def _query_sqlite_zero_write(
 
 
 def _safe_file_within(path: Path, root: Path) -> bool:
-    """Return True when `path` is a regular non-symlink file inside `root` with no symlinked components."""
+    """Return True when `path` is a regular non-symlink/non-reparse file inside `root`."""
     try:
-        if root.is_symlink() or not root.is_dir():
+        if _is_link_path(root) or not root.is_dir():
             return False
-        if path.is_symlink() or not path.is_file():
+        if _is_link_path(path) or not path.is_file():
             return False
+        if is_windows():
+            root_abs_s = strip_win32_extended_prefix(os.path.abspath(root))
+            path_abs_s = strip_win32_extended_prefix(os.path.abspath(path))
+            root_real_s = strip_win32_extended_prefix(str(root.resolve()))
+            path_real_s = strip_win32_extended_prefix(str(path.resolve()))
+            p_abs = PureWindowsPath(path_abs_s)
+            r_abs = PureWindowsPath(root_abs_s)
+            r_real = PureWindowsPath(root_real_s)
+            if path_is_relative_to(path_abs_s, root_abs_s):
+                rel_parts = p_abs.parts[len(r_abs.parts) :]
+                cur = Path(root_abs_s)
+            elif path_is_relative_to(path_abs_s, root_real_s):
+                rel_parts = p_abs.parts[len(r_real.parts) :]
+                cur = Path(root_real_s)
+            else:
+                return False
+            for part in rel_parts:
+                cur = cur / part
+                if _is_link_path(cur):
+                    return False
+            return path_is_relative_to(path_real_s, root_real_s)
         root_abs = Path(os.path.abspath(root))
         path_abs = Path(os.path.abspath(path))
         root_real = root.resolve()
@@ -680,7 +728,16 @@ class _RealPaths:
         key = str(path)
         if key not in self._real:
             try:
-                self._real[key] = os.path.realpath(key) if os.path.isabs(key) else None
+                if is_windows():
+                    cleaned = strip_win32_extended_prefix(key)
+                    if os.path.isabs(key):
+                        self._real[key] = strip_win32_extended_prefix(os.path.realpath(key))
+                    elif PureWindowsPath(cleaned).is_absolute():
+                        self._real[key] = cleaned
+                    else:
+                        self._real[key] = None
+                else:
+                    self._real[key] = os.path.realpath(key) if os.path.isabs(key) else None
             except (OSError, ValueError):
                 self._real[key] = None
         return self._real[key]
@@ -693,9 +750,19 @@ class _RealPaths:
         root = self._roots.get(project_root)
         if root is None:
             try:
-                root = self._roots[project_root] = os.path.realpath(project_root)
+                if is_windows():
+                    cleaned_root = strip_win32_extended_prefix(str(project_root))
+                    if os.path.isabs(project_root) or not PureWindowsPath(cleaned_root).is_absolute():
+                        root = strip_win32_extended_prefix(os.path.realpath(project_root))
+                    else:
+                        root = cleaned_root
+                else:
+                    root = os.path.realpath(project_root)
+                self._roots[project_root] = root
             except (OSError, ValueError):
                 return False
+        if is_windows():
+            return paths_equal(where, root) or path_is_relative_to(where, root)
         return where == root or where.startswith(root if root.endswith(os.sep) else root + os.sep)
 
 
@@ -707,13 +774,19 @@ class CodexNativeTracker:
 
     def __init__(self, state_dir: Path | None = None, *, proc_root: Path | None = None) -> None:
         self.state_dir = Path(state_dir) if state_dir is not None else default_state_dir()
+        self._explicit_proc_root = proc_root is not None
         self.proc_root = Path(proc_root) if proc_root is not None else Path("/proc")
+
+    def _locks_unavailable(self) -> bool:
+        # Windows exposes no validated read-only observer for Codex's thread-writer-locks
+        # (byte range, sharing mode, and unlink-on-exit are unverified and Win32 has no /proc/locks).
+        return not self._explicit_proc_root and is_windows()
 
     # -- SQLite & rollout readers ----------------------------------------------
 
     def _read_threads_table(self) -> tuple[dict[str, dict], dict[str, str]] | None:
         """Return `(spawned_threads, cwd_by_thread_id)` from highest numeric `state_<N>.sqlite`."""
-        if self.state_dir.is_symlink() or not self.state_dir.is_dir():
+        if _is_link_path(self.state_dir) or not self.state_dir.is_dir():
             return None
         db_path = _highest_numbered_sqlite(self.state_dir, _STATE_DB_RE)
         if db_path is None:
@@ -931,7 +1004,12 @@ class CodexNativeTracker:
 
         try:
             file_size = path.stat().st_size
-            with path.open("rb") as handle:
+            if active_win32_file_api() is not None:
+                fd = open_regular_file(path, follow_symlinks=False)
+                handle_cm = os.fdopen(fd, "rb")
+            else:
+                handle_cm = path.open("rb")
+            with handle_cm as handle:
                 head_budget = _LAUNCH_HEAD_BYTES
                 first_raw, used, eof = _read_bounded_line(handle, head_budget)
                 head_budget -= used
@@ -1156,10 +1234,12 @@ class CodexNativeTracker:
 
     def _writer_lock_held(self, child_id: str, locks: ProcLocksSnapshot | None) -> bool | None:
         locks_dir = self.state_dir / "thread-writer-locks"
-        if locks_dir.is_symlink():
+        if _is_link_path(locks_dir):
             return None
         lock_path = locks_dir / f"{child_id}.lock"
-        if lock_path.is_symlink():
+        if _is_link_path(lock_path):
+            return None
+        if self._locks_unavailable() and locks is None:
             return None
         return lock_held(lock_path, locks)
 
@@ -1201,7 +1281,7 @@ class CodexNativeTracker:
         """The spawned threads of the state database, read once per snapshot and kept while it is unchanged."""
 
         def load() -> _ThreadIndex | None:
-            if self.state_dir.is_symlink() or not self.state_dir.is_dir():
+            if _is_link_path(self.state_dir) or not self.state_dir.is_dir():
                 return None
             db_path = _highest_numbered_sqlite(self.state_dir, _STATE_DB_RE)
             if db_path is None:
@@ -1305,6 +1385,36 @@ class CodexNativeTracker:
         """
         if not raw_path:
             return None
+        if is_windows():
+            root_clean = strip_win32_extended_prefix(str(self.state_dir))
+            cand_raw = strip_win32_extended_prefix(raw_path)
+            r_parts = PureWindowsPath(root_clean).parts
+            p_cand = PureWindowsPath(cand_raw)
+            if not p_cand.is_absolute():
+                p_cand = PureWindowsPath(root_clean) / p_cand
+            if ".." in p_cand.parts or not path_is_relative_to(str(p_cand), root_clean):
+                return None
+            rel_parts = p_cand.parts[len(r_parts) :]
+            if not rel_parts:
+                return None
+            if not reads.once(("codex-root-ok", root_clean), lambda: not _is_link_path(self.state_dir) and self.state_dir.is_dir()):
+                return None
+            safe_dirs = reads.once(("codex-safe-dirs", root_clean), dict)
+            current = self.state_dir
+            *dirs, name = rel_parts
+            for part in dirs:
+                current = current / part
+                key = str(current)
+                ok = safe_dirs.get(key)
+                if ok is None:
+                    try:
+                        st = os.lstat(current)
+                    except OSError:
+                        return None
+                    ok = safe_dirs[key] = (not is_reparse_point(st) and stat.S_ISDIR(st.st_mode))
+                if not ok:
+                    return None
+            return file_stamp(current / name)
         root = str(self.state_dir)
         candidate = raw_path if os.path.isabs(raw_path) else os.path.join(root, raw_path)
         candidate = os.path.normpath(candidate)
@@ -1392,7 +1502,11 @@ class CodexNativeTracker:
         if thread["archived"]:
             at = thread["archived_at"] or thread["updated_at"] or start_iso or scan_at
             return event("ended", SOURCE_THREADS, at, "killed")
-        locks = reads.once(("proc-locks", str(self.proc_root)), lambda: read_proc_locks(self.proc_root))
+        locks = (
+            None
+            if self._locks_unavailable()
+            else reads.once(("proc-locks", str(self.proc_root)), lambda: read_proc_locks(self.proc_root))
+        )
         held = self._writer_lock_held(child_id, locks)
         if held is None:
             return None
@@ -1494,7 +1608,7 @@ class CodexNativeTracker:
     def _live_threads(self, locks: ProcLocksSnapshot) -> set[str] | None:
         """The threads whose writer lock is held or cannot be told; `None` when the lock directory is unreadable."""
         locks_dir = self.state_dir / "thread-writer-locks"
-        names = None if locks_dir.is_symlink() else listing(locks_dir)
+        names = None if _is_link_path(locks_dir) else listing(locks_dir)
         if names is None:
             return None if os.path.lexists(locks_dir) else set()
         threads = {name[: -len(".lock")] for name in names if name.endswith(".lock")}
@@ -1502,7 +1616,7 @@ class CodexNativeTracker:
 
     def _read_live_threads(self, live: set[str], owners: list[str]) -> tuple[dict[str, dict], dict[str, str]] | None:
         """`(spawned threads, cwd by thread)` of `live` threads, descendants of `owners`, and ancestors of both."""
-        if self.state_dir.is_symlink() or not self.state_dir.is_dir():
+        if _is_link_path(self.state_dir) or not self.state_dir.is_dir():
             return None
         db_path = _highest_numbered_sqlite(self.state_dir, _STATE_DB_RE)
         if db_path is None:
@@ -1584,6 +1698,8 @@ class CodexNativeTracker:
         """
         reads = reads if reads is not None else SourceReads()
         asked = [(self._owners_set(full), self._owners_set(live_only), root) for full, live_only, root in requests]
+        if self._locks_unavailable():
+            return None
         locks = reads.once(("proc-locks", str(self.proc_root)), lambda: read_proc_locks(self.proc_root))
         if locks is None:
             return None

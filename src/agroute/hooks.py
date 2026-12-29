@@ -13,6 +13,7 @@ import shlex
 
 from .adapters import get_adapter
 from .config import load_config
+from .file_boundary import canonical_path_key, is_windows, paths_equal
 from .liveness import discover_live_cli_worker_process, discover_owner_process, is_process_alive
 from .native_claude import agent_event as claude_agent_event, route_token as claude_route_token
 from .files import waiting_at_most
@@ -43,9 +44,18 @@ _SAFE_SESSION_RE = re.compile(r"^[A-Za-z0-9._:@/-]{1,256}$")
 _ROUTE_ID_RE = re.compile(r"\broute-[0-9a-f]{12}\b")
 _UUID_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 _AGR_BIN_RE = re.compile(r"(?:^|[\s/\"'])ag(?:r|route)\b")
+_WIN_AGR_BIN_RE = re.compile(
+    r"(?:^|[\s/\\\"'])ag(?:r|route)(?:\.(?:exe|cmd|bat))?[\"']?(?=[\s;|&]|$)",
+    re.IGNORECASE,
+)
 _AGR_PLAN_RE = re.compile(r"\bplan\b")
 _MODEL_FLAG_RE = re.compile(r"(?:--model(?:=|\s+)|-m\s+)['\"]?([A-Za-z0-9._:/-]+)['\"]?")
 _AGR_EXEC_RE = re.compile(r"(?:^|[\s/\"'])ag(?:r|route)\s+exec\b")
+_WIN_AGR_EXEC_RE = re.compile(
+    r"(?:^|[\s/\\\"'])ag(?:r|route)(?:\.(?:exe|cmd|bat))?[\"']?\s+exec\b",
+    re.IGNORECASE,
+)
+_PS_CURLY_QUOTES = frozenset("\u2018\u2019\u201a\u201b")
 _REMINDER_MAX_ROUTES = 8
 
 
@@ -98,7 +108,7 @@ def _readable(state_root: str) -> bool:
 
 def _own_repository_entries(config, payload: dict) -> list[dict]:
     by_state: dict[str, dict] = {
-        str(config.state_root): {
+        canonical_path_key(config.state_root): {
             "capture_root": str(config.capture_root),
             "state_root": str(config.state_root),
             "repository_id": config.project_identity or config.capture_root.name,
@@ -122,7 +132,7 @@ def _own_repository_entries(config, payload: dict) -> list[dict]:
             except Exception:
                 continue
             by_state.setdefault(
-                str(sub_state_root),
+                canonical_path_key(sub_state_root),
                 {
                     "capture_root": str(sub_cfg.capture_root),
                     "state_root": str(sub_state_root),
@@ -135,12 +145,14 @@ def _own_repository_entries(config, payload: dict) -> list[dict]:
 def _candidate_repositories(config, payload: dict) -> list[dict]:
     entries = _own_repository_entries(config, payload)
     if not getattr(config, "explicit_state", False):
-        seen = {entry["state_root"] for entry in entries}
+        seen = {canonical_path_key(entry["state_root"]) for entry in entries}
         for item in registered_repositories(config):
             sr = item.get("state_root")
-            if isinstance(sr, str) and sr and sr not in seen:
-                seen.add(sr)
-                entries.append(item)
+            if isinstance(sr, str) and sr:
+                key = canonical_path_key(sr)
+                if key not in seen:
+                    seen.add(key)
+                    entries.append(item)
     return [
         entry
         for entry in entries
@@ -354,7 +366,7 @@ def link_native_launch(
 
 def _repo_config_for(config, cr: Path, sr: Path):
     """The configuration of the repository at `cr`, or None while its project `state_dir` waits for approval."""
-    if sr == config.state_root:
+    if paths_equal(sr, config.state_root):
         return config
     repo_cfg = load_config(
         None,
@@ -395,8 +407,17 @@ def _append_records_by_state_root(
     *,
     filter_records: Callable[[Path, list[dict]], list[dict]] | None = None,
 ) -> None:
+    merged: dict[str, tuple[Path, Path, list[dict]]] = {}
     for sr, (cr, records) in records_by_sr.items():
-        if not records or not writable_store(sr):
+        if not records:
+            continue
+        key = canonical_path_key(sr)
+        if key in merged:
+            merged[key][2].extend(records)
+        else:
+            merged[key] = (sr, cr, list(records))
+    for sr, cr, records in merged.values():
+        if not writable_store(sr):
             continue
         repo_cfg = _repo_config_for(config, cr, sr)
         if repo_cfg is None:
@@ -477,7 +498,7 @@ def _handle_session_start(payload: dict) -> dict:
     if sid and env_path and _SAFE_SESSION_RE.match(sid):
         p = Path(env_path)
         p.parent.mkdir(parents=True, exist_ok=True)
-        with p.open("a", encoding="utf-8") as handle:
+        with p.open("a", encoding="utf-8", newline="\n") as handle:
             handle.write(f"export AGROUTE_SESSION_ID={sid}\n")
     return {}
 
@@ -510,15 +531,18 @@ def _extract_tool_context(payload: dict) -> tuple[str, dict, bool]:
 
 
 def _invokes_route_creation(command_str: str) -> bool:
-    if not command_str or not _AGR_BIN_RE.search(command_str):
+    bin_re = _WIN_AGR_BIN_RE if is_windows() else _AGR_BIN_RE
+    exec_re = _WIN_AGR_EXEC_RE if is_windows() else _AGR_EXEC_RE
+    if not command_str or not bin_re.search(command_str):
         return False
-    if _AGR_EXEC_RE.search(command_str):
+    if exec_re.search(command_str):
         return False
     return bool(_AGR_PLAN_RE.search(command_str) or "--switched-to" in command_str)
 
 
 def _parse_cli_worker_command(command_str: str) -> tuple[str, str | None] | None:
-    if not command_str or _AGR_EXEC_RE.search(command_str):
+    exec_re = _WIN_AGR_EXEC_RE if is_windows() else _AGR_EXEC_RE
+    if not command_str or exec_re.search(command_str):
         return None
     cli_agent: str | None = None
     valid = registered_agents()
@@ -602,36 +626,40 @@ def _owning_repositories(config, payload: dict, route_id: str | None) -> list[di
         holders: list[dict] = []
         for repo in own_entries:
             held = _store_holds_route_if_readable(Path(repo["state_root"]), route_id)
-            readable_states[repo["state_root"]] = held is not None
+            readable_states[canonical_path_key(repo["state_root"])] = held is not None
             if held:
                 holders.append(repo)
         if holders:
             return holders
         if not getattr(config, "explicit_state", False):
-            seen = {repo["state_root"] for repo in own_entries}
+            seen = {canonical_path_key(repo["state_root"]) for repo in own_entries}
             for repo in registered_repositories(config):
                 sr = repo.get("state_root")
-                if not isinstance(sr, str) or not sr or sr in seen:
+                if not isinstance(sr, str) or not sr:
                     continue
-                seen.add(sr)
+                key = canonical_path_key(sr)
+                if key in seen:
+                    continue
+                seen.add(key)
                 if _store_holds_route_if_readable(Path(sr), route_id):
                     holders.append(repo)
             if holders:
                 return holders
 
-    own_roots = {str(config.state_root)}
+    own_roots = {canonical_path_key(config.state_root)}
     cwd = payload.get("cwd")
     if isinstance(cwd, str) and cwd.strip() and Path(cwd).is_dir() and not getattr(config, "explicit_state", False):
         try:
-            own_roots.add(str(load_config(None, project=Path(cwd), include_user_config=False).state_root))
+            own_roots.add(canonical_path_key(load_config(None, project=Path(cwd), include_user_config=False).state_root))
         except Exception:
             pass
     out: list[dict] = []
     for repo in own_entries:
         sr = repo["state_root"]
-        if sr not in own_roots:
+        key = canonical_path_key(sr)
+        if key not in own_roots:
             continue
-        is_ok = readable_states.get(sr)
+        is_ok = readable_states.get(key)
         if is_ok is None:
             is_ok = _readable(sr)
         if is_ok:
@@ -649,12 +677,14 @@ def _record_claude_agent_events(
         # Without a route token, an event goes to every store that saw this agent start.
         entries = _own_repository_entries(config, payload)
         if not getattr(config, "explicit_state", False):
-            seen = {entry["state_root"] for entry in entries}
+            seen = {canonical_path_key(entry["state_root"]) for entry in entries}
             for item in registered_repositories(config):
                 sr = item.get("state_root")
-                if isinstance(sr, str) and sr and sr not in seen:
-                    seen.add(sr)
-                    entries.append(item)
+                if isinstance(sr, str) and sr:
+                    key = canonical_path_key(sr)
+                    if key not in seen:
+                        seen.add(key)
+                        entries.append(item)
         for repo in entries:
             cr, sr = Path(repo["capture_root"]), Path(repo["state_root"])
             if _claude_agent_launched(sr, agent_id):
@@ -1533,12 +1563,46 @@ def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[s
     return {}
 
 
+def _ps_quote(text: str) -> str:
+    """Quote one PowerShell argument literal, escaping control chars and curly quotes safely."""
+    if not any(ord(ch) < 32 or ord(ch) == 0x7F or ch in _PS_CURLY_QUOTES for ch in text):
+        return "'" + text.replace("'", "''") + "'"
+    parts: list[str] = []
+    for ch in text:
+        code = ord(ch)
+        if code < 32 or code == 0x7F or ch in _PS_CURLY_QUOTES:
+            parts.append(f"$([char]0x{code:04x})")
+        elif ch == "`":
+            parts.append("``")
+        elif ch == '"':
+            parts.append('`"')
+        elif ch == "$":
+            parts.append("`$")
+        else:
+            parts.append(ch)
+    return '"' + "".join(parts) + '"'
+
+
 def _finished_command(route: dict, project: Path, state_root: Path) -> str:
     journal = _observation_root(project, _resolve_howhard_root(project, state_root))
-    store = " --state-dir " + shell_quote(str(journal)) if journal is not None else ""
     outcome = "<clean|loud|silent|interrupted>"
     decision = route.get("decision_id")
     mismatch = bool(route.get("model_mismatch"))
+    if is_windows():
+        store = " --state-dir " + _ps_quote(str(journal)) if journal is not None else ""
+        if decision and not route.get("host_affinity_applied") and not mismatch:
+            return f"howhard observe {_ps_quote(decision)} {outcome} --id <EXECUTION_ID> --json{store}"
+        cell = _ps_quote(launched_qualified_model(route) if mismatch else route["qualified_model"])
+        if route.get("effort") is not None:
+            cell += " " + _ps_quote(route["effort"])
+        close = f"agr close {_ps_quote(route['route_id'])}"
+        return (
+            f"howhard observe <TASK> {cell} {outcome} --native --id <EXECUTION_ID> "
+            f"--text-file <ORIGINAL_TASK_FILE> --project-context <ORIGINAL_CONTEXT_JSON> --json{store}; "
+            f"if ($LASTEXITCODE -eq 0) {{ {close} --obs <EXECUTION_ID> --state-dir {_ps_quote(str(state_root))} --json }}"
+        )
+
+    store = " --state-dir " + shell_quote(str(journal)) if journal is not None else ""
     if decision and not route.get("host_affinity_applied") and not mismatch:
         return f"howhard observe {shlex.quote(decision)} {outcome} --id <EXECUTION_ID> --json{store}"
 
@@ -1570,6 +1634,7 @@ def _stop_reminder(open_items: list[tuple[Path, Path, dict]], *, closing: str) -
         f"for finished work or cancel an abandoned route (never cancel a running worker or a route whose "
         f"decision you will re-plan; use agr plan --replaces instead):"
     ]
+    windows_shell = is_windows()
     for cr, sr, route in shown:
         rid = route["route_id"]
         if route.get("execution_mode") == "native":
@@ -1585,10 +1650,20 @@ def _stop_reminder(open_items: list[tuple[Path, Path, dict]], *, closing: str) -
         if route.get("model_mismatch"):
             state += f"; launched as {route['actual_model']}, not the planned model, so record raw native feedback"
         lines.append(f"- {rid} ({route.get('target_agent')}/{route.get('model')}, {route.get('execution_mode')}): {state}")
-        owner = shell_quote(str(cr))
-        cancel = shlex.join(["agr", "close", rid, "--status", "cancelled", "--state-dir"]) + " " + shell_quote(str(sr))
-        lines.append(f"    finished: (cd {owner} && {_finished_command(route, cr, sr)})")
-        lines.append(f"    abandoned or never launched: (cd {owner} && {cancel})")
+        if windows_shell:
+            owner = _ps_quote(str(cr))
+            cancel = f"agr close {_ps_quote(rid)} --status cancelled --state-dir {_ps_quote(str(sr))}"
+            lines.append(
+                f"    finished: Push-Location -LiteralPath {owner}; try {{ {_finished_command(route, cr, sr)} }} finally {{ Pop-Location }}"
+            )
+            lines.append(
+                f"    abandoned or never launched: Push-Location -LiteralPath {owner}; try {{ {cancel} }} finally {{ Pop-Location }}"
+            )
+        else:
+            owner = shell_quote(str(cr))
+            cancel = shlex.join(["agr", "close", rid, "--status", "cancelled", "--state-dir"]) + " " + shell_quote(str(sr))
+            lines.append(f"    finished: (cd {owner} && {_finished_command(route, cr, sr)})")
+            lines.append(f"    abandoned or never launched: (cd {owner} && {cancel})")
     if len(open_items) > _REMINDER_MAX_ROUTES:
         lines.append(
             f"- ...and {len(open_items) - _REMINDER_MAX_ROUTES} more open route(s); "

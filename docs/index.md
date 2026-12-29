@@ -47,6 +47,10 @@ skills
 - [Windows user-data roots and file security](file-security.md) — `%APPDATA%` vs
   `%LOCALAPPDATA%` roots, Win32 security descriptor checks, reparse-point refusal,
   and portable positional/traversal helpers.
+- [Windows native-agent trackers and session hooks](native-trackers-and-hooks.md) —
+  per-tracker Windows evidence sources, why unverified lock/handle observers stay
+  unknown instead of emitting `owner_gone`, reparse-point refusal, UTF-8 hook stdin,
+  and PowerShell Stop-reminder rendering.
 - [Evaluating routing and credit estimates](evaluation.md) — measure quota decisions,
   budget estimates, execution fidelity and total cost on genuine work.
 
@@ -61,6 +65,7 @@ usage-history
 file-locks
 process-liveness
 file-security
+native-trackers-and-hooks
 evaluation
 ```
 
