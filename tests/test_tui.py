@@ -2232,7 +2232,7 @@ async def test_credit_history_render_and_navigation(width):
         await settle(app, pilot)
         await pilot.press("?")
         assert "credit history" in str(app.screen.query_one("#show-body", Static).render())
-        await pilot.press("escape", "c")
+        await pilot.press("escape", "c", "enter")
         await settle(app, pilot)
         table = app.query_one("#credits", DataTable)
         lines = _drawn_lines(table)
@@ -2248,7 +2248,7 @@ async def test_credit_history_render_and_navigation(width):
         detail = str(app.query_one("#route-detail", Static).render())
         for term in ("default", "plus-20", "shared", "7d", "mini", "fast", "standard", "$100.00", "0.0%", "Web"):
             assert term in detail
-        await pilot.press("down", "enter")
+        await pilot.press("down", "d")
         assert "11-18" in str(app.screen.query_one("#show-body", Static).render())
         await pilot.press("escape", "a", *"claude", "enter")
         await settle(app, pilot)
@@ -2305,7 +2305,8 @@ def test_cli_tui_credit_reader_receives_clock_and_progress(monkeypatch):
 
     calls = []
 
-    def load(config, *, now, progress):
+    def load(config, *, now, progress, graph):
+        assert graph
         calls.append((config, now))
         progress(1, 1)
         return _credit_report()
@@ -2342,7 +2343,7 @@ async def test_credit_limits_login_plan_and_withdrawal():
         assert "5h ▲ higher" in drawn and "7d ▼ lower" in drawn and table.max_scroll_x == 0
         await pilot.press("c")
         await settle(app, pilot)
-        await pilot.press("l", "5", "h", "enter")
+        await pilot.press("l", "5", "h", "enter", "enter")
         await settle(app, pilot)
         assert app.query_one("#credits", DataTable).row_count == 1
         assert "12.5% of tokens" in str(app.query_one("#route-detail", Static).render())
@@ -2383,7 +2384,7 @@ async def test_credit_read_failure_empty_and_refresh_preserve_period():
         assert "No quota history" in str(detail.render())
         await pilot.press("r")
         await settle(app, pilot)
-        await pilot.press("down", "r")
+        await pilot.press("enter", "down", "r")
         await settle(app, pilot)
         assert "Updated measurement" in str(detail.render())
 
@@ -2424,6 +2425,15 @@ async def test_credit_alias_order_and_plan_scope():
         assert app.screen.query_one("#filter-options").option_count == 2
         await pilot.press("enter")
         await settle(app, pilot)
+        assert "window absent" in "\n".join(_screen_lines(app))
+        await pilot.press("left")
+        assert "gemini 7d" in _screen_lines(app)[0]
+        await pilot.press("left")
+        assert "plan changed" in "\n".join(_screen_lines(app))
+        await pilot.press("left")
+        assert "Gemini Models 7d" in _screen_lines(app)[0]
+        await pilot.press("end", "enter")
+        await settle(app, pilot)
         table = app.query_one("#credits", DataTable)
         assert table.row_count == 4
         lines = _drawn_lines(table)
@@ -2451,6 +2461,7 @@ async def test_credit_visible_ink_and_long_detail(view):
         await settle(app, pilot)
         await pilot.press("c")
         await settle(app, pilot)
+        await pilot.press("enter")
         if view == "detail":
             visible = "\n".join(_screen_lines(app))
             assert "$100.00" in visible and "2026-11-19T00" in visible
@@ -2462,7 +2473,7 @@ async def test_credit_visible_ink_and_long_detail(view):
             assert "2026-11-18T00" in "\n".join(_screen_lines(app))
             return
         if view == "modal":
-            await pilot.press("enter")
+            await pilot.press("d")
             await settle(app, pilot)
         else:
             table = app.query_one("#credits", DataTable)
@@ -2512,4 +2523,112 @@ async def test_credit_picker_ink_and_editing(monkeypatch, key, title):
                    for segment in line if "sample-01" in segment.text)
         _assert_credit_ink(app)
         await pilot.press("enter")
+        assert app.query_one("#credit-graph").display
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("width", [80, 120])
+async def test_credit_graph_weekly(width, tmp_path):
+    from agroute.token_ledger import scan_tokens
+    from agroute.usage_history import read_usage_history
+    from test_usage_history import at, work
+
+    router = Router(state_directory=tmp_path / "state")
+    for day, used in enumerate([0, 10, 25]):
+        router.usage_set("claude", weekly_used_pct=used, weekly_reset_at=at(10080), now=at(day * 1440 + 1439))
+        if day:
+            work(day * 1440 + 720, 10)
+    list(scan_tokens(router.config))
+
+    def load(progress):
+        return read_usage_history(router.config, progress=progress, graph=True)
+
+    app = build_app(_make_snapshot, credit_factory=load, refresh_interval=60)
+    async with app.run_test(size=(width, 24)) as pilot:
+        await settle(app, pilot)
+        await pilot.press("c")
+        await settle(app, pilot)
+        graph = "\n".join(_screen_lines(app))
+        assert "Remaining" in graph and "5h" not in graph
+        assert "$50.00" in graph and "$66.67" in graph and "15 pts" in graph
+        assert "Day $10.00" in graph and "12-01" in graph and "12-03" in graph
+        assert "Δ" in _screen_lines(app)[2] and "━" in graph
+        assert _screen_lines(app)[5].index("┄") == _screen_lines(app)[16].index("━")
+        assert _screen_lines(app)[3].index("•") < _screen_lines(app)[7].index("●")
+        assert "+50%" in graph and "-33%" in graph and "$0.42/h" in graph
+        assert "█" in graph and "─" in graph and "┄" in graph
+        _assert_credit_ink(app)
+        await pilot.press("left")
+        assert "2026-12-02" in "\n".join(_screen_lines(app))
+        await pilot.press("enter")
         assert app.query_one("#credits", DataTable).display
+        detail = str(app.query_one("#route-detail", Static).render())
+        assert "$80.00" in detail and "$90.00" in detail and "2026-12-02T23:59" in detail
+        await pilot.press("enter")
+        assert "2026-12-02" in "\n".join(_screen_lines(app))
+        await pilot.press("end")
+        assert "2026-12-03" in "\n".join(_screen_lines(app))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("width", [80, 120])
+async def test_credit_graph_reset_gaps(width, tmp_path):
+    from agroute.usage_history import read_usage_history
+    from test_usage_history import at
+
+    router = Router(state_directory=tmp_path / "state")
+    for day, used, reset in [(0, 15, 7), (1, 80, 7), (4, 90, 7), (7, 0, 14), (8, 30, 14), (9, 5, 16)]:
+        router.usage_set("claude", weekly_used_pct=used, weekly_reset_at=at(reset*1440), now=at(day*1440))
+
+    def load(progress):
+        return read_usage_history(router.config, progress=progress, graph=True)
+
+    app = build_app(_make_snapshot, credit_factory=load, refresh_interval=60)
+    async with app.run_test(size=(width, 24)) as pilot:
+        await settle(app, pilot)
+        await pilot.press("c")
+        await settle(app, pilot)
+        lines = _screen_lines(app)
+        assert "R" in lines[2] and "E" in lines[2]
+        assert "95% left" in lines[20] and "No measured rate" in lines[21]
+        assert "100%" in lines[3] and "0%" in lines[10]
+        assert "─" in "".join(lines[3:11])
+        assert all(line[width//3] == " " for line in lines[3:11])
+        await pilot.press("left", "left")
+        assert "100% left" in "\n".join(_screen_lines(app))
+        await pilot.press("left")
+        assert "10% left" in "\n".join(_screen_lines(app))
+        await pilot.press("enter")
+        assert "2026-12-05" in "\n".join(_screen_lines(app))
+        await pilot.press("enter")
+        assert "10% left" in "\n".join(_screen_lines(app))
+
+
+@pytest.mark.asyncio
+async def test_credit_graph_volume_and_speed(tmp_path):
+    from agroute.token_ledger import scan_tokens
+    from agroute.usage_history import read_usage_history
+    from test_usage_history import at, work
+
+    router = Router(state_directory=tmp_path / "state")
+    for day, used in enumerate([0, 10, 30, 45]):
+        router.usage_set("claude", weekly_used_pct=used, weekly_reset_at=at(10080), now=at(day * 1440 + 1439))
+        if day:
+            work(day * 1440 + 720, 20 if day == 2 else 10, speed="fast" if day == 3 else "standard")
+    list(scan_tokens(router.config))
+
+    def load(progress):
+        return read_usage_history(router.config, progress=progress, graph=True)
+
+    app = build_app(_make_snapshot, credit_factory=load, refresh_interval=60)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await settle(app, pilot)
+        await pilot.press("c")
+        await settle(app, pilot)
+        lines = _screen_lines(app)
+        assert "Δ" not in lines[2] and "Other models" in lines[22]
+        assert "15.00 pts/$10" in lines[21]
+        await pilot.press("left")
+        lines = _screen_lines(app)
+        assert "Day $20.00" in lines[21] and "10.00 pts/$10" in lines[21]
+        assert "Ceiling $100.00" in lines[20]

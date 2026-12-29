@@ -933,7 +933,7 @@ def main(argv=None):
             code = tui.run(
                 snapshot_now,
                 token_config=router.config,
-                credit_factory=lambda progress: read_usage_history(router.config, now=args.now, progress=progress),
+                credit_factory=lambda progress: read_usage_history(router.config, now=args.now, progress=progress, graph=True),
                 history_factory=lambda: router_now().snapshot(all_repos=not args.current_repo, now=args.now, limit=None),
                 detail_loader=lambda row: router_now().show_route(
                     row["route_id"], all_repos=not args.current_repo, now=args.now
