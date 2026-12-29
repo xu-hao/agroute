@@ -1161,18 +1161,24 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
                     launched = None
                     if supervisor is not None:
                         supervisor.output = child_stdout
-                        launched = launch_process(
-                            channel.argv, cwd=cwd, stdin=subprocess.PIPE,
-                            stdout=subprocess.PIPE, stderr=child_stderr,
-                        )
-                        proc = launched.proc
+                        if sys.platform == "win32":
+                            launched = launch_process(
+                                channel.argv, cwd=cwd, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=child_stderr,
+                            )
+                            proc = launched.proc
+                        else:
+                            proc = subprocess.Popen(channel.argv, cwd=cwd, stdin=subprocess.PIPE,
+                                                    stdout=subprocess.PIPE, stderr=child_stderr)
                         supervisor.proc = proc
-                        files.callback(lambda: launched.terminate_tree() if launched is not None and proc.poll() is None else None)
                     else:
-                        launched = launch_process(
-                            command, cwd=cwd, stdin=stdin, stdout=child_stdout, stderr=child_stderr,
-                        )
-                        proc = launched.proc
+                        if sys.platform == "win32":
+                            launched = launch_process(
+                                command, cwd=cwd, stdin=stdin, stdout=child_stdout, stderr=child_stderr,
+                            )
+                            proc = launched.proc
+                        else:
+                            proc = subprocess.Popen(command, cwd=cwd, stdin=stdin, stdout=child_stdout, stderr=child_stderr)
                 except OSError as exc:
                     raise AgRouteError(f"exec: failed to launch {command[0]!r}: {exc}") from exc
                 started = time.monotonic()
