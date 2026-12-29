@@ -52,7 +52,11 @@ routing overrides. A later price correction can revise the whole history.
 Read [quota history](quota-history.md) in measurement order, including both
 ends of compressed runs. Keep agent, login, pool and window separate. Follow
 reported and effective plans, preserving unstated fields and treating known
-aliases alike. Plan changes split the account's active periods. A changed
+aliases alike. Only the start of a compressed run supplies plan evidence.
+For example, if a 10% Plus reading at minute 0 repeats at minute 10 with
+no plan stated, a Pro report at minute 5 still applies at minute 10.
+Compression cannot tell us whether the later reading restated Plus.
+Plan changes split the account's active periods. A changed
 window length, a reported absence or a clear closes the affected series.
 Only an explicit removal counts as an absence. Partial reports are silent.
 
@@ -73,6 +77,8 @@ a slice covering minutes 0 and 1 rules out the first reading. USD 250 at
 minute 11 then corresponds to 50 points, again USD 500 per window.
 
 For a named pool the agent's pool resolver matches models to observed tiers.
+Matching ignores case and preserves punctuation, so `GPT-6.1-Sol` and
+`GPT-6-1-Sol` remain distinct.
 A tier supplies evidence only within one observed span on the same agent,
 login, reported and effective plan, and window. Its first and last readings
 must bracket the token slice. For example, a Codex Sol response worth

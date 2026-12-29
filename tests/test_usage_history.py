@@ -168,10 +168,7 @@ def test_shared_and_tier_windows(router, capsys):
         ("shared", "session_5h"): 80, ("shared", "weekly_7d"): 80, ("opus", "weekly_7d"): 50}
 
 
-@pytest.mark.parametrize("scenario", ["future", "new plan", "overlap"])
-def test_codex_current_card_uses_all_categories_and_coalesced_endpoint(router, capsys, scenario):
-    for minute, pct in [(0, 10), (15, 60), (20, 60)]:
-        router.usage_set("codex", session_used_pct=pct, now=at(minute))
+def scan_sol_response(router):
     path = Path(os.environ["CODEX_HOME"]) / "sessions" / "a.jsonl"
     path.parent.mkdir(parents=True, exist_ok=True)
     turns = [
@@ -182,6 +179,44 @@ def test_codex_current_card_uses_all_categories_and_coalesced_endpoint(router, c
     ]
     path.write_text("".join(json.dumps(event) + "\n" for event in turns))
     list(scan_tokens(router.config))
+
+
+def test_native_dotted_pool(router, capsys):
+    for minute, pct in [(5, 10), (20, 60)]:
+        primary = {"usedPercent": pct, "windowDurationMins": 300}
+        limits = {"codex": {"primary": primary},
+                  "a": {"normalModelSlug": "GPT-6.1-Sol", "primary": primary},
+                  "b": {"normalModelSlug": "GPT-6-1-Sol", "primary": primary}}
+        router.usage_ingest("codex", json.dumps({"id": 2, "result": {
+            "rateLimits": limits["codex"], "rateLimitsByLimitId": limits}}), now=at(minute))
+    scan_sol_response(router)
+    rows = history(router, capsys)["periods"]
+    assert {r["pool"]: r["credit_usd"] for r in rows} == {
+        "GPT-6.1-Sol": pytest.approx(12.1), "GPT-6-1-Sol": None, "shared": None}
+
+
+def test_compressed_run_with_plan_update(tmp_path, capsys):
+    config = tmp_path / "agroute.toml"
+    config.write_text('[agents.codex]\nplan = "plus"\n')
+    router = Router(config, state_directory=tmp_path / "state")
+    primary = {"used_percent": 10}
+    for minute, limits in [(0, {"plan_type": "plus", "primary": primary}),
+                           (5, {"plan_type": "pro", "cooldown_until": at(6)}), (10, {"primary": primary}),
+                           (20, {"primary": {"used_percent": 60}})]:
+        router.usage_ingest("codex", json.dumps({"rate_limits": limits}), now=at(minute))
+    report = history(router, capsys)
+    assert [(e["event"], e["at"]) for e in report["events"]] == [("plan changed", at(5))]
+    latest, previous = report["periods"]
+    assert (latest["plan_reported"], latest["plan_used"], latest["start"], latest["used_points"]) == (
+        "pro", "plus-20", at(10), 50)
+    assert previous["plan_reported"] == "plus"
+
+
+@pytest.mark.parametrize("scenario", ["future", "new plan", "overlap"])
+def test_codex_current_card_uses_all_categories_and_coalesced_endpoint(router, capsys, scenario):
+    for minute, pct in [(0, 10), (15, 60), (20, 60)]:
+        router.usage_set("codex", session_used_pct=pct, now=at(minute))
+    scan_sol_response(router)
     row, = history(router, capsys)["periods"]
     assert row["end"] == at(20)
     assert row["credit_usd"] == pytest.approx(12.1)

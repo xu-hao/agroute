@@ -6,7 +6,6 @@ from dataclasses import dataclass
 from datetime import timedelta
 from fractions import Fraction
 import math
-import re
 from statistics import median
 
 from .adapters import get_adapter
@@ -47,8 +46,12 @@ def _observations(rows):
     # Backfill can put other readings inside a run compressed by the live writer.
     observations = []
     for row in rows:
-        for at in dict.fromkeys((row["first_measured_at"], row["last_measured_at"])):
-            observations.append((parse_timestamp(at), row))
+        first, last = row["first_measured_at"], row["last_measured_at"]
+        observations.append((parse_timestamp(first), row))
+        if last != first:
+            # Compression can extend a counter without restating the plan.
+            # Retain any intervening account update at the second endpoint.
+            observations.append((parse_timestamp(last), dict(row, plan_reported=None, plan_used=None)))
     return sorted(observations, key=lambda pair: pair[0])
 
 
@@ -131,10 +134,6 @@ def _price(row, now, snapshot):
     return credit if math.isfinite(credit) and credit > 0 else None
 
 
-def _slug(pool):
-    return re.sub("[^a-z0-9_-]+", "-", pool.lower()).strip("-_")
-
-
 def _load(config, account, now, snapshot, since, until):
     agent, login = account
     status, rows = read_token_snapshot(
@@ -153,7 +152,7 @@ def _interval(period, rows, start, end, pools):
     # Starts are ordered, but responses in different slices of one bucket can interleave.
     left = bisect_left(rows, start - timedelta(minutes=10), key=lambda r: r["start"])
     right = bisect_right(rows, end, key=lambda r: r["start"])
-    slug = _slug(period["pool"])
+    slug = period["pool"].lower()
     # Tier periods for each name are disjoint and ordered by first observation.
     # Only count a tier when its observations bracket this response slice.
     suffix = "-5h" if period["window"] == "session_5h" else "-weekly"
@@ -318,7 +317,7 @@ def read_usage_history(config, *, agent=None, window=None, now=None, progress=No
         since, until = bounds.get(account, (p["first"], p["last"]))
         bounds[account] = min(since, p["first"]), max(until, p["last"])
         if p["pool"] != "shared":
-            pools[scope(p)][_slug(p["pool"])].append((p["first"], p["last"]))
+            pools[scope(p)][p["pool"].lower()].append((p["first"], p["last"]))
     results = []
     baselines = defaultdict(list)
     for p in periods:
