@@ -1308,8 +1308,11 @@ def exec_meta_alive(meta: dict | None) -> bool:
     return isinstance(proc, dict) and is_process_alive(proc)
 
 
-def _other_runtime(state_root: Path, route_id: str, meta: dict, socket_path: Path | None) -> str | None:
+def _other_runtime(state_root: Path, route_id: str, meta: dict, socket_path: Path | None, *, is_win32: bool | None = None) -> str | None:
     """The `XDG_RUNTIME_DIR` with which a live `agr exec` serves another socket than `socket_path`, or `None`."""
+    win32 = (sys.platform == "win32") if is_win32 is None else is_win32
+    if win32 or not hasattr(os, "geteuid"):
+        return None
     stored, process = meta.get("socket"), meta.get("exec_process")
     if not isinstance(stored, str) or not isinstance(process, dict):
         return None
@@ -1469,6 +1472,7 @@ def deliver(config, target: dict, op: str, message: str | None, *, exec_command:
                 **popen_kwargs,
             )
             child = launched.proc
+            launched.close_job()
         child.stdin.write(message.encode("utf-8"))
         child.stdin.close()
         start_deadline = time.monotonic() + wait_s

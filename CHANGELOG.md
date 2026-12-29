@@ -2,6 +2,23 @@
 
 ## Unreleased
 
+- **End-to-end native Windows packaging, PowerShell workflow verification, and documentation (#444).**
+  Added the `Operating System :: Microsoft :: Windows` classifier to `pyproject.toml`, made
+  `scripts/verify-wheel.py` portable on native Windows (`Scripts\python.exe` /
+  `Scripts\agr.exe`, isolated `USERPROFILE`/`APPDATA`/`LOCALAPPDATA`/`TEMP`, `.cmd` provider
+  shims, and deterministic SQLite connection closure without weakening POSIX archive checks),
+  and added offline plugin manifest, marketplace, skill, and portable-hook validation to
+  `scripts/check-plugins.py` (`--offline`, wired into both `scripts/check` on Linux and the
+  `windows-latest` CI job, with Windows `.cmd`/`.bat` support for native validator calls).
+  Added `scripts/e2e-win32-installed.ps1` and `tests/test_win32_e2e_and_packaging.py` to
+  exercise the installed `agr.exe` wheel end-to-end in isolated state across `agr usage`,
+  `candidates`, `plan`, `exec`, `send` (live Win32 Named Pipe and detached `--resume`),
+  `close` (with supported `howhard` observation receipts), `list`, `show`, and all session
+  hooks on `windows-latest` alongside Sphinx `-W` builds. Fixed Windows `.exe`/`.cmd`/`.bat`
+  adapter recognition and `SIGINT`/Job Object handle cleanup in `routes.py` and guarded
+  POSIX-only `XDG_RUNTIME_DIR` fallback in `exec_channel.py`. Updated `README.md`,
+  `docs/quickstart.md`, `docs/contributing.md`, `docs/skills.md`, and `docs/reference.md`
+  with Windows PowerShell install instructions, verification evidence, and supported limits.
 - Support `agr exec`, `agr send`, `agr interrupt`, and `--resume` on native Windows using `process_launch.launch_process`, Win32 pipe readiness (`PeekNamedPipe`), and a private owner-verified Named Pipe control endpoint.
 - **Windows native-agent trackers and session hook handling (#443).**
   `AgyNativeTracker`, `ClaudeNativeTracker`, and `CodexNativeTracker` now run

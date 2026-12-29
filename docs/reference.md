@@ -3480,3 +3480,52 @@ route's `decision_id`, otherwise the one linked with `--obs`.
 This applies to receipt-matched and `--obs`-linked observations alike. The filled value
 exists only while calibrating, and `agr` never writes to `howhard`'s files. Cancelled routes
 contribute no close credit.
+
+(native-windows-support)=
+## Native Windows support and limits
+
+`agroute` (`agr`) runs natively on Windows (`sys.platform == "win32"`, Windows PowerShell 5.1
+and PowerShell 7+ / Windows Terminal, without WSL) using Python stdlib `ctypes` for all
+Win32 OS primitives, while preserving Linux and macOS behavior unchanged.
+
+### Verified Windows architecture and evidence
+
+Every OS-sensitive seam has both an injectable test boundary exercised on Linux and native
+Win32 behavioral verification on GitHub Actions `windows-latest` (Python 3.11 and 3.12):
+
+| Subsystem | Native Windows implementation | Canonical technical doc |
+| --- | --- | --- |
+| Process file locks | `LockFileEx` / `UnlockFileEx` on the 1-byte sentinel at `0x40000000`, keeping concurrent `64 KiB` probe-record reads unblocked | [Cross-platform file locks](file-locks.md) |
+| Process identity & liveness | `OpenProcess` (`PROCESS_QUERY_LIMITED_INFORMATION`), `GetProcessTimes`, `CreateToolhelp32Snapshot`, `QueryFullProcessImageNameW`, bias-adjusted kernel boot time, and monotonic parent creation-time guards | [Cross-platform process identity and liveness](process-liveness.md) |
+| User-data roots & security | `%APPDATA%\agroute` (config/approvals) and `%LOCALAPPDATA%\agroute` (shared spool), Win32 `GetSecurityInfo` / owner-only DACL hardening, reparse-point & non-disk handle refusal, and portable SQLite sidecar reads | [Windows user-data roots and file security](file-security.md) |
+| Provider CLI launch & probes | `PATH`/`PATHEXT` resolution without implicit CWD lookup or `.ps1` auto-launch, npm `.cmd` unwrapping to `node.exe`, fail-closed `cmd.exe /d /v:off /s /c` quoting, and Win32 Job Object teardown | [Cross-platform provider CLI launch and probe supervision](process-launch.md) |
+| `agr exec`, `send`, `interrupt`, `--resume` | `PeekNamedPipe` stdin readiness, owner-verified private Named Pipe (`\\.\pipe\agroute-<hash>-<route_id>`) with `O:<sid>D:P(A;;GA;;;<sid>)` SDDL, Job Object worker containment, and `DETACHED_PROCESS` resume | [Win32 `agr exec` workers and control channel](win32_exec_channel.md) |
+| Native-agent trackers & hooks | Read-only SQLite/JSON/transcript inspection with NTFS junction refusal, drive-case/`\\?\` path normalization, UTF-8 hook `stdin`, LF-only `CLAUDE_ENV_FILE`, and PowerShell 5.1/`pwsh`-safe Stop reminders | [Windows native-agent trackers and session hooks](native-trackers-and-hooks.md) |
+| Installed wheel, plugins & PowerShell E2E | Clean wheel build & install (`Scripts\agr.exe`), offline plugin manifest/hook validation (`scripts/check-plugins.py --offline`), isolated PowerShell E2E (`scripts/e2e-win32-installed.ps1`), and Sphinx `-W` docs build | [Contributor workflow](contributing.md) |
+
+### Supported limits on native Windows
+
+- **Read-only native lock and handle observers stay `unknown`.** Native Windows exposes no
+  unprivileged equivalent of Linux `/proc/locks` or `/proc/<pid>/fd`, and live provider
+  Windows lock byte ranges and sharing modes are not assumed. Active Antigravity rows,
+  active Claude subagents without a finish record, and non-archived open Codex turns stay
+  `unknown` / `started` rather than emitting false `owner_gone` verdicts; explicit kills,
+  completions, archives, `agr hook`, and `session-end` still close or transition routes.
+- **Non-npm `.cmd`/`.bat` shims.** Standard npm shims unwrap directly to `node.exe` and pass
+  full arguments via `CreateProcessW` (up to `32,767` chars). Arbitrary `.cmd`/`.bat` shims
+  run via `cmd.exe /d /v:off /s /c` and fail closed on arguments containing `\x00`, `\r`,
+  `\n`, `"`, `%`, `!`, or command lines over `8,191` chars; use native `.exe` binaries,
+  npm shims, or stdin/channel delivery for arbitrary prompt text.
+- **Plugin hooks require `agr.exe` on `PATH`.** `hooks.json` and `hooks/hooks.json` invoke
+  bare `agr hook ...` without shell wrappers so one manifest set works across Linux, macOS,
+  and Windows.
+- **`CLAUDE_ENV_FILE` uses POSIX Bash syntax with LF endings.** Claude Code sources
+  `CLAUDE_ENV_FILE` through Bash on Windows, so `agr hook session-start` always writes
+  `export` lines with `LF` (`\n`) rather than `CRLF`.
+- **FAT32 zero inodes.** On filesystems reporting `st_dev == 0` and `st_ino == 0`,
+  `ClaudeNativeTracker` disables inode-keyed route-token caching so distinct transcripts
+  never collide.
+- **Sdist executable bits built on Windows.** NTFS does not store POSIX `+x` bits on
+  non-executable script files (`scripts/check`, `scripts/migrate-routes.py`), so source
+  distributions built on Windows record `0644` for those entries; release source archives
+  built on Linux keep `0755`, enforced strictly by `scripts/verify-wheel.py` on POSIX.
