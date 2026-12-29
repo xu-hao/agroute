@@ -2386,3 +2386,94 @@ async def test_credit_read_failure_empty_and_refresh_preserve_period():
         await pilot.press("down", "r")
         await settle(app, pilot)
         assert "Updated measurement" in str(detail.render())
+
+
+def _screen_lines(app):
+    return ["".join(seg.text for seg in strip) for strip in app.screen._compositor.render_strips()]
+
+
+@pytest.mark.asyncio
+async def test_credit_alias_order_and_plan_scope():
+    report = _credit_report()
+    weekly, old = report["periods"][:2]
+    gemini = dict(weekly, agent="agy", pool="gemini")
+    previous = dict(old, agent="agy", pool="Gemini Models")
+    withdrawal = dict(report["events"][0], agent="agy", login=None, pool="Gemini Models",
+                      at="2026-11-21T00:00:00Z")
+    plan = dict(withdrawal, agent="codex", pool=None, window=None, event="plan changed", login="other")
+    report["periods"] = [previous, old, dict(gemini, pool="3p"), weekly, gemini]
+    report["events"] = [withdrawal, plan, dict(plan, agent="agy", login=None, at="2026-11-19T12:00:00Z")]
+    snap = _make_snapshot()
+    snap["agents"]["codex"]["effective_plan"] = "plus-20"
+    app = build_app(lambda: snap, credit_factory=lambda progress: report, refresh_interval=60)
+    async with app.run_test(size=(80, 30)) as pilot:
+        await settle(app, pilot)
+        await pilot.press("u")
+        await settle(app, pilot)
+        assert "7d ▼ lower" in "\n".join(_screen_lines(app))
+        report["events"].append(dict(plan, login=None, at="2026-11-19T12:00:00Z"))
+        await pilot.press("r")
+        await settle(app, pilot)
+        assert "7d ▼ lower" in "\n".join(_screen_lines(app))
+        report["events"].append(dict(plan, login=None))
+        await pilot.press("r")
+        await settle(app, pilot)
+        assert "7d ▼ lower" not in "\n".join(_screen_lines(app))
+        await pilot.press("c", "a", *"agy", "enter", "l", *"gemini")
+        await settle(app, pilot)
+        assert app.screen.query_one("#filter-options").option_count == 2
+        await pilot.press("enter")
+        await settle(app, pilot)
+        table = app.query_one("#credits", DataTable)
+        assert table.row_count == 4
+        lines = _drawn_lines(table)
+        assert "window absent" in lines[1] and "11-19" in lines[2]
+        assert "plan changed" in lines[3] and "11-18" in lines[4]
+        await pilot.press("down")
+        assert "gemini 7d" in "\n".join(_screen_lines(app))
+        await pilot.press("down", "down")
+        assert "Gemini Models 7d" in "\n".join(_screen_lines(app))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("view", ["detail", "table", "modal"])
+async def test_credit_visible_ink_and_long_detail(view):
+    from agroute.usage_history import _CAVEATS
+
+    report = _credit_report()
+    report["caveats"] = list(_CAVEATS)
+    period = report["periods"][0]
+    period.update(reason="The measured local work is below the earlier range for this mix of models.",
+                  mix=[dict(period["mix"][0], model=f"long-model-name-{n}", share_pct=10) for n in range(10)])
+    report["periods"] += [dict(period, end=f"2026-10-{day:02}T00:00:00Z") for day in range(1, 21)]
+    app = build_app(_make_snapshot, credit_factory=lambda progress: report, refresh_interval=60)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await settle(app, pilot)
+        await pilot.press("c")
+        await settle(app, pilot)
+        if view == "detail":
+            visible = "\n".join(_screen_lines(app))
+            assert "$100.00" in visible and "2026-11-19T00" in visible
+            await pilot.press(*(["right"] * 20))
+            await settle(app, pilot)
+            visible = "\n".join(_screen_lines(app))
+            assert "tokens had no price" in visible and "change the estimate" in visible
+            await pilot.press("down")
+            assert "2026-11-18T00" in "\n".join(_screen_lines(app))
+            return
+        if view == "modal":
+            await pilot.press("enter")
+            await settle(app, pilot)
+        else:
+            table = app.query_one("#credits", DataTable)
+            assert table.max_scroll_y > 0 and table.show_vertical_scrollbar
+            assert "scroll explanation" in _screen_lines(app)[-1]
+            assert any(segment.style.underline for line in app.screen._compositor.render_strips()
+                       for segment in line if "lower" in segment.text)
+        assert "lower" in "\n".join(_screen_lines(app))
+        for line in app.screen._compositor.render_strips():
+            for segment in line:
+                if segment.style and segment.text:
+                    assert segment.style.bgcolor.name == "#ffffff", segment
+                    if segment.text.strip():
+                        assert segment.style.color.name == "#000000", segment

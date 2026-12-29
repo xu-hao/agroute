@@ -1557,6 +1557,12 @@ def _credit_limit(row):
     return f"{row['pool'] or 'all'} {_CREDIT_WINDOWS[row['window']]}"
 
 
+def _credit_limit_key(row):
+    from .quota_history import pool_identity
+
+    return f"{pool_identity(row['agent'], row['pool'])} {_CREDIT_WINDOWS[row['window']]}"
+
+
 def _credit_change(row):
     if "event" in row:
         return f"! {row['event']}"
@@ -1962,15 +1968,39 @@ def build_app(
             *DataTable.BINDINGS[1:],
         ]
 
+    class CreditTable(QuotaTable):
+        BINDINGS = [
+            Binding("left", "detail(-1)", show=False),
+            Binding("right", "detail(1)", show=False),
+        ]
+
+        def action_detail(self, direction: int):
+            self.screen.query_one("#detail-pane").scroll_relative(y=direction, animate=False)
+
     class RouterApp(App):
         TITLE = "AGRoute"
         CSS = frame.CSS + """
+        #credits:focus, #credits:focus > .datatable--header { background-tint: transparent; }
+        #credits > .datatable--header-hover, #credits > .datatable--header-cursor,
         #credits > .datatable--header, #credits > .datatable--cursor, #credits > .datatable--hover {
             background: #ffffff; color: #000000; text-style: bold underline; }
         #credits, .credit-view #route-subject, .credit-view #route-detail,
         .credit-view #route-status, .credit-view #route-rule { background: #ffffff; color: #000000; }
         #routes, #quotas, #credits { min-height: 4; height: 1fr; }
+        #detail-pane { height: 8; overflow: hidden hidden; }
         #route-detail { height: 8; }
+        .credit-view #route-detail { height: auto; }
+        .credit-view #detail-pane { overflow-y: auto; }
+        .credit-view Footer, #credit-keys { display: none; }
+        .credit-view #credit-keys { display: block; height: 1; background: white; color: black; }
+        .credit-view, .credit-view #detail-pane, .credit-view #show, .credit-view #show-title,
+        .credit-view #show-scroll, .credit-view #show-body, .credit-view #show-keys {
+            background: white; color: black; }
+        .credit-view #show { border: double black; }
+        #credits, .credit-view #detail-pane, .credit-view #show-scroll {
+            scrollbar-color: black; scrollbar-color-hover: black; scrollbar-color-active: black;
+            scrollbar-background: white; scrollbar-background-hover: white; scrollbar-background-active: white; }
+
         #filter-picker { width: 76%; max-width: 96; height: 70%; max-height: 24;
                          padding: 0 1; background: #ffffff; color: #111111;
                          border: double #111111; }
@@ -2048,20 +2078,23 @@ def build_app(
                 )
                 yield RouteTable(id="routes", cursor_type="row")
                 yield QuotaTable(id="quotas", cursor_type="row")
-                yield QuotaTable(id="credits", cursor_type="row")
+                yield CreditTable(id="credits", cursor_type="row")
                 yield Static("", markup=False, classes="detail-rule", id="route-rule")
-                yield Static(
-                    "loading AGRoute …",
-                    markup=False,
-                    classes="detail",
-                    id="route-detail",
-                )
+                with VerticalScroll(id="detail-pane", can_focus=False):
+                    yield Static(
+                        "loading AGRoute …",
+                        markup=False,
+                        classes="detail",
+                        id="route-detail",
+                    )
                 yield Static(
                     "reading routes …",
                     markup=False,
                     classes="status",
                     id="route-status",
                 )
+                yield Static(" ←/→ scroll explanation · ↑/↓ period · Enter details · ? keys · q quit",
+                             id="credit-keys")
             yield Footer()
 
         def _main_widget(
@@ -2597,8 +2630,11 @@ def build_app(
             if self._view == "credits":
                 self._stop_detail_timer()
                 credit = self._selected_credit()
-                detail_widget.update(_credit_detail(credit, self._credit_caveats) if credit else
-                                     self._credit_status or "No quota history available for this selection.")
+                body = (_credit_detail(credit, self._credit_caveats) if credit else
+                        self._credit_status or "No quota history available for this selection.")
+                if body != detail_widget.content:
+                    detail_widget.update(body)
+                    detail_widget.parent.scroll_home(animate=False)
                 return
             if self._view == "quotas":
                 self._stop_detail_timer()
@@ -2712,7 +2748,7 @@ def build_app(
             selected = self._selected_credit()
             rows = [row for row in self._credit_rows if not self._agent_filter or row["agent"] == self._agent_filter]
             if self._limit_filter:
-                rows = [row for row in rows if _credit_limit(row) == self._limit_filter or row["pool"] is None]
+                rows = [row for row in rows if _credit_limit_key(row) == self._limit_filter or row["pool"] is None]
             self._visible_credits = rows
             columns, cells = _credit_table(rows, _table_width(table, len(rows)))
             table.clear()
@@ -2721,8 +2757,10 @@ def build_app(
                 table.add_row(*values)
             if selected is not None:
                 for index, row in enumerate(rows):
+                    if _credit_limit_key(row) != _credit_limit_key(selected):
+                        continue
                     if all(row.get(k) == selected.get(k) for k in (
-                        "agent", "login", "plan_used", "plan_reported", "pool", "window", "start", "at", "event"
+                        "agent", "login", "plan_used", "plan_reported", "start", "at", "event"
                     )):
                         table.move_cursor(row=index)
                         break
@@ -2737,8 +2775,11 @@ def build_app(
         def action_credit_limit(self):
             if self._view != "credits":
                 return
-            limits = sorted({_credit_limit(row) for row in self._credit_rows if row["pool"]
-                             and (not self._agent_filter or row["agent"] == self._agent_filter)})
+            limits = {}
+            for row in self._credit_rows:
+                if row["pool"] and (not self._agent_filter or row["agent"] == self._agent_filter):
+                    limits.setdefault(_credit_limit_key(row), set()).add(_credit_limit(row))
+            choices = [(key, " / ".join(sorted(labels))) for key, labels in sorted(limits.items())]
 
             def apply(result):
                 if result:
@@ -2746,7 +2787,7 @@ def build_app(
                     self._render_credits()
                     self._update_subject_and_status(self._snapshot or {})
 
-            self.push_screen(FilterPicker("Pool and window", "All limits", [(k, k) for k in limits],
+            self.push_screen(FilterPicker("Pool and window", "All limits", choices,
                                           self._limit_filter), apply)
 
         def action_credit_history(self):
@@ -2758,6 +2799,7 @@ def build_app(
         def _switch_view(self, view):
             if not self.is_running or len(self.screen_stack) > 1:
                 return
+            self.query_one("#detail-pane").scroll_home(animate=False)
             self.screen.set_class(view == "credits", "credit-view")
             self._view = view
             for name in ("routes", "quotas", "credits"):
@@ -2807,7 +2849,9 @@ def build_app(
         ) -> None:
             if event.data_table.id == "credits":
                 if credit := self._selected_credit():
-                    self.push_screen(Show("Credit history", _credit_detail(credit, self._credit_caveats), wide=True))
+                    modal = Show("Credit history", _credit_detail(credit, self._credit_caveats), wide=True)
+                    modal.add_class("credit-view")
+                    self.push_screen(modal)
                 return
             if event.data_table.id == "quotas":
                 if self._snapshot is not None:

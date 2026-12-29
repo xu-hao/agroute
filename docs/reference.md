@@ -2372,7 +2372,8 @@ and target directory) that correct it (`--status done` if the route actually ran
   - **Credit history (`c`).** The table shows the local [work per subscription
     window](usage-history.md) from `agr usage history`, newest first. Open `a` to
     choose an agent and `l` to choose a pool and window. Account-wide plan changes
-    remain visible across window filters. Move with the arrow keys and press
+    remain visible across window filters. Use ↑/↓ to select a row and ←/→
+    to scroll its explanation. Press
     `Enter` for the full explanation, including login, plan, time span, price
     range, model mix and missing prices. `USED` is the change in percentage
     points during the measurement. `FULL` estimates the list price of a full
