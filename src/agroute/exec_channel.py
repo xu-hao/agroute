@@ -406,7 +406,8 @@ class CodexChannel(WorkerChannel):
         self.failed = False
         self.last_status: str | None = None
         self.last_message: str | None = None
-        self.usage: dict[str, dict] = {}
+        self.usage: dict[str, dict[str, int]] = {}
+        self.usage_totals: dict[str, int] = {}
 
     @classmethod
     def build(cls, argv: list[str], *, resume_session: str | None = None):
@@ -595,9 +596,7 @@ class CodexChannel(WorkerChannel):
             return self._out({"type": "turn.failed",
                               "error": {"message": message or f"turn {self.last_status}"}})
         if method == "thread/tokenUsage/updated":
-            last = (params.get("tokenUsage") or {}).get("last")
-            if isinstance(last, dict) and isinstance(params.get("turnId"), str):
-                self.usage[params["turnId"]] = last
+            self._update_usage(params)
             return None
         if method in ("item/started", "item/completed"):
             item = params.get("item") or {}
@@ -619,6 +618,31 @@ class CodexChannel(WorkerChannel):
             err = params.get("error") or {}
             return self._out({"type": "error", "message": err.get("message") if isinstance(err, dict) else str(err)})
         return None
+
+    def _update_usage(self, params: dict) -> None:
+        turn_id = params.get("turnId")
+        usage = params.get("tokenUsage")
+        if (params.get("threadId") != self.thread_id or not isinstance(turn_id, str)
+                or turn_id in self.done_turns or not isinstance(usage, dict)):
+            return
+        last, total = usage.get("last"), usage.get("total")
+        turn = self.usage.setdefault(turn_id, {})
+        for key in ("inputTokens", "cachedInputTokens", "outputTokens", "reasoningOutputTokens"):
+            count = total.get(key) if isinstance(total, dict) else None
+            request = last.get(key) if isinstance(last, dict) else None
+            # Thread counters can be repeated. A resumed worker may have no baseline
+            # until its first request, so charge only that request on the first update.
+            previous = self.usage_totals.get(key, None if self.resume_session else 0)
+            if type(count) is int and count >= 0:
+                if previous is not None:
+                    if count <= previous:
+                        continue
+                    request = count - previous
+                self.usage_totals[key] = count
+            elif type(request) is int and request >= 0 and previous is not None:
+                self.usage_totals[key] = previous + request
+            if type(request) is int and request >= 0:
+                turn[key] = turn.get(key, 0) + request
 
     def _await(self, rid: int, what: str, until: float = math.inf) -> dict:
         self.wait_for(lambda: rid in self._responses, what, until)

@@ -377,6 +377,7 @@ increase and outlier checks even when the proportionality assumption fails.
 Run `python -m pytest tests/test_credit_calibration.py` through the
 [contributor checks](contributing.md) to reproduce these examples.
 
+(prior-shrinkage-estimator)=
 ### Prior shrinkage estimator
 
 Let {math}`C_0` be a preset credit ceiling, {math}`S_c` accumulated measured quota
@@ -448,6 +449,79 @@ native completion hooks write to the same store. howhard records the outcome, me
 usage and memory updates.
 Unknown measurements stay unknown. agroute's route history provides planning
 provenance and does not replace howhard's execution evidence.
+
+(codex-turn-usage)=
+### Counting Codex tokens per turn
+
+The objective is zero error in each token count for one successful turn. The
+{ref}`app-server channel <exec-input-channel>` keeps a running counter for each
+field. This costs a few integers per thread and turn and avoids rereading session logs.
+It assumes the following.
+
+1. The thread starts at zero or resumes with a first update describing a new request.
+2. Each cumulative counter rises or stays level. Notifications arrive in turn order.
+3. If the server supplies only request counts, each update describes a separate request.
+
+A turn can call a tool and then ask the model what to do with its result. That gives
+two requests. In a `thread/tokenUsage/updated` notification, `tokenUsage.last` describes
+the latest request and `tokenUsage.total` counts the thread so far. For each field,
+charge the increase since the highest total seen. The example uses input tokens.
+
+| Turn | Last request | Thread total | Added to turn | Turn so far |
+| --- | ---: | ---: | ---: | ---: |
+| First | 7 | 7 | 7 | 7 |
+| Same update again | 7 | 7 | 0 | 7 |
+| First, after tool result | 4 | 11 | 4 | 11 |
+| Second | 8 | 19 | 8 | 8 |
+| Second, another equal request | 8 | 27 | 8 | 16 |
+
+Taking only the last request loses the first 7 inputs. Adding every notification
+counts those 7 twice. Copying the final thread total into the second turn charges the
+first turn's 11 inputs again. With a fresh process resuming the thread, the first
+observed total is 19. Only the latest 8 belong to the new request. Store 19 as the
+baseline for the next increase, which adds another 8. The same arithmetic gives
+2 and 8 cached inputs, 5 and 12 outputs, and 1 and 4 reasoning outputs. Cached inputs and
+reasoning outputs already belong to their respective input or output totals.
+
+A missing intermediate update is recoverable when a later total spans it. A missing
+final update can leave an undercount. A resumed process cannot infer work missed
+before its first new request or distinguish an old request replayed under the new
+turn ID. A decreasing counter adds nothing until it exceeds its previous high.
+For example, when the input total goes from 7 to 4 to 6 to 11, the two lower
+readings add nothing. The last update adds 11 − 7 = 4, bringing the turn to 11.
+Without totals, the channel adds each available `last` count and cannot identify
+duplicates. A failed or interrupted turn emits no successful completion.
+
+**Native comparison (2026-12-29 UTC).** With codex-cli 0.180.0, we ran
+`codex exec --json` and then `codex exec resume --json` in a new process on the
+same thread. Each turn made one shell call and produced two counter updates.
+In both runs, native `turn.completed.usage` matched the final session
+`token_count` totals. Each triple below gives input, cached input and output tokens.
+
+| Run | Native usage and session total | Last request | Increase attributable to this turn |
+| --- | --- | --- | --- |
+| Fresh | 23555, 21083, 51 | 11813, 11739, 5 | 23555, 21083, 51 |
+| Resumed | 48662, 45408, 102 | 12589, 12515, 5 | 25107, 24325, 51 |
+
+On resume the channel deliberately differs from the observed native value.
+Charging 48662 inputs would bill the first 23555 twice. The new work is
+48662 − 23555 = 25107 inputs. In the synthetic app-server replay, the first
+resumed update reports 36073 cumulative inputs. The channel charges the latest
+12518 and uses 36073 as its baseline. The next update adds 48662 − 36073 = 12589.
+The replay reconstructs the two requests from the measured counters. It cannot
+establish how other CLI versions or different notification sequences behave.
+
+**Historical measurements.** Before the fix for #423, multi-request turns captured
+through this channel since #195 lost every request except the last. The old stream
+alone cannot recover those counts. The fix leaves stored howhard observations and
+calibration statistics intact. For an accepted interval, undercounted credit lowers
+the numerator of the {ref}`credit estimate <prior-shrinkage-estimator>` at the same
+quota use. New measurements can reduce that bias over time. Correcting a historical
+observation requires independent evidence for the same turns and does not replay
+an already accepted interval. Clearing usage does not erase learned statistics.
+
+Reproduce the examples and synthetic replay with
+`python -m pytest tests/test_exec_send_interrupt.py -k 'codex_turn_usage or codex_send_resumes'`.
 
 ## 8 State and observability
 

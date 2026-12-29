@@ -39,6 +39,11 @@
   if the token stays expired. The next successful check clears the login warning.
   Other server errors now show a safe reason.
 
+- **`agr exec` counts all requests in a Codex turn (#423).** Since #195 the app-server
+  channel reported just the last request. Multi-request turns recorded from those streams
+  cost more than their recorded usage suggests. Earlier howhard measurements stay unchanged,
+  and credit limits learned from them can remain too low. The fix applies to new streams.
+
 ## 0.19.0 — 2026-12-28
 
 - **`agr` keeps a history of subscription limits (#416).** Changes to a reading, its reset time,
