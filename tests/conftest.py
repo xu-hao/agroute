@@ -47,6 +47,7 @@ def isolated_env(monkeypatch, tmp_path, tmp_path_factory, request):
     monkeypatch.chdir(work_cwd)
     home = tmp_path_factory.mktemp("home")
     monkeypatch.setenv("HOME", str(home))
+    monkeypatch.setenv("USERPROFILE", str(home))
     monkeypatch.delenv("AGROUTE_STATE_DIR", raising=False)
     monkeypatch.delenv("AGROUTE_USER_CONFIG", raising=False)
     # A suite run from inside an agent session must not inherit that session's identity:
@@ -59,6 +60,8 @@ def isolated_env(monkeypatch, tmp_path, tmp_path_factory, request):
     monkeypatch.setenv("XDG_CONFIG_HOME", str(tmp_path_factory.mktemp("xdg-config")))
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
+    monkeypatch.setenv("APPDATA", str(tmp_path_factory.mktemp("appdata")))
+    monkeypatch.setenv("LOCALAPPDATA", str(tmp_path / "localappdata"))
     # `agr exec` control sockets fall back here when the state-root path is too long for AF_UNIX.
     runtime_parent = "/tmp" if os.name != "nt" and os.path.isdir("/tmp") else None
     runtime_dir = tempfile.mkdtemp(prefix="agr-rt-", dir=runtime_parent)

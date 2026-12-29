@@ -7,6 +7,7 @@ a process that already runs as the user.
 
 from contextlib import ExitStack, contextmanager
 from datetime import datetime, timezone
+import errno
 import hashlib
 import json
 import os
@@ -15,6 +16,21 @@ import shlex
 import stat
 import sys
 
+from .file_boundary import (
+    active_win32_file_api,
+    can_read_dir,
+    can_read_file,
+    can_traverse_dir,
+    can_write_dir,
+    is_reparse_point,
+    is_windows,
+    open_regular_file,
+    path_is_relative_to,
+    paths_equal,
+    relative_posix_or_str,
+    roaming_config_home,
+    verify_private_file_fd,
+)
 from .files import TEMPORARY_NAME, atomic_write, expand_path, locked, read_regular, resolve_path
 from .state import StoreWriteError, default_state_directory, git_path, named_git_places
 from .validation import AgRouteError, displayable
@@ -37,8 +53,7 @@ class ConfigApprovalError(AgRouteError):
 
 
 def config_home() -> Path:
-    base = os.environ.get("XDG_CONFIG_HOME")
-    return expand_path(base, "XDG_CONFIG_HOME") if base else Path.home() / ".config"
+    return roaming_config_home()
 
 
 def approvals_path() -> Path:
@@ -149,42 +164,54 @@ def _repository(capture_root: Path) -> tuple[dict, Path, Path | None]:
     if top and common and git_dir:
         dot_git = top / ".git"
         if not dot_git.is_symlink():
-            if dot_git.is_dir() and git_dir == common == dot_git:
+            if dot_git.is_dir() and paths_equal(git_dir, common) and paths_equal(common, dot_git):
                 return {"kind": "git", "path": str(common)}, top, common
-            if dot_git.is_file() and git_dir.parent == common / "worktrees":
+            if dot_git.is_file() and paths_equal(git_dir.parent, common / "worktrees"):
                 # The repository records where each linked worktree is. A checkout cannot write that.
                 try:
-                    listed = os.fsdecode((git_dir / "gitdir").read_bytes().removesuffix(b"\n"))
+                    raw_gitdir = (git_dir / "gitdir").read_bytes()
+                    if is_windows():
+                        raw_gitdir = raw_gitdir.removesuffix(b"\r\n").removesuffix(b"\n")
+                    else:
+                        raw_gitdir = raw_gitdir.removesuffix(b"\n")
+                    listed = os.fsdecode(raw_gitdir)
                     back = (git_dir / listed).resolve()
                 except (OSError, ValueError):
                     back = None
-                if back == dot_git:
+                if back is not None and paths_equal(back, dot_git):
                     return {"kind": "git", "path": str(common)}, top, common
     return {"kind": "directory", "path": str(capture_root)}, capture_root, common
 
 
 def _place(path: Path, base: Path) -> str:
     """`path` relative to the checkout when it is inside, so every linked worktree names it alike."""
-    return path.relative_to(base).as_posix() if path.is_relative_to(base) else str(path)
+    return relative_posix_or_str(path, base)
 
 
 def _check_store_file(path: Path) -> None:
-    info = path.lstat()
-    if not stat.S_ISREG(info.st_mode):
-        raise AgRouteError("it is not a regular file")
-    if info.st_uid != os.geteuid():
-        raise AgRouteError("it belongs to another user")
-    if info.st_mode & 0o022:
-        raise AgRouteError("its group or other users can write it (run chmod 600 on it)")
+    fd = open_regular_file(path, follow_symlinks=False)
+    try:
+        verify_private_file_fd(fd, path)
+    finally:
+        os.close(fd)
 
 
 def _read_store(path: Path) -> list[dict]:
     """Approvals in `path`. A file that cannot be read as one gives an error, never an approval."""
     try:
-        if not path.exists() and not path.is_symlink():
+        try:
+            os.lstat(path)
+        except FileNotFoundError:
             return []
-        _check_store_file(path)
-        data = json.loads(path.read_text(encoding="utf-8"))
+        try:
+            fd = open_regular_file(path, follow_symlinks=False)
+        except OSError as exc:
+            if exc.errno in (errno.ELOOP, errno.EINVAL, errno.EISDIR):
+                raise AgRouteError("it is not a regular file") from exc
+            raise
+        with os.fdopen(fd, "rb") as handle:
+            verify_private_file_fd(handle.fileno(), path)
+            data = json.loads(handle.read().decode("utf-8"))
     except AgRouteError:
         raise
     except OSError as exc:
@@ -220,13 +247,14 @@ def _open_store(path: Path | None, guarded=()) -> tuple[Path, list[dict]]:
     a store needs no such rule: files that come with a project cannot name the time in the record.
     """
     path = path or approvals_path()
-    inside = next((root for root in guarded if path.is_relative_to(root)), None)
+    inside = next((root for root in guarded if path_is_relative_to(path, root)), None)
     if inside is not None:
+        env_var = "APPDATA" if is_windows() else "XDG_CONFIG_HOME"
         raise AgRouteError(
             f"the approval file {path} cannot be used: it is inside the project ({inside}). "
             "Keep it outside: if the project is a plain directory of a larger Git checkout, run "
             "`git init` in the project directory to make it its own repository, "
-            "or set XDG_CONFIG_HOME to a directory outside the project"
+            f"or set {env_var} to a directory outside the project"
         )
     try:
         return path, _read_store(path)
@@ -235,7 +263,11 @@ def _open_store(path: Path | None, guarded=()) -> tuple[Path, list[dict]]:
 
 
 def _write_store(path: Path, entries: list[dict]) -> None:
-    atomic_write(path, json.dumps({"format": STORE_FORMAT, "approvals": entries}, indent=2) + "\n")
+    payload = json.dumps({"format": STORE_FORMAT, "approvals": entries}, indent=2) + "\n"
+    if active_win32_file_api() is not None:
+        atomic_write(path, payload, private=True)
+    else:
+        atomic_write(path, payload)
 
 
 def _digest(subject: dict) -> str:
@@ -273,7 +305,8 @@ class DefaultStore:
             return False
         for entry in entries:
             try:
-                regular = stat.S_ISREG(entry.lstat().st_mode)
+                st = entry.lstat()
+                regular = not is_reparse_point(st) and stat.S_ISREG(st.st_mode)
             except FileNotFoundError:
                 continue  # a temporary file that was just renamed
             if not regular or not (entry.name in _NO_STATE or TEMPORARY_NAME.fullmatch(entry.name)):
@@ -361,7 +394,10 @@ class DefaultStore:
     def without_approval(self, entries: list[dict]) -> list[dict]:
         """`entries` without the user's approvals of a store in this place, also of an earlier one.
         The record of a created one stays."""
-        return [entry for entry in entries if entry.get("created") or entry.get("state_directory") != str(self.path)]
+        return [
+            entry for entry in entries
+            if entry.get("created") or not paths_equal(entry.get("state_directory"), self.path)
+        ]
 
     def creation_was_cut_short(self, config) -> bool:
         """Whether `store.json` is there alone, without a record, as when a process was killed.
@@ -391,7 +427,7 @@ class DefaultStore:
                 path, _ = _open_store(self.approvals)  # before the lock, which would create the directory
                 stack.enter_context(_store_locked(path))
                 _, entries = _open_store(path)
-                if not os.access(path.parent, os.W_OK):
+                if not can_write_dir(path.parent):
                     raise PermissionError(f"{path.parent} is not writable")
             except (OSError, AgRouteError) as exc:
                 failure = exc
@@ -448,13 +484,16 @@ def registered_store_usable(capture_root, state_root) -> bool:
         return False
     project = Path(os.path.realpath(capture_root))
     place, _, guarded = default_state_directory(project, git_path(project, "--git-common-dir", environment=False))
-    return place == path and not guarded
+    return paths_equal(place, path) and not guarded
 
 
 def _is_closed(path) -> bool:
     """Whether a permission is missing to read the file or to enter the directory `path`."""
     try:
-        return not os.access(path, os.X_OK if stat.S_ISDIR(os.stat(path).st_mode) else os.R_OK)
+        st = os.stat(path)
+        if stat.S_ISDIR(st.st_mode):
+            return not can_traverse_dir(path)
+        return not can_read_file(path)
     except PermissionError:
         return True
     except (OSError, ValueError):
@@ -491,7 +530,7 @@ def store_fault(capture_root, state_root) -> str | None:
         return None
     except OSError as exc:
         return f"{path}: {exc.strerror}"
-    if not os.access(path, os.R_OK):  # the next line sees when it cannot be entered
+    if not can_read_dir(path):  # the next line sees when it cannot be entered
         return f"{path}: Permission denied"
     closed = next((place for place in (path / "store.json", path / "routes.sqlite3", checkout) if _is_closed(place)), None)
     if closed is None and path.name == "agroute":
@@ -519,7 +558,7 @@ def git_fault(state_root) -> str | None:
     common = path.parent
     if path.name != "agroute" or not _is_git_dir(common):
         return None
-    if git_path(common, "--git-common-dir", environment=False) == Path(os.path.realpath(common)):
+    if paths_equal(git_path(common, "--git-common-dir", environment=False), Path(os.path.realpath(common))):
         return None
     return f"{state_root}: Git cannot use the repository {common} (run `git -C {_shell_word(common)} status` to see why)"
 

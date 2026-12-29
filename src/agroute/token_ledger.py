@@ -10,6 +10,7 @@ import stat
 import threading
 
 from .discovery import _claude_home, _codex_home
+from .file_boundary import is_reparse_point, iter_dir_nofollow, open_regular_file
 from .quota_history import (
     _BUSY_SECONDS, _LOGIN, SCHEMA_VERSION, _epoch, backfill_transcript, history_writer, quota_history_path,
 )
@@ -130,7 +131,23 @@ def _files(root, failed):
     while pending:
         parent = pending.pop()
         try:
-            fd = os.open(parent, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            with iter_dir_nofollow(parent) as entries:
+                for entry in entries:
+                    path = os.path.join(parent, entry.name)
+                    try:
+                        # Never resolve a link or reparse point to decide whether it hides a directory.
+                        st = entry.stat(follow_symlinks=False)
+                        if entry.is_symlink() or is_reparse_point(st):
+                            failed(None)
+                        elif stat.S_ISDIR(st.st_mode):
+                            pending.append(path)
+                        elif entry.name.endswith(".jsonl"):
+                            if stat.S_ISREG(st.st_mode):
+                                yield path, st
+                            else:
+                                failed(None)
+                    except OSError as exc:
+                        failed(exc)
         except FileNotFoundError as exc:
             if parent != root:  # An optional transcript root may never have existed.
                 failed(exc)
@@ -138,28 +155,6 @@ def _files(root, failed):
         except OSError as exc:
             failed(exc)
             continue
-        try:
-            with os.scandir(fd) as entries:
-                for entry in entries:
-                    path = os.path.join(parent, entry.name)
-                    try:
-                        # Never resolve a link to decide whether it hides a directory.
-                        if entry.is_symlink():
-                            failed(None)
-                        elif entry.is_dir(follow_symlinks=False):
-                            pending.append(path)
-                        elif entry.name.endswith(".jsonl"):
-                            st = entry.stat(follow_symlinks=False)
-                            if stat.S_ISREG(st.st_mode):
-                                yield path, st
-                            else:
-                                failed(None)
-                    except OSError as exc:
-                        failed(exc)
-        except OSError as exc:
-            failed(exc)
-        finally:
-            os.close(fd)
 
 
 def _read_batch(stream, config, agent, end, context, now):
@@ -258,11 +253,8 @@ def _scan(db, config, agent, roots, stop, now, write_lock):
         if stop.is_set():
             return
         try:
-            fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW)
+            fd = open_regular_file(path, follow_symlinks=False, expected_stat=st)
             with os.fdopen(fd, "rb") as stream:
-                if not os.path.samestat(st, os.fstat(fd)):
-                    errors += 1
-                    continue
                 stream.seek(offset)
                 context = json.loads(state)
                 while offset < st.st_size and not stop.is_set():

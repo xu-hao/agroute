@@ -446,7 +446,9 @@ never blocks them (see {ref}`plan-rate-card`).
 A price looked up in one repository serves every repository of the same user. After saving
 the repository's own file, `agr prices resolve` offers the same entries to
 `<spool_dir>/prices.json`, where `<spool_dir>` is
-`${AGROUTE_SPOOL_DIR:-${XDG_DATA_HOME:-~/.local/share}/agroute}`. The file has the same format,
+`${AGROUTE_SPOOL_DIR:-${XDG_DATA_HOME:-~/.local/share}/agroute}` on Linux/macOS
+and `%LOCALAPPDATA%\agroute` (falling back to `<home>\AppData\Local\agroute`,
+overridden by `AGROUTE_SPOOL_DIR`) on Windows. The file has the same format,
 entry validation and expiry as `<state_root>/prices.json`, including the one-day default for
 `"unlisted"`. agroute still never fetches a price over the network: the shared file holds only
 what calling agents resolved.
@@ -1957,16 +1959,23 @@ calls. Approvals are kept, so going back to an approved value needs no new one.
   approval.
 
 **Where it is stored.** `${XDG_CONFIG_HOME:-~/.config}/agroute/approvals.json`
-(`agroute-config-approvals-v1`), written with mode 600. `--no-user-config` does not switch it off.
-It counts only when it is a regular file that you own, that your group and others cannot write,
-that parses, and that is not inside the project it approves, also not through a symbolic link or
-`XDG_CONFIG_HOME`. The last rule is for settings only, not for {ref}`state directories <default-store-approval>`.
+on Linux/macOS and `%APPDATA%\agroute\approvals.json` (falling back to
+`<home>\AppData\Roaming\agroute\approvals.json`) on Windows
+(`agroute-config-approvals-v1`), written with mode 600 on POSIX and a protected
+owner-only DACL on Windows. `--no-user-config` does not switch it off.
+It counts only when it is a regular file (never a symlink or Windows reparse
+point) that you own, that other users cannot write (checked via POSIX mode/UID
+on Linux/macOS and Win32 security descriptors via `GetSecurityInfo` on Windows),
+that parses, and that is not inside the project it approves, also not through a
+symbolic link, `XDG_CONFIG_HOME`, or `APPDATA`. The last rule is for settings
+only, not for {ref}`state directories <default-store-approval>`.
 Otherwise nothing is approved, the error says why, and `agr config trust`
 refuses to write over it. You may read the file, and delete entries of repositories that are gone.
 A project in a plain subdirectory of a larger Git checkout that also holds your configuration
 directory, such as a home directory under Git, meets this rule. The error names two ways out: run
 `git init` in the project directory so that it is its own repository, or point `XDG_CONFIG_HOME`
-at a directory outside the checkout.
+(`APPDATA` on Windows) at a directory outside the checkout. See
+[Windows user-data roots and file security](file-security.md) for the full cross-platform contract.
 
 (default-store-approval)=
 **A default state directory that came with the files.** `agr exec` and resumed turns run the worker

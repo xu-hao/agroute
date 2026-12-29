@@ -4,6 +4,8 @@
 
 1. Packaged defaults (`agroute/data/default_config.toml`).
 2. Optional user configuration at `${XDG_CONFIG_HOME:-~/.config}/agroute/config.toml`
+   on Linux/macOS or `%APPDATA%\agroute\config.toml` (falling back to
+   `<home>\AppData\Roaming\agroute\config.toml`) on Windows
    (or `AGROUTE_USER_CONFIG`; disable with `--no-user-config`).
 3. Project `agroute.toml` in the current directory, or `--config PATH`.
 

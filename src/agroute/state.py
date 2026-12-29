@@ -9,6 +9,13 @@ import re
 import secrets
 import subprocess
 
+from .file_boundary import (
+    can_write_dir,
+    can_write_file,
+    is_windows,
+    path_is_relative_to,
+    paths_equal,
+)
 from .files import TEMPORARY_NAME, atomic_write, expand_path, locked, parse_json, read_regular, resolve_path
 from .validation import AgRouteError
 
@@ -54,7 +61,12 @@ def git_path(root, option, *, environment=True):
             env=env,
         )
         # A path is bytes. Only the line end that git adds is not part of it.
-        path = os.fsdecode(result.stdout.removesuffix(b"\n"))
+        raw_out = result.stdout
+        if is_windows():
+            raw_out = raw_out.removesuffix(b"\r\n").removesuffix(b"\n")
+        else:
+            raw_out = raw_out.removesuffix(b"\n")
+        path = os.fsdecode(raw_out)
         return (root / path).resolve() if result.returncode == 0 else None
     except (OSError, subprocess.TimeoutExpired):
         return None
@@ -99,10 +111,7 @@ def read_identity(path):
 
 
 def _is_writable_dir(path: Path) -> bool:
-    cur = path
-    while not cur.exists() and cur.parent != cur:
-        cur = cur.parent
-    return os.access(cur, os.W_OK)
+    return can_write_dir(path)
 
 
 def store_write_error(config, path, exc=None):
@@ -120,7 +129,7 @@ def require_writable_store(config):
         raise store_write_error(config, config.state_root)
     for name in ("pre_plan.lock", "usage.lock", "routes.sqlite3"):
         path = config.state_root / name
-        if path.exists() and not os.access(path, os.W_OK):
+        if path.exists() and not can_write_file(path):
             raise store_write_error(config, path)
     if not config.project_identity and not _is_writable_dir(config.identity_path.parent):
         raise AgRouteError(
@@ -148,8 +157,8 @@ def default_state_directory(project, common):
     git_dir = git_path(project, "--absolute-git-dir", environment=False)
     guarded = (
         git_dir is None
-        or project.is_relative_to(git_dir)
-        or (named and git_path(project, "--git-common-dir", environment=False) != common)
+        or path_is_relative_to(project, git_dir)
+        or (named and not paths_equal(git_path(project, "--git-common-dir", environment=False), common))
     )
     # A directory above the checkout can also be called `.git`, so the path alone decides only
     # when nothing else speaks against it.
@@ -179,7 +188,7 @@ def roots(project, *, explicit=False, state_directory=None, validate=True):
 
 
 def validate_selected_store(project, store):
-    if project.is_relative_to(store):
+    if path_is_relative_to(project, store):
         raise AgRouteError("state: directory must not equal or contain the project capture root")
     if store.exists():
         validate_store(store)
