@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.20.0 — 2026-12-29
+
 - **Inspect credit history in `agr tui` (#419).** Press `c` to compare periods,
   filter by agent and limit, and scroll the evidence with ←/→.
   The pickers and help use black text on white. An underline marks the selected option.
