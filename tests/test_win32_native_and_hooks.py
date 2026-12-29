@@ -444,6 +444,8 @@ def test_codex_win32_seam_path_attribution_reparse_and_unknown_lock(tmp_path, mo
     # 1. Extended prefix, drive-case, and slash normalization.
     rp = _RealPaths()
     assert rp.inside(r"c:/Work/Café/sub", Path(r"\\?\C:\work\café"))
+    assert rp.inside(r"C:\work\other\..\café\sub", Path(r"C:\work\café"))
+    assert not rp.inside(r"C:\work\café\..\other\sub", Path(r"C:\work\café"))
     assert not rp.inside(r"c:\Work\Café-Other\sub", Path(r"C:\work\café"))
     assert _sqlite_uri(tmp_path / "state_1.sqlite", "mode=ro").startswith("file:")
 
@@ -551,10 +553,11 @@ def test_hooks_win32_seam_lf_env_powershell_rendering_repo_dedup_and_cmd_matchin
 
     # 4. PowerShell quoting and Stop reminder rendering (no Bash && or $'...').
     assert hooks._ps_quote(r"C:\Users\O'Brien\[wt]\$x café") == r"'C:\Users\O''Brien\[wt]\$x café'"
-    quoted_curly = hooks._ps_quote("a\u2019b\nc`$d\"")
-    assert "$([char]0x2019)" in quoted_curly
-    assert "$([char]0x000a)" in quoted_curly
-    assert "`$" in quoted_curly and "``" in quoted_curly and '`"' in quoted_curly
+    quoted_special = hooks._ps_quote("Bob\u2019s \u201cDemo\u201d \u201eX\u201f\u0085\u2028\u2029\nc`$d\"")
+    for code in (0x2019, 0x201C, 0x201D, 0x201E, 0x201F, 0x0085, 0x2028, 0x2029, 0x000A):
+        assert f"$([char]0x{code:04x})" in quoted_special
+    assert not any(ch in quoted_special for ch in "\u2018\u2019\u201a\u201b\u201c\u201d\u201e\u201f\u0085\u2028\u2029\n")
+    assert "`$" in quoted_special and "``" in quoted_special and '`"' in quoted_special
 
     route = {
         "route_id": "route-0123456789ab",
@@ -571,7 +574,7 @@ def test_hooks_win32_seam_lf_env_powershell_rendering_repo_dedup_and_cmd_matchin
     proj = Path(r"C:\Work\O'Brien [café]")
     sr = proj / ".git" / "agroute"
     reminder = hooks._stop_reminder([(proj, sr, route)], closing="Done.")
-    assert "Push-Location -LiteralPath 'C:\\Work\\O''Brien [café]'" in reminder
+    assert "Push-Location -LiteralPath 'C:\\Work\\O''Brien [café]' -ErrorAction Stop" in reminder
     assert "if ($LASTEXITCODE -eq 0)" in reminder
     assert "&&" not in reminder
     assert "$'" not in reminder
@@ -587,6 +590,30 @@ def test_hooks_win32_seam_lf_env_powershell_rendering_repo_dedup_and_cmd_matchin
     rc = main(["hook", "session-start", "--host", "claude", "--no-user-config"])
     assert rc == 0
     assert seen_reconfigure == [((), {"encoding": "utf-8", "errors": "surrogateescape"})]
+
+
+def test_cli_console_main_skips_execv_restart_on_win32(monkeypatch):
+    from agroute import cli
+
+    execv_calls: list[tuple[tuple, dict]] = []
+    monkeypatch.setattr(sys, "getfilesystemencoding", lambda: "cp1252")
+    monkeypatch.setattr(sys, "executable", "python")
+    monkeypatch.setattr(sys, "_xoptions", {})
+    monkeypatch.setattr(cli, "_started_as_agr", lambda: True)
+    monkeypatch.setattr(cli, "_process_name", lambda *a, **kw: "")
+    monkeypatch.setattr(cli, "main", lambda: 0)
+    monkeypatch.setattr(os, "execv", lambda *a, **kw: execv_calls.append((a, kw)))
+
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, "platform", "win32")
+        assert cli.console_main() == 0
+        assert execv_calls == []
+
+    # Positive control: on Linux with a non-UTF-8 filesystem encoding, execv IS attempted.
+    with monkeypatch.context() as mp:
+        mp.setattr(sys, "platform", "linux")
+        assert cli.console_main() == 0
+        assert len(execv_calls) == 1
 
 
 def test_hooks_posix_rendering_unchanged_and_plugin_manifests_shell_free(tmp_path, monkeypatch):
@@ -751,17 +778,38 @@ def test_win32_native_trackers_unicode_wal_and_junctions(tmp_path):
 def test_win32_hook_subprocess_unicode_and_pwsh_stop_command(tmp_path, monkeypatch):
     for var in ("AGROUTE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "CODEX_THREAD_ID", "CODEX_SESSION_ID", "CLAUDE_SESSION_ID"):
         monkeypatch.delenv(var, raising=False)
-    base = tmp_path / "O'Brien [café] $x"
-    repo, _, state_dir = _init_repo(base, "repo")
-    spool = base / "spool"
+    # Include non-cp1252 Unicode (CJK + Greek), combined PowerShell curly single/double quotes,
+    # brackets, spaces, and `$` so cp1252 mojibake or unescaped delimiters cannot pass.
+    base = tmp_path / "Bob\u2019s \u201cDemo\u201d [caf\u00e9-\u65e5\u672c\u8a9e-\u03b1\u03b2] $x"
+    repo = base / "repo"
+    repo.mkdir(parents=True)
+    subprocess.run(["git", "init", "-q", str(repo)], check=True, capture_output=True)
+    (repo / ".git" / "howhard").mkdir(parents=True)
+    (repo / "agroute.toml").write_text(
+        '[agents.agy]\nplan = "ultra-200"\n'
+        '[[agents.agy.native_candidates]]\nmodel = "gemini-4-carbon-high"\neffort = "high"\n'
+        '[[agents.agy.cli_candidates]]\nmodel = "gemini-4-carbon-high"\neffort = "high"\n\n'
+        '[agents.codex]\nplan = "plus-20"\n'
+        '[[agents.codex.native_candidates]]\nmodel = "gpt-6.2-sol"\neffort = "high"\n'
+        '[[agents.codex.cli_candidates]]\nmodel = "gpt-6.2-sol"\neffort = "high"\n\n'
+        '[agents.claude]\nplan = "max_20x"\n'
+        '[[agents.claude.native_candidates]]\nmodel = "claude-opus-5-5"\neffort = "high"\n'
+        '[[agents.claude.cli_candidates]]\nmodel = "claude-opus-5-5"\neffort = "high"\n',
+        encoding="utf-8",
+    )
+    state_dir = repo / ".git" / "agroute"
+    outside_cwd = tmp_path / "outside-cwd"
+    outside_cwd.mkdir()
+    spool = tmp_path / "spool"
     spool.mkdir()
+    monkeypatch.setenv("AGROUTE_SPOOL_DIR", str(spool))
     env = os.environ.copy()
     env["AGROUTE_SPOOL_DIR"] = str(spool)
     env["AGROUTE_SESSION_ID"] = "win-sess-unicode"
     env["CLAUDE_ENV_FILE"] = str(base / "claude.env")
     env["PYTHONUTF8"] = "0"  # prove cli.py forces UTF-8 for hook stdin even without UTF-8 mode
 
-    router = Router(repo / "agroute.toml", project=repo, state_directory=state_dir, include_user_config=False)
+    router = Router(repo / "agroute.toml", project=repo, include_user_config=False)
     _seed_usage(router)
     planned = router.plan(
         "agy",
@@ -771,41 +819,22 @@ def test_win32_hook_subprocess_unicode_and_pwsh_stop_command(tmp_path, monkeypat
         now="2026-12-20T10:01:00Z",
     )
 
+    agr_bin = shutil.which("agr")
+    assert agr_bin is not None, "agr console script must be installed on windows-latest"
+
     def run_hook_proc(event: str, host: str, payload: dict, *, use_agr_bin: bool = False) -> dict:
+        # Omit --state-dir and --config and run from outside_cwd so repository discovery
+        # depends strictly on UTF-8 decoding of payload["cwd"] / payload["workspacePaths"].
         cmd = (
-            [
-                agr_bin,
-                "hook",
-                event,
-                "--host",
-                host,
-                "--config",
-                str(repo / "agroute.toml"),
-                "--state-dir",
-                str(state_dir),
-                "--no-user-config",
-            ]
+            [agr_bin, "hook", event, "--host", host, "--no-user-config"]
             if use_agr_bin
-            else [
-                sys.executable,
-                "-m",
-                "agroute",
-                "hook",
-                event,
-                "--host",
-                host,
-                "--config",
-                str(repo / "agroute.toml"),
-                "--state-dir",
-                str(state_dir),
-                "--no-user-config",
-            ]
+            else [sys.executable, "-m", "agroute", "hook", event, "--host", host, "--no-user-config"]
         )
         proc = subprocess.run(
             cmd,
             input=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
             capture_output=True,
-            cwd=repo,
+            cwd=outside_cwd,
             env=env,
             timeout=20,
             check=False,
@@ -813,16 +842,12 @@ def test_win32_hook_subprocess_unicode_and_pwsh_stop_command(tmp_path, monkeypat
         assert proc.returncode == 0, proc.stderr.decode("utf-8", errors="replace")
         return json.loads(proc.stdout.decode("utf-8"))
 
-    agr_bin = shutil.which("agr")
-    assert agr_bin is not None, "agr console script must be installed on windows-latest"
-
     # 1. session-start via the real `agr` console script writes LF-only export line under Unicode path.
     assert run_hook_proc("session-start", "claude", {"session_id": "win-sess-unicode", "cwd": str(repo)}, use_agr_bin=True) == {}
     env_bytes = (base / "claude.env").read_bytes()
     assert env_bytes == b"export AGROUTE_SESSION_ID=win-sess-unicode\n"
 
-    # 2. stop emits PowerShell commands that execute cleanly in real pwsh with literal Unicode/special paths.
-    # Also test a post-tool route-creation backfill with Windows agr.exe path syntax.
+    # 2. post-tool backfills owner_session via stdin UTF-8 payload["cwd"] with Windows agr.exe syntax.
     unowned = router.plan(
         "agy",
         {"decision_id": "8" * 64, "chosen": {"model": "agy/gemini-4-carbon-high", "effort": "high"}},
@@ -842,6 +867,7 @@ def test_win32_hook_subprocess_unicode_and_pwsh_stop_command(tmp_path, monkeypat
             },
             "result": json.dumps({"route_id": unowned["route_id"]}),
         },
+        use_agr_bin=True,
     ) == {}
     assert router.show_route(unowned["route_id"], all_repos=False)["owner_session"] == {
         "host": "agy",
@@ -854,30 +880,47 @@ def test_win32_hook_subprocess_unicode_and_pwsh_stop_command(tmp_path, monkeypat
         {
             "conversationId": "win-sess-unicode",
             "workspacePaths": [str(repo)],
-            "cwd": str(repo),
+            "cwd": str(outside_cwd),
             "fullyIdle": True,
             "terminationReason": "NO_TOOL_CALL",
         },
+        use_agr_bin=True,
     )
     assert stop_out["decision"] == "continue"
     cancel_line = next(line for line in stop_out["reason"].splitlines() if "abandoned or never launched: " in line)
     cancel_cmd = cancel_line.split("abandoned or never launched: ", 1)[1]
     finished_line = next(line for line in stop_out["reason"].splitlines() if "finished: " in line)
     finished_cmd = finished_line.split("finished: ", 1)[1]
+    assert "-ErrorAction Stop" in cancel_cmd
+    assert "-ErrorAction Stop" in finished_cmd
 
     pwsh = shutil.which("pwsh")
     assert pwsh is not None, "pwsh is required on windows-latest"
-    capture = base / "captured.json"
-    probe_script = (
-        f"function agr {{ [pscustomobject]@{{ pwd = (Get-Location).Path; argv = $args }} "
-        f"| ConvertTo-Json -Compress | Set-Content -LiteralPath {hooks._ps_quote(str(capture))} -Encoding utf8 }}; "
-        f"{cancel_cmd}"
-    )
-    pw_res = subprocess.run([pwsh, "-NoProfile", "-NonInteractive", "-Command", probe_script], capture_output=True, text=True, timeout=20, check=False)
-    assert pw_res.returncode == 0, f"{pw_res.stdout}\n{pw_res.stderr}"
-    captured = json.loads(capture.read_text(encoding="utf-8-sig"))
-    assert Path(captured["pwd"]) == repo
-    assert captured["argv"] == ["close", planned["route_id"], "--status", "cancelled", "--state-dir", str(state_dir)]
+    shells = [pwsh]
+    win_ps = shutil.which("powershell")
+    if win_ps is not None:
+        shells.append(win_ps)
+
+    for idx, shell in enumerate(shells):
+        capture = base / f"captured-{idx}.json"
+        probe_script = (
+            f"function agr {{ [pscustomobject]@{{ pwd = (Get-Location).Path; argv = $args }} "
+            f"| ConvertTo-Json -Compress | Set-Content -LiteralPath {hooks._ps_quote(str(capture))} -Encoding utf8 }}; "
+            f"{cancel_cmd}"
+        )
+        script_file = base / f"probe-{idx}.ps1"
+        script_file.write_text(probe_script, encoding="utf-8-sig")
+        pw_res = subprocess.run(
+            [shell, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(script_file)],
+            capture_output=True,
+            text=True,
+            timeout=20,
+            check=False,
+        )
+        assert pw_res.returncode == 0, f"{shell}: {pw_res.stdout}\n{pw_res.stderr}"
+        captured = json.loads(capture.read_text(encoding="utf-8-sig"))
+        assert Path(captured["pwd"]) == repo
+        assert captured["argv"] == ["close", planned["route_id"], "--status", "cancelled", "--state-dir", str(state_dir)]
 
     # Verify the raw-native finished command chaining (`; if ($LASTEXITCODE -eq 0) { ... }`) parses and passes literal args.
     raw_finished = hooks._finished_command(
@@ -895,16 +938,23 @@ def test_win32_hook_subprocess_unicode_and_pwsh_stop_command(tmp_path, monkeypat
         "function howhard { $global:LASTEXITCODE = 0 }; "
         f"function agr {{ [pscustomobject]@{{ pwd = (Get-Location).Path; argv = $args }} "
         f"| ConvertTo-Json -Compress | Set-Content -LiteralPath {hooks._ps_quote(str(capture_fin))} -Encoding utf8 }}; "
-        f"Push-Location -LiteralPath {hooks._ps_quote(str(repo))}; try {{ {raw_finished} }} finally {{ Pop-Location }}"
+        f"Push-Location -LiteralPath {hooks._ps_quote(str(repo))} -ErrorAction Stop; try {{ {raw_finished} }} finally {{ Pop-Location }}"
     )
     fin_script = fin_script.replace("<TASK>", "t").replace("<clean|loud|silent|interrupted>", "clean").replace("<EXECUTION_ID>", "e1").replace("<ORIGINAL_TASK_FILE>", "f").replace("<ORIGINAL_CONTEXT_JSON>", "c")
-    pw_fin = subprocess.run([pwsh, "-NoProfile", "-NonInteractive", "-Command", fin_script], capture_output=True, text=True, timeout=20, check=False)
+    fin_file = base / "probe-fin.ps1"
+    fin_file.write_text(fin_script, encoding="utf-8-sig")
+    pw_fin = subprocess.run(
+        [pwsh, "-NoProfile", "-NonInteractive", "-ExecutionPolicy", "Bypass", "-File", str(fin_file)],
+        capture_output=True,
+        text=True,
+        timeout=20,
+        check=False,
+    )
     assert pw_fin.returncode == 0, f"{pw_fin.stdout}\n{pw_fin.stderr}"
     captured_fin = json.loads(capture_fin.read_text(encoding="utf-8-sig"))
     assert Path(captured_fin["pwd"]) == repo
     assert captured_fin["argv"] == ["close", planned["route_id"], "--obs", "e1", "--state-dir", str(state_dir), "--json"]
-    assert "Push-Location -LiteralPath" in finished_cmd
 
-    # 3. session-end marks the route stale cleanly.
-    assert run_hook_proc("session-end", "agy", {"conversationId": "win-sess-unicode", "cwd": str(repo)}) == {}
+    # 3. session-end marks the route stale cleanly via stdin UTF-8 payload["cwd"].
+    assert run_hook_proc("session-end", "agy", {"conversationId": "win-sess-unicode", "cwd": str(repo)}, use_agr_bin=True) == {}
     assert router.show_route(planned["route_id"], all_repos=False)["route_status"] == "stale"

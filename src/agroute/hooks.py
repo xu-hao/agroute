@@ -55,7 +55,7 @@ _WIN_AGR_EXEC_RE = re.compile(
     r"(?:^|[\s/\\\"'])ag(?:r|route)(?:\.(?:exe|cmd|bat))?[\"']?\s+exec\b",
     re.IGNORECASE,
 )
-_PS_CURLY_QUOTES = frozenset("\u2018\u2019\u201a\u201b")
+_PS_SPECIAL_CHARS = frozenset("\u2018\u2019\u201a\u201b\u201c\u201d\u201e\u201f\u0085\u2028\u2029")
 _REMINDER_MAX_ROUTES = 8
 
 
@@ -1564,13 +1564,13 @@ def _record_post_tool(config, host: str, payload: dict, now_dt, warnings: list[s
 
 
 def _ps_quote(text: str) -> str:
-    """Quote one PowerShell argument literal, escaping control chars and curly quotes safely."""
-    if not any(ord(ch) < 32 or ord(ch) == 0x7F or ch in _PS_CURLY_QUOTES for ch in text):
+    """Quote one PowerShell argument literal, escaping control chars, smart quotes, and line separators."""
+    if not any(ord(ch) < 32 or ord(ch) == 0x7F or ch in _PS_SPECIAL_CHARS for ch in text):
         return "'" + text.replace("'", "''") + "'"
     parts: list[str] = []
     for ch in text:
         code = ord(ch)
-        if code < 32 or code == 0x7F or ch in _PS_CURLY_QUOTES:
+        if code < 32 or code == 0x7F or ch in _PS_SPECIAL_CHARS:
             parts.append(f"$([char]0x{code:04x})")
         elif ch == "`":
             parts.append("``")
@@ -1654,10 +1654,10 @@ def _stop_reminder(open_items: list[tuple[Path, Path, dict]], *, closing: str) -
             owner = _ps_quote(str(cr))
             cancel = f"agr close {_ps_quote(rid)} --status cancelled --state-dir {_ps_quote(str(sr))}"
             lines.append(
-                f"    finished: Push-Location -LiteralPath {owner}; try {{ {_finished_command(route, cr, sr)} }} finally {{ Pop-Location }}"
+                f"    finished: Push-Location -LiteralPath {owner} -ErrorAction Stop; try {{ {_finished_command(route, cr, sr)} }} finally {{ Pop-Location }}"
             )
             lines.append(
-                f"    abandoned or never launched: Push-Location -LiteralPath {owner}; try {{ {cancel} }} finally {{ Pop-Location }}"
+                f"    abandoned or never launched: Push-Location -LiteralPath {owner} -ErrorAction Stop; try {{ {cancel} }} finally {{ Pop-Location }}"
             )
         else:
             owner = shell_quote(str(cr))

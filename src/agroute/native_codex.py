@@ -29,6 +29,7 @@ from collections.abc import Callable, Iterable
 from datetime import datetime, timedelta, timezone
 import hashlib
 import json
+import ntpath
 import os
 from pathlib import Path, PureWindowsPath
 import re
@@ -733,7 +734,7 @@ class _RealPaths:
                     if os.path.isabs(key):
                         self._real[key] = strip_win32_extended_prefix(os.path.realpath(key))
                     elif PureWindowsPath(cleaned).is_absolute():
-                        self._real[key] = cleaned
+                        self._real[key] = ntpath.normpath(cleaned)
                     else:
                         self._real[key] = None
                 else:
@@ -755,7 +756,7 @@ class _RealPaths:
                     if os.path.isabs(project_root) or not PureWindowsPath(cleaned_root).is_absolute():
                         root = strip_win32_extended_prefix(os.path.realpath(project_root))
                     else:
-                        root = cleaned_root
+                        root = ntpath.normpath(cleaned_root)
                 else:
                     root = os.path.realpath(project_root)
                 self._roots[project_root] = root

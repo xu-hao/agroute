@@ -87,13 +87,15 @@ This mechanism assumes that
     `AGROUTE_SESSION_ID` when Bash sources the file.
   - On Windows, `_finished_command` and `_stop_reminder` emit PowerShell
     commands compatible with both Windows PowerShell 5.1 and `pwsh`:
-    `Push-Location -LiteralPath '<dir>'; try { ... } finally { Pop-Location }`
-    (avoiding wildcard expansion on `[` and `]` in paths) and
+    `Push-Location -LiteralPath '<dir>' -ErrorAction Stop; try { ... } finally { Pop-Location }`
+    (avoiding wildcard expansion on `[` and `]` and short-circuiting if `<dir>`
+    is missing or inaccessible) and
     `; if ($LASTEXITCODE -eq 0) { ... }` (avoiding `&&`, which PowerShell 5.1
     rejects). Normal printable arguments use single quotes with `''` escaping;
-    control characters (`< 0x20`, `0x7F`) and PowerShell curly single quotes
-    (`\u2018`–`\u201b`) switch to double quotes with `` ` ``, `"`, and `$`
-    escaped and `$([char]0xNNNN)` substitutions.
+    control characters (`< 0x20`, `0x7F`), PowerShell typographic single and
+    double quote delimiters (`\u2018`–`\u201b`, `\u201c`–`\u201f`), and Unicode
+    line separators (`\u0085`, `\u2028`, `\u2029`) switch to double quotes with
+    `` ` ``, `"`, and `$` escaped and `$([char]0xNNNN)` substitutions.
   - Windows route-creation detection (`_WIN_AGR_BIN_RE`, `_WIN_AGR_EXEC_RE`)
     recognizes `\` separators, `.exe`/`.cmd`/`.bat` suffixes, quoted binaries,
     and case-insensitive executable names.
@@ -112,7 +114,7 @@ This mechanism assumes that
 | Codex non-archived `inProgress` turn, missing writer lock | No event (`unknown`); `scan_live` returns `None` | Lock observer is unavailable; must **not** emit `owner_gone` |
 | Codex `completed`, `interrupted`, `failed`, or `archived = 1` turn | Deterministic `ended` event | Turn/archive state does not depend on writer locks |
 | NTFS junction at `logs\`, `subagents\`, `sessions\`, or `-wal` sidecar | Empty read / `None` (refused) | `is_reparse_point` rejects `IO_REPARSE_TAG_MOUNT_POINT` |
-| `PYTHONUTF8=0` hook JSON containing `O'Brien [café] $x` | Exact UTF-8 path stored; valid `pwsh` Stop command | `cli.py` forces UTF-8 stdin and `_ps_quote` preserves literal characters |
+| `PYTHONUTF8=0` hook JSON containing `Bob’s “Demo” [café-日本語-αβ] $x` | Exact UTF-8 path discovered from `payload["cwd"]`/`workspacePaths` (outside `cwd`, no `--state-dir`/`--config`); valid `pwsh` and `powershell.exe` Stop command | `cli.py` forces UTF-8 stdin and `_ps_quote` escapes all PowerShell delimiters |
 | Cold start (empty/missing state dir or DB) | `[]` (no events), hooks fail open (`{}`) | No fabricated state |
 
 ## Honest limits and safeguards
