@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 
 import pytest
+from conftest import write_token_credit
 
 from agroute import Router
 from agroute.adapters import get_adapter
@@ -352,8 +353,9 @@ def _observation(execution_id: str, decision_id: str | None, **measurements) -> 
     }
 
 
-def _finish_interval(router: Router) -> dict:
+def _finish_interval(router: Router, local_credit: float) -> dict:
     """Probe +10% 5h usage (`delta_frac = 0.10`) and return the calibrated 5h window."""
+    write_token_credit("2026-11-21T12:06:00Z", local_credit)
     router.usage_set(
         "codex",
         session_used_pct=20.0,
@@ -378,7 +380,7 @@ def test_close_credit_backfills_an_unpriced_linked_native_observation(tmp_path, 
         "close", plan["route_id"], "--obs", "native-run", "--credit-usd", "1.5",
         "--now", "2026-11-21T12:07:00Z",
     )
-    window = _finish_interval(router)
+    window = _finish_interval(router, 1.5)
 
     assert window["matched_intervals"] == 1
     assert window["calibrated_credit_usd"] == pytest.approx(_expected_ceiling(1.5))
@@ -391,7 +393,7 @@ def test_close_credit_backfills_an_unpriced_receipt_observation_without_a_duplic
 
     router.close_route(plan["route_id"], status=status, credit_usd=1.5, now="2026-11-21T12:07:00Z")
     _, observations, _ = _collect_telemetry_sources(router.config)
-    window = _finish_interval(router)
+    window = _finish_interval(router, 1.5)
 
     assert [(o["id"], o["credit_usd"]) for o in observations] == [("receipt-run", 1.5)]
     assert window["matched_intervals"] == 1
@@ -412,7 +414,7 @@ def test_measured_howhard_credit_is_preserved_and_never_double_counted(tmp_path,
         credit_usd=3.0,
         now="2026-11-21T12:07:00Z",
     )
-    window = _finish_interval(router)
+    window = _finish_interval(router, 1.0)
 
     assert window["matched_intervals"] == 1
     assert window["calibrated_credit_usd"] == pytest.approx(_expected_ceiling(1.0))
@@ -461,7 +463,7 @@ def test_execution_id_reused_by_another_howhard_store_keeps_the_receipt_observat
     )
 
     router.close_route(plan["route_id"], credit_usd=1.5, now="2026-11-21T12:07:00Z")
-    window = _finish_interval(router)
+    window = _finish_interval(router, counted)
 
     assert window["matched_intervals"] == 1
     assert window["calibrated_credit_usd"] == pytest.approx(_expected_ceiling(counted))
@@ -488,7 +490,7 @@ def test_a_receipt_corrected_by_linked_raw_feedback_counts_one_execution(tmp_pat
     router = _corrected_run(tmp_path, capsys, rows[::-1] if raw_first else rows)
 
     _, observations, _ = _collect_telemetry_sources(router.config)
-    window = _finish_interval(router)
+    window = _finish_interval(router, 1.0)
 
     assert [(o["id"], o["credit_usd"]) for o in observations] == [("raw-run", 1.0)]
     assert window["matched_intervals"] == 1
@@ -507,7 +509,7 @@ def test_an_unpriced_linked_raw_observation_keeps_the_receipt_measured_credit(
     router = _corrected_run(tmp_path, capsys, rows, *close_credit)
 
     _, observations, _ = _collect_telemetry_sources(router.config)
-    window = _finish_interval(router)
+    window = _finish_interval(router, 1.0)
 
     assert [(o["id"], o["credit_usd"]) for o in observations] == [("raw-run", 1.0)]
     assert window["matched_intervals"] == 1
@@ -526,7 +528,7 @@ def test_two_real_runs_of_one_decision_are_both_counted(tmp_path):
 
     router.close_route(second["route_id"], obs="raw-run", now="2026-11-21T12:07:00Z")
     _, observations, _ = _collect_telemetry_sources(router.config)
-    window = _finish_interval(router)
+    window = _finish_interval(router, 1.5)
 
     assert sorted((o["id"], o["credit_usd"]) for o in observations) == [("raw-run", 0.5), ("receipt-run", 1.0)]
     assert window["matched_intervals"] == 1

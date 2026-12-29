@@ -1091,11 +1091,11 @@ def read_store(config, now_dt=None):
     return store
 
 
-def _read_store_locked(config, now_dt=None):
+def _read_store_locked(config, now_dt=None, *, agent=None):
     """Reconcile passive evidence and retain recovery identities under the usage lock."""
     now_dt = now_dt or _now_utc()
     history = []
-    store, recovered = _read_reconciled_store(config, now_dt=now_dt, history=history)
+    store, recovered = _read_reconciled_store(config, now_dt=now_dt, history=history, agent=agent)
     if recovered:
         write_store(config, store)
     if os.environ.get("AGROUTE_IN_PRE_PLAN") != "1":
@@ -1418,12 +1418,12 @@ def _take_passive_plan(state, patch):
     return _take_plan_report(state, plan, reported_at or _window_time(patch), passive=True)
 
 
-def _read_reconciled_store(config, raw_store=None, *, now_dt=None, history):
+def _read_reconciled_store(config, raw_store=None, *, now_dt=None, history, agent=None):
     """Reconcile passive evidence and stage accepted transcript readings."""
     now_dt = now_dt or _now_utc()
     store = _read_raw_store(config) if raw_store is None else deepcopy(raw_store)
     stored_claude = deepcopy(store["agents"]["claude"])
-    for name in registered_agents():
+    for name in registered_agents() if agent is None else (agent,):
         ag, cfg = store["agents"][name], config.agents[name]
         if name == "claude":
             patch = _discover_claude_live_patch(now_dt)
@@ -2279,12 +2279,12 @@ class PendingUsageRefresh:
 
 
 @contextmanager
-def _usage_update(config, now_dt, pending_refresh, *, probed=None):
-    """The store to change. A direct probe of agent `probed` wins over everything that is stored for it."""
+def _usage_update(config, now_dt, pending_refresh, agent, *, probed=False):
+    """Reconcile only the target agent for a direct update. A direct probe wins over stored data."""
     with nullcontext() if pending_refresh is not None else _usage_locked(config):
-        store = _read_store_locked(config, now_dt) if pending_refresh is None else pending_refresh.store
-        if probed is not None:
-            _age_future_data(store["agents"][probed], now_dt)
+        store = _read_store_locked(config, now_dt, agent=agent) if pending_refresh is None else pending_refresh.store
+        if probed:
+            _age_future_data(store["agents"][agent], now_dt)
         yield store
 
 
@@ -4513,10 +4513,18 @@ def parse_native_usage(agent, raw_text, *, tier=None, now=None, claude_logged_in
     return patch
 
 
-def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pending_refresh=None):
+def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pending_refresh=None, refresh_tokens=False):
     agent_id(agent, "agent")
     now_dt = _now_utc(now)
-    with _usage_update(config, now_dt, pending_refresh, probed=agent if source == "probe" else None) as store:
+    sweep_at = None
+    # Only explicit usage commands sweep. TUI probes already have a separate background worker.
+    if (source in ("set", "ingest") or refresh_tokens) and any(
+        win.get("used_pct") is not None for _, win in _patch_windows(patch)
+    ):
+        from .calibration import refresh_calibration_tokens
+
+        sweep_at = refresh_calibration_tokens(config, agent, now_dt)
+    with _usage_update(config, now_dt, pending_refresh, agent, probed=source == "probe") as store:
         # Retain expired raw scopes as refresh obligations. Evaluation alone
         # clears them; a partial report must not forget an unrefreshed scope.
         current = deepcopy(store["agents"][agent])
@@ -4680,7 +4688,7 @@ def apply_usage_patch(config, agent, patch, *, source="ingest", now=None, pendin
             _release_reservations_for_patch(config, agent, patch)
             from .calibration import record_usage_calibration_snapshot
 
-            record_usage_calibration_snapshot(config, agent, current, now_dt)
+            record_usage_calibration_snapshot(config, agent, current, now_dt, sweep_at=sweep_at)
         if source in ("probe", "ingest"):
             _write_shared_probe_cache(agent, current)
         return state_for_output(effective_agent_state(current, now_dt))
@@ -4788,7 +4796,7 @@ def _record_probe_failure(config, name, exc, now, *, pending_refresh=None, conta
         return
     now_dt = _now_utc(now)
     now_iso = format_timestamp(now_dt)
-    with _usage_update(config, now_dt, pending_refresh, probed=name) as store:
+    with _usage_update(config, now_dt, pending_refresh, name, probed=True) as store:
         ag = store["agents"][name]
         probe = ag.setdefault("probe", {})
         # A login can name its plan although its quota cannot be read.
@@ -4848,6 +4856,7 @@ def _record_probe_failure(config, name, exc, now, *, pending_refresh=None, conta
 
 def probe_usage(
     config, agent=None, *, now=None, pending_refresh=None, contained=False, host=None, _probe_locked=False,
+    refresh_tokens=False,
 ):
     targets = [agent_id(agent, "agent")] if agent is not None else [
         name for name in registered_agents() if config.agents[name]["enabled"]
@@ -4858,7 +4867,7 @@ def probe_usage(
         if skip_lock:
             _probe_one_agent(
                 config, name, results, now=now, pending_refresh=pending_refresh,
-                contained=contained, host=host, single_agent=(agent is not None),
+                contained=contained, host=host, single_agent=(agent is not None), refresh_tokens=refresh_tokens,
             )
             continue
         with _acquire_usage_probe_locks(config, [name], accept_results=False) as locks:
@@ -4866,7 +4875,7 @@ def probe_usage(
             try:
                 failed = _probe_one_agent(
                     config, name, results, now=now, pending_refresh=pending_refresh,
-                    contained=contained, host=host, single_agent=(agent is not None),
+                    contained=contained, host=host, single_agent=(agent is not None), refresh_tokens=refresh_tokens,
                 )
             except AgRouteError as exc:
                 failed = exc
@@ -4878,7 +4887,10 @@ def probe_usage(
     return results
 
 
-def _probe_one_agent(config, name, results, *, now=None, pending_refresh=None, contained=False, host=None, single_agent=False):
+def _probe_one_agent(
+    config, name, results, *, now=None, pending_refresh=None, contained=False, host=None, single_agent=False,
+    refresh_tokens=False,
+):
     if config.agents[name]["usage_probe_cmd"]:
         require_approval(config, f"agents.{name}.usage_probe_cmd")
     try:
@@ -4924,7 +4936,9 @@ def _probe_one_agent(config, name, results, *, now=None, pending_refresh=None, c
                 if superseded_auth:
                     patch["_superseded_auth_events"] = list(dict.fromkeys(superseded_auth))
         timeout_fallback = patch.pop("_usage_timeout_fallback", None) if isinstance(patch, dict) else None
-        results[name] = apply_usage_patch(config, name, patch, source="probe", now=now, pending_refresh=pending_refresh)
+        results[name] = apply_usage_patch(
+            config, name, patch, source="probe", now=now, pending_refresh=pending_refresh, refresh_tokens=refresh_tokens,
+        )
         if timeout_fallback:
             effective_host = host if host is not None else config.default_host
             reason = routing_freshness_reason(

@@ -1,7 +1,8 @@
-"""Resumable local token accounting. Only the background worker opens transcripts."""
+"""Resumable local token accounting. The TUI worker and explicit usage updates can sweep transcripts."""
 
 from contextlib import ExitStack, contextmanager, nullcontext
 from datetime import datetime, timezone
+from functools import partial
 import json
 import os
 import sqlite3
@@ -16,7 +17,7 @@ from .route_store import open_sqlite_readonly
 from .state import check, claim, identity_locked
 from .token_counters import COUNTER_SCHEMA, reconcile
 from .token_events import AfterSweep, digest, label, parse_line
-from .usage import _agent_login_key
+from .usage import _agent_login_key, _usage_locked
 from .validation import AgRouteError, format_timestamp
 
 _LINE = 1024 * 1024
@@ -195,7 +196,7 @@ def _cursor(db, key):
     return db.execute("SELECT position,context,unread FROM token_files WHERE file=?", (key,)).fetchone()
 
 
-def _scan(db, config, agent, roots, stop, now):
+def _scan(db, config, agent, roots, stop, now, write_lock):
     login = _agent_login_key(agent) or ""
     errors = 0
 
@@ -213,7 +214,8 @@ def _scan(db, config, agent, roots, stop, now):
 
     done = total = 0
     unread = durable_unread()
-    progress(True)
+    with write_lock():
+        progress(True)
     pending = []
     inventory_version = db.execute("PRAGMA data_version").fetchone()
     for root in roots:
@@ -238,19 +240,20 @@ def _scan(db, config, agent, roots, stop, now):
             if st.st_size < offset:
                 # A complete line may never arrive before the file regrows
                 # past its old cursor. Checkpoint the new generation now.
-                db.execute("BEGIN IMMEDIATE")
-                if _cursor(db, key) != row:
-                    db.rollback()
-                    return
-                offset, state = 0, json.dumps({"series": os.urandom(16).hex()})
-                row = (offset, state, bad)
-                db.execute("UPDATE token_files SET position=?,context=? WHERE file=?", (offset, state, key))
-                db.commit()
+                with write_lock(), db:
+                    db.execute("BEGIN IMMEDIATE")
+                    if _cursor(db, key) != row:
+                        db.rollback()
+                        return
+                    offset, state = 0, json.dumps({"series": os.urandom(16).hex()})
+                    row = (offset, state, bad)
+                    db.execute("UPDATE token_files SET position=?,context=? WHERE file=?", (offset, state, key))
             done += offset
             total += st.st_size
             if offset < st.st_size:
                 pending.append((path, st, key, row, offset, state, bad))
-    progress(True)
+    with write_lock():
+        progress(True)
     for path, st, key, row, offset, state, bad in pending:
         if stop.is_set():
             return
@@ -269,45 +272,46 @@ def _scan(db, config, agent, roots, stop, now):
                     position = stream.tell()
                     if position == offset:
                         break
-                    db.execute("BEGIN IMMEDIATE")
-                    if _cursor(db, key) != row:
-                        # Another screen advanced the file. Retry on the next sweep.
-                        db.rollback()
-                        return
-                    for response, position_in_file, damaged in responses:
-                        if agent == "codex":
-                            if "series" not in context:
-                                context["series"] = os.urandom(16).hex()
-                            updates, change = reconcile(db, context["series"], login, position_in_file,
-                                                        response, damaged)
-                            extra += change
-                            for update in updates:
-                                _add(db, agent, login, update)
-                        else:
-                            _add(db, agent, login, response)
-                    for report in reports:
-                        backfill_transcript(db, report, now.timestamp())
-                    done += position - offset
-                    unread += extra
-                    bad += extra
-                    row = (position, json.dumps(context), bad)
-                    db.execute("INSERT OR REPLACE INTO token_files VALUES (?,?,?,?,?,?)", (key, agent, login, *row))
-                    progress(True)
-                    db.commit()
+                    with write_lock(), db:
+                        db.execute("BEGIN IMMEDIATE")
+                        if _cursor(db, key) != row:
+                            # Another screen advanced the file. Retry on the next sweep.
+                            db.rollback()
+                            return
+                        for response, position_in_file, damaged in responses:
+                            if agent == "codex":
+                                if "series" not in context:
+                                    context["series"] = os.urandom(16).hex()
+                                updates, change = reconcile(db, context["series"], login, position_in_file,
+                                                            response, damaged)
+                                extra += change
+                                for update in updates:
+                                    _add(db, agent, login, update)
+                            else:
+                                _add(db, agent, login, response)
+                        for report in reports:
+                            backfill_transcript(db, report, now.timestamp())
+                        done += position - offset
+                        unread += extra
+                        bad += extra
+                        row = (position, json.dumps(context), bad)
+                        db.execute("INSERT OR REPLACE INTO token_files VALUES (?,?,?,?,?,?)", (key, agent, login, *row))
+                        progress(True)
                     offset = position
                     yield position
         except OSError as exc:
             failed(exc)
     if not stop.is_set():
         # Another scanner can finish a file before this inventory sees it.
-        db.execute("BEGIN IMMEDIATE")
-        unread = durable_unread()
-        progress(False)
-        db.commit()
+        with write_lock(), db:
+            db.execute("BEGIN IMMEDIATE")
+            unread = durable_unread()
+            progress(False)
+        return True
 
 
-def scan_tokens(config, *, stop=None, now=None):
-    """Iterate a single sweep. Each yield follows a durable bounded batch."""
+def scan_tokens(config, *, agent=None, stop=None, now=None, finished=None):
+    """Iterate a sweep, optionally recording which agents published final progress this time."""
     stop = stop or threading.Event()
     now = now or datetime.now(timezone.utc)
     try:
@@ -316,19 +320,30 @@ def scan_tokens(config, *, stop=None, now=None):
             # A first scan can be the only writer in an explicit state directory.
             # Establish its identity under both locks, then release the project
             # lock before walking or reading any transcripts.
-            with identity_locked(config) if local else nullcontext():
+            # A calibration sweep shares SQLite with concurrent usage updates.
+            # Order each write behind their existing lock, never the inventory,
+            # transcript reads, or a yield. Background sweeps stay independent.
+            write_lock = partial(_usage_locked, config) if agent is not None else nullcontext
+            with identity_locked(config) if local and agent is None else write_lock():
                 db = stack.enter_context(history_writer(config))
                 if local:
                     claim(config)
-            for sql in _SCHEMA:
-                db.execute(sql)
-            db.commit()
-            codex = _codex_home()
-            for agent, roots in (("codex", (codex / "sessions", codex / "archived_sessions")),
-                                 ("claude", (_claude_home() / "projects",))):
+                with db:
+                    for sql in _SCHEMA:
+                        db.execute(sql)
+            for provider in ("codex", "claude"):
                 if stop.is_set():
                     return
-                yield from _scan(db, config, agent, roots, stop, now)
+                if agent is not None and agent != provider:
+                    continue
+                if provider == "codex":
+                    home = _codex_home()
+                    roots = (home / "sessions", home / "archived_sessions")
+                else:
+                    roots = (_claude_home() / "projects",)
+                published = yield from _scan(db, config, provider, roots, stop, now, write_lock)
+                if published and finished is not None:
+                    finished.add(provider)
     except (*_ERRORS, ValueError, OverflowError, TypeError, AttributeError):
         return
 

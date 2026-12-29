@@ -6,6 +6,7 @@ from copy import deepcopy
 import json
 
 import pytest
+from conftest import write_token_credit
 
 from agroute import Router
 from agroute.router import _decision_has_credit_cost_split
@@ -240,6 +241,7 @@ effort = "high"
             + "\n"
         )
 
+    write_token_credit("2026-11-20T10:08:00Z", 5.0)
     router.usage_set("codex", session_used_pct=36.0, weekly_used_pct=21.0, now="2026-11-20T10:10:00Z")
     usage = router.usage_show("codex", now="2026-11-20T10:10:00Z")
     s5_cal = usage["agents"]["codex"]["credit_calibration"]["shared"]["session_5h"]

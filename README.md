@@ -188,9 +188,10 @@ credit ceiling; candidates carry `cost_per_credit` for backend cost ranking. Aft
 `session_cost_usd` reports estimated session cost while `needed_credit_usd` is the amount
 checked against the live credit budget.
 
-Calibration estimates each plan's quota-credit ceiling from completed observations and
-non-resetting quota intervals. New measurements use `needed_credit_usd` or `credit_usd`;
-older `cost_usd` records remain readable as list-price credit evidence. Explicit
+Calibration estimates each plan's quota-credit ceiling from the list price of local work
+between quota readings, including sessions outside `agr`. Explicit usage updates can
+refresh the [token ledger](docs/token-ledger.md) for Claude Code and Codex. Unverified
+intervals, including those for Antigravity, leave existing estimates intact. Explicit
 `[agents.<name>].credit` overrides remain exact. The emitted `credit_budget` names its
 available balance `available_credit_usd` and provides the separate
 `session_5h_remaining_credit_usd` / `weekly_7d_remaining_credit_usd` values when known.

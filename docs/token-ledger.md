@@ -5,7 +5,8 @@ each ten-minute slice of local work. A slice begins at a multiple of ten minutes
 UTC. The ledger keeps separate counts by agent, login, model, speed and service
 tier so a price correction can change a later calculation. It spends disk space
 on a small record per response to make replay safe. It trades freshness for
-bounded background work and does no counting during routing.
+bounded background work and does no counting during routing. Explicit percentage
+updates can wait for a sweep of the selected agent to verify {ref}`credit coverage <credit-coverage>`.
 
 The method assumes that
 

@@ -578,6 +578,45 @@ def test_history_without_write_permission_keeps_usage_working(router):
     assert [r["used_pct"] for r in read_quota_history(router.config, window=SESSION)] == [10, 16]
 
 
+def test_explicit_sweep_cannot_displace_concurrent_history(router, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    from threading import Event, Timer
+
+    from agroute import token_ledger
+
+    ingest(router, 0)
+    entered, release = Event(), Event()
+    original = token_ledger.history_writer
+
+    @contextmanager
+    def delayed_scan(config):
+        with original(config) as db:
+            # Pause the first sweep inside its real SQLite write transaction.
+            entered.set()
+            assert release.wait(5)
+            yield db
+
+    monkeypatch.setattr(token_ledger, "history_writer", delayed_scan)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        first = pool.submit(ingest, router, 1, pct=12)
+        try:
+            assert entered.wait(5)
+            # Allow the second update to contend for longer than SQLite's 10 ms wait.
+            timer = Timer(0.3, release.set)
+            timer.start()
+            try:
+                ingest(router, 1, pct=13)
+            finally:
+                timer.cancel()
+                timer.join()
+        finally:
+            release.set()
+        first.result()
+    rows = read_quota_history(router.config, since=at(1), window=SESSION)
+    assert sorted(row["used_pct"] for row in rows) == [12, 13]
+
+
 def test_concurrent_processes_keep_both_complete_history_writes(router):
     ingest(router, 0)
     code = (
