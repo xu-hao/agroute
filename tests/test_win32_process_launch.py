@@ -860,8 +860,8 @@ def test_native_win32_timeout_kills_job_descendants_and_bounds_pipes(tmp_path: P
         f"gc = subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(120)'], "
         "stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NEW_PROCESS_GROUP)\n"
         f"open({str(pid_file)!r}, 'w', encoding='utf-8').write(str(gc.pid))\n"
-        "sys.stdout.write('partial-café\\n')\n"
-        "sys.stdout.flush()\n"
+        "sys.stdout.buffer.write('partial-café\\n'.encode('utf-8'))\n"
+        "sys.stdout.buffer.flush()\n"
         "time.sleep(120)\n",
         encoding="utf-8",
     )
