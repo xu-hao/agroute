@@ -2,6 +2,24 @@
 
 ## Unreleased
 
+- **Local token counts survive transcript deletion (#417).** While `agr tui` is open,
+  a background scan counts Claude Code and Codex work in ten-minute slices, including
+  work outside `agr`. It resumes from saved offsets, reports unread lines and imports
+  earlier Codex quota readings with each window’s own timestamp, including
+  readings on turn and session context lines. A longer
+  transcript corrects provisional counts from a fork even when a reset shares
+  a timestamp with the previous total. Restored counts keep model, speed and
+  tier labels from deleted forks. A detected shrink restarts the file
+  even when it is temporarily empty. Late Codex responses split
+  previously inferred counts even across one conflicting reading. Concurrent
+  scans preserve unread lines. Skipped links
+  and damaged labels or containers mark coverage incomplete. A damaged counter
+  leaves independent counts on the same line intact. Archived copies retain
+  the original quota window even when later readings change the available windows.
+  Claude fragments with zero tokens preserve the time and labels of a later
+  count without extending measured coverage on their own.
+  Antigravity remains unmeasured.
+
 - **`agr exec` counts all requests in a Codex turn (#423).** Since #195 the app-server
   channel reported just the last request. Multi-request turns recorded from those streams
   cost more than their recorded usage suggests. Earlier howhard measurements stay unchanged,
