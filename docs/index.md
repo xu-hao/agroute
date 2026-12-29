@@ -41,6 +41,9 @@ skills
 - [Work per subscription window](usage-history.md) — estimating and comparing measured work.
 - [Cross-platform file locks](file-locks.md) — POSIX `flock` and Win32 `LockFileEx`
   sentinel-byte locking, error classification, and concurrent probe-record reads.
+- [Cross-platform process identity and liveness](process-liveness.md) — `/proc`/`ps`
+  and Win32 `OpenProcess`/`GetProcessTimes`/`CreateToolhelp32Snapshot` liveness,
+  boot tokens, and recycled-parent guards.
 - [Evaluating routing and credit estimates](evaluation.md) — measure quota decisions,
   budget estimates, execution fidelity and total cost on genuine work.
 
@@ -53,6 +56,7 @@ quota-history
 token-ledger
 usage-history
 file-locks
+process-liveness
 evaluation
 ```
 

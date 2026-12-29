@@ -2622,6 +2622,7 @@ ones can finish without an ID to resume them with, and that one the user stopped
 Their open routes stay `routed` with `run_state = ended` and read `finished` until they are graded.
 A worker that is resumed anyway shows as `running` again.
 
+(zero-ttl-process-liveness)=
 ### Zero-TTL conversation & process liveness (`owner_session`, `agr hook`, `agr attach`, `agr plan --replaces`)
 
 `agroute` never imposes a wall-clock TTL on active route status, and treats `native` and
@@ -2661,9 +2662,18 @@ verified and model-reported counts:
     `cli_exit` ended event as before. A route whose worker process runs is no candidate for a plain
     `claude -p`, `codex exec` or `agy -p` command: the hook neither binds the command's process to it
     nor ends it.
-    On systems without `/proc`, start times stored by earlier versions have no time zone. A process with
+    On systems without `/proc` or Win32 process handles, start times stored by earlier versions have no time zone. A process with
     the same number that started within 14 hours of such a time counts as the recorded one, so its route
     can stay open; close it with `agr close`.
+    On Windows, worker discovery, attach classification, and liveness checks use `OpenProcess`
+    (`PROCESS_QUERY_LIMITED_INFORMATION`), `GetProcessTimes` (`CreationTime` in 100-ns `FILETIME`
+    ticks), `WaitForSingleObject` / `GetExitCodeProcess`, `CreateToolhelp32Snapshot`
+    (`PROCESSENTRY32W`), `QueryFullProcessImageNameW`, `NtQueryInformationProcess`
+    (`ProcessCommandLineInformation`), and bias-adjusted kernel `BootTime` (`boot_id`) rather
+    than POSIX `/proc` or `ps` (see {doc}`process-liveness`). Because Windows does not reparent
+    orphaned processes and reuses exited parent PIDs, ancestry walks enforce parent
+    chronology (`parent_creation_time <= child_creation_time`) and treat inaccessible or
+    unproven identities conservatively (`None` / `False`).
     `invoke_subagent` binds its returned `conversationId` as `subagent_id` for targeted kills,
     on the route its `Prompt` token names or the one open matching route; a synchronous
     `Agent` completion or `close_agent` ends a route only when exactly one resolves.
@@ -2690,12 +2700,20 @@ verified and model-reported counts:
     outside agr. A hook names the process that hosts the session on a `started` record when the
     latest plan or attach of the session names no live one.
 - **Automatic `owner_process` fallback**: `agr plan` also walks parent PIDs past transient
-  shell/launcher wrappers (`sh -c`, `bash -c`, `uv`, etc.) to record `{pid, start_token,
-  boot_id}` for hard OS crashes or reboots (`--pid <PID>` overrides). Combined command
-  options such as `bash -lc` are transient; interactive shells, including those using
-  `--rcfile` or `--init-file`, remain eligible owners. If
-  no durable ancestor exists or the visible process tree indicates a PID namespace rather
-  than a host owner, automatic discovery leaves `owner_process` unset. Namespace detection
+  shell/launcher wrappers (`sh -c`, `bash -c`, `uv`, Windows `cmd.exe /c`, `powershell.exe
+  -Command`, `pwsh.exe -File`, `agr.exe`, `python -m agroute`, etc.) to record `{pid,
+  start_token, boot_id}` for hard OS crashes or reboots (`--pid <PID>` overrides). Combined
+  command options such as `bash -lc` and `cmd.exe /d /s /c` are transient; interactive
+  shells, including `cmd.exe /k`, `pwsh.exe -NoExit`, and POSIX shells using `--rcfile` or
+  `--init-file`, remain eligible owners. Windows path parsing handles backslashes, drive
+  letters, `.exe`/`.cmd`/`.bat`/`.ps1` shims, and `node.exe ...\codex.js` workers
+  case-insensitively, stopping at supervisor boundaries (`WindowsTerminal.exe`,
+  `OpenConsole.exe`, `conhost.exe`, `explorer.exe`, `services.exe`, `sshd.exe`, `mintty.exe`,
+  `tmux`, `systemd`, etc.). If
+  no durable ancestor exists, an ancestor is inaccessible or recycled (`parent_creation_time
+  > child_creation_time` on Windows), or the visible Linux process tree indicates a PID
+  namespace rather than a host owner, automatic discovery leaves `owner_process` unset
+  (see {doc}`process-liveness`). Namespace detection
   compares the caller’s PID with its `NSpid` values and checks visible PID 1 evidence, including
   known host init systems. A nested child viewed through host procfs can still use a visible
   host ancestor. Isolation is not always identifiable from procfs.
