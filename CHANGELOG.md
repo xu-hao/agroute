@@ -9,6 +9,12 @@
   writes to preserve quota history. Incomplete coverage and unsupported agents
   leave earlier estimates intact. Routing starts no token scans.
 
+- **Compare measured work per subscription window (#418).** `agr usage history`
+  shows local work at list prices, its rounding range and changes from comparable
+  periods. It lists plan changes, missing windows and early resets. The report
+  supports `--agent`, `--window 5h|7d` and `--json`. It leaves routing, budgets
+  and credit calibration unchanged.
+
 - **Local token counts survive transcript deletion (#417).** While `agr tui` is open,
   a background scan counts Claude Code and Codex work in ten-minute slices, including
   work outside `agr`. It resumes from saved offsets, reports unread lines and imports

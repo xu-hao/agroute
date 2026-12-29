@@ -830,6 +830,52 @@ The Python functions in `agroute.token_ledger` accept a router's `config`.
   on a total. Even then, unrecorded work and missing files cannot be excluded.
 
 
+(comparing-measured-work-per-subscription-window)=
+#### Comparing measured work per subscription window
+
+```sh
+agr usage history
+agr usage history --agent codex --window 7d --json
+```
+
+This reads existing quota measurements and local token counts. Leave `agr tui`
+open for a background sweep if counts are missing. The command never starts a
+scan, probes a provider, or changes routing, calibration, reservations or budgets.
+Both filters are optional. Use `5h` for session windows and `7d` for weekly ones.
+`--now` selects the reading cutoff and the price evaluation time. The ledger
+uses the latest available sweep even for a historical cutoff.
+
+The read-only Python function
+`agroute.usage_history.read_usage_history(config, *, agent=None, window=None, now=None, progress=None)`
+returns the same dictionary as `--json`. The optional callback
+`progress(done, total)` runs before estimation and after each period. Raising
+an exception cancels the read. The result has four lists.
+
+- `periods` and `events` are newest first. Both have `agent`, `login` (local
+  hash or null), `plan_reported`, `plan_used`, `pool` and `window`
+  (`session_5h` or `weekly_7d`). Window and pool are null for account events.
+  Plan labels can be unknown. Times are UTC ISO strings. With no readable
+  observations both lists are empty.
+- A period has `start` and `end` for its measured span, optional `reset_at`,
+  `window_minutes`, and `used_points` for the observed percentage difference
+  (null on a conflicting counter). `credit_usd` is the priced subtotal.
+  `full_usd`, `low_usd` and `high_usd` describe a full window at current
+  standard list prices. Unavailable amounts are null. `unpriced_pct` is the
+  percentage by token count lacking a usable price, null without a count.
+  `mix` lists `model`, `speed`, `service_tier` and `share_pct` of priced credit.
+  Missing labels are null. A comparison supplies `baseline_count`,
+  `baseline_usd` and signed `change_pct` (zero periods and null amounts if
+  unavailable). Every period has a `reason` and a `result` of `same`, `lower`,
+  `higher`, `other models`, `not enough data` or `not measured`.
+- Each event has `at`, `reason` and an `event` of `plan changed`, `early reset`,
+  `duration changed`, `window absent` or `cleared`. An account change appears
+  with either window filter.
+- `progress` gives the token sweep fields above plus `agent` and `login` per
+  measured account. `caveats` lists plain-text interpretation notes.
+
+See [the estimator and replay report](usage-history.md) for the exact comparison,
+price exclusions, and why a lower result cannot establish a provider decision.
+
 #### Remaining credit and reservations
 
 For a known credit ceiling `C_credit` and usage percentage `u`, remaining credit is

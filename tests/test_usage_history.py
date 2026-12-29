@@ -1,0 +1,372 @@
+"""Synthetic, isolated quota readings and local responses through public entry points."""
+
+from datetime import datetime, timedelta, timezone
+import json
+import os
+from pathlib import Path
+
+import pytest
+
+from agroute import Router, cli
+from agroute.token_ledger import scan_tokens
+
+
+def at(minutes):
+    return (datetime(2026, 12, 1, tzinfo=timezone.utc) + timedelta(minutes=minutes)).isoformat().replace("+00:00", "Z")
+
+
+@pytest.fixture
+def router(tmp_path):
+    return Router(state_directory=tmp_path / "state")
+
+
+def work(minute, credit, model="claude-opus-4-6", speed="standard", tier="standard"):
+    path = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / "test" / "example.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    message = dict(id=f"response-{minute}", model=model, usage=dict(
+        input_tokens=int(credit * 200_000), output_tokens=0, speed=speed, service_tier=tier))
+    with path.open("a") as stream:
+        print(json.dumps(dict(timestamp=at(minute), type="assistant", message=message)), file=stream)
+
+
+def period(router, start, credit, points=10, **kwargs):
+    for offset, pct in [(0, 10), (20, 10 + points)]:
+        router.usage_set("claude", session_used_pct=pct, session_reset_at=at(start+300), now=at(start+offset))
+    work(start+10, credit, **kwargs)
+
+
+def history(router, capsys, *flags, structured=True):
+    args = ["--state-dir", str(router.config.state_root), "usage", "history", *flags]
+    assert cli.main(args + (["--json"] if structured else [])) == 0
+    out = capsys.readouterr().out
+    return json.loads(out) if structured else out
+
+
+def test_report_arithmetic_and_cli_read_only(router, capsys):
+    period(router, 0, 50)
+    list(scan_tokens(router.config))
+    root = router.config.state_root
+
+    def snapshot():
+        return {p: p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+    before = snapshot()
+    row, = history(router, capsys, "--agent", "claude", "--window", "5h")["periods"]
+    assert row["credit_usd"] == 50
+    assert row["used_points"] == 10
+    assert row["full_usd"] == 500
+    assert round(row["low_usd"], 2) == 454.55
+    assert round(row["high_usd"], 2) == 555.56
+    assert history(router, capsys, "--window", "7d")["periods"] == []
+    assert history(router, capsys, "--agent", "codex")["periods"] == []
+    text = history(router, capsys, structured=False)
+    assert "500.00" in text and "another machine" in text
+    assert snapshot() == before
+
+
+def test_concurrent_windows_and_events(router, capsys):
+    for minute, pct, plan, reset in [(0, 5, "plus", 280), (20, 40, "plus", 280),
+                                     (30, 2, "plus", 325), (40, 3, "pro", 325)]:
+        router.usage_ingest("codex", json.dumps({"rate_limits": {
+            "primary": {"used_percent": pct, "window_minutes": 300, "reset_at": at(reset)},
+            "secondary": {"used_percent": 10 + minute} if minute < 30 else None,
+            "plan_type": plan}}), now=at(minute))
+    report = history(router, capsys)
+    assert {row["event"] for row in report["events"]} >= {"early reset", "window absent", "plan changed"}
+    assert [row["used_points"] for row in report["periods"] if row["window"] == "weekly_7d"] == [20]
+    assert {row["result"] for row in report["periods"]} == {"not measured"}
+    session = history(router, capsys, "--window", "5h")
+    assert len(session["periods"]) == 3
+    assert "window absent" not in {row["event"] for row in session["events"]}
+
+
+def test_progress_and_empty(router):
+    from agroute.usage_history import read_usage_history
+
+    config = router.config
+    report = read_usage_history(config)
+    assert report["periods"] == report["events"] == []
+    assert not config.state_root.exists()
+    period(router, 0, 50)
+    progress = []
+    read_usage_history(config, progress=lambda done, total: progress.append((done, total)))
+    assert progress == [(0, 1), (1, 1)]
+
+    def cancel(done, total):
+        raise InterruptedError
+
+    with pytest.raises(InterruptedError):
+        read_usage_history(config, progress=cancel)
+
+
+def test_slice_edges_and_unpriced_tokens(router, capsys):
+    period(router, 0, 50, 50)
+    work(0, 100)
+    work(20, 50)
+    work(300, 1)
+    work(301, 2)
+    period(router, 300, 100, 50)
+    period(router, 600, 50, 50)
+    work(611, 50, model="unlisted")
+    list(scan_tokens(router.config))
+    unknown, ambiguous, clean = history(router, capsys)["periods"]
+    assert clean["credit_usd"] == 100
+    assert unknown["unpriced_pct"] == 50
+    assert unknown["result"] == ambiguous["result"] == "not enough data"
+    assert "slice" in ambiguous["reason"]
+
+
+@pytest.mark.parametrize("change", [{"speed": "fast"}, {"tier": "priority"}, {"model": "claude-sonnet-4-6"}])
+def test_model_mix_and_recovery(router, capsys, change):
+    for i, credit in enumerate([250, 250, 125, 250, 375]):
+        period(router, 300*i, credit, 50)
+    period(router, 1500, 125, 50, **change)
+    list(scan_tokens(router.config))
+    rows = history(router, capsys)["periods"][::-1]
+    assert [r["result"] for r in rows] == [
+        "not enough data", "same", "lower", "same", "higher", "other models"]
+    assert [r["change_pct"] for r in rows[1:5]] == pytest.approx([0, -50, 0, 50])
+    assert rows[-1]["change_pct"] is None
+    assert all(r["reason"] for r in rows)
+    assert "lower -50.0%" in history(router, capsys, structured=False)
+
+
+def test_login_isolation(router, capsys, tmp_path, monkeypatch):
+    period(router, 0, 100, 50)
+    list(scan_tokens(router.config))
+    monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(tmp_path / "second"))
+    period(router, 300, 200, 50)
+    list(scan_tokens(router.config))
+    latest, first = history(router, capsys)["periods"]
+    assert latest["login"] != first["login"]
+    assert latest["baseline_usd"] is None
+    assert [latest["credit_usd"], first["credit_usd"]] == [200, 100]
+
+
+def test_incomplete_and_stale_sweep(router, capsys):
+    period(router, 0, 100, 50)
+    list(scan_tokens(router.config, now=datetime.fromisoformat(at(15))))
+    row, = history(router, capsys)["periods"]
+    assert "predates" in row["reason"]
+    path = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / "test" / "bad.jsonl"
+    path.write_text("broken\n")
+    list(scan_tokens(router.config))
+    row, = history(router, capsys)["periods"]
+    assert "incomplete" in row["reason"]
+    assert row["full_usd"] is None
+
+
+def test_shared_and_tier_windows(router, capsys):
+    for minute, pct in [(0, 10), (20, 60)]:
+        router.usage_set("claude", session_used_pct=pct, weekly_used_pct=pct, tier="opus-weekly",
+                         tier_used_pct=pct, now=at(minute))
+    work(10, 50)
+    work(11, 50, model="claude-sonnet-4-6")
+    list(scan_tokens(router.config))
+    results = history(router, capsys)["periods"]
+    assert {(r["pool"], r["window"]): r["credit_usd"] for r in results} == {
+        ("shared", "session_5h"): 80, ("shared", "weekly_7d"): 80, ("opus", "weekly_7d"): 50}
+
+
+def test_codex_current_card_uses_all_categories_and_coalesced_endpoint(router, capsys):
+    for minute, pct in [(0, 10), (15, 60), (20, 60)]:
+        router.usage_set("codex", session_used_pct=pct, now=at(minute))
+    path = Path(os.environ["CODEX_HOME"]) / "sessions" / "a.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    turns = [
+        {"type": "turn_context", "payload": {"model": "gpt-6.1-sol", "service_tier": "priority"}},
+        {"type": "event_msg", "timestamp": at(18), "payload": {"type": "token_count", "info": {
+            "total_token_usage": {"input_tokens": 2_000_000, "cached_input_tokens": 1_000_000,
+                                  "output_tokens": 1_000_000, "reasoning_output_tokens": 250_000}}}},
+    ]
+    path.write_text("".join(json.dumps(event) + "\n" for event in turns))
+    list(scan_tokens(router.config))
+    row, = history(router, capsys)["periods"]
+    assert row["end"] == at(20)
+    assert row["credit_usd"] == pytest.approx(12.1)
+    assert row["mix"][0]["service_tier"] == "priority"
+    prior, = history(router, capsys, "--now", at(15))["periods"]
+    assert prior["end"] == at(15)
+    assert prior["full_usd"] is None
+
+
+def test_discard_only_ambiguous_endpoints(router, capsys):
+    for minute, pct in [(0, 10), (10, 30), (20, 80)]:
+        router.usage_set("claude", session_used_pct=pct, now=at(minute))
+    work(0, 100)
+    work(1, 100)
+    work(11, 250)
+    list(scan_tokens(router.config))
+    row, = history(router, capsys)["periods"]
+    assert row["start"] == at(10)
+    assert row["used_points"] == 50
+    assert row["credit_usd"] == 250
+
+
+def test_rounding_overlap_and_low_points(router, capsys):
+    period(router, 0, 250, 50)
+    period(router, 300, 245, 50)
+    period(router, 600, 5, 1)
+    list(scan_tokens(router.config))
+    tiny, overlap, _ = history(router, capsys)["periods"]
+    assert overlap["result"] == "same"
+    assert "overlap" in overlap["reason"]
+    assert tiny["result"] == "not enough data"
+    assert tiny["full_usd"] is None
+
+
+def test_absent_window_and_login_without_tokens(router, capsys):
+    router.usage_set("agy", session_used_pct=20, now=at(0))
+    router.usage_clear("agy")
+    report = history(router, capsys)
+    assert report["periods"][0]["result"] == "not measured"
+    assert report["events"][0]["event"] == "cleared"
+
+
+def test_replay_public_script():
+    import runpy
+
+    replay = runpy.run_path(str(Path(__file__).parents[1] / "scripts" / "replay_usage_history.py"))["replay"]
+    periods = [dict(reset_rel_seconds=1000*i, provider="codex", group=1, window="weekly_7d", readings=[[0, 0], [1, 20], [2, 24], [3, 28], [4, 40]],
+                    rows=[[j, j, 1, True, amount, 100] for j, amount in enumerate([100, 20, 20, 60], 1)])
+               for i in range(3)]
+    output = replay(periods + [dict(periods[-1], reset_rel_seconds=2060)])
+    assert output["training_resets"] == 2
+    assert output["observed"] == {"not enough data": 1, "same": 2}
+    assert output["groups"] == output["resets"] == 3
+    assert output["held_out"]["alerts"] == 0
+    assert output["held_out"]["detected"] == {"20": 1, "30": 1, "50": 1}
+    assert output["held_out"]["median_points"] == {"20": 8, "30": 4, "50": 4}
+    with pytest.raises(ValueError):
+        replay(periods[:1])
+
+
+def test_no_change_from_retracted_counter_within_same_reset(router, capsys):
+    for minute, pct in [(0, 10), (20, 65), (30, 60), (60, 100)]:
+        router.usage_set("claude", session_used_pct=pct, session_reset_at=at(300), now=at(minute))
+    work(10, 275)
+    work(40, 20)
+    list(scan_tokens(router.config))
+    report = history(router, capsys)
+    assert len(report["periods"]) == 1
+    assert report["periods"][0]["result"] == "not enough data"
+    assert report["periods"][0]["full_usd"] is None
+    assert "counter" in report["periods"][0]["reason"]
+    assert not report["events"]
+
+
+def test_manual_plan_event_and_duration_at_jitter_boundary(router, capsys):
+    for minute, duration, reset in [(0, 300, 300), (20, 300, 301), (40, 280, 301)]:
+        router.usage_ingest("codex", json.dumps({"rate_limits": {"plan_type": "plus",
+            "primary": {"used_percent": 10+minute, "window_minutes": duration, "reset_at": at(reset)}
+        }}), now=at(minute))
+    router.usage_ingest("codex", json.dumps({"rate_limits": {"plan_type": "free"}}), now=at(45))
+    report = history(router, capsys, "--window", "5h")
+    assert len(report["periods"]) == 2
+    assert [e["event"] for e in report["events"]] == ["plan changed", "duration changed"]
+
+
+def test_unknown_service_tier_and_price(router, capsys):
+    period(router, 0, 250, 50, tier="unrecognized-tier")
+    period(router, 300, 250, 50, model="claude-unknown")
+    list(scan_tokens(router.config))
+    for row in history(router, capsys)["periods"]:
+        assert row["result"] == "not enough data"
+        assert row["full_usd"] is None
+        assert row["unpriced_pct"] == 100
+
+
+def test_claude_all_six_price_categories(router, capsys):
+    for minute, pct in [(0, 0), (20, 100)]:
+        router.usage_set("claude", weekly_used_pct=pct, now=at(minute))
+    path = Path(os.environ["CLAUDE_CONFIG_DIR"]) / "projects" / "x" / "a.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    usage = dict(input_tokens=1_000_000, output_tokens=1_000_000, cache_read_input_tokens=1_000_000,
+                 cache_creation_input_tokens=3_000_000,
+                 cache_creation=dict(ephemeral_5m_input_tokens=1_000_000, ephemeral_1h_input_tokens=1_000_000))
+    path.write_text(json.dumps(dict(type="assistant", timestamp=at(10),
+                                   message=dict(id="response", model="claude-opus-4-6", usage=usage)))+"\n")
+    list(scan_tokens(router.config))
+    row, = history(router, capsys)["periods"]
+    assert row["full_usd"] == row["credit_usd"] == 5 + 25 + .5 + 6.25 + 6.25 + 10
+
+
+def test_price_revision_recomputes_old_periods(router, capsys):
+    from agroute.pricing import RATE_CATEGORIES
+
+    period(router, 0, 250, 50, model="new-model")
+    period(router, 300, 250, 50, model="wrapper")
+    list(scan_tokens(router.config))
+
+    def read(now):
+        return history(router, capsys, "--now", at(now))["periods"]
+
+    assert read(500)[1]["unpriced_pct"] == 100
+    router.prices_resolve({"models": {
+        "new-model": dict(status="priced", provider="anthropic", source="https://example.invalid",
+                          rates=dict.fromkeys(RATE_CATEGORIES, 2)),
+        "wrapper": dict(status="alias", alias_of="new-model", reason="estimated equivalence")
+    }}, now=at(501))
+    alias, priced = read(502)
+    assert priced["credit_usd"] == 100
+    assert priced["unpriced_pct"] == 0
+    assert alias["result"] == "not enough data"
+    assert alias["unpriced_pct"] == 100
+
+
+def test_partial_window_report_and_wrong_agent_model(router, capsys):
+    router.usage_set("claude", session_used_pct=10, weekly_used_pct=10, now=at(0))
+    router.usage_set("claude", session_used_pct=60, now=at(20))
+    work(10, 100, model="gpt-6.1-sol")
+    list(scan_tokens(router.config))
+    report = history(router, capsys)
+    assert report["events"] == []
+    session, weekly = report["periods"]
+    assert session["unpriced_pct"] == 100
+    assert weekly["used_points"] == 0
+    assert weekly["end"] == at(0)
+    assert weekly["reason"] != session["reason"]
+
+
+def test_no_fictitious_shift_from_one_slow_stretch(router, capsys):
+    period(router, 0, 250, 50)
+    for minute, pct in [(300, 10), (320, 35), (340, 60)]:
+        router.usage_set("claude", session_used_pct=pct, session_reset_at=at(600), now=at(minute))
+    work(310, 50)
+    work(330, 200)
+    list(scan_tokens(router.config))
+    recent, old = history(router, capsys)["periods"]
+    assert recent["result"] == "same"
+    assert recent["baseline_usd"] == old["full_usd"] == 500
+
+
+def test_weekly_only_login_and_report_thresholds(router, capsys):
+    # The second period moves exactly five percent of credit to fast responses.
+    for start, credit, fast in [(0, 250, 0), (10080, 190, 10), (20160, 175, 0)]:
+        for offset, pct in [(0, 10), (20, 60)]:
+            router.usage_set("claude", weekly_used_pct=pct, weekly_reset_at=at(start+10080), now=at(start+offset))
+        work(start+10, credit)
+        if fast:
+            work(start+11, fast, speed="fast")
+    list(scan_tokens(router.config))
+    report = history(router, capsys)
+    small, lower, first = report["periods"]
+    assert {row["window"] for row in report["periods"]} == {"weekly_7d"}
+    assert history(router, capsys, "--window", "5h")["periods"] == []
+    assert first["full_usd"] == 500
+    assert lower["result"] == "lower"
+    assert lower["change_pct"] == -20
+    assert small["baseline_usd"] == 450
+    assert small["result"] == "lower"
+
+
+@pytest.mark.parametrize(("points", "credit", "expected"), [
+    (1.9, 1.9, "not enough data"), (2, 2, "lower"),
+    (50, 205, "same"), (50, 200, "lower"), (50, 300, "higher")
+])
+def test_minimum_points_and_materiality(router, capsys, points, credit, expected):
+    period(router, 0, 250, 50)
+    period(router, 300, credit, points)
+    list(scan_tokens(router.config))
+    latest, _ = history(router, capsys)["periods"]
+    assert latest["result"] == expected

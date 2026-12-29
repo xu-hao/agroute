@@ -1,0 +1,343 @@
+"""Read-only comparison of local work between subscription measurements."""
+
+from bisect import bisect_left, bisect_right
+from collections import defaultdict
+from dataclasses import dataclass
+from datetime import timedelta
+import math
+import re
+from statistics import median
+
+from .adapters import get_adapter
+from .config import OTHER_PLAN, reported_plan_slug
+from .price_store import read_effective_snapshot
+from .pricing import GUESS_VERSION, RATE_CATEGORIES, resolve_price
+from .quota_history import RESET_JITTER_TOLERANCE_SECONDS, read_quota_history
+from .token_ledger import read_token_snapshot
+from .usage import _now_utc
+from .validation import AgRouteError, format_timestamp, parse_timestamp
+
+_WINDOWS = {"5h": "session_5h", "7d": "weekly_7d"}
+_DURATION = {"session_5h": 300, "weekly_7d": 10080}
+_CAVEATS = [
+    "A full limit measures local work at standard list prices. It does not establish a provider change.",
+    "Use on another machine or on the web, missing records, other models, fast mode and models "
+    "without a price can change the estimate.",
+]
+
+
+@dataclass(frozen=True)
+class ComparisonRule:
+    min_points: int
+    max_mix_distance: float
+    min_change_pct: float
+
+
+# Selected with scripts/replay_usage_history.py.
+_RULE = ComparisonRule(min_points=2, max_mix_distance=5, min_change_pct=20)
+
+
+def _plan_key(agent, reported, used):
+    slug = reported_plan_slug(agent, reported)
+    return (reported.casefold() if slug == OTHER_PLAN else slug, used)
+
+
+def _observations(rows):
+    # Backfill can put other readings inside a run compressed by the live writer.
+    observations = []
+    for row in rows:
+        for at in dict.fromkeys((row["first_measured_at"], row["last_measured_at"])):
+            observations.append((parse_timestamp(at), row))
+    return sorted(observations, key=lambda pair: pair[0])
+
+
+def _periods(rows, window):
+    periods, events = [], []
+    active, plans = {}, {}
+    for at, row in _observations(rows):
+        account = row["agent"], row["login"]
+        previous = plans.get(account, (None, None))
+        reported = row["plan_reported"] or previous[0]
+        used = row["plan_used"] or previous[1]
+        identity = dict(agent=row["agent"], login=row["login"], plan_reported=reported, plan_used=used)
+        if account in plans and _plan_key(account[0], *previous) != _plan_key(account[0], reported, used):
+            before = previous[0] or previous[1] or "unknown"
+            after = reported or used or "unknown"
+            events.append(dict(identity, at=format_timestamp(at), pool=None, window=None, event="plan changed",
+                               reason=f"Plan changed from {before} ({previous[1]}) to {after} ({used})."))
+            for key in list(active):
+                if key[:2] == account:
+                    del active[key]
+        plans[account] = reported, used
+        if not row["pool"] or (window and window != row["window"]):
+            continue
+        identity.update(pool=row["pool"], window=row["window"])
+        key = (*account, row["pool"], row["window"])
+        current = active.get(key)
+        reset = parse_timestamp(row["reset_at"]) if row["reset_at"] else None
+        pct = row["used_pct"]
+        duration = row["window_minutes"]
+        changes = []
+        if not row["present"]:
+            active.pop(key, None)
+            if row["source"] == "clear":
+                changes.append(("cleared", "The window was cleared manually."))
+            else:
+                changes.append(("window absent", "The window is no longer reported."))
+        elif current:
+            old = current["reset"]
+            points = current["points"]
+            elapsed = (at - current["first"]).total_seconds()
+            expired = (old and at >= old) or elapsed >= current["window_minutes"] * 60
+            shifted = old and reset and abs((reset - old).total_seconds()) > RESET_JITTER_TOLERANCE_SECONDS
+            dropped = points and pct is not None and pct < math.nextafter(points[-1][1], -math.inf)
+            if duration and duration != current["window_minutes"]:
+                changes.append(("duration changed", f"Window length changed to {duration:g} minutes."))
+            if shifted and at < old:
+                changes.append(("early reset", "The reset time moved before the expected reset."))
+            if shifted or expired or changes or (dropped and old is None):
+                current = None
+            elif dropped:
+                current["retracted"] = True
+        for event, reason in changes:
+            events.append(dict(identity, at=format_timestamp(at), event=event, reason=reason))
+        if not row["present"]:
+            continue
+        if current is None:
+            current = dict(identity, first=at, reset=reset, window_minutes=duration or _DURATION[row["window"]],
+                           points=[])
+            active[key] = current
+            periods.append(current)
+        current["last"] = at
+        if reset:
+            current["reset"] = reset
+        if pct is not None:
+            current["points"].append((at, pct))
+    return periods, events
+
+
+def _price(row, now, snapshot):
+    model = row["model"]
+    if (row["speed"] not in (None, "normal", "standard", "fast", "high")
+            or row["service_tier"] not in (None, "standard", "default", "priority", "fast")):
+        return None
+    card = resolve_price(model, now, snapshot) if model else None
+    if not card or card["version"] == GUESS_VERSION:
+        return None
+    if card["provider"] != {"claude": "anthropic", "codex": "openai"}[row["agent"]]:
+        return None
+    credit = sum(row[k] * card["rates"][k] for k in RATE_CATEGORIES) / 1_000_000
+    return credit if math.isfinite(credit) and credit > 0 else None
+
+
+def _slug(pool):
+    return re.sub("[^a-z0-9_-]+", "-", pool.lower()).strip("-_")
+
+
+def _load(config, account, now, snapshot, since, until):
+    agent, login = account
+    status, rows = read_token_snapshot(
+        config, agent=agent, login=login, since=since - timedelta(minutes=10), until=until + timedelta(seconds=1)
+    )
+    for row in rows:
+        row["first"] = parse_timestamp(row["first_at"])
+        row["last"] = parse_timestamp(row["last_at"])
+        row["start"] = parse_timestamp(row["start"])
+        row["tokens"] = sum(row[k] for k in RATE_CATEGORIES)
+        row["credit"] = _price(row, now, snapshot)
+    return dict(status, agent=agent, login=login), rows
+
+
+def _interval(period, rows, start, end, pools):
+    # Starts are ordered, but responses in different slices of one bucket can interleave.
+    left = bisect_left(rows, start - timedelta(minutes=10), key=lambda r: r["start"])
+    right = bisect_right(rows, end, key=lambda r: r["start"])
+    slug = _slug(period["pool"])
+    state = {"session_5h": {}, "weekly_7d": {}, "tiers": {pool+"-weekly": {} for pool in pools}}
+    adapter = get_adapter(period["agent"])
+    counts = []
+    for row in rows[left:right]:
+        if row["last"] <= start or row["first"] > end:
+            continue
+        if row["model"] and pools:
+            groups = adapter.resolve_quota_pools(row["model"], {}, state)
+            if not any(group == slug for group, *_ in groups):
+                continue
+        counts.append(row)
+    return counts
+
+
+def _clean_points(points, counts):
+    """Keep measurements whose open-left or closed-right edge cannot divide a slice."""
+    intervals = sorted((r["first"], r["last"]) for r in counts)
+    right = None
+    index = 0
+    for t, pct in points:
+        while index < len(intervals) and intervals[index][0] <= t:
+            end = intervals[index][1]
+            right = end if right is None else max(right, end)
+            index += 1
+        if right is None or t >= right:
+            yield t, pct
+
+
+def _measure(period, status, rows, pools):
+    points = period["points"]
+    start, first = points[0] if points else (period["first"], 0)
+    end, last = points[-1] if points else (period["last"], 0)
+    delta = last - first
+    row = {key: period[key] for key in ("agent", "login", "plan_used", "plan_reported", "pool", "window",
+                                        "window_minutes")}
+    row.update(start=format_timestamp(start), end=format_timestamp(end), reset_at=format_timestamp(period["reset"]),
+               used_points=delta, credit_usd=None, full_usd=None, low_usd=None, high_usd=None, unpriced_pct=None,
+               mix=[], baseline_usd=None, baseline_count=0, change_pct=None, result="not enough data", reason="")
+    if period.get("retracted"):
+        row["used_points"] = None
+    if status["status"] == "not measured":
+        row.update(result="not measured", reason="No local token counts for this agent and login.")
+    elif status["status"] != "complete":
+        row["reason"] = f"Local token coverage is {status['status']}."
+    elif parse_timestamp(status["sweep_at"]) < end:
+        row["reason"] = "The complete token sweep predates the last measurement."
+    elif period.get("retracted"):
+        row["reason"] = "The counter fell without a new reset time."
+    elif start >= end or delta <= 1:
+        row["reason"] = "Too few used points to bound the estimate."
+    else:
+        counts = _interval(period, rows, start, end, pools)
+        clean = list(_clean_points(points, counts))
+        if len(clean) < 2 or clean[0][0] == clean[-1][0] or clean[-1][1] - clean[0][1] <= 1:
+            row["reason"] = "A token slice crosses a measurement boundary."
+        else:
+            start, first = clean[0]
+            end, last = clean[-1]
+            row.update(start=format_timestamp(start), end=format_timestamp(end), used_points=last-first)
+            selected = [r for r in counts if r["first"] > start and r["last"] <= end]
+            if selected:
+                _estimate(row, selected)
+            else:
+                row["reason"] = "No matching token counts between measurements."
+    return row
+
+
+def _estimate(row, counts):
+    total = sum(r["tokens"] for r in counts)
+    unknown = sum(r["tokens"] for r in counts if r["credit"] is None)
+    row["unpriced_pct"] = 100 * unknown / total
+    by_model = defaultdict(float)
+    for r in counts:
+        by_model[r["model"], r["speed"], r["service_tier"]] += r["credit"] or 0
+    credit = sum(by_model.values())
+    row["credit_usd"] = credit
+    row["mix"] = [dict(model=model, speed=speed, service_tier=tier, share_pct=100 * amount / credit if credit else 0)
+                  for (model, speed, tier), amount in by_model.items()]
+    if unknown:
+        row["reason"] = "Some tokens have no verified list price."
+        return
+    delta = row["used_points"]
+    row.update(full_usd=100 * credit / delta, low_usd=100 * credit / (delta + 1),
+               high_usd=100 * credit / (delta - 1), reason="No earlier comparable period.")
+
+
+def _mix_distance(left, right):
+    def shares(row):
+        return {(m["model"], m["speed"], m["service_tier"]): m["share_pct"] for m in row["mix"]}
+
+    a, b = shares(left), shares(right)
+    return math.fsum(abs(a.get(key, 0) - b.get(key, 0)) for key in a.keys() | b.keys()) / 2
+
+
+def _compare(row, previous, rule):
+    if row["full_usd"] is None:
+        return
+    if row["used_points"] < rule.min_points:
+        row["reason"] = f"Fewer than {rule.min_points} used points."
+        return
+    if not previous:
+        return
+    matched = [p for p in previous if _mix_distance(row, p) <= rule.max_mix_distance]
+    baseline = matched or previous
+    center = median(r["full_usd"] for r in baseline)
+    change = 100 * (row["full_usd"] - center) / center
+    overlap = (row["low_usd"] <= median(r["high_usd"] for r in baseline)
+               and row["high_usd"] >= median(r["low_usd"] for r in baseline))
+    if overlap:
+        row.update(result="same", reason="The rounding ranges overlap.")
+    elif abs(change) < rule.min_change_pct:
+        row.update(result="same", reason="The difference is too small to distinguish from ordinary variation.")
+    elif not matched:
+        row.update(result="other models", reason="The mix of models, speeds or service tiers changed.")
+        return
+    else:
+        direction = "lower" if change < 0 else "higher"
+        count = len(matched)
+        comparison = "the earlier comparable period" if count == 1 else f"the median of {count} comparable periods"
+        row.update(result=direction, reason=f"Measured work per full limit was {abs(change):.1f}% {direction} "
+                   f"than {comparison}.")
+    row.update(baseline_usd=center, baseline_count=len(baseline), change_pct=change)
+
+
+def read_usage_history(config, *, agent=None, window=None, now=None, progress=None):
+    """Compute a local report. The callback may raise to cancel between periods."""
+    now = _now_utc(now)
+    selected = _WINDOWS.get(window, window)
+    if selected is not None and selected not in _DURATION:
+        raise AgRouteError("history window must be 5h or 7d")
+    periods, events = _periods(read_quota_history(config, agent=agent, now=now), selected)
+    caveats = list(_CAVEATS)
+    if progress:
+        progress(0, len(periods))
+    try:
+        snapshot, warning = read_effective_snapshot(config, now)
+    except AgRouteError:
+        snapshot, warning = None, True
+    if warning:
+        caveats.append("Some saved prices could not be read.")
+    accounts = {}
+    bounds = {}
+    pools = defaultdict(set)
+    for p in periods:
+        account = p["agent"], p["login"]
+        since, until = bounds.get(account, (p["first"], p["last"]))
+        bounds[account] = min(since, p["first"]), max(until, p["last"])
+        if p["pool"] != "shared":
+            pools[p["agent"], p["login"], p["window"]].add(_slug(p["pool"]))
+    results = []
+    baselines = defaultdict(list)
+    for p in periods:
+        account = p["agent"], p["login"]
+        if account not in accounts:
+            accounts[account] = _load(config, account, now, snapshot, *bounds[account])
+        row = _measure(p, *accounts[account], pools[(*account, p["window"])])
+        key = (*account, _plan_key(p["agent"], p["plan_reported"], p["plan_used"]),
+               p["pool"], p["window"], p["window_minutes"])
+        previous = baselines[key]
+        _compare(row, previous, _RULE)
+        if row["full_usd"] is not None and row["used_points"] >= _RULE.min_points:
+            previous.append(row)
+        results.append(row)
+        if progress:
+            progress(len(results), len(periods))
+    return dict(periods=sorted(results, key=lambda r: parse_timestamp(r["end"]), reverse=True),
+                events=events[::-1], progress=[s for s, _ in accounts.values()], caveats=caveats)
+
+
+def format_usage_history(report):
+    """Render measured periods and account or window events together."""
+    lines = []
+    for row in report["periods"] + report["events"]:
+        name = f"{row['agent']} {row['login'] or 'default'} {row['plan_used'] or row['plan_reported'] or '-'}"
+        if row["pool"]:
+            name += f" {row['pool']} {row['window']}"
+        if "event" in row:
+            lines.append((row["at"], f"{name} {row['event']} — {row['reason']}"))
+            continue
+        estimate = "—"
+        if row["full_usd"] is not None:
+            estimate = f"${row['full_usd']:.2f} ({row['low_usd']:.2f}–{row['high_usd']:.2f})"
+        change = f" {row['change_pct']:+.1f}%" if row["change_pct"] is not None else ""
+        points = f"{row['used_points']:g}" if row["used_points"] is not None else "?"
+        lines.append((row["end"], f"{name} since {row['start']} {points} points "
+                      f"{estimate} {row['result']}{change} — {row['reason']}"))
+    text = [f"{at} {line}" for at, line in sorted(lines, key=lambda item: parse_timestamp(item[0]), reverse=True)]
+    return "\n".join((text or ["No quota history available."]) + report["caveats"])
