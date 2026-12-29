@@ -529,6 +529,24 @@ def test_codex_turn_usage_after_steer_arrives_too_late(harness, monkeypatch):
     _assert_codex_turn_usage(out)
 
 
+def test_codex_turn_usage_matches_paired_session_increases(harness, monkeypatch):
+    monkeypatch.setenv("FAKE_STEPS", "1")
+    monkeypatch.setenv("FAKE_ORDER", "paired_counters")
+    rid = harness.plan("codex", "gpt-6.2-sol", "high")
+    out = harness.tmp / "codex.out"
+    assert harness.exec(rid, "--output-file", str(out)).wait(timeout=20) == 0
+    rc, resumed, err = harness.cli("send", rid, "follow-up question")
+    assert rc == 0, err
+    assert resumed["mode"] == "resumed" and resumed["session_id"] == _events(out)[0]["thread_id"]
+    harness.wait_resumed(rid, resumed, 2)
+    # Native exec reports cumulative session totals even in the second process.
+    usage = [e["usage"] for e in _events(out) if e["type"] == "turn.completed"]
+    keys = ("input_tokens", "cached_input_tokens", "output_tokens")
+    turns = [tuple(row[key] for key in keys) for row in usage]
+    assert turns == [(23555, 21083, 51), (25107, 24325, 51)]
+    assert tuple(map(sum, zip(*turns))) == (48662, 45408, 102)
+
+
 def test_codex_send_resumes_finished_thread(harness, monkeypatch):
     monkeypatch.setenv("FAKE_STEPS", "1")
     rid = harness.plan("codex", "gpt-6.2-sol", "high")

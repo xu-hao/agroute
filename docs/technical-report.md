@@ -377,6 +377,25 @@ readings add nothing. The last update adds 11 − 7 = 4, bringing the turn to 11
 Without totals, the channel adds each available `last` count and cannot identify
 duplicates. A failed or interrupted turn emits no successful completion.
 
+**Native comparison (2026-12-29 UTC).** With codex-cli 0.180.0, we ran
+`codex exec --json` and then `codex exec resume --json` in a new process on the
+same thread. Each turn made one shell call and produced two counter updates.
+In both runs, native `turn.completed.usage` matched the final session
+`token_count` totals. Each triple below gives input, cached input and output tokens.
+
+| Run | Native usage and session total | Last request | Increase attributable to this turn |
+| --- | --- | --- | --- |
+| Fresh | 23555, 21083, 51 | 11813, 11739, 5 | 23555, 21083, 51 |
+| Resumed | 48662, 45408, 102 | 12589, 12515, 5 | 25107, 24325, 51 |
+
+On resume the channel deliberately differs from the observed native value.
+Charging 48662 inputs would bill the first 23555 twice. The new work is
+48662 − 23555 = 25107 inputs. In the synthetic app-server replay, the first
+resumed update reports 36073 cumulative inputs. The channel charges the latest
+12518 and uses 36073 as its baseline. The next update adds 48662 − 36073 = 12589.
+The replay reconstructs the two requests from the measured counters. It cannot
+establish how other CLI versions or different notification sequences behave.
+
 **Historical measurements.** Before the fix for #423, multi-request turns captured
 through this channel since #195 lost every request except the last. The old stream
 alone cannot recover those counts. The fix leaves stored howhard observations and
@@ -386,7 +405,7 @@ quota use. New measurements can reduce that bias over time. Correcting a histori
 observation requires independent evidence for the same turns and does not replay
 an already accepted interval. Clearing usage does not erase learned statistics.
 
-Reproduce the table and the resumed case with
+Reproduce the examples and synthetic replay with
 `python -m pytest tests/test_exec_send_interrupt.py -k 'codex_turn_usage or codex_send_resumes'`.
 
 ## 8 State and observability

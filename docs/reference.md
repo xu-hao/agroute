@@ -1502,6 +1502,9 @@ or steer. A resumed turn excludes earlier turns. The counts are `input_tokens`,
 (part of output). A turn without usage updates retains zero counts. See
 {ref}`how the channel handles repeated counters and resume <codex-turn-usage>`.
 Direct commands run with `--no-channel` keep the worker's original output.
+In a paired check with Codex CLI 0.180.0, native `codex exec resume --json`
+reported cumulative thread usage. The channel deliberately reports only the
+increase so adding successive turns counts each request once.
 
 **Control socket.** While the worker runs, `agr exec` serves an `AF_UNIX` socket at
 `<state_root>/exec/<route_id>.sock` (or `$XDG_RUNTIME_DIR/agroute/<hash>/<route_id>.sock`

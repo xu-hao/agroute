@@ -253,6 +253,16 @@ def codex() -> int:
                 if ORDER == "last_only":
                     codex_usage(thread_id, turn_id, (7, 2, 3, 1), None)
                     codex_usage(thread_id, turn_id, (4, 0, 2, 0), None)
+                elif ORDER == "paired_counters":
+                    # Reconstruct two requests from each native total and final request.
+                    # Reasoning counts are synthetic zeros.
+                    if turn_no == 1:
+                        first = (11742, 9344, 46, 0)
+                        codex_usage(thread_id, turn_id, first, first)
+                        codex_usage(thread_id, turn_id, (11813, 11739, 5, 0), (23555, 21083, 51, 0))
+                    else:
+                        codex_usage(thread_id, turn_id, (12518, 11810, 46, 0), (36073, 32893, 97, 0))
+                        codex_usage(thread_id, turn_id, (12589, 12515, 5, 0), (48662, 45408, 102, 0))
                 elif ORDER == "counter_recovery":
                     codex_usage(thread_id, turn_id, (7, 2, 3, 1), (7, 2, 3, 1))
                     codex_usage(thread_id, turn_id, (4, 1, 2, 0), (4, 1, 2, 0))
