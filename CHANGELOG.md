@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Native Windows file locks and Windows lock CI (#438).** State, identity, spool,
+  and usage-probe lock acquisition now goes through a cross-platform API in
+  `agroute.proc_locks` backed by POSIX `flock` on Linux and macOS and stdlib `ctypes`
+  `LockFileEx`/`UnlockFileEx` on Windows. On Windows, locks guard a 1-byte sentinel at
+  `0x40000000` (`1 GiB`) so waiting processes can still read the bounded `64 KiB`
+  usage-probe result record while another process holds the lock, read-only project
+  metadata locks remain usable, regular-file and link checks stay enforced, and
+  ordinary contention (`ERROR_LOCK_VIOLATION`) is kept separate from access and I/O
+  failures. GitHub Actions now runs the native Windows lock tests on `windows-latest`.
+
 ## 0.20.0 — 2026-12-29
 
 - **Inspect credit history in `agr tui` (#419).** Press `c` to compare periods,

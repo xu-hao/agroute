@@ -60,7 +60,8 @@ def isolated_env(monkeypatch, tmp_path, tmp_path_factory, request):
     monkeypatch.setenv("XDG_STATE_HOME", str(tmp_path / "xdg-state"))
     monkeypatch.setenv("XDG_DATA_HOME", str(tmp_path / "xdg-data"))
     # `agr exec` control sockets fall back here when the state-root path is too long for AF_UNIX.
-    runtime_dir = tempfile.mkdtemp(prefix="agr-rt-", dir="/tmp")
+    runtime_parent = "/tmp" if os.name != "nt" and os.path.isdir("/tmp") else None
+    runtime_dir = tempfile.mkdtemp(prefix="agr-rt-", dir=runtime_parent)
     request.addfinalizer(lambda: shutil.rmtree(runtime_dir, ignore_errors=True))
     monkeypatch.setenv("XDG_RUNTIME_DIR", runtime_dir)
     # Antigravity native-agent tracking reads this runtime state directory; never the real one.
@@ -69,7 +70,13 @@ def isolated_env(monkeypatch, tmp_path, tmp_path_factory, request):
 
     codex_home = tmp_path / "codex-home"
     codex_home.mkdir(parents=True, exist_ok=True)
-    (home / ".codex").symlink_to(codex_home)
+    if os.name == "nt":
+        try:
+            (home / ".codex").symlink_to(codex_home, target_is_directory=True)
+        except OSError:
+            pass
+    else:
+        (home / ".codex").symlink_to(codex_home)
     (codex_home / "models_cache.json").write_text(
         json.dumps(
             {
@@ -133,7 +140,13 @@ def isolated_env(monkeypatch, tmp_path, tmp_path_factory, request):
         encoding="utf-8",
     )
     monkeypatch.setenv("CLAUDE_CONFIG_DIR", str(claude_home))
-    (home / ".claude").symlink_to(claude_home)
+    if os.name == "nt":
+        try:
+            (home / ".claude").symlink_to(claude_home, target_is_directory=True)
+        except OSError:
+            pass
+    else:
+        (home / ".claude").symlink_to(claude_home)
 
     spool_dir = tmp_path / "agroute-spool"
     spool_dir.mkdir(parents=True, exist_ok=True)

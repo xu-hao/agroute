@@ -13,3 +13,22 @@ jobs:
           python-version: ${{ matrix.python }}
       - run: python -m pip install uv
       - run: bash scripts/check
+
+  windows:
+    runs-on: windows-latest
+    strategy:
+      matrix:
+        python: ['3.11', '3.12']
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+      - run: python -m pip install -e . "pytest>=8" "pytest-asyncio>=0.24"
+      - name: Run native Windows seam tests
+        shell: pwsh
+        run: |
+          $tests = @(
+            'tests/test_proc_locks.py'
+          )
+          python -m pytest -ra @tests
