@@ -1001,7 +1001,7 @@ class ExecSupervisor:
         except BrokenPipeError as exc:
             raise WorkerInputBroken(f"worker input is closed: {exc}") from exc
         except OSError as exc:
-            if (self._win32_api is not None or sys.platform == "win32") and (
+            if self._win32_api is not None and (
                 exc.errno == errno.EINVAL
                 or getattr(exc, "winerror", None) in (_wp.ERROR_BROKEN_PIPE, 232)
             ):
