@@ -7,9 +7,12 @@ from .token_events import Response, digest
 
 
 COUNTER_SCHEMA = (
+    """CREATE TABLE IF NOT EXISTS token_codex_labels (
+        identity BLOB PRIMARY KEY, model TEXT, speed TEXT, tier TEXT
+    ) WITHOUT ROWID""",
     """CREATE TABLE IF NOT EXISTS token_counters (
         series TEXT, measured REAL, offset INTEGER, identity BLOB, total TEXT, explicit TEXT,
-        model TEXT, speed TEXT, tier TEXT, damaged INTEGER, rank INTEGER, depth INTEGER,
+        damaged INTEGER, rank INTEGER, depth INTEGER,
         baseline REAL, baseline_depth INTEGER,
         amount INTEGER, fresh INTEGER, output INTEGER, cached INTEGER,
         PRIMARY KEY(series, measured, offset), UNIQUE(series, identity)
@@ -102,7 +105,9 @@ def _project(cursor, row):
                 winner = better
                 break
     counts = tuple(winner[name] for name in ("fresh", "output", "cached"))
-    response = Response(row["identity"], row["measured"], row["model"], row["speed"], row["tier"],
+    labels = cursor.execute("SELECT model,speed,tier FROM token_codex_labels WHERE identity=?",
+                            (row["identity"],)).fetchone()
+    response = Response(row["identity"], row["measured"], *labels,
                         (*counts, 0, 0, 0), inferred=winner["rank"] == _INFERRED)
     change = 0 if row["damaged"] else int(rank == _AMBIGUOUS) - int(row["rank"] == _AMBIGUOUS)
     return response, change
@@ -121,13 +126,16 @@ def reconcile(db, series, login, offset, response, damaged):
     if total:
         prev = _neighbor(cursor, series, (response.at, offset), earlier=True)
         depth = prev["depth"] + 1 if prev and prev["measured"] == response.at else 1
-    cursor.execute("""INSERT INTO token_counters
-        (series,measured,offset,identity,total,explicit,model,speed,tier,damaged,depth) VALUES (?,?,?,?,?,?,?,?,?,?,?)
-        ON CONFLICT(series,identity) DO UPDATE SET
-            explicit=coalesce(explicit,excluded.explicit), model=coalesce(model,excluded.model),
+    # A repeat has no slice, and any sibling can later restore its contribution.
+    # Keep the first valid value per field independently of the winning estimate.
+    cursor.execute("""INSERT INTO token_codex_labels (identity,model,speed,tier) VALUES (?,?,?,?)
+        ON CONFLICT(identity) DO UPDATE SET model=coalesce(model,excluded.model),
             speed=coalesce(speed,excluded.speed), tier=coalesce(tier,excluded.tier)""",
-        (series, response.at, offset, identity, total, explicit, response.model, response.speed,
-         response.service_tier, damaged, depth))
+        (identity, response.model, response.speed, response.service_tier))
+    cursor.execute("""INSERT INTO token_counters
+        (series,measured,offset,identity,total,explicit,damaged,depth) VALUES (?,?,?,?,?,?,?,?)
+        ON CONFLICT(series,identity) DO UPDATE SET explicit=coalesce(explicit,excluded.explicit)""",
+        (series, response.at, offset, identity, total, explicit, damaged, depth))
     current = cursor.execute("SELECT * FROM token_counters WHERE series=? AND identity=?",
                              (series, identity)).fetchone()
     point = _point(current)

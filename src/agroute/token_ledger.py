@@ -33,6 +33,9 @@ _SCHEMA = (
         agent TEXT, login TEXT, sweep_at REAL, scanning INTEGER, bytes_read INTEGER, bytes_total INTEGER,
         unread INTEGER, files_unreadable INTEGER, PRIMARY KEY (agent, login)
     ) WITHOUT ROWID""",
+    """CREATE TABLE IF NOT EXISTS token_pending_claude (
+        id BLOB PRIMARY KEY, measured REAL, model TEXT, speed TEXT, service_tier TEXT
+    ) WITHOUT ROWID""",
     f"""CREATE TABLE IF NOT EXISTS token_responses (
         id BLOB PRIMARY KEY, measured REAL, slice_id INTEGER, inferred INTEGER, {_COUNTS}
     ) WITHOUT ROWID""",
@@ -76,11 +79,22 @@ def _add(db, agent, login, response):
         return
     counts = response.counts
     inferred = response.inferred
-    start = int(response.at // 600) * 600
+    measured = response.at
     metadata = (response.model or "", response.speed or "", response.service_tier or "")
     previous = db.execute("SELECT * FROM token_responses WHERE id=?", (key,)).fetchone()
-    if not any(counts):
-        return
+    if agent == "claude" and not previous:
+        # Keep metadata across checkpoints without creating a measurement.
+        pending = db.execute("SELECT measured,model,speed,service_tier FROM token_pending_claude WHERE id=?",
+                             (key,)).fetchone()
+        if pending:
+            measured = min(measured, pending[0])
+            metadata = tuple(a or b for a, b in zip(pending[1:], metadata))
+        if not any(counts):
+            db.execute("INSERT OR REPLACE INTO token_pending_claude VALUES (?,?,?,?,?)",
+                       (key, measured, *metadata))
+            return
+        if pending:
+            db.execute("DELETE FROM token_pending_claude WHERE id=?", (key,))
     if previous:
         _, at, old_id, old_inferred, *old = previous
         old_meta = db.execute("SELECT model,speed,service_tier FROM token_slices WHERE id=?", (old_id,)).fetchone()
@@ -93,8 +107,9 @@ def _add(db, agent, login, response):
             counts = tuple(merged)
         if at <= response.at and inferred == old_inferred and counts == tuple(old) and metadata == old_meta:
             return
-        start = min(start, int(at // 600) * 600)
+        measured = min(measured, at)
         _subtract(db, old_id, old)
+    start = int(measured // 600) * 600
     dimensions = (start, agent, login, *metadata)
     add = ",".join(f"{name}={name}+excluded.{name}" for name in _CATEGORIES)
     db.execute(f"""INSERT INTO token_slices VALUES (NULL,?,?,?,?,?,?,?,?,?,?,?,?)
@@ -104,7 +119,7 @@ def _add(db, agent, login, response):
         dimensions,
     ).fetchone()
     db.execute("INSERT OR REPLACE INTO token_responses VALUES (?,?,?,?,?,?,?,?,?,?)",
-               (key, min(response.at, previous[1]) if previous else response.at, slice_id, inferred, *counts))
+               (key, measured, slice_id, inferred, *counts))
 
     if previous and previous[2] != slice_id:
         _drop_empty(db, previous[2])

@@ -1091,3 +1091,111 @@ def test_stale_file_size_does_not_rewind_newer_checkpoint(files, monkeypatch):
     assert not list(scan_tokens(config))
     assert token_progress(config, agent="codex")["unread"] == 1
     assert [r["input"] for r in read_token_slices(config)] == [80, 110]
+
+
+@pytest.mark.parametrize("zero_first", [True, False])
+def test_claude_zero_fragment_across_checkpoints(files, zero_first):
+    from agroute.token_ledger import read_token_snapshot
+
+    config, path, _ = files
+    zero = claude(minute=9)
+    zero["message"]["usage"] = dict(input_tokens=0, output_tokens=0, speed="fast", service_tier="standard")
+    work = claude(minute=11)
+    work["message"]["usage"] = dict(input_tokens=30, output_tokens=7)
+    first, second = (zero, work) if zero_first else (work, zero)
+    append(path, first)
+    assert list(scan_tokens(config))
+    progress, rows = read_token_snapshot(config, agent="claude")
+    if zero_first:
+        assert progress["status"] == "not measured"
+        assert progress["first_at"] is progress["last_at"] is None
+        assert rows == read_token_slices(config) == []
+        data = quota_history_path(config).read_bytes()
+        assert b"sensitive" not in data and b"message-private" not in data
+    else:
+        assert progress["first_at"] == at(11)
+        assert rows[0]["speed"] is None
+
+    append(path, second)
+    assert list(scan_tokens(config))
+    assert not list(scan_tokens(config))
+    progress, rows = read_token_snapshot(config, agent="claude")
+    assert progress["status"] == "complete"
+    assert progress["first_at"] == progress["last_at"] == at(9)
+    assert rows == [dict(start=at(), first_at=at(9), last_at=at(9), agent="claude", model="claude-opus-4-6",
+                         login=None, speed="fast", service_tier="standard", input=30, output=7, cache_read=0,
+                         cache_write=0, cache_write_5m=0, cache_write_1h=0)]
+
+
+@pytest.mark.parametrize("labelled_first", [True, False])
+def test_codex_late_reset_recovers_fork_labels(files, labelled_first):
+    config, _, path = files
+    fork = path.with_name("fork.jsonl")
+    turn = dict(TURN, payload=dict(TURN["payload"], speed="fast"))
+    for labelled in (labelled_first, not labelled_first):
+        append(fork if labelled else path, *([turn] if labelled else []),
+               codex(3, 100, 4), codex(21, 100, 6))
+        assert list(scan_tokens(config))
+    assert [row["input"] for row in read_token_slices(config)] == [80]
+    fork.unlink()
+    append(path, codex(11, 50, 5, {"input_tokens": 20, "output_tokens": 0}))
+    assert list(scan_tokens(config))
+    assert not list(scan_tokens(config))
+    assert [(r["first_at"], r["input"], r["model"], r["speed"], r["service_tier"])
+            for r in read_token_slices(config)] == [
+        (at(3), 80, "gpt-5.4", "fast", "priority"),
+        (at(11), 20, None, None, None),
+        (at(21), 50, "gpt-5.4", "fast", "priority")]
+
+
+@pytest.mark.parametrize("model_first", [True, False])
+def test_codex_split_fork_labels_survive_repeated_total(files, model_first):
+    config, _, path = files
+    for model in (model_first, not model_first):
+        labels = {"model": "gpt-5.4"} if model else {"speed": "fast", "service_tier": "priority"}
+        append(path.with_name(f"{model}.jsonl"), dict(TURN, payload=labels),
+               codex(3, 100, 4), codex(21, 100, 6))
+        assert list(scan_tokens(config))
+    append(path, codex(3, 100, 4), codex(21, 100, 6),
+           codex(11, 50, 5, {"input_tokens": 20, "output_tokens": 0}))
+    assert list(scan_tokens(config))
+    assert [(r["input"], r["model"], r["speed"], r["service_tier"])
+            for r in read_token_slices(config, since=at(20))] == [(50, "gpt-5.4", "fast", "priority")]
+
+
+@pytest.mark.parametrize("kind", ["turn_context", "session_meta"])
+@pytest.mark.parametrize("background_first", [True, False])
+@pytest.mark.parametrize("location", ["event", "payload", "info"])
+def test_codex_context_quota(files, kind, background_first, location):
+    config, _, path = files
+    router = Router(state_directory=config.state_root)
+    payload = dict(TURN["payload"], info={})
+    event = {"type": kind, "timestamp": at(2), "payload": payload}
+    source = {"event": event, "payload": payload, "info": payload["info"]}[location]
+    source["rate_limits"] = {
+        "primary": {"used_percent": 3, "window_minutes": 300},
+        "secondary": {"used_percent": 9, "observed_at": at(1)},
+    }
+    append(path, event, codex(3, 100, 4))
+    if not background_first:
+        router.usage_show("codex", now=at(6))
+    assert list(scan_tokens(config, now=datetime.fromisoformat(at(6))))
+    if background_first:
+        router.usage_show("codex", now=at(6))
+    rows = read_quota_history(config, agent="codex")
+    assert [(r["window"], r["first_measured_at"], r["used_pct"]) for r in rows] == [
+        ("weekly_7d", at(1), 9), ("session_5h", at(2), 3), ("session_5h", at(3), 4)]
+    assert token_progress(config, agent="codex")["unread"] == 0
+    assert [(r["model"], r["input"]) for r in read_token_slices(config)] == [("gpt-5.4", 80)]
+
+
+@pytest.mark.parametrize("damage", [{"info": []}, {"info": {"rate_limits": {"secondary": []}}}])
+def test_codex_context_quota_survives_nested_damage(files, damage):
+    config, _, path = files
+    event = dict(TURN, timestamp=at(2), payload={**TURN["payload"], **damage},
+                 rate_limits={"primary": {"used_percent": 3}})
+    append(path, event, codex(3, 100, 4))
+    assert list(scan_tokens(config))
+    assert [r["used_pct"] for r in read_quota_history(config)] == [3, 4]
+    assert token_progress(config, agent="codex")["unread"] == 1
+    assert read_token_slices(config)[0]["model"] == "gpt-5.4"

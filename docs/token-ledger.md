@@ -27,6 +27,19 @@ larger observation arrives, the same transaction removes the old contribution,
 adds the replacement and updates the response record. The earliest response
 time determines the slice even when the copy arrived first.
 
+Suppose a Claude fragment at 12:09 reports zero tokens, fast speed and the
+standard service tier. Alone it leaves coverage unmeasured. At 12:11 the same
+message reports 30 input and 7 output tokens without either label. In either
+arrival order the 12:00 slice gets 30 input and 7 output at fast speed on the
+standard tier. Discarding the zero fragment would put the work in the 12:10
+slice and lose both labels.
+
+A separate pending table keeps the digest, earliest time and available labels
+across scans. This costs one extra lookup for each new Claude message and one
+row per unfinished message, indefinitely if counts never arrive. It keeps
+pending times out of coverage queries. The scanner removes the pending row
+when it records the first positive count in the same transaction.
+
 The cache write total includes writes with a reported lifetime. For 17 writes,
 5 short and 10 long, the unspecified remainder is 17 − 5 − 10 = 2. Charging all
 17 again would count the 15 specified tokens twice. When a later line supplies
@@ -133,6 +146,14 @@ own time, including the 5% and 7% rows. In the test a live 80% reading at
 12:50 already exists. The earlier observations become history without moving
 the live series or changing calibration.
 
+A Codex line can supply both labels and quota evidence. For example, a
+`turn_context` or `session_meta` at 12:02 reports 3% session use and a
+weekly observation of 9% at 12:01. A token event at 12:03 reports 4%
+session use. Live discovery can see only the latest report in this file.
+The background scan fills in the earlier readings, leaving 3% then 4%
+in session history and 9% in weekly history. Only the token event adds
+counts. An undated context can still supply labels.
+
 The session and weekly windows can have different clocks in one event.
 For a percentage, both readers use the window's `measured_at`, then its
 `observed_at` if the measurement time is absent, then the event timestamp.
@@ -220,6 +241,17 @@ the model. A turn can override the session default. If a fork with missing
 labels arrives first, a labeled copy moves its contribution to the matching
 slice. In either order the 12:03 response contributes 80 fresh input tokens
 once. When labels conflict, the first nonempty value for each field wins.
+The scanner keeps one indexed row of labels for each login and response digest.
+This costs a lookup per estimate but avoids reading every fork. The labels
+survive even when the contribution temporarily disappears.
+
+For example, two files show 100 input tokens at 12:03 and again at 12:21.
+Only the first records the model, speed and tier. The repeat adds zero, so
+there is no 12:21 slice. After the first file disappears, the second supplies
+a late reset to 50 at 12:11. The restored 12:21 contribution of 100 − 50 = 50
+fresh tokens recovers all three labels. The reset itself has a different
+digest and inherits none of them.
+
 A malformed label such as `priority/fast` leaves that field unknown and
 adds one unread line. Valid token counts survive, but coverage is incomplete.
 Only an absent label can inherit a default.
