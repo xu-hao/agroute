@@ -2655,7 +2655,14 @@ verified and model-reported counts:
   `agr hook {session-start,post-tool,stop,session-end,subagent-start,subagent-stop} [--host {agy,claude,codex}]` reads
   hook JSON on `stdin` and always fails open (`{}`) on invalid payloads:
   - `session-start` writes `export AGROUTE_SESSION_ID=<session_id>` to `$CLAUDE_ENV_FILE`
-    when set so subsequent `Bash` commands (`agr plan`) inherit the Claude session ID.
+    when set (always using `LF` line endings so Bash sourcing on Windows never keeps a trailing
+    `\r`) so subsequent `Bash` commands (`agr plan`) inherit the Claude session ID.
+    On Windows, `agr hook` also reconfigures `stdin` to UTF-8 (preserving Unicode paths even
+    when `PYTHONUTF8=0`), deduplicates repository paths across drive-letter case, slash
+    direction, and `\\?\` prefixes, recognizes `agr.exe`/`agr.cmd` invocations, and renders
+    PowerShell Stop-reminder commands (`Push-Location -LiteralPath`, single-quoted literals with
+    curly-quote/control escaping, and `; if ($LASTEXITCODE -eq 0) { ... }`). See
+    {doc}`native-trackers-and-hooks`.
   - `post-tool` (`run_command|swarm|invoke_subagent|manage_subagents` in Antigravity,
     `Bash|Agent|spawn_agent|close_agent|TaskStop` in Claude Code / Codex) backfills `owner_session` strictly from new route IDs emitted in `agr plan` or
     `agr close --switched-to` outputs (never from `agr list`, `agr show`, or input arguments),
@@ -2863,7 +2870,10 @@ sources. A killed agent never gets `finished` in its
 `ClaudeAdapter.native_agent_tracker(*, projects_dir=None, tasks_root=None, proc_root=None,
 state_root=None)` returns a `ClaudeNativeTracker`; `scan(owner_sessions)` takes session ids (or
 `{host, session_id}` mappings) and returns the events above for those sessions' subagents. Paths
-default to `${CLAUDE_CONFIG_DIR:-~/.claude}/projects` and `${TMPDIR:-/tmp}/claude-<uid>`.
+default to `${CLAUDE_CONFIG_DIR:-~/.claude}/projects` and `${TMPDIR:-/tmp}/claude-<uid>` on
+POSIX (or `%CLAUDE_CODE_TMPDIR%\claude` / `%TEMP%\claude` on Windows, where `/proc/<pid>/fd`
+handle inspection is unavailable and active subagents remain `started` rather than emitting
+a false `owner_gone`; see {doc}`native-trackers-and-hooks`).
 A transcript can reach gigabytes, so `scan` reads each parent transcript one record at a time
 (memory follows the largest record, not the file) and resumes from an offset kept with the
 notifications found so far. Each transcript has its own file,
@@ -3085,7 +3095,12 @@ timestamp uses that timestamp. If an `IDLE` completion has no usable timestamp a
 file says `SUBAGENT_STATE_KILLED`, the scan emits no completion event: using the later scan time
 could otherwise replace an explicit kill hook under the latest-`at` rule.
 
-Antigravity and Codex inspect locks read-only. A missing lock file establishes that the
+Antigravity and Codex inspect locks read-only on POSIX. On Windows, neither provider's lock
+byte range, sharing flags, nor unlink-on-exit behavior has been validated on a live Windows
+host and Win32 exposes no public read-only lock table, so lock ownership stays `unknown`
+(`None`, never emitting a false `owner_gone` even when the lock file is absent) while explicit
+kill, completion, and archive evidence continues to report deterministically. See
+{doc}`native-trackers-and-hooks`. On POSIX, a missing lock file establishes that the
 owner is gone. A lock found in `/proc/locks` is held. An unreadable, truncated, or oversized
 (over 4 MiB) snapshot leaves ownership unknown. If a lock is absent from a single atomic
 read, it is unheld. A multi-chunk read can skip entries during lock churn, so both trackers

@@ -34,5 +34,6 @@ jobs:
             'tests/test_win32_roots_and_trust.py',
             'tests/test_win32_process_launch.py',
             'tests/test_win32_exec_channel.py'
+            'tests/test_win32_native_and_hooks.py'
           )
           python -m pytest -ra @tests

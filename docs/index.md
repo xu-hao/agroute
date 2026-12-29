@@ -50,6 +50,10 @@ skills
 - [Cross-platform provider CLI launch and probe supervision](process-launch.md) —
   Windows `PATH`/`PATHEXT` resolution, npm `.cmd` unwrapping, hardened `cmd.exe`
   shim quoting, Win32 Job Object teardown modes, and signal/encoding handling.
+- [Windows native-agent trackers and session hooks](native-trackers-and-hooks.md) —
+  per-tracker Windows evidence sources, why unverified lock/handle observers stay
+  unknown instead of emitting `owner_gone`, reparse-point refusal, UTF-8 hook stdin,
+  and PowerShell Stop-reminder rendering.
 - [Evaluating routing and credit estimates](evaluation.md) — measure quota decisions,
   budget estimates, execution fidelity and total cost on genuine work.
 
@@ -66,6 +70,7 @@ process-liveness
 file-security
 process-launch
 win32_exec_channel
+native-trackers-and-hooks
 evaluation
 ```
 
