@@ -1167,6 +1167,7 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
                         )
                         proc = launched.proc
                         supervisor.proc = proc
+                        files.callback(lambda: launched.terminate_tree() if launched is not None and proc.poll() is None else None)
                     else:
                         launched = launch_process(
                             command, cwd=cwd, stdin=stdin, stdout=child_stdout, stderr=child_stderr,
