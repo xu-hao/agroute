@@ -2,18 +2,18 @@
 
 ## Unreleased
 
+- **Compare measured work per subscription window (#418).** `agr usage history`
+  shows local work at list prices, its rounding range and changes from comparable
+  periods. It lists plan changes, missing windows and early resets. The report
+  supports `--agent`, `--window 5h|7d` and `--json`. It leaves routing, budgets
+  and credit calibration unchanged.
+
 - **Credit calibration includes work outside `agr` (#420).** Explicit usage updates
   compare the change in an account's quota with the list price of all local Claude
   Code or Codex work in the interval. Each update scans only the selected agent's
   transcripts. Concurrent explicit updates in one project coordinate database
   writes to preserve quota history. Incomplete coverage and unsupported agents
   leave earlier estimates intact. Routing starts no token scans.
-
-- **Compare measured work per subscription window (#418).** `agr usage history`
-  shows local work at list prices, its rounding range and changes from comparable
-  periods. It lists plan changes, missing windows and early resets. The report
-  supports `--agent`, `--window 5h|7d` and `--json`. It leaves routing, budgets
-  and credit calibration unchanged.
 
 - **Local token counts survive transcript deletion (#417).** While `agr tui` is open,
   a background scan counts Claude Code and Codex work in ten-minute slices, including

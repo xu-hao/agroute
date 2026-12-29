@@ -2,6 +2,7 @@
 
 from collections import Counter, defaultdict
 from dataclasses import asdict
+from fractions import Fraction
 from itertools import product
 import json
 from statistics import median
@@ -15,7 +16,7 @@ CUTS = (0, 20, 30, 50)
 
 def counts(period):
     return [dict(first=a, last=b, model=mix, speed=None, service_tier=None,
-                 credit=cost if ok else None, tokens=tokens)
+                 credit=Fraction(str(cost)) if ok else None, tokens=tokens)
             for a, b, mix, ok, cost, tokens in period["rows"]]
 
 
@@ -41,9 +42,10 @@ def priced_runs(period):
 
 def segment(rows, start, end):
     counts = [r for r in rows if start[0] < r["first"] and r["last"] <= end[0]]
-    if end[1] - start[1] <= 1 or not counts or end[0] <= start[0]:
+    delta = Fraction(str(end[1])) - Fraction(str(start[1]))
+    if delta <= 1 or not counts or end[0] <= start[0]:
         return None
-    row = dict(used_points=end[1] - start[1], full_usd=None, result="not enough data")
+    row = dict(used_points=delta, full_usd=None, result="not enough data")
     _estimate(row, counts)
     return row if row["full_usd"] else None
 
@@ -76,7 +78,7 @@ def score(controls, rule, *, persist=False):
             for measured in prefixes:
                 row = measured.copy()
                 for key in ("full_usd", "low_usd", "high_usd"):
-                    row[key] *= (100 - cut) / 100
+                    row[key] *= Fraction(100 - cut, 100)
                 _compare(row, [baseline], rule)
                 confirmed = prior == row["result"]
                 prior = row["result"]
@@ -86,7 +88,7 @@ def score(controls, rule, *, persist=False):
                     alerts += 1
                     break
                 if cut and row["result"] == "lower":
-                    delays[str(cut)].append(row["used_points"])
+                    delays[str(cut)].append(float(row["used_points"]))
                     break
     misses = sum(len(controls) - len(values) for values in delays.values())
     return dict(pairs=len(controls), alerts=alerts, misses=misses, covered=covered,

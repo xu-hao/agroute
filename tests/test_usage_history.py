@@ -496,3 +496,45 @@ def test_unpaired_periods_have_no_baseline(router, capsys, field, tmp_path, monk
     assert latest["baseline_usd"] is latest["change_pct"] is None
     assert latest["baseline_count"] == 0
     assert latest["reason"] == "No earlier comparable period."
+
+
+@pytest.mark.parametrize("offset", [-1, 0, 1])
+@pytest.mark.parametrize("case", ["overlap", "change", "mix"])
+def test_exact_boundaries(router, capsys, case, offset):
+    if case == "overlap":
+        period(router, 0, .005, 4)
+        period(router, 300, (600 + offset) / 200_000, 4)
+        expected = "same" if offset >= 0 else "lower"
+    elif case == "change":
+        period(router, 0, .175, 50)
+        period(router, 300, (28_000 + offset) / 200_000, 50)
+        expected = "lower" if offset <= 0 else "same"
+    else:
+        period(router, 0, .005, 50)
+        period(router, 300, 323 / 200_000, 50)
+        work(311, (17 + offset) / 200_000, tier="priority")
+        expected = "lower" if offset <= 0 else "other models"
+    list(scan_tokens(router.config))
+    latest, earlier = history(router, capsys)["periods"]
+    assert latest["result"] == expected
+    if offset == 0:
+        if case == "overlap":
+            assert earlier["low_usd"] == latest["high_usd"] == .10
+        elif case == "change":
+            assert latest["change_pct"] == -20
+        else:
+            assert sorted(m["share_pct"] for m in latest["mix"]) == [5, 95]
+
+
+def test_exact_replay_boundary():
+    import runpy
+
+    replay = runpy.run_path(str(Path(__file__).parents[1] / "scripts" / "replay_usage_history.py"))["replay"]
+    periods = [dict(reset_rel_seconds=1000*i, provider="claude", group=1, window="session_5h",
+                    readings=[[0, 0], [1, 50], [2, 100]],
+                    rows=[[j, j, 1, True, cost, round(cost * 200_000)] for j in (1, 2)])
+               for i, cost in enumerate([.175, .14])]
+    output = replay(periods)
+    assert output["rule"]["min_change_pct"] == 20
+    assert output["held_out"]["detected"]["20"] == 1
+    assert output["observed"] == {"not enough data": 1, "lower": 1}

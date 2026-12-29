@@ -137,10 +137,24 @@ USD 10 at fast speed gives USD 400. Fast work contributes 5% of credit,
 exactly the allowed mix distance. The ranges are disjoint and the change
 is exactly −20%, so the second period is `lower`.
 The floor includes both directions. For a \$1.00 baseline, \$0.80 is
-`lower` and \$1.20 is `higher` when the ranges are disjoint. Binary
-arithmetic can put either change one representable step below 20%.
-The comparison includes that step. At \$0.80001 the decrease is
-19.999%, which still displays as 20.0% but stays `same`.
+`lower` and \$1.20 is `higher` when the ranges are disjoint. At \$0.80001 the
+decrease is 19.999%, which still displays as 20.0% but stays `same`.
+
+The calculation treats the decimal values of saved rates and readings
+as fractions. It keeps the ratios exact through the median and all
+three comparisons. Replay also uses fractions for the supplied credit
+and simulated cuts. Precision already lost in the inputs cannot be recovered.
+
+| Boundary | Earlier period | Later period | Decision |
+| --- | --- | --- | --- |
+| Touching ranges | USD 0.005 over 4 points | USD 0.003 over 4 points | `same` because 0.5 / 5 and 0.3 / 3 both give USD 0.10 |
+| Change | USD 0.175 over 50 points | USD 0.14 over 50 points | `lower` because the estimate falls from USD 0.35 to USD 0.28, exactly 20% |
+| Mix at equal token prices | 1,000 standard tokens over 50 points | 323 standard and 17 priority tokens over 50 points | `lower` because 17 / 340 gives exactly 5% priority work |
+
+At USD 5 per million input tokens, removing one token from the later
+period of the first example opens a gap and gives `lower`. Adding one
+in the second gives `same`. Adding one priority token in the third
+puts the mix outside the allowed distance and gives `other models`.
 
 ## Replay design
 

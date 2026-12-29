@@ -4,6 +4,7 @@ from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
 from datetime import timedelta
+from fractions import Fraction
 import math
 import re
 from statistics import median
@@ -126,7 +127,7 @@ def _price(row, now, snapshot):
         return None
     if card["provider"] != {"claude": "anthropic", "codex": "openai"}[row["agent"]]:
         return None
-    credit = sum(row[k] * card["rates"][k] for k in RATE_CATEGORIES) / 1_000_000
+    credit = sum(row[k] * Fraction(str(card["rates"][k])) for k in RATE_CATEGORIES) / 1_000_000
     return credit if math.isfinite(credit) and credit > 0 else None
 
 
@@ -193,7 +194,7 @@ def _clean_points(points, counts):
 
 
 def _measure(period, status, rows, pools):
-    points = period["points"]
+    points = [(t, Fraction(str(pct))) for t, pct in period["points"]]
     start, first = points[0] if points else (period["first"], 0)
     end, last = points[-1] if points else (period["last"], 0)
     delta = last - first
@@ -235,7 +236,7 @@ def _estimate(row, counts):
     total = sum(r["tokens"] for r in counts)
     unknown = sum(r["tokens"] for r in counts if r["credit"] is None)
     row["unpriced_pct"] = 100 * unknown / total
-    by_model = defaultdict(float)
+    by_model = defaultdict(Fraction)
     for r in counts:
         by_model[r["model"], r["speed"], r["service_tier"]] += r["credit"] or 0
     credit = sum(by_model.values())
@@ -255,7 +256,7 @@ def _mix_distance(left, right):
         return {(m["model"], m["speed"], m["service_tier"]): m["share_pct"] for m in row["mix"]}
 
     a, b = shares(left), shares(right)
-    return math.fsum(abs(a.get(key, 0) - b.get(key, 0)) for key in a.keys() | b.keys()) / 2
+    return sum(abs(a.get(key, 0) - b.get(key, 0)) for key in a.keys() | b.keys()) / 2
 
 
 def _compare(row, previous, rule):
@@ -270,10 +271,6 @@ def _compare(row, previous, rule):
     baseline = matched or previous
     center = median(r["full_usd"] for r in baseline)
     change = 100 * (row["full_usd"] - center) / center
-    # Subtracting 1.0 from 0.8 or 1.2 leaves the magnitude one float
-    # below 20%. Include that neighbor without rounding to display precision.
-    if abs(change) == math.nextafter(rule.min_change_pct, -math.inf):
-        change = math.copysign(rule.min_change_pct, change)
     overlap = (row["low_usd"] <= median(r["high_usd"] for r in baseline)
                and row["high_usd"] >= median(r["low_usd"] for r in baseline))
     if overlap:
@@ -287,7 +284,7 @@ def _compare(row, previous, rule):
         direction = "lower" if change < 0 else "higher"
         count = len(matched)
         comparison = "the earlier comparable period" if count == 1 else f"the median of {count} comparable periods"
-        row.update(result=direction, reason=f"Measured work per full limit was {abs(change):.1f}% {direction} "
+        row.update(result=direction, reason=f"Measured work per full limit was {float(abs(change)):.1f}% {direction} "
                    f"than {comparison}.")
     row.update(baseline_usd=center, baseline_count=len(baseline), change_pct=change)
 
@@ -338,6 +335,13 @@ def read_usage_history(config, *, agent=None, window=None, now=None, progress=No
         results.append(row)
         if progress:
             progress(len(results), len(periods))
+    # Baselines share these rows. Keep exact ratios until every comparison is done.
+    for row in results:
+        for key, value in row.items():
+            if isinstance(value, Fraction):
+                row[key] = float(value)
+        for share in row["mix"]:
+            share["share_pct"] = float(share["share_pct"])
     return dict(periods=sorted(results, key=lambda r: parse_timestamp(r["end"]), reverse=True),
                 events=events[::-1], progress=[s for s, _ in accounts.values()], caveats=caveats)
 
