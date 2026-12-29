@@ -609,7 +609,10 @@ Subscription quotas belong to the account, so the store's location follows state
 
 - Windows with `<600s` `reset_at` jitter stay in the same window; `>=600s` shifts, passed
   `reset_at` timestamps, or declining `used_pct` roll over `last_snapshot`.
-- Non-resetting intervals `[t_prev, t_curr]` with `delta_used_pct >= 0.25`
+- A change of login replaces the anchor. A nondefault login adds its 12-character
+  `login_key` to `last_snapshot`. Missing keys denote the default login. Statistics
+  remain pooled by agent, plan, pool group and window.
+- Non-resetting intervals `(t_prev, t_curr]` with `delta_used_pct >= 0.25`
   (`delta_frac = delta_used_pct / 100.0`) match completed `howhard` observations in
   `outcomes.jsonl` / `pending.jsonl`, including amendments and execution usage, when all
   matched observations have positive measured credit and no route in `routes.sqlite3` makes
@@ -617,6 +620,28 @@ Subscription quotas belong to the account, so the store's location follows state
   older `cost_usd` measurements remain readable as credit evidence. Credit recorded with
   `agr close --credit-usd` is first
   {ref}`reconciled with these observations <close-credit-reconciliation>`.
+- The numerator is the list price of **all** local work for that login and pool.
+  Reconciled execution credit is a lower bound at nine decimal places. It is never
+  added to local spend. An interval can qualify even without a route. See the
+  {ref}`worked calibration example <credit-coverage>`.
+- Explicit `agr usage set`, `ingest` and `probe` percentage updates for Claude Code
+  and Codex refresh the {ref}`local ledger <local-token-accounting>` when a calibration
+  file exists. The scanner takes the project usage lock for each database write
+  and releases it before reading transcripts or yielding progress. Each update
+  reads transcripts only for the agent being updated. For example, updating
+  Claude Code cannot import historical Codex quota readings. The sweep uses
+  the command's clock and can take time on a large initial history. The scan must
+  complete at that time and cover the later reading. Routing and TUI probes do
+  not start a calibration sweep. Without one the anchor rules still apply, but
+  these updates and unsupported agents such as Antigravity add no samples.
+- Count slices whose first and last responses both fall in the interval. Skip
+  the interval if any relevant slice straddles a boundary, the sweep is incomplete,
+  the model is missing, no applicable tokens are present or the total is below the
+  reconciled credit. Price the six disjoint token classes with the applicable
+  built-in provider list prices throughout the slice. Require standard or omitted
+  speed and standard, default or omitted service tier. Unknown or changing prices
+  and other speeds or tiers also skip the interval. Skips preserve the learned
+  statistics and do not count as outliers.
 - Routes for the same agent and pool group planned at or before `t_curr` bound the interval.
   A route ends at its matched `howhard` observation, otherwise at a priced `agr close`;
   cancelled routes without a matched observation, and cancelled routes whose `decision_id` also
@@ -742,7 +767,9 @@ While `agr tui` runs, including with `--no-probe`, a background worker scans
 JSONL under the current Codex home's `sessions` and `archived_sessions` and
 the Claude Code home's `projects`, including subagents. It waits 60 seconds
 between sweeps and stops on exit. The first screen does not await the scan.
-Candidates, plans, lists and hooks never launch it. It reads local files only.
+Candidates, plans, lists and hooks never launch it. Explicit percentage updates
+may also run a sweep for {ref}`calibration <credit-calibration-store>`. The
+scanner reads local files only.
 Antigravity has no supported all-session history source and reports
 `not measured`. See the [local token ledger report](token-ledger.md) for
 the evidence, category arithmetic and limitations.
@@ -773,8 +800,13 @@ leave coverage incomplete.
 
 The Python functions in `agroute.token_ledger` accept a router's `config`.
 
-- Iterate `scan_tokens(config)` for one sweep. Each yield is the committed
+- Iterate `scan_tokens(config)` for one sweep of both providers, as in the TUI.
+  Pass `agent="claude"` or `agent="codex"` to scan only that provider.
+  Each yield is the committed
   byte position in the current file. Closing the iterator interrupts the sweep.
+  Pass an empty set as `finished` to collect the agents whose final progress this
+  sweep published. A finished sweep can still report incomplete coverage. This
+  distinguishes a failed write from an older sweep with the same command clock.
 - `read_token_slices(config, *, agent=None, login=..., since=None, until=None)`
   selects UTC slice starts from inclusive `since` to exclusive `until`.
   Omit login for all logins or use `None` for the default. Each dictionary has
@@ -3289,7 +3321,8 @@ is unreadable and no configured price applies, the route still closes, and the r
 (close-credit-reconciliation)=
 #### Reconciling close credit with `howhard` observations
 
-Calibration counts one execution once. For each route closed as `done` or `switched` with a
+Calibration counts one execution once when checking the minimum credit the
+local ledger must cover. For each route closed as `done` or `switched` with a
 positive `--credit-usd`, it looks for the route's `howhard` observation: first the one with the
 route's `decision_id`, otherwise the one linked with `--obs`.
 
