@@ -37,6 +37,7 @@ from .liveness import (
 )
 from . import observations, route_store as _route_store
 from .observations import first_line as _first_line, label_hint, resolve_label
+from .process_launch import launch_process
 from .route_store import (
     RouteStoreError,
     AGENT_EVENT_FORMAT,
@@ -1157,13 +1158,27 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
                     if None not in (output_file, stderr_file) and os.path.sameopenfile(
                             child_stdout.fileno(), child_stderr.fileno()):
                         child_stderr = child_stdout  # one position in the file, so that neither overwrites the other
+                    launched = None
                     if supervisor is not None:
                         supervisor.output = child_stdout
-                        proc = subprocess.Popen(channel.argv, cwd=cwd, stdin=subprocess.PIPE,
-                                                stdout=subprocess.PIPE, stderr=child_stderr)
+                        if sys.platform == "win32":
+                            launched = launch_process(
+                                channel.argv, cwd=cwd, stdin=subprocess.PIPE,
+                                stdout=subprocess.PIPE, stderr=child_stderr,
+                            )
+                            proc = launched.proc
+                        else:
+                            proc = subprocess.Popen(channel.argv, cwd=cwd, stdin=subprocess.PIPE,
+                                                    stdout=subprocess.PIPE, stderr=child_stderr)
                         supervisor.proc = proc
                     else:
-                        proc = subprocess.Popen(command, cwd=cwd, stdin=stdin, stdout=child_stdout, stderr=child_stderr)
+                        if sys.platform == "win32":
+                            launched = launch_process(
+                                command, cwd=cwd, stdin=stdin, stdout=child_stdout, stderr=child_stderr,
+                            )
+                            proc = launched.proc
+                        else:
+                            proc = subprocess.Popen(command, cwd=cwd, stdin=stdin, stdout=child_stdout, stderr=child_stderr)
                 except OSError as exc:
                     raise AgRouteError(f"exec: failed to launch {command[0]!r}: {exc}") from exc
                 started = time.monotonic()
@@ -1197,7 +1212,10 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
                 signal.signal(sig, handler)
             if proc is not None:
                 if proc.poll() is None:
-                    proc.terminate()
+                    if launched is not None:
+                        launched.terminate_tree()
+                    else:
+                        proc.terminate()
                     proc.wait()
                 if returncode is None:
                     returncode = proc.returncode

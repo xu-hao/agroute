@@ -2,6 +2,7 @@
 
 ## Unreleased
 
+- Support `agr exec`, `agr send`, `agr interrupt`, and `--resume` on native Windows using `process_launch.launch_process`, Win32 pipe readiness (`PeekNamedPipe`), and a private owner-verified Named Pipe control endpoint.
 - **Windows native-agent trackers and session hook handling (#443).**
   `AgyNativeTracker`, `ClaudeNativeTracker`, and `CodexNativeTracker` now run
   read-only on native Windows without POSIX `dir_fd`/`O_DIRECTORY`/`O_NOFOLLOW`,

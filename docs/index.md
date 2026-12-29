@@ -69,6 +69,7 @@ file-locks
 process-liveness
 file-security
 process-launch
+win32_exec_channel
 native-trackers-and-hooks
 evaluation
 ```
