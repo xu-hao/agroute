@@ -178,7 +178,7 @@ def roots(project, *, explicit=False, state_directory=None, validate=True):
     env_state = os.environ.get("AGROUTE_STATE_DIR")
     if state_directory is not None:
         store = resolve_path(expand_path(state_directory, "--state-dir"), "--state-dir")
-    elif env_state is not None:
+    elif env_state:
         store = resolve_path(expand_path(env_state, "AGROUTE_STATE_DIR"), "AGROUTE_STATE_DIR")
     else:
         store = resolve_path(default[0], "state")

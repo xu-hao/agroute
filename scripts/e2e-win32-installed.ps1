@@ -151,7 +151,7 @@ try {
         'AGROUTE_STATE_DIR', 'AGROUTE_USER_CONFIG', 'AGROUTE_RUNTIME_DIR',
         'AGROUTE_SESSION_ID', 'CLAUDE_ENV_FILE'
     )) {
-        [Environment]::SetEnvironmentVariable($clearName, $null, 'Process')
+        Remove-Item -Path "Env:$clearName" -ErrorAction SilentlyContinue
     }
     $env:HOME = $userHome
     $env:USERPROFILE = $userHome
@@ -188,8 +188,13 @@ try {
     Push-Location -LiteralPath $repo
     $pushed = $true
 
+    # Create an isolated user config file under APPDATA so agr paths proves Windows root resolution.
+    $isolatedUserConfig = Join-Path $appdata 'agroute\config.toml'
+    Write-Utf8File $isolatedUserConfig "# isolated win32 e2e user config`n"
+
     # Verify paths stay strictly inside the isolated Windows roots.
     $paths = (Invoke-Agr @('paths', '--json')) | ConvertFrom-Json
+    Assert-True (-not [string]::IsNullOrEmpty($paths.user_config_path)) "Expected non-empty user_config_path"
     Assert-True ($paths.user_config_path.StartsWith($appdata, [System.StringComparison]::OrdinalIgnoreCase)) `
         "Expected user_config_path under $appdata, got $($paths.user_config_path)"
     Assert-True ($paths.capture_root.StartsWith($repo, [System.StringComparison]::OrdinalIgnoreCase)) `
@@ -527,7 +532,12 @@ finally {
         Pop-Location
     }
     foreach ($name in $envNames) {
-        [Environment]::SetEnvironmentVariable($name, $savedEnv[$name], 'Process')
+        if ($null -eq $savedEnv[$name]) {
+            Remove-Item -Path "Env:$name" -ErrorAction SilentlyContinue
+        }
+        else {
+            [Environment]::SetEnvironmentVariable($name, $savedEnv[$name], 'Process')
+        }
     }
     for ($attempt = 0; $attempt -lt 10; $attempt++) {
         if (-not (Test-Path -LiteralPath $tmpRoot)) {
