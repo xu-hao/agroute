@@ -21,6 +21,7 @@ import time
 import uuid
 
 from . import usage_process
+from .process_launch import resolve_executable
 from .adapters import get_adapter
 from .files import atomic_write, locked, parse_json, read_regular, spool_root
 from .proc_locks import lock_file, unlock_file
@@ -4908,7 +4909,7 @@ def _read_codex_limits(proc, request, plan):
 
 
 def _probe_codex_app_server(cwd: Path) -> dict | None:
-    if not shutil.which("codex"):
+    if not resolve_executable("codex"):
         return None
     plan = {}
     try:
@@ -4919,6 +4920,8 @@ def _probe_codex_app_server(cwd: Path) -> dict | None:
             stdout=subprocess.PIPE,
             stderr=subprocess.DEVNULL,
             text=True,
+            encoding="utf-8",
+            errors="replace",
         ) as cmd:
             proc = cmd.proc
             assert proc.stdin is not None and proc.stdout is not None
@@ -4934,10 +4937,13 @@ def _probe_codex_app_server(cwd: Path) -> dict | None:
                 request,
             )
             # A `codex` that has already ended reads nothing. The end of its output then says so.
-            with suppress(BrokenPipeError):
+            try:
                 for msg in messages:
                     proc.stdin.write(json.dumps(msg) + "\n")
                     proc.stdin.flush()
+            except OSError as exc:
+                if not isinstance(exc, BrokenPipeError) and getattr(exc, "winerror", None) not in (109, 232):
+                    raise
             patch = _read_codex_limits(proc, request, plan)
             cmd.settle()
             return patch

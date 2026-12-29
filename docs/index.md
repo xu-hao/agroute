@@ -47,6 +47,9 @@ skills
 - [Windows user-data roots and file security](file-security.md) — `%APPDATA%` vs
   `%LOCALAPPDATA%` roots, Win32 security descriptor checks, reparse-point refusal,
   and portable positional/traversal helpers.
+- [Cross-platform provider CLI launch and probe supervision](process-launch.md) —
+  Windows `PATH`/`PATHEXT` resolution, npm `.cmd` unwrapping, hardened `cmd.exe`
+  shim quoting, Win32 Job Object teardown modes, and signal/encoding handling.
 - [Evaluating routing and credit estimates](evaluation.md) — measure quota decisions,
   budget estimates, execution fidelity and total cost on genuine work.
 
@@ -61,6 +64,7 @@ usage-history
 file-locks
 process-liveness
 file-security
+process-launch
 evaluation
 ```
 

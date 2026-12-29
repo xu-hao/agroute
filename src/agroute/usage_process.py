@@ -20,14 +20,19 @@ import contextvars
 import os
 import signal
 import subprocess
+import sys
 import threading
 import time
 
+from . import process_launch
 from .validation import AgRouteError
 
 READ_AFTER_KILL_SECONDS = 0.5  # the output of a pipe that a process outside the tree still holds
 STOP_WAIT_SECONDS = 0.5  # the time for every thread of a process to show as stopped after SIGSTOP
 _PIDFD = hasattr(os, "pidfd_open") and hasattr(signal, "pidfd_send_signal")
+_TERMINATE_SIGNALS = tuple(
+    sig for name in ("SIGTERM", "SIGHUP", "SIGBREAK") if (sig := getattr(signal, name, None)) is not None
+)
 _Stat = namedtuple("_Stat", "ppid state start")
 _LOCK = threading.RLock()  # guards _LIVE and the closed flags; reentrant, as a signal handler can run inside it
 _LIVE: set = set()  # every command that runs now, for SIGTERM and SIGHUP (a settled one has left)
@@ -64,10 +69,10 @@ def screen_closed() -> bool:
 
 @contextmanager
 def terminate_guard():
-    """On the main thread, while a command runs: SIGTERM and SIGHUP end every command, then exit by the signal."""
+    """On the main thread, while a command runs: termination signals end every command, then exit by the signal."""
     installed = []
     if threading.current_thread() is threading.main_thread():
-        for signum in (signal.SIGTERM, signal.SIGHUP):
+        for signum in _TERMINATE_SIGNALS:
             if signal.getsignal(signum) == signal.SIG_DFL:
                 signal.signal(signum, _on_terminate)
                 installed.append(signum)
@@ -76,6 +81,13 @@ def terminate_guard():
     finally:
         for signum in installed:
             signal.signal(signum, signal.SIG_DFL)
+
+
+def _reraise_signal(signum: int) -> None:
+    if sys.platform == "win32":
+        signal.raise_signal(signum)
+    else:
+        os.kill(os.getpid(), signum)
 
 
 def _on_terminate(signum, frame) -> None:
@@ -87,7 +99,7 @@ def _on_terminate(signum, frame) -> None:
     for cmd in running:
         cmd.end()
     signal.signal(signum, signal.SIG_DFL)
-    os.kill(os.getpid(), signum)
+    _reraise_signal(signum)
 
 
 class _Guard:
@@ -141,7 +153,10 @@ def _caller_handler():
 def _pass_on(previous, signum, frame) -> None:
     """Call the caller's handler once the end is done; for the default action the process ends."""
     if previous == signal.SIG_DFL:
-        os.kill(os.getpid(), signum)
+        if sys.platform == "win32" and signum == signal.SIGINT:
+            signal.default_int_handler(signum, frame)
+        else:
+            _reraise_signal(signum)
     else:
         previous(signum, frame)
 
@@ -153,6 +168,7 @@ class Command:
         self.argv = argv
         self.popen_kwargs = popen_kwargs
         self.proc: subprocess.Popen | None = None
+        self._launched: process_launch.LaunchedProcess | None = None
         self._settled_wait: float | None = None
         self._stack = ExitStack()
         self._guard = None
@@ -170,7 +186,15 @@ class Command:
                 self._guard.starting = True
                 _LIVE.add(self)  # before the start: a signal during it finds the command
                 try:
-                    self.proc = subprocess.Popen(self.argv, **self.popen_kwargs)
+                    # Usage probes use kill_on_close=False so settle() can release the Job Object
+                    # without terminating descendants that a settled command left behind.
+                    self._launched = process_launch.launch_process(
+                        self.argv,
+                        kill_on_close=False,
+                        popen=subprocess.Popen,
+                        **self.popen_kwargs,
+                    )
+                    self.proc = self._launched.proc
                 except BaseException:
                     _LIVE.discard(self)
                     raise
@@ -178,7 +202,7 @@ class Command:
                     self._guard.starting = False
                     _STARTING -= 1
                     if _PENDING and not _STARTING:  # a signal came during the start: it ends this command too
-                        os.kill(os.getpid(), _PENDING.pop(0))
+                        _reraise_signal(_PENDING.pop(0))
             if self._guard.interrupt is not None:  # a Ctrl-C came during the start: it takes effect now, once
                 raise KeyboardInterrupt
         except BaseException:
@@ -197,7 +221,10 @@ class Command:
     def end(self) -> None:
         """End the command and its descendants now, at a time limit."""
         self._guard.ending = True
-        end_tree(self.proc)
+        if self._launched is not None and sys.platform == "win32":
+            self._launched.terminate_tree()
+        else:
+            end_tree(self.proc)
 
     def read_after_end(self):
         """The output written so far, once the tree has been ended; a pipe still held is given up after a short wait."""
@@ -212,13 +239,27 @@ class Command:
             if self.proc is not None:
                 if self._settled_wait is not None:
                     stop_leader(self.proc, self._settled_wait)
+                    if self._launched is not None:
+                        self._launched.close_job()
+                elif self._launched is not None and sys.platform == "win32":
+                    self._launched.terminate_tree()
                 else:
                     end_tree(self.proc)
-                for handle in (self.proc.stdin, self.proc.stdout, self.proc.stderr):
-                    if handle is not None:
-                        with suppress(OSError):
-                            handle.close()
+                for stream_name in ("stdin", "stdout", "stderr"):
+                    handle = getattr(self.proc, stream_name, None)
+                    if handle is None:
+                        continue
+                    if stream_name != "stdin":
+                        # On Windows, Popen._communicate's daemon reader thread holds BufferedReader's
+                        # mutex until EOF; closing the pipe while it is alive blocks indefinitely.
+                        reader = getattr(self.proc, f"{stream_name}_thread", None)
+                        if reader is not None and reader.is_alive():
+                            continue
+                    with suppress(OSError, ValueError):
+                        handle.close()
         finally:
+            if self._launched is not None:
+                self._launched.close_job()
             with _LOCK: _LIVE.discard(self)
             self._stack.__exit__(exc_type, exc, tb)
         return False
@@ -253,10 +294,18 @@ def stop_leader(proc: subprocess.Popen, wait: float = 2.0) -> None:
 
 
 def end_tree(proc: subprocess.Popen) -> None:
-    """SIGKILL proc and its descendants, then proc itself whatever /proc said. Returns with proc reaped.
+    """Kill proc and its descendants, then proc itself whatever process inspection said. Returns with proc reaped.
 
-    The kill is in a finally: a signal handler that runs while the tree is stopped cannot leave it stopped.
+    On POSIX, each process is stopped before its children are read, and the kill runs in a finally so
+    a signal handler cannot leave the tree stopped. On Windows, descendants are verified through
+    ``agroute.liveness`` process identity and monotonic creation times before terminating.
     """
+    if sys.platform == "win32":
+        from . import liveness
+
+        identity = liveness.capture_process_identity(proc.pid) if proc.returncode is None else None
+        process_launch.terminate_win32_tree_fallback(proc, identity)
+        return
     members: dict[int, dict] = {}
     try:
         if proc.returncode is None:  # a reaped pid may already belong to another process

@@ -10,11 +10,20 @@ from pathlib import Path
 import re
 import shutil
 import subprocess
+import sys
 from typing import Any
 
 from . import usage_process
+from .process_launch import resolve_executable
 from .route_token import append_route_token, quote_route_tokens, route_token_line
 from .validation import AgRouteAuthError, AgRouteError, AgRouteNoQuotaWindowsError, AgRouteProbeTimeoutError
+
+
+def _resolve_cli(name: str) -> str | None:
+    """Resolve a provider CLI binary using PATH/PATHEXT on Windows and shutil.which on POSIX."""
+    if sys.platform == "win32":
+        return resolve_executable(name, is_win32=True)
+    return shutil.which(name)
 
 _CODEX_EXEC_RE = re.compile(r"(?:^|[\s/\"'])codex\s+exec\b")
 _CLAUDE_PRINT_RE = re.compile(r"(?:^|[\s/\"'])claude\b[^\n;|&]*(?:\s(?:-p|--print)\b)")
@@ -611,7 +620,7 @@ class AgyAdapter(AgentAdapter):
         import tempfile
         import time
 
-        if os.name != "posix" or not shutil.which("agy"):
+        if os.name != "posix" or not _resolve_cli("agy"):
             return None
         try:
             import pty
@@ -720,7 +729,7 @@ class AgyAdapter(AgentAdapter):
         return None
 
     def probe_usage(self, cwd: Path) -> dict | None:
-        if shutil.which("agy"):
+        if _resolve_cli("agy"):
             try:
                 from .usage import PROBE_TIMEOUT_SECONDS
 
@@ -1069,7 +1078,7 @@ class ClaudeAdapter(AgentAdapter):
         return pools
 
     def probe_plan_tier(self, cwd: Path) -> str | None:
-        if not shutil.which("claude"):
+        if not _resolve_cli("claude"):
             return None
         try:
             proc = usage_process.run(["claude", "auth", "status"], cwd=cwd, timeout=5)
@@ -1096,7 +1105,7 @@ class ClaudeAdapter(AgentAdapter):
         return None
 
     def _probe_auth_status(self, cwd: Path, *, now_dt=None) -> dict | None:
-        if not shutil.which("claude"):
+        if not _resolve_cli("claude"):
             return None
         try:
             proc = usage_process.run(["claude", "auth", "status"], cwd=cwd, timeout=5)
@@ -1156,7 +1165,7 @@ class ClaudeAdapter(AgentAdapter):
         return None
 
     def probe_usage(self, cwd: Path, *, now=None) -> dict | None:
-        if not shutil.which("claude"):
+        if not _resolve_cli("claude"):
             raise AgRouteError("usage probe: Claude CLI is not installed")
         from .config import FREE_PLAN
         from .usage import _now_utc
