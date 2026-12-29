@@ -2731,6 +2731,8 @@ async def test_credit_graph_event_selection(event):
         assert "R" not in lines[2] and "$7" in lines[12]
         if event == "plan changed":
             await pilot.press("left")
+            assert "97%" in _screen_lines(app)[20]
+            await pilot.press("left")
         else:
             await pilot.press("enter", "down", "down", "down", "enter")
         assert event in _screen_lines(app)[22]
@@ -2738,3 +2740,73 @@ async def test_credit_graph_event_selection(event):
         assert app.query_one("#credits", DataTable).cursor_row == 4
         await pilot.press("enter", "end")
         assert "special 7d" in _screen_lines(app)[0] and "86%" in _screen_lines(app)[20]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("width", [80, 120])
+async def test_credit_graph_unpriced_interval(width, tmp_path):
+    from agroute.token_ledger import scan_tokens
+    from agroute.usage_history import read_usage_history
+    from test_usage_history import at, work
+
+    router = Router(state_directory=tmp_path / "state")
+    for hour in range(4):
+        router.usage_set("claude", weekly_used_pct=hour*10, weekly_reset_at=at(10080), now=at(hour*60))
+    work(30, 10)
+    work(150, 10)
+    list(scan_tokens(router.config))
+
+    def load(progress):
+        return read_usage_history(router.config, progress=progress, graph=True)
+
+    app = build_app(_make_snapshot, credit_factory=load, refresh_interval=60)
+    async with app.run_test(size=(width, 24)) as pilot:
+        await settle(app, pilot)
+        await pilot.press("c")
+        await settle(app, pilot)
+        lines = _screen_lines(app)
+        assert "Day $20.00" in lines[21] and "10 pts / $10.00" in lines[21]
+        for fraction in (1/6, 5/6):
+            col = 9 + round((width-10)*fraction)
+            assert "─" in "".join(line[col] for line in lines[3:11])
+            assert "━" in lines[16][col]
+        for fraction in (0.4, 0.5, 0.6):
+            col = 9 + round((width-10)*fraction)
+            assert all(line[col] == " " for line in lines[3:11] + lines[16:19])
+        await pilot.press("left")
+        lines = _screen_lines(app)
+        assert "80% ≈ $80.00" in lines[20] and "No measured rate" in lines[21]
+        await pilot.press("left")
+        assert "10 pts / $10.00" in _screen_lines(app)[21]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("width", [80, 120])
+async def test_credit_graph_plan_tie(width):
+    from agroute.validation import parse_timestamp
+
+    report = _credit_report()
+    latest = report["periods"][0]
+    at = latest["end"]
+    latest.update(login="first", start=at, samples=[dict(at=parse_timestamp(at), left=73, boundary=None)])
+    report["periods"] = [latest, dict(latest, login="second")]
+    marker = dict(report["events"][0], agent="codex", pool=None, window=None, event="plan changed", at=at)
+    report["events"] = [dict(marker, login="second"), dict(marker, login="first")]
+    app = build_app(_make_snapshot, credit_factory=lambda progress: report, refresh_interval=60)
+    async with app.run_test(size=(width, 24)) as pilot:
+        await settle(app, pilot)
+        await pilot.press("c")
+        await settle(app, pilot)
+        await pilot.press("end")
+        lines = _screen_lines(app)
+        assert "P" in lines[2] and "73%" in lines[20] and "first" in lines[0]
+        await pilot.press("enter", "enter", "left")
+        lines = _screen_lines(app)
+        assert "plan changed" in lines[22] and "first" in lines[0]
+        await pilot.press("enter")
+        assert app.query_one("#credits", DataTable).cursor_row == 3
+        await pilot.press("enter")
+        lines = _screen_lines(app)
+        assert "plan changed" in lines[22] and "first" in lines[0]
+        await pilot.press("end")
+        assert "73%" in _screen_lines(app)[20]

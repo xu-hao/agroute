@@ -338,6 +338,14 @@ intervals, giving 100 times USD 20 divided by 25 points, or USD 80.
 Run `python -m pytest -q tests/test_tui.py -k credit_graph` to reproduce
 the display at 80 and 120 columns.
 
+Now take four hourly readings of 0%, 10%, 20% and 30% used.
+Suppose the first and last hours each have USD 10 of recorded work
+and the middle hour has no local tokens. The daily bar shows USD 20.
+Both measured hours imply a USD 100 ceiling. The 20% reading opens
+the last hour, so it shows USD 80 left. That estimate says nothing
+about the preceding hour. The graph leaves the middle hour blank
+on both dollar traces and the rate plot.
+
 ### When to trust a step
 
 To keep the terminal legible, the graph shows up to 21 days around the

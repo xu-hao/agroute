@@ -38,7 +38,8 @@ def timeline(rows, selected, prior_limit=None):
             points.append(point)
     for day in plan_changes:
         daily.pop(day, None)
-    points.sort(key=lambda p: p["at"])
+    # A plan change opens the new plan before its first reading, even at End.
+    points.sort(key=lambda p: (p["at"], p["boundary"] != "plan changed"))
     # The reader also emits a log event for an early reset. Show one cursor stop.
     starts = {p["at"]: p for p in points if p["boundary"] == "early reset" and "event" not in rows[p["index"]]}
     merged = []
@@ -135,7 +136,8 @@ def render(points, daily, cursor, width, height):
             if value is None:
                 last = None
                 continue
-            if i and (p["series"] != visible[i-1]["series"] or p["boundary"]):
+            if i and (p["series"] != visible[i-1]["series"] or p["boundary"]
+                      or (dollars and p.get("unpriced_interval"))):
                 last = None
             y = round((1 - value / maximum) * (len(grid)-1))
             # Preserve intermediate observations on the solid trace.

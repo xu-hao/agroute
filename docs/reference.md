@@ -2371,7 +2371,8 @@ and target directory) that correct it (`--status done` if the route actually ran
       when inspecting a single route.
   - **Credit history (`c`).** The graph opens on one agent, login, pool and window.
     Use ←/→ to inspect readings, `End` for the latest and `Enter` to switch
-    between the graph and the period log. Select a different login or period
+    between the graph and the period log. When a plan change and reading
+    coincide, ← from the reading selects the plan marker. Select a different login or period
     in the log and press `Enter` to graph it. Times are UTC. The solid line shows
     remaining credit and the dashed line the estimated full allowance. Select
     a gap to read any observed percentage. If the visible history has no

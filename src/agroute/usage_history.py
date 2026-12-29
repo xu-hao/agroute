@@ -361,6 +361,10 @@ def _graph_samples(period, status, rows, pools):
         anchor = i
         measured = _measure(part, status, rows, pools)
         if not measured["full_usd"] or measured["used_points"] < _RULE.min_points:
+            # A later interval may still price this closing observation.
+            # Record missing evidence on each incoming edge independently.
+            for reading in samples[opening + 1:i + 1]:
+                reading["unpriced_interval"] = True
             previous = None
             continue
         for reading in samples[opening:i]:
