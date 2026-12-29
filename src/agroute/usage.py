@@ -1356,7 +1356,9 @@ def _quota_history_report(config, name, state, patch, accepted, source, now_dt, 
             None, None, now_dt, reset_at=state["cooldown_until"], present=None, rate_limited=state["rate_limited"],
         )
     if readings or complete:
-        if complete_clock:
+        # A live Codex rollout patch contains one event. Its explicit windows
+        # remain present even if they were observed before the envelope time.
+        if complete_clock and not patch.get("_history_transcript"):
             # A combined transcript can retain windows from before its last full
             # report. Only that report and later evidence describe its current set.
             reported_windows = {
@@ -3910,6 +3912,12 @@ def _parse_json_events(raw_text, patch, *, agent=None, now_dt=None, claude_logge
         elif isinstance(value, list):
             parsed_objects.extend(item for item in value if isinstance(item, dict))
 
+    return _parse_json_objects(parsed_objects, patch, plain_lines=plain_lines, agent=agent, now_dt=now_dt,
+                               claude_logged_in=claude_logged_in)
+
+
+def _parse_json_objects(parsed_objects, patch, *, plain_lines=(), agent=None, now_dt=None, claude_logged_in=False):
+    """Normalize decoded events for both live discovery and historical import."""
     changed = False
     saw_api_key_none = False
     served_by_anthropic_false = False
