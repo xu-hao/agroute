@@ -139,6 +139,10 @@ class _FakePipeBroker:
                 with inst["cond"]:
                     inst["closed"] = True
                     inst["cond"].notify_all()
+                if entry["kind"] == "server":
+                    state = broker.pipes.get(inst["name"])
+                    if state is not None and inst in state["instances"]:
+                        state["instances"].remove(inst)
             broker.events.pop(handle, None)
             return True
 
@@ -381,3 +385,85 @@ def test_native_win32_supervisor_ping_send_interrupt(tmp_path: Path) -> None:
         sup.shutdown()
         proc.terminate()
         proc.wait(timeout=5)
+
+
+def test_win32_two_live_supervisors_independent_routes(tmp_path: Path) -> None:
+    broker = _FakePipeBroker()
+    api = broker.api()
+    _, pipe1 = xc.channel_paths(tmp_path, "route-a", is_win32=True)
+    _, pipe2 = xc.channel_paths(tmp_path, "route-b", is_win32=True)
+    seen_a: list[str] = []
+    seen_b: list[str] = []
+
+    class _Chan:
+        def __init__(self, sink: list[str]):
+            self.host = "codex"
+            self.input_closed = False
+            self.eof = False
+            self.session_id = None
+            self.cond = threading.Condition()
+            self._sink = sink
+
+        def bind(self, fn):
+            pass
+
+        def start(self):
+            pass
+
+        def can_close(self):
+            return False
+
+        def send(self, msg):
+            self._sink.append(msg)
+            return {"steered": True}
+
+        def interrupt(self):
+            return {"interrupted": True}
+
+        def finish(self):
+            pass
+
+    sup_a = xc.ExecSupervisor(_Chan(seen_a), None, io.BytesIO(), pipe1, is_win32=True, win32_api=api)
+    sup_b = xc.ExecSupervisor(_Chan(seen_b), None, io.BytesIO(), pipe2, is_win32=True, win32_api=api)
+    sup_a.bind_socket()
+    sup_b.bind_socket()
+    threading.Thread(target=sup_a._serve_loop, daemon=True).start()
+    threading.Thread(target=sup_b._serve_loop, daemon=True).start()
+    try:
+        assert xc.control_request(pipe1, {"op": "send", "message": "msg-a"}, is_win32=True, win32_api=api)["ok"]
+        assert xc.control_request(pipe2, {"op": "send", "message": "msg-b"}, is_win32=True, win32_api=api)["ok"]
+        assert seen_a == ["msg-a"]
+        assert seen_b == ["msg-b"]
+    finally:
+        sup_a.shutdown()
+        sup_b.shutdown()
+
+
+def test_win32_stale_endpoint_returns_none_after_shutdown(tmp_path: Path) -> None:
+    broker = _FakePipeBroker()
+    api = broker.api()
+    _, pipe_path = xc.channel_paths(tmp_path, "route-stale", is_win32=True)
+
+    class _Chan:
+        host = "codex"
+        input_closed = False
+        eof = False
+        session_id = None
+        cond = threading.Condition()
+
+        def bind(self, fn):
+            pass
+
+        def start(self):
+            pass
+
+        def can_close(self):
+            return False
+
+        def finish(self):
+            pass
+
+    sup = xc.ExecSupervisor(_Chan(), None, io.BytesIO(), pipe_path, is_win32=True, win32_api=api)
+    sup.bind_socket()
+    sup.shutdown()
+    assert xc.control_request(pipe_path, {"op": "ping"}, is_win32=True, win32_api=api) is None
