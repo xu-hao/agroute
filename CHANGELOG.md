@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- **Inspect credit history in `agr tui` (#419).** Press `c` to compare periods,
+  filter by agent and limit, and scroll the evidence with ←/→.
+  The pickers and help use black text on white. An underline marks the selected option.
+  Quotas mark the latest measured increases and decreases.
+
 - **Compare measured work per subscription window (#418).** `agr usage history`
   shows local work at list prices, its rounding range and changes from comparable
   periods. It lists plan changes, missing windows and early resets. A returning

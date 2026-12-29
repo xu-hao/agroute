@@ -113,7 +113,7 @@ _OUTCOME_WIDTH = 13
 _ROUTE_DROP = ("MODE", "REPO", "AGENT", "EFFORT", "LABEL", "OUTCOME")
 _QUOTA_COLS = (
     ("POOL", "pool_label"), ("PLAN", "plan_label"), ("ROLE", "role"), ("STATUS", "status_label"),
-    ("WIN", "win_short"), ("%USED", "pct_used"), ("%RSV(nom)", "pct_rsv_nom"), ("%RSV(eff)", "pct_rsv_eff"),
+    ("WIN", "win_label"), ("%USED", "pct_used"), ("%RSV(nom)", "pct_rsv_nom"), ("%RSV(eff)", "pct_rsv_eff"),
     ("%LEFT", "pct_left"), ("$CAP", "credit_cap"), ("$USED", "credit_used"), ("$RSV(nom)", "credit_rsv_nom"),
     ("$LIVE", "credit_live"), ("$RSV(eff)", "credit_rsv_eff"), ("$LEFT", "credit_left"), ("RESETS", "resets"),
 )
@@ -1207,6 +1207,7 @@ def _build_quota_rows(snapshot: dict, *, role_filter: str = "all", now: datetime
                             "role": role,
                             "status_label": status_by_role[role],
                             "win_short": w_short,
+                            "win_label": w_short,
                             "pct_used": m_win["pct_used"],
                             "pct_rsv_nom": m_win["pct_rsv_nom"],
                             "pct_rsv_eff": m_win["pct_rsv_eff"],
@@ -1547,9 +1548,103 @@ READ_REST_FACTOR = 4.0
 READ_REST_MAX_SECONDS = 5.0
 
 
+_CREDIT_SIGNS = {"higher": "▲", "lower": "▼", "same": "=", "other models": "≠",
+                 "not measured": "—", "not enough data": "?"}
+_CREDIT_WINDOWS = {"session_5h": "5h", "weekly_7d": "7d", None: "all"}
+
+
+def _credit_limit(row):
+    return f"{row['pool'] or 'all'} {_CREDIT_WINDOWS[row['window']]}"
+
+
+def _credit_limit_key(row):
+    from .quota_history import pool_identity
+
+    return f"{pool_identity(row['agent'], row['pool'])} {_CREDIT_WINDOWS[row['window']]}"
+
+
+def _credit_change(row):
+    if "event" in row:
+        return f"! {row['event']}"
+    change = row["change_pct"]
+    suffix = f" {change:+.1f}%" if change is not None else ""
+    return f"{_CREDIT_SIGNS[row['result']]} {row['result']}{suffix}"
+
+
+def _credit_detail(row, caveats):
+    identity = (f"{row['agent']} / {row['login'] or 'default'} · plan {row['plan_used'] or 'unknown'} "
+                f"(reported {row['plan_reported'] or 'unknown'}) · {_credit_limit(row)}")
+    if "event" in row:
+        return f"{identity}\n{row['at']} · {_credit_change(row)}. {row['reason']}"
+    lines = [identity + f" ({row['window_minutes']:g} minutes)",
+             f"{row['start']} – {row['end']} · {_credit_change(row)}. {row['reason']}"]
+    if row["full_usd"] is not None:
+        lines.append(f"A full limit allowed an estimated ${row['full_usd']:.2f} of local work "
+                     f"(${row['low_usd']:.2f}–${row['high_usd']:.2f}).")
+    if count := row["baseline_count"]:
+        baseline = "The earlier period" if count == 1 else f"The median across {count} earlier periods"
+        lines.append(f"{baseline} allowed ${row['baseline_usd']:.2f}.")
+    mix = ", ".join(f"{m['model']} / {m['speed'] or 'unknown speed'} / "
+                    f"{m['service_tier'] or 'unknown tier'} {m['share_pct']:.1f}%" for m in row["mix"])
+    lines.append(f"The model mix by list price was {mix}." if mix else "The model mix is unknown.")
+    unknown = row["unpriced_pct"]
+    lines.append(f"{unknown:.1f}% of tokens had no price." if unknown is not None else "The unpriced share is unknown.")
+    return "\n".join(lines + caveats)
+
+
+def _credit_table(rows, avail):
+    """Size to real cell widths. Omit optional columns as a whole on narrow screens."""
+    from rich.cells import cell_len
+
+    peak = max((row.get("full_usd") or 0 for row in rows), default=0)
+    cells = []
+    for row in rows:
+        full = row.get("full_usd")
+        points = row.get("used_points")
+        period = row["at"][:10] if "event" in row else f"{row['start'][5:10]}–{row['end'][5:10]}"
+        cells.append(dict(
+            PERIOD=period, AGENT=row["agent"], LOGIN=row["login"] or "default",
+            PLAN=row["plan_used"] or row["plan_reported"] or "—", LIMIT=_credit_limit(row),
+            USED=f"{points:g}%" if points is not None else "—",
+            WORK="█" * max(1, round(10 * full / peak)) if full else "—",
+            FULL=f"${full:.2f}" if full is not None else "—",
+            RANGE=f"{row['low_usd']:.2f}–{row['high_usd']:.2f}" if full is not None else "—",
+            CHANGE=_credit_change(row),
+        ))
+    widths = {name: max([len(name)] + [cell_len(row[name]) for row in cells])
+              for name in ("PERIOD", "AGENT", "LOGIN", "PLAN", "LIMIT", "USED", "WORK", "FULL", "RANGE", "CHANGE")}
+    for name in ("LOGIN", "PLAN", "RANGE", "AGENT", "WORK", "LIMIT", "FULL", "USED"):
+        if sum(w + 2 for w in widths.values()) <= avail:
+            break
+        del widths[name]
+    return list(widths.items()), [[_compact_cell(row[name]) for name in widths] for row in cells]
+
+
+def _credit_marks(rows):
+    """Only the newest evidence for this login can mark a quota, including withdrawals."""
+    from .quota_history import pool_identity
+    from .usage import _agent_login_key
+
+    logins = {agent: _agent_login_key(agent) for agent in registered_agents()}
+    marks = {}
+    changed = set()
+    for row in rows:
+        agent = row["agent"]
+        if row["login"] != logins.get(agent) or agent in changed:
+            continue
+        if row["pool"] is None:
+            changed.add(agent)
+            continue
+        key = (agent, pool_identity(agent, row["pool"]), _CREDIT_WINDOWS[row["window"]])
+        if key not in marks:
+            marks[key] = row
+    return marks
+
+
 def build_app(
     snapshot_factory: Callable[[], dict],
     *,
+    credit_factory: Callable[[Callable[[int, int], None]], dict] | None = None,
     decision_loader: Callable[[dict], dict | None] | None = None,
     message_loader: Callable[[dict], str] | None = None,
     refresh_interval: float = 1.0,
@@ -1584,6 +1679,7 @@ def build_app(
                 yield Static("Enter close", markup=False, id="show-keys", classes="status")
 
         def on_mount(self) -> None:
+            self.set_class(self.app._view == "credits", "credit-view")
             if self.wide:
                 self.query_one("#show", Vertical).styles.height = "94%"
                 self.query_one("#show-scroll", VerticalScroll).styles.height = "1fr"
@@ -1746,6 +1842,7 @@ def build_app(
                 )
 
         def on_mount(self) -> None:
+            self.set_class(self.app._view == "credits", "credit-view")
             self._render_options("")
             self.query_one("#filter-query", Input).focus()
 
@@ -1873,11 +1970,40 @@ def build_app(
             *DataTable.BINDINGS[1:],
         ]
 
+    class CreditTable(QuotaTable):
+        BINDINGS = [
+            Binding("left", "detail(-1)", show=False),
+            Binding("right", "detail(1)", show=False),
+        ]
+
+        def action_detail(self, direction: int):
+            self.screen.query_one("#detail-pane").scroll_relative(y=direction, animate=False)
+
     class RouterApp(App):
         TITLE = "AGRoute"
         CSS = frame.CSS + """
-        #routes, #quotas { min-height: 4; height: 1fr; }
+        #credits:focus, #credits:focus > .datatable--header { background-tint: transparent; }
+        #credits > .datatable--header-hover, #credits > .datatable--header-cursor,
+        #credits > .datatable--header, #credits > .datatable--cursor, #credits > .datatable--hover {
+            background: #ffffff; color: #000000; text-style: bold underline; }
+        #credits, .credit-view #route-subject, .credit-view #route-detail,
+        .credit-view #route-status, .credit-view #route-rule { background: #ffffff; color: #000000; }
+        #routes, #quotas, #credits { min-height: 4; height: 1fr; }
+        #detail-pane { height: 8; overflow: hidden hidden; }
         #route-detail { height: 8; }
+        .credit-view #route-detail { height: auto; }
+        .credit-view #detail-pane { overflow-y: auto; }
+        .credit-view Footer, #credit-keys { display: none; }
+        .credit-view #credit-keys { display: block; height: 1; background: white; color: black; }
+        .credit-view, .credit-view #detail-pane, .credit-view #show, .credit-view #show-title,
+        .credit-view #show-scroll, .credit-view #show-body, .credit-view #show-keys {
+            background: white; color: black; }
+        .credit-view #show { border: double black; }
+        #credits, .credit-view #detail-pane, .credit-view #show-scroll,
+        .credit-view #filter-options {
+            scrollbar-color: black; scrollbar-color-hover: black; scrollbar-color-active: black;
+            scrollbar-background: white; scrollbar-background-hover: white; scrollbar-background-active: white; }
+
         #filter-picker { width: 76%; max-width: 96; height: 70%; max-height: 24;
                          padding: 0 1; background: #ffffff; color: #111111;
                          border: double #111111; }
@@ -1887,12 +2013,28 @@ def build_app(
         #filter-options { height: 1fr; margin: 0 1; background: #ffffff;
                           color: #111111; }
         #filter-keys { height: 1; }
+        .credit-view #filter-picker, .credit-view #filter-title, .credit-view #filter-keys,
+        .credit-view #filter-query, .credit-view #filter-options,
+        .credit-view #filter-query > .input--placeholder,
+        .credit-view #filter-query > .input--cursor,
+        .credit-view #filter-query > .input--selection,
+        .credit-view #filter-options > .option-list--option-hover,
+        .credit-view #filter-options > .option-list--option-highlighted {
+            background: white; color: black; background-tint: transparent; }
+        .credit-view #filter-picker { border: double black; }
+        .credit-view #filter-query, .credit-view #filter-options { border: solid black; }
+        .credit-view #filter-query:focus, .credit-view #filter-options:focus { border: heavy black; }
+        .credit-view #filter-query > .input--cursor { text-style: underline; }
+        .credit-view #filter-query > .input--selection,
+        .credit-view #filter-options > .option-list--option-highlighted { text-style: bold underline; }
         #trace-body { height: auto; background: #ffffff; color: #000000; }
         """
         ENABLE_COMMAND_PALETTE = False
         BINDINGS = [
             Binding("d", "decision_trace", "decision trace"),
             Binding("g", "messages", "agent messages"),
+            Binding("c", "credit_history", "credit history"),
+            Binding("l", "credit_limit", "credit pool/window", show=False),
             Binding("u", "toggle_view", "quotas/routes"),
             Binding("H", "cycle_role_filter", "cycle quota role filter"),
             Binding("h", "history", "hide/show history"),
@@ -1914,6 +2056,13 @@ def build_app(
             self._snapshot_factory = snapshot_factory
             self._view: str = "routes"
             self._rows: dict[str, dict] = {}
+            self._credit_rows = []
+            self._visible_credits = []
+            self._credit_caveats = []
+            self._credit_marks = {}
+            self._credit_status = ""
+            self._credit_cancel = None
+            self._limit_filter = None
             self._quota_rows: dict[str, dict] = {}
             self._visible_route_count = 0
             self._total_route_count = 0
@@ -1946,19 +2095,23 @@ def build_app(
                 )
                 yield RouteTable(id="routes", cursor_type="row")
                 yield QuotaTable(id="quotas", cursor_type="row")
+                yield CreditTable(id="credits", cursor_type="row")
                 yield Static("", markup=False, classes="detail-rule", id="route-rule")
-                yield Static(
-                    "loading AGRoute …",
-                    markup=False,
-                    classes="detail",
-                    id="route-detail",
-                )
+                with VerticalScroll(id="detail-pane", can_focus=False):
+                    yield Static(
+                        "loading AGRoute …",
+                        markup=False,
+                        classes="detail",
+                        id="route-detail",
+                    )
                 yield Static(
                     "reading routes …",
                     markup=False,
                     classes="status",
                     id="route-status",
                 )
+                yield Static(" ←/→ scroll explanation · ↑/↓ period · Enter details · ? keys · q quit",
+                             id="credit-keys")
             yield Footer()
 
         def _main_widget(
@@ -1994,6 +2147,9 @@ def build_app(
             table.cell_padding = 1
             for label, width in _route_columns(_table_width(table, 0)):
                 table.add_column(label, width=width)
+            credits = self.query_one("#credits", QuotaTable)
+            credits.display = False
+            credits.resize_callback = self._render_credits
             quotas.display = False
             quotas.resize_callback = self._render_resized_table
             quotas.cell_padding = 1
@@ -2021,6 +2177,7 @@ def build_app(
             self.set_interval(refresh_interval, self._timed_refresh)
 
         def on_unmount(self) -> None:
+            self._cancel_credits()
             self._stop_detail_timer()
 
         def _render_resized_table(self) -> None:
@@ -2035,10 +2192,16 @@ def build_app(
             """
             if not self.is_running:
                 return
-            if time.monotonic() >= self._next_timed_read:
-                self.action_refresh()
+            if self._view != "credits" and time.monotonic() >= self._next_timed_read:
+                self._refresh_snapshot()
 
         def action_refresh(self) -> None:
+            if self._view in ("credits", "quotas"):
+                self._load_credits()
+            if self._view != "credits":
+                self._refresh_snapshot()
+
+        def _refresh_snapshot(self) -> None:
             if not self.is_running:
                 return
             self._start_probe(False)
@@ -2144,6 +2307,8 @@ def build_app(
             self._reading = False
             self._read_error = str(exc)
             self._message = f"unavailable · {exc}"
+            if self._view == "credits":
+                return
             subject = self._main_widget("#route-subject", Static)
             if subject is not None:
                 subject.update("MACHINE │ AGROUTE │ unavailable")
@@ -2310,6 +2475,17 @@ def build_app(
             selected_quota = self._selected_quota_id()
             q_viewport = (quotas_table.scroll_x, quotas_table.scroll_y)
             q_ordered = _build_quota_rows(snapshot, role_filter=self._role_filter, now=now)
+            if self._credit_marks:
+                from .quota_history import pool_identity
+
+                for qrow in q_ordered:
+                    agent = qrow["agent"]
+                    key = (agent, pool_identity(agent, qrow["pool_name"]), qrow["win_short"])
+                    latest = self._credit_marks.get(key)
+                    if (latest and latest["plan_used"] == qrow["plan_label"]
+                            and latest.get("result") in ("higher", "lower")):
+                        result = latest["result"]
+                        qrow["win_label"] += f" {_CREDIT_SIGNS[result]} {result}"
             self._quota_rows = {qrow["key"]: qrow for qrow in q_ordered}
             q_width = _table_width(quotas_table, len(q_ordered), table)
             q_wanted = _quota_columns(q_ordered, q_width)
@@ -2322,7 +2498,7 @@ def build_app(
                     _compact_cell(qrow["plan_label"]),
                     _compact_cell(qrow["role"]),
                     _compact_cell(st_lbl, style=_QUOTA_STATUS_STYLES.get(st_lbl)),
-                    _compact_cell(qrow["win_short"]),
+                    _compact_cell(qrow["win_label"]),
                     _compact_cell(qrow["pct_used"]),
                     _compact_cell(qrow["pct_rsv_nom"]),
                     _compact_cell(qrow["pct_rsv_eff"]),
@@ -2397,6 +2573,14 @@ def build_app(
             self._update_detail()
 
         def _update_subject_and_status(self, snapshot: dict) -> None:
+            if self._view == "credits":
+                subject = self._main_widget("#route-subject", Static)
+                status = self._main_widget("#route-status", Static)
+                if subject is not None and status is not None:
+                    subject.update(f"CREDIT HISTORY · {self._agent_filter or 'all agents'} · "
+                                   f"{self._limit_filter or 'all limits'} · a agent · l limit · Enter details")
+                    status.update(self._credit_status or "Newest first · r refresh · u quotas · c routes")
+                return
             if self._read_error is not None:
                 subject = self._main_widget("#route-subject", Static)
                 if subject is not None:
@@ -2446,6 +2630,8 @@ def build_app(
             waiting = _automatic_check_wait(snapshot.get("agents") or {}) if probe_factory is not None else ""
             if self._view == "quotas" and waiting:
                 self._message = f"{waiting} · {self._message}"
+            if self._view == "quotas" and self._credit_status:
+                self._message = f"{self._credit_status} · {self._message}"
             status = self._main_widget("#route-status", Static)
             if status is not None:
                 status.update(self._message)
@@ -2458,6 +2644,15 @@ def build_app(
             width = max(1, self.size.width - 2)
             rule = "─" * width
             rule_widget.update(rule)
+            if self._view == "credits":
+                self._stop_detail_timer()
+                credit = self._selected_credit()
+                body = (_credit_detail(credit, self._credit_caveats) if credit else
+                        self._credit_status or "No quota history available for this selection.")
+                if body != detail_widget.content:
+                    detail_widget.update(body)
+                    detail_widget.parent.scroll_home(animate=False)
+                return
             if self._view == "quotas":
                 self._stop_detail_timer()
                 qrow = self._selected_quota()
@@ -2509,24 +2704,137 @@ def build_app(
 
             self.run_worker(work(), group="route-detail", exclusive=True)
 
-        def action_toggle_view(self) -> None:
+        def _cancel_credits(self):
+            if self._credit_cancel is not None:
+                self._credit_cancel.set()
+                self._credit_cancel = None
+
+        def _load_credits(self):
+            if credit_factory is None:
+                return
+            self._cancel_credits()
+            cancel = self._credit_cancel = threading.Event()
+            self._credit_status = "Counting credit history …"
+            self._update_subject_and_status(self._snapshot or {})
+            self._credit_marks = {}
+            loop = asyncio.get_running_loop()
+
+            def update(done, total):
+                if self.is_running and not cancel.is_set():
+                    self._credit_status = f"Counting credit history · {done}/{total} periods"
+                    self._update_subject_and_status(self._snapshot or {})
+
+            def progress(done, total):
+                if cancel.is_set():
+                    raise asyncio.CancelledError
+                if done % max(1, total // 100) == 0 or done == total:
+                    loop.call_soon_threadsafe(update, done, total)
+
+            def read():
+                report = credit_factory(progress)
+                rows = sorted(report["periods"] + report["events"],
+                              key=lambda r: parse_timestamp(r.get("end") or r["at"]), reverse=True)
+                return rows, report["caveats"], _credit_marks(rows)
+
+            async def work():
+                try:
+                    result = await _off_loop(read)
+                except (AgRouteError, OSError, ValueError):
+                    if cancel.is_set():
+                        return
+                    self._credit_status = "Credit history unavailable · r retry"
+                    self._credit_rows = []
+                else:
+                    if cancel.is_set():
+                        return
+                    self._credit_status = ""
+                    self._credit_rows, self._credit_caveats, self._credit_marks = result
+                if self.is_running:
+                    self._render_credits()
+                    if self._snapshot is not None:
+                        self._render_snapshot(self._snapshot)
+                    else:
+                        self._update_subject_and_status({})
+
+            self.run_worker(work(), group="credits", exclusive=True)
+
+        def _render_credits(self):
+            table = self._main_widget("#credits", DataTable)
+            if table is None or self._view != "credits":
+                return
+            selected = self._selected_credit()
+            rows = [row for row in self._credit_rows if not self._agent_filter or row["agent"] == self._agent_filter]
+            if self._limit_filter:
+                rows = [row for row in rows if _credit_limit_key(row) == self._limit_filter or row["pool"] is None]
+            self._visible_credits = rows
+            columns, cells = _credit_table(rows, _table_width(table, len(rows)))
+            table.clear()
+            _sync_columns(table, columns)
+            for values in cells:
+                table.add_row(*values)
+            if selected is not None:
+                for index, row in enumerate(rows):
+                    if _credit_limit_key(row) != _credit_limit_key(selected):
+                        continue
+                    if all(row.get(k) == selected.get(k) for k in (
+                        "agent", "login", "plan_used", "plan_reported", "start", "at", "event"
+                    )):
+                        table.move_cursor(row=index)
+                        break
+            self._update_detail()
+
+        def _selected_credit(self):
+            table = self._main_widget("#credits", DataTable)
+            if table is not None and 0 <= table.cursor_row < len(self._visible_credits):
+                return self._visible_credits[table.cursor_row]
+            return None
+
+        def action_credit_limit(self):
+            if self._view != "credits":
+                return
+            limits = {}
+            for row in self._credit_rows:
+                if row["pool"] and (not self._agent_filter or row["agent"] == self._agent_filter):
+                    limits.setdefault(_credit_limit_key(row), set()).add(_credit_limit(row))
+            choices = [(key, " / ".join(sorted(labels))) for key, labels in sorted(limits.items())]
+
+            def apply(result):
+                if result:
+                    self._limit_filter = result[1]
+                    self._render_credits()
+                    self._update_subject_and_status(self._snapshot or {})
+
+            self.push_screen(FilterPicker("Pool and window", "All limits", choices,
+                                          self._limit_filter), apply)
+
+        def action_credit_history(self):
+            self._switch_view("routes" if self._view == "credits" else "credits")
+
+        def action_toggle_view(self):
+            self._switch_view("routes" if self._view == "quotas" else "quotas")
+
+        def _switch_view(self, view):
             if not self.is_running or len(self.screen_stack) > 1:
                 return
-            routes_table = self._main_widget("#routes", DataTable)
-            quotas_table = self._main_widget("#quotas", DataTable)
-            if routes_table is None or quotas_table is None:
-                return
-            self._view = "quotas" if self._view == "routes" else "routes"
-            if self._view == "quotas":
-                routes_table.display = False
-                quotas_table.display = True
-                quotas_table.focus()
+            self.query_one("#detail-pane").scroll_home(animate=False)
+            self.screen.set_class(view == "credits", "credit-view")
+            self._view = view
+            for name in ("routes", "quotas", "credits"):
+                table = self.query_one("#" + name, DataTable)
+                table.display = name == view
+                if table.display:
+                    table.focus()
+            if view == "routes":
+                self._cancel_credits()
+                if self._needs_history() != self._history:
+                    self._refresh_snapshot()
             else:
-                quotas_table.display = False
-                routes_table.display = True
-                routes_table.focus()
+                self._load_credits()
+                self._render_credits()
             if self._snapshot is not None:
-                self._update_subject_and_status(self._snapshot)
+                self._render_snapshot(self._snapshot)
+            else:
+                self._update_subject_and_status({})
             self._update_detail()
 
         def action_cycle_role_filter(self) -> None:
@@ -2546,7 +2854,9 @@ def build_app(
         def on_data_table_row_highlighted(
             self, event: DataTable.RowHighlighted
         ) -> None:
-            if event.data_table.id == "quotas" and self._view == "quotas":
+            if event.data_table.id == "credits" and self._view == "credits":
+                self._update_detail()
+            elif event.data_table.id == "quotas" and self._view == "quotas":
                 self._update_detail()
             elif event.data_table.id == "routes" and self._view == "routes":
                 self._update_detail()
@@ -2554,6 +2864,11 @@ def build_app(
         async def on_data_table_row_selected(
             self, event: DataTable.RowSelected
         ) -> None:
+            if event.data_table.id == "credits":
+                if credit := self._selected_credit():
+                    modal = Show("Credit history", _credit_detail(credit, self._credit_caveats), wide=True)
+                    self.push_screen(modal)
+                return
             if event.data_table.id == "quotas":
                 if self._snapshot is not None:
                     self.push_screen(
@@ -2683,7 +2998,8 @@ def build_app(
                 self.action_refresh()
 
         async def action_agent(self) -> None:
-            await self._read_history()
+            if self._view != "credits":
+                await self._read_history()
             if not self.is_running:
                 return
             agents = {str(row["target_agent"]) for row in self._filter_rows()}
@@ -2707,6 +3023,11 @@ def build_app(
             if not result or not result[0]:
                 return
             self._agent_filter = result[1]
+            self._limit_filter = None
+            self._render_credits()
+            if self._view == "credits":
+                self._update_subject_and_status(self._snapshot or {})
+                return
             if self._snapshot is not None:
                 self._render_snapshot(self._snapshot)
             if self._needs_history() != self._history:
@@ -2792,7 +3113,7 @@ def build_app(
             lines = [
                 f"{key:14} {description}"
                 for key, description in [
-                    ("enter", "show selected route details (or full quota breakdown in quotas view)"),
+                    ("enter", "show selected route details, quota breakdown or credit period"),
                     ("g", "show selected agent message log"),
                     ("u / tab", "toggle routes / quotas view"),
                     *((b.key, b.description) for b in self.BINDINGS if b.key != "u"),
@@ -2835,6 +3156,7 @@ def run(
     snapshot_factory: Callable[[], dict],
     *,
     token_config=None,
+    credit_factory=None,
     decision_loader: Callable[[dict], dict | None] | None = None,
     refresh_interval: float = 1.0,
     probe_factory: Callable[[bool], Any] | None = None,
@@ -2852,6 +3174,7 @@ def run(
         sys.__stderr__.reconfigure(errors="agroute-plain-cells")
     app = build_app(
         snapshot_factory,
+        credit_factory=credit_factory,
         decision_loader=decision_loader,
         refresh_interval=refresh_interval,
         probe_factory=probe_factory,

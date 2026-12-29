@@ -295,6 +295,33 @@ token count). A mix ID fixes model, speed and service tier. Use a single
 evaluation price list. The script prints aggregates only. Private records
 are excluded from the repository.
 
+## Reading the result in the terminal
+
+The credit history table aims to keep the verdict and estimate readable
+when space is scarce. Each bar compares the period with the largest
+full-limit estimate currently shown. The numeric change compares it
+with its own historical baseline, so a bar can grow after filtering
+without changing the verdict. A missing estimate has no bar.
+
+The picker uses the same pool identity as the quota writer. For example,
+choosing the Antigravity weekly Gemini limit keeps both periods labeled
+`gemini` and periods labeled `Gemini Models`, plus any withdrawal of that
+limit. Each row retains its recorded spelling. A withdrawal affects only
+that pool and window. A later plan change invalidates earlier marks for
+all limits of the same login. A change on another login leaves them alone.
+Run `python -m pytest -q tests/test_tui.py -k credit_alias` to check this case.
+
+For example, the rendered test uses a full-limit estimate of USD 50
+and an earlier median of USD 100. The change is (50 − 100) / 100,
+or −50%. The table shows `▼ lower -50.0%`. The quota window shows
+`▼ lower` while that result is newest. A newer `not measured` result
+removes the mark even if an older increase or decrease remains visible
+in history. An account switch, plan change or missing window must also
+prevent a stale arrow. The table is a snapshot. Reopen it or press `r`
+after new measurements arrive. Run
+`python -m pytest -q tests/test_tui.py -k credit_history_render`
+to check the example at 80 and 120 columns.
+
 ## Interpretation and limits
 
 1. **Counter identity.** A missing reset, stale plan label or manual edit

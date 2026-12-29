@@ -2369,6 +2369,23 @@ and target directory) that correct it (`--status done` if the route actually ran
       row's detail pane and `Enter` modal in `agr tui`). Specifically, `forecasts`, `invocation`,
       `note`, and `task_text` are omitted from the rows of `agr list --json` and loaded on demand
       when inspecting a single route.
+  - **Credit history (`c`).** The table shows the local [work per subscription
+    window](usage-history.md) from `agr usage history`, newest first. Open `a` to
+    choose an agent and `l` to choose a pool and window. Type to narrow either list,
+    press `Tab` to move to the choices and use ↑/↓ to move the underline.
+    `Enter` applies the selection and `Esc` keeps the current filter. Account-wide plan changes
+    remain visible across window filters. Use ↑/↓ to select a row and ←/→
+    to scroll its explanation. Press
+    `Enter` for the full explanation, including login, plan, time span, price
+    range, model mix and missing prices. `USED` is the change in percentage
+    points during the measurement. `FULL` estimates the list price of a full
+    limit. The longest bar represents the largest estimate in the filtered list.
+    Narrow screens omit whole columns. Press `r` to count again, `c` for
+    routes or `u` for quotas. In a decision trace, `c` still shows context.
+    Counting runs in the background on entry and shows progress in periods.
+    It reads local history without probing a provider or changing calibration.
+    In quotas, `WIN` shows `▼ lower` or `▲ higher` only when the latest result
+    for the current login, plan, pool and window supports that direction.
   - **`QUOTAS` view (`u` / `Tab`)**: full-height, cursor-navigable `#quotas` Textual `DataTable`
     with up to 16 columns (`POOL`, `PLAN`, `ROLE`, `STATUS`, `WIN`, `%USED`, `%RSV(nom)`, `%RSV(eff)`,
     `%LEFT`, `$CAP`, `$USED`, `$RSV(nom)`, `$LIVE`, `$RSV(eff)`, `$LEFT`, and `RESETS`; at any width
