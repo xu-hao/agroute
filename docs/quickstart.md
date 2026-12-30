@@ -1,27 +1,42 @@
 # Quickstart
 
-You need Python 3.11+, a POSIX shell, Git, `howhard` 7.0.0+ (`7.3.0+` for fixed-effort
-`effort = null` routes) and a current Codex, Claude Code or Antigravity client with native
-plugin support.
+You need Python 3.11+, a POSIX shell (Linux/macOS) or PowerShell (Windows 10/11;
+Windows PowerShell 5.1 or PowerShell 7+, no WSL required), Git, `howhard` 7.0.0+
+(`7.3.0+` for fixed-effort `effort = null` routes) and a current Codex, Claude Code or
+Antigravity client with native plugin support.
 
 ## Install the backend
 
-Run these commands from the project where you want to use `agroute`:
+Run these commands from the project where you want to use `agroute`.
+
+Linux / macOS:
 
 ```sh
 python3 -m venv .venv-agroute
 . .venv-agroute/bin/activate
-python -m pip install "agroute==0.19.0" "howhard>=7.0.0"
+python -m pip install "agroute==0.20.0" "howhard>=7.0.0"
 agr --version
 ```
 
-Expect `agr 0.19.0`. The Python package is available on
-[PyPI](https://pypi.org/project/agroute/0.19.0/).
+Windows (PowerShell):
+
+```powershell
+py -3 -m venv .venv-agroute
+.\.venv-agroute\Scripts\Activate.ps1
+python -m pip install "agroute==0.20.0" "howhard>=7.0.0"
+agr --version
+```
+
+Expect `agr 0.20.0`. The Python package is available on
+[PyPI](https://pypi.org/project/agroute/0.20.0/).
 
 Keep this environment active and start your coding agent from the same shell so it
 can find `agr` and `howhard`. If an existing GUI session cannot find it, configure
-the absolute path to your project's `.venv-agroute/bin/agr`; reopening a GUI does
-not activate the shell's environment.
+the absolute path to your project's `.venv-agroute/bin/agr` (Linux/macOS) or
+`.venv-agroute\Scripts\agr.exe` (Windows); reopening a GUI does
+not activate the shell's environment. On Windows, user configuration and project
+approvals live under `%APPDATA%\agroute` and shared spool/cache data under
+`%LOCALAPPDATA%\agroute`; see {ref}`native Windows support and limits <native-windows-support>`.
 
 ## Install the native plugin
 

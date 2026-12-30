@@ -14,6 +14,7 @@ Process tracking (attach/ended records) stays in `routes.exec_plan_route`.
 from __future__ import annotations
 
 import contextlib
+import errno
 import hashlib
 import json
 import math
@@ -999,7 +1000,14 @@ class ExecSupervisor:
             self.proc.stdin.flush()
         except BrokenPipeError as exc:
             raise WorkerInputBroken(f"worker input is closed: {exc}") from exc
-        except (ValueError, OSError) as exc:
+        except OSError as exc:
+            if self._win32_api is not None and (
+                exc.errno == errno.EINVAL
+                or getattr(exc, "winerror", None) in (_wp.ERROR_BROKEN_PIPE, 232)
+            ):
+                raise WorkerInputBroken(f"worker input is closed: {exc}") from exc
+            raise AgRouteError(f"worker input is closed: {exc}") from exc
+        except ValueError as exc:
             raise AgRouteError(f"worker input is closed: {exc}") from exc
 
     def _close_input(self) -> None:
@@ -1308,8 +1316,11 @@ def exec_meta_alive(meta: dict | None) -> bool:
     return isinstance(proc, dict) and is_process_alive(proc)
 
 
-def _other_runtime(state_root: Path, route_id: str, meta: dict, socket_path: Path | None) -> str | None:
+def _other_runtime(state_root: Path, route_id: str, meta: dict, socket_path: Path | None, *, is_win32: bool | None = None) -> str | None:
     """The `XDG_RUNTIME_DIR` with which a live `agr exec` serves another socket than `socket_path`, or `None`."""
+    win32 = (sys.platform == "win32") if is_win32 is None else is_win32
+    if win32 or not hasattr(os, "geteuid"):
+        return None
     stored, process = meta.get("socket"), meta.get("exec_process")
     if not isinstance(stored, str) or not isinstance(process, dict):
         return None
@@ -1469,6 +1480,7 @@ def deliver(config, target: dict, op: str, message: str | None, *, exec_command:
                 **popen_kwargs,
             )
             child = launched.proc
+            launched.close_job()
         child.stdin.write(message.encode("utf-8"))
         child.stdin.close()
         start_deadline = time.monotonic() + wait_s

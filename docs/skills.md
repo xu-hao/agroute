@@ -34,8 +34,21 @@ distribution also ships.
 
 ## Contributor validation
 
-Validate the native plugin manifests without installing plugins globally or making live agent calls:
+Validate plugin manifests, marketplaces, skills, and portable hook definitions offline
+(also run by `scripts/check` on Linux and the `windows-latest` CI job):
+
+```sh
+python scripts/check-plugins.py --offline
+```
+
+When `claude` and `agy` are installed locally, run the full read-only validator (offline
+checks plus native `claude plugin validate --strict` and `agy plugin validate --strict` on
+the exact Antigravity payload, without installing plugins or calling live models):
 
 ```sh
 agc run --label "native plugin validation" --resource cpu=1 -- .venv/bin/python scripts/check-plugins.py
 ```
+
+On Windows, plugin hook definitions (`hooks.json` and `hooks/hooks.json`) invoke bare
+`agr hook ...` with no shell syntax; ensure the virtual environment's `Scripts` directory
+containing `agr.exe` is on `PATH` when launching your host agent.

@@ -112,7 +112,7 @@ def test_every_step_runs_from_the_built_environment(gate: Gate) -> None:
     steps = [line for line in gate.lines() if line.startswith("built-python ")]
     assert [
         line.split()[2] if line.split()[1] == "-m" else line.split()[1] for line in steps
-    ] == ["pytest", "build", "scripts/verify-wheel.py", "sphinx"]
+    ] == ["pytest", "build", "scripts/verify-wheel.py", "scripts/check-plugins.py", "sphinx"]
     assert all(f"VIRTUAL_ENV={environment}" in line for line in steps)
     assert all(f"FOUND={environment}/bin/python" in line for line in steps)
     assert not [line for line in gate.lines() if line.startswith("foreign-python")]

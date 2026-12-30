@@ -977,10 +977,21 @@ def refuse_second_worker(state_root: Path, route_id: str, *, action: str = "exec
                                "wait until it ends or stop it")
 
 
-def _exec_adapter_host(command: list[str]) -> str | None:
-    base = Path(command[0]).name
+def _win32_executable_stem(token: str) -> str:
+    """Normalize a Windows executable name (stripping `.exe`/`.cmd`/`.bat` case-insensitively)."""
+    name = token.replace("\\", "/").rsplit("/", 1)[-1].lower()
+    for suffix in (".exe", ".cmd", ".bat"):
+        if name.endswith(suffix):
+            return name[:-len(suffix)]
+    return name
+
+
+def _exec_adapter_host(command: list[str], *, is_win32: bool | None = None) -> str | None:
+    win32 = (sys.platform == "win32") if is_win32 is None else is_win32
+    base = _win32_executable_stem(command[0]) if win32 else Path(command[0]).name
     for name in registered_agents():
-        if get_adapter(name).cli_binary == base:
+        binary = get_adapter(name).cli_binary
+        if (binary.lower() == base) if win32 else (binary == base):
             return name
     return None
 
@@ -1062,7 +1073,8 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
     if not command:
         raise AgRouteError(f"exec: route '{route_id}' has no CLI worker command")
     prefix = command[:command.index("--")] if "--" in command else command
-    if Path(command[0]).name in ("agr", "agroute") and "exec" in prefix[1:]:
+    cmd_name = _win32_executable_stem(command[0]) if sys.platform == "win32" else Path(command[0]).name
+    if cmd_name in ("agr", "agroute") and "exec" in prefix[1:]:
         after_exec = prefix[prefix.index("exec", 1) + 1:]
         if any(token.startswith("route-") and route_id.startswith(token) for token in after_exec):
             raise AgRouteError("exec: refusing recursive agr exec command")
@@ -1198,9 +1210,20 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
                     unstored.append(attach)
 
             if threading.current_thread() is threading.main_thread():
+                def _forward_signal(received, frame):
+                    if proc.poll() is not None:
+                        return
+                    if sys.platform == "win32" and received == signal.SIGINT:
+                        if launched is not None:
+                            launched.terminate_tree()
+                        else:
+                            proc.terminate()
+                        return
+                    proc.send_signal(received)
+
                 for sig in (signal.SIGINT, signal.SIGTERM):
                     prior_handlers[sig] = signal.getsignal(sig)
-                    signal.signal(sig, lambda received, frame: proc.send_signal(received) if proc.poll() is None else None)
+                    signal.signal(sig, _forward_signal)
             if supervisor is not None:
                 supervisor.on_session = record_session
                 supervisor.start()
@@ -1217,6 +1240,8 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
                     else:
                         proc.terminate()
                     proc.wait()
+                if launched is not None:
+                    launched.close_job()
                 if returncode is None:
                     returncode = proc.returncode
                 unstored.append({

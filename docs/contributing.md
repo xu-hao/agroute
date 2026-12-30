@@ -49,6 +49,7 @@ The complete validation command is `scripts/check`. It first builds its own envi
 then runs every step from it: tests, both distributions (built without isolation, so the
 locked `flit_core` and `build` are used), wheel and sdist verification against the Git
 index (member types, exact modes, symlink targets, and no stray members) in a clean environment,
+offline plugin packaging validation (`scripts/check-plugins.py --offline`),
 and Sphinx with warnings treated as errors. Nothing exported by the submitter (`VIRTUAL_ENV`,
 virtual-environment `PATH` entries, `PYTHON*`, `PIP_*`, `UV_*`) changes what is tested. Still
 read from outside the tree: the Python interpreter (never downloaded by the gate), `uv`, and
@@ -65,6 +66,28 @@ sets a gate PATH). Run it without any activated environment, for example
 command when a change is ready to land. Never push directly to the target branch or bypass
 the coordinator verdict. Documentation-only changes follow the narrower exemption in the
 root guardrails. End changed work with the [session handoff](session_handoff_format.md).
+
+### Native Windows CI verification
+
+GitHub Actions runs a native `windows-latest` matrix (Python 3.11 and 3.12) alongside the
+Linux gate. Its platform-specific test selection is kept explicit in
+`.github/workflows/test.yml`:
+
+- Native Win32 seam and packaging tests (`tests/test_proc_locks.py`,
+  `tests/test_win32_liveness.py`, `tests/test_win32_roots_and_trust.py`,
+  `tests/test_win32_process_launch.py`, `tests/test_win32_exec_channel.py`,
+  `tests/test_win32_native_and_hooks.py`, and `tests/test_win32_e2e_and_packaging.py`).
+- Distribution build (`python -m build --no-isolation`) and isolated installed-wheel check
+  (`python scripts/verify-wheel.py`, resolving `Scripts\python.exe` / `Scripts\agr.exe` and
+  isolating `USERPROFILE`, `APPDATA`, `LOCALAPPDATA`, and `TEMP`).
+- Offline plugin manifest, skill, and portable hook validation
+  (`python scripts/check-plugins.py --offline`).
+- End-to-end installed PowerShell session (`scripts/e2e-win32-installed.ps1`) exercising
+  `agr usage`, `candidates`, `plan`, `exec`, `send` (live Win32 Named Pipe and detached
+  `--resume`), `close`, `list`, `show`, and all session hooks through `agr.exe` in isolated
+  state with local provider shims and supported `howhard` receipts.
+- Sphinx documentation build with warnings treated as errors
+  (`python -m sphinx -W --keep-going -b html docs docs/_build/html`).
 
 ### Overflow runs and host-bound checks
 

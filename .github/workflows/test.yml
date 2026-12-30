@@ -24,8 +24,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: python -m pip install -e . "pytest>=8" "pytest-asyncio>=0.24"
-      - name: Run native Windows seam tests
+      - name: Install package, test, build, and docs dependencies
+        run: python -m pip install -e ".[docs]" "pytest>=8" "pytest-asyncio>=0.24" "build>=1.2" "flit_core>=3.12,<4"
+      - name: Run native Windows seam and packaging tests
         shell: pwsh
         run: |
           $tests = @(
@@ -33,7 +34,25 @@ jobs:
             'tests/test_win32_liveness.py',
             'tests/test_win32_roots_and_trust.py',
             'tests/test_win32_process_launch.py',
-            'tests/test_win32_exec_channel.py'
-            'tests/test_win32_native_and_hooks.py'
+            'tests/test_win32_exec_channel.py',
+            'tests/test_win32_native_and_hooks.py',
+            'tests/test_win32_e2e_and_packaging.py'
           )
           python -m pytest -ra @tests
+      - name: Build distributions and verify installed wheel
+        shell: pwsh
+        run: |
+          python -m build --no-isolation
+          python scripts/verify-wheel.py
+      - name: Verify plugin packaging offline
+        shell: pwsh
+        run: python scripts/check-plugins.py --offline
+      - name: Run installed Windows CLI and plugin hook E2E session
+        shell: pwsh
+        run: |
+          $wheel = Get-ChildItem -Path dist -Filter 'agroute-*.whl' | Select-Object -First 1 -ExpandProperty FullName
+          if (-not $wheel) { throw 'No built wheel found under dist/' }
+          & .\scripts\e2e-win32-installed.ps1 -WheelPath $wheel
+      - name: Build Sphinx documentation
+        shell: pwsh
+        run: python -m sphinx -W --keep-going -b html docs docs/_build/html
