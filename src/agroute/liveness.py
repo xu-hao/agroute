@@ -991,7 +991,7 @@ def _binary_base(entry: dict) -> str:
             if tok_s.startswith("-"):
                 continue
             script = _normalize_binary(tok_s, is_win32=True, include_script_suffixes=True)
-            if script in binaries or script in _TRANSIENT_WRAPPERS:
+            if script in binaries or script in _TRANSIENT_WRAPPERS or script == "agroute":
                 return script
             break
     if first in binaries or first in _SHELL_NAMES or first in _TRANSIENT_WRAPPERS:
