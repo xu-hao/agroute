@@ -992,7 +992,6 @@ class ExecSupervisor:
         self._threads: list[threading.Thread] = []
         self._out_lock = threading.Lock()
         self._known_session: str | None = None
-        self._pending_session: str | None = None
         self._session_retry_index = 0
         self._session_retry_at = 0.0
         channel.bind(self._write_input)
@@ -1145,14 +1144,12 @@ class ExecSupervisor:
     def _record_session(self, *, final: bool = False) -> None:
         session = self.channel.session_id
         if session and session != self._known_session and self.on_session is not None:
-            if session != self._pending_session:
-                self._pending_session = session
-                self._session_retry_index = 0
-                self._session_retry_at = 0.0
             if not final and time.monotonic() < self._session_retry_at:
                 return
             if self.on_session(session) is not False:
                 self._known_session = session
+                self._session_retry_index = 0
+                self._session_retry_at = 0.0
             else:
                 delays = (1.0, 5.0, 30.0)
                 delay = delays[self._session_retry_index] if self._session_retry_index < len(delays) else math.inf

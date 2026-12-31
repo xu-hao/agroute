@@ -19,7 +19,8 @@ from agroute import win32_pipe as wp
 from agroute.validation import AgRouteError
 
 
-def test_session_save_attempts_have_growing_distance_and_one_eof_attempt(monkeypatch):
+@pytest.mark.parametrize("changing_session", [False, True])
+def test_session_save_attempts_have_growing_distance_and_one_eof_attempt(monkeypatch, changing_session):
     clock = [0.0]
     moments = iter([0, 0.1, 0.9, 1, 1.1, 5.9, 6, 6.1, 35.9, 36, 36.1, 90])
 
@@ -30,7 +31,8 @@ def test_session_save_attempts_have_growing_distance_and_one_eof_attempt(monkeyp
                 clock[0] = 100
                 return b""
             clock[0] = moment
-            return b'{"type":"system","subtype":"init","session_id":"pending"}\n'
+            session = f"pending-{moment}" if changing_session else "pending"
+            return json.dumps({"type": "system", "subtype": "init", "session_id": session}).encode() + b"\n"
 
     monkeypatch.setattr(xc, "time", SimpleNamespace(monotonic=lambda: clock[0]))
     proc = SimpleNamespace(stdin=io.BytesIO(), stdout=WorkerOutput(), returncode=23,
