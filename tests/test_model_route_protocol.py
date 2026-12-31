@@ -718,7 +718,9 @@ def test_stop_commands_run_from_other_project(separate_store, tmp_path, monkeypa
         capsys.readouterr()
     assert router.show_route(rid)["route_status"] == ("routed" if state in ("continuation", "host-affinity") else state)
     response = _hook(monkeypatch, capsys, cfg, "stop", "claude", {"session_id": SESSION, "cwd": str(repo)})
-    line = next(s.strip() for s in response["reason"].splitlines() if s.strip().startswith(action + ":"))
+    # `agr exec` ran the route of state "done", so its reminder does not offer "never launched" (#462).
+    label = "abandoned" if state == "done" and action != "finished" else action
+    line = next(s.strip() for s in response["reason"].splitlines() if s.strip().startswith(label + ":"))
     command = line.split(": ", 1)[1]
     monkeypatch.delenv("AGROUTE_STATE_DIR")
     # Execute the command against the package under test, even outside an activated venv.
