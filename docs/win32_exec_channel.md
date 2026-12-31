@@ -41,8 +41,10 @@ These rules keep the memory alive long enough:
 
 - **One event for each operation.** Only Windows sets it. `shutdown` sets a separate stop event, and `WaitForMultipleObjects` waits for both.
 - **Time limits.** Each read or write of a connection has `10 s`. Waiting for the next client has no limit; the stop event ends it.
-- **Order in `shutdown`.** Set the stop event, wait up to `2 s` until no thread uses the handles, then close them. If a thread is still busy, for example with a slow `send`, the handles stay open and the end of the process closes them. A leaked handle is harmless there; a closed handle in use is not.
-- **End of a reply.** `DisconnectNamedPipe` drops bytes that the client has not read. The server therefore waits until the client closes its end, which a read reports as `ERROR_BROKEN_PIPE` (`109`). `FlushFileBuffers` would also wait, but without a limit.
+- **Order in `shutdown`.** Set the stop event, wait up to `2 s` until no thread uses the handles, then close them. If a thread is still busy, for example with a slow `send`, the handles stay open, and the last thread closes them. If the process ends before that, Windows closes them.
+- **End of a reply.** `DisconnectNamedPipe` drops bytes that the client has not read. The server therefore reads and ignores input until the client closes its end, which a read reports as `ERROR_BROKEN_PIPE` (`109`). One limit of `10 s` covers writing the answer and this wait, however often the client sends more. `FlushFileBuffers` would also wait, but without a limit.
+- **End of a reply during `shutdown`.** The server does not wait for the client then. It closes its handle without a disconnect. Windows keeps an answer that was already written readable for the client, also after the server process has ended.
+- **The name is never free while the server runs.** At most `8` instances exist. The next instance is made before a connection's thread starts. If that fails, the server tries again every `200 ms`, and the first connection that finishes gives its instance back instead of closing it. So one instance of this server always exists, and no other process can create the first one. After `shutdown` the name is free. If another account then takes it, the client's owner check fails, no request is sent, and `control_request` returns `None`, as for an ended worker.
 - **When this does not apply.** The client opens the pipe without `FILE_FLAG_OVERLAPPED`. Its calls return only when they are complete, so `read_file` and `write_file` pass no `OVERLAPPED`. Never use those two on the server's handles.
 
 ### 4. Process Launch and Detached Resume
@@ -60,8 +62,12 @@ These rules keep the memory alive long enough:
 
 6. **Client leaves before the server waits**: `ConnectNamedPipe` fails with `ERROR_NO_DATA` (`232`). The server calls `DisconnectNamedPipe` and waits for the next client on the same pipe instance, so the worker stays reachable. If the error lasts, it tries again every `200 ms`; the stop event ends that wait at once.
 
+7. **Eight clients at once**: a ninth client gets `ERROR_PIPE_BUSY` (`231`) and waits for a free instance up to its own time limit. A silent client gives its instance back after `20 s` at the latest: `10 s` without a request, then `10 s` in which it neither reads the error nor closes.
+8. **Request larger than `1 MiB`**: the server stops at `1,048,576` bytes or slightly more, answers `bad control request`, and ignores the rest while the client reads the answer.
+
 ## When Inactive and Honest Limits
 
 - On Linux and macOS (`sys.platform != "win32"`), `active_win32_pipe_api()` returns `None` and the existing `select.select` + `AF_UNIX` paths run unchanged.
+- A request that is still being worked on `2 s` after `shutdown` began gets no answer if the process ends. On Linux the connection threads also end with the process.
 - The control client has no time limit for its reads and writes on Windows: `control_request(timeout=...)` limits only the wait for a free pipe instance.
 - `Win32PipeApi` is injectable for Linux unit tests; real kernel Named Pipe behavior, ACL enforcement, and Job Object teardown are verified on `windows-latest` in CI.

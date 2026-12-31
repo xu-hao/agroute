@@ -25,178 +25,170 @@ class _FakePipeBroker:
     """In-memory Win32 Named Pipe simulator for testing `Win32PipeApi` on Linux.
 
     A pending operation ends only in `get_overlapped_result`. Until then `violations` notes a freed
-    OVERLAPPED structure and a closed pipe or event handle.
+    OVERLAPPED structure and a closed pipe or event handle. As on Windows, `disconnect_named_pipe` drops
+    what the client has not read, and closing the server's handle does not.
     """
 
     def __init__(self, *, owner_matches: bool = True):
         self.owner_matches = owner_matches
         self.next_handle = 100
-        self.pipes: dict[str, dict] = {}
-        self.handles: dict[int, dict] = {}
+        self.servers: dict[int, dict] = {}  # handle -> {"name", "listening", "conn"}
+        self.clients: dict[int, dict] = {}  # handle -> connection
         self.events: dict[int, threading.Event] = {}
         self.written_to_unverified: list[bytes] = []
-        self.lock = threading.Lock()
+        self.cond = threading.Condition(threading.RLock())
         self.pending: dict[int, dict] = {}  # event handle -> operation
         self.violations: list[str] = []
 
-    def _start_pending(self, handle: int, overlapped, inst: dict) -> None:
+    def _new_handle(self) -> int:
+        self.next_handle += 1
+        return self.next_handle
+
+    def _start_pending(self, handle: int, overlapped, finish) -> tuple[bool, int]:
+        """`finish()` gives `(data size, error)` once the operation can end, before that `None`."""
         event = overlapped.hEvent
 
         def freed(_ref) -> None:
             if event in self.pending:
                 self.violations.append("OVERLAPPED freed while its operation is pending")
 
-        self.pending[event] = {"handle": handle, "ref": weakref.ref(overlapped, freed), "inst": inst, "cancelled": False}
+        self.pending[event] = {
+            "handle": handle, "ref": weakref.ref(overlapped, freed), "finish": finish, "cancelled": False,
+        }
+        return False, wp.ERROR_IO_PENDING
+
+    def _changed(self) -> None:
+        for event, op in self.pending.items():
+            if op["finish"](peek=True) is not None:
+                self.events[event].set()
+        self.cond.notify_all()
 
     def api(self, *, file_type: int = wp.FILE_TYPE_PIPE, peek_seq: list[tuple[bool, int, int]] | None = None) -> wp.Win32PipeApi:
         broker = self
         peek_iter = iter(peek_seq or [(True, 5, 0)])
 
-        def get_osfhandle(fd: int) -> int:
-            return 10 + fd
-
-        def get_file_type(handle: int) -> int:
-            return file_type
-
-        def peek_named_pipe(handle: int) -> tuple[bool, int, int]:
-            return next(peek_iter, (True, 0, 0))
-
         def create_named_pipe(name, open_mode, pipe_mode, max_instances, out_buf, in_buf, default_timeout, sa):
-            with broker.lock:
-                if (open_mode & wp.FILE_FLAG_FIRST_PIPE_INSTANCE) and name in broker.pipes:
+            with broker.cond:
+                count = sum(server["name"] == name for server in broker.servers.values())
+                if (open_mode & wp.FILE_FLAG_FIRST_PIPE_INSTANCE) and count:
                     return wp.INVALID_HANDLE_VALUE, wp.ERROR_ACCESS_DENIED
-                h = broker.next_handle
-                broker.next_handle += 1
-                state = broker.pipes.setdefault(name, {"instances": [], "pending": []})
-                inst = {
-                    "kind": "server",
-                    "name": name,
-                    "connected": False,
-                    "c2s": bytearray(),
-                    "s2c": bytearray(),
-                    "closed": False,
-                    "cond": threading.Condition(),
-                }
-                state["instances"].append(inst)
-                broker.handles[h] = inst
-                return h, 0
+                if count >= max_instances:
+                    return wp.INVALID_HANDLE_VALUE, wp.ERROR_PIPE_BUSY
+                handle = broker._new_handle()
+                broker.servers[handle] = {"name": name, "listening": True, "conn": None}
+                return handle, 0
 
         def connect_named_pipe(handle: int, overlapped):
-            inst = broker.handles.get(handle)
-            if inst is None:
-                return False, wp.ERROR_BROKEN_PIPE
-            with inst["cond"]:
-                if inst.get("client_gone"):
-                    return False, wp.ERROR_NO_DATA
-                if inst["connected"]:
-                    return False, wp.ERROR_PIPE_CONNECTED
-                instances = broker.pipes[inst["name"]]["instances"]
-                if inst not in instances:  # after a disconnect it takes a client again
-                    instances.append(inst)
-                if overlapped is not None and overlapped.hEvent in broker.events:
-                    inst["event"] = broker.events[overlapped.hEvent]
-                    broker._start_pending(handle, overlapped, inst)
-                    return False, wp.ERROR_IO_PENDING
-                return True, 0
+            with broker.cond:
+                server = broker.servers[handle]
+                if server["conn"] is not None:
+                    return False, wp.ERROR_NO_DATA if server["conn"]["client_closed"] else wp.ERROR_PIPE_CONNECTED
+                server["listening"] = True
+                return broker._start_pending(
+                    handle, overlapped, lambda peek=False: (0, 0) if server["conn"] is not None else None
+                )
 
         def disconnect_named_pipe(handle: int) -> bool:
-            inst = broker.handles.get(handle)
-            if inst is not None:
-                with inst["cond"]:
-                    inst["connected"] = False
-                    if inst.pop("client_gone", False):
-                        inst["closed"] = False
-                    inst["cond"].notify_all()
+            with broker.cond:
+                server = broker.servers[handle]
+                if server["conn"] is not None:
+                    server["conn"]["s2c"].clear()
+                    server["conn"]["server_closed"] = True
+                server["conn"], server["listening"] = None, False
+                broker._changed()
             return True
 
         def wait_named_pipe(name: str, timeout_ms: int) -> tuple[bool, int]:
-            return (name in broker.pipes), (0 if name in broker.pipes else wp.ERROR_FILE_NOT_FOUND)
+            time.sleep(0.01)
+            return True, 0
 
         def create_file(name, access, share, creation, flags):
-            with broker.lock:
-                state = broker.pipes.get(name)
-                if state is None or not state["instances"]:
+            with broker.cond:
+                servers = [server for server in broker.servers.values() if server["name"] == name]
+                if not servers:
                     return wp.INVALID_HANDLE_VALUE, wp.ERROR_FILE_NOT_FOUND
-                inst = state["instances"].pop(0)
-                inst["connected"] = True
-                if "event" in inst:
-                    inst["event"].set()
-                h = broker.next_handle
-                broker.next_handle += 1
-                broker.handles[h] = {"kind": "client", "inst": inst, "name": name}
-                return h, 0
+                free = [server for server in servers if server["listening"] and server["conn"] is None]
+                if not free:
+                    return wp.INVALID_HANDLE_VALUE, wp.ERROR_PIPE_BUSY
+                conn = {"c2s": bytearray(), "s2c": bytearray(), "client_closed": False, "server_closed": False}
+                free[0]["conn"] = conn
+                handle = broker._new_handle()
+                broker.clients[handle] = conn
+                broker._changed()
+                return handle, 0
 
         def read_file(handle: int, size: int) -> tuple[bytes, int]:
-            entry = broker.handles.get(handle)
-            if entry is None:
-                return b"", wp.ERROR_BROKEN_PIPE
-            inst = entry if entry["kind"] == "server" else entry["inst"]
-            buf_key = "c2s" if entry["kind"] == "server" else "s2c"
-            with inst["cond"]:
-                deadline = time.monotonic() + 10.0  # longer than `shutdown` waits
-                while not inst[buf_key] and not inst["closed"] and time.monotonic() < deadline:
-                    inst["cond"].wait(timeout=0.05)
-                if not inst[buf_key]:
-                    return b"", wp.ERROR_BROKEN_PIPE
-                data = bytes(inst[buf_key][:size])
-                del inst[buf_key][:size]
-                return data, 0
+            with broker.cond:
+                conn = broker.clients[handle]
+                broker.cond.wait_for(lambda: conn["s2c"] or conn["server_closed"], timeout=20)
+                data = bytes(conn["s2c"][:size])
+                del conn["s2c"][:size]
+                return data, 0 if data else wp.ERROR_BROKEN_PIPE
 
         def write_file(handle: int, data: bytes) -> tuple[int, int]:
-            entry = broker.handles.get(handle)
-            if entry is None:
-                return 0, wp.ERROR_BROKEN_PIPE
-            if entry["kind"] == "client" and not broker.owner_matches:
-                broker.written_to_unverified.append(data)
-            inst = entry if entry["kind"] == "server" else entry["inst"]
-            buf_key = "s2c" if entry["kind"] == "server" else "c2s"
-            with inst["cond"]:
-                inst[buf_key].extend(data)
-                inst["cond"].notify_all()
+            with broker.cond:
+                conn = broker.clients[handle]
+                if not broker.owner_matches:
+                    broker.written_to_unverified.append(data)
+                if conn["server_closed"]:
+                    return 0, wp.ERROR_NO_DATA
+                conn["c2s"].extend(data)
+                broker._changed()
             return len(data), 0
 
         def start_read(handle: int, buffer, overlapped) -> tuple[bool, int]:
-            data, err = read_file(handle, len(buffer))
-            ctypes.memmove(buffer, data, len(data))
-            overlapped.InternalHigh = len(data)
-            return err == 0, err
+            conn = broker.servers[handle]["conn"]
+            target, size = weakref.ref(buffer), len(buffer)
+
+            def finish(peek: bool = False):
+                if not conn["c2s"]:
+                    return (0, wp.ERROR_BROKEN_PIPE) if conn["client_closed"] else None
+                data = bytes(conn["c2s"][:size])
+                if not peek:
+                    if target() is None:
+                        broker.violations.append("buffer freed while its read is pending")
+                    else:
+                        ctypes.memmove(target(), data, len(data))
+                    del conn["c2s"][:len(data)]
+                return len(data), 0
+
+            with broker.cond:
+                result = broker._start_pending(handle, overlapped, finish)
+                broker._changed()
+                return result
 
         def start_write(handle: int, data: bytes, overlapped) -> tuple[bool, int]:
-            overlapped.InternalHigh, err = write_file(handle, data)
-            return err == 0, err
+            with broker.cond:
+                conn = broker.servers[handle]["conn"]
+                if conn["client_closed"]:
+                    return False, wp.ERROR_NO_DATA
+                conn["s2c"].extend(data)
+                overlapped.InternalHigh = len(data)
+                broker._changed()
+            return True, 0
 
         def close_handle(handle: int) -> bool:
-            if any(handle in (event, op["handle"]) for event, op in list(broker.pending.items())):
-                broker.violations.append(f"handle {handle} closed while an operation is pending")
-            entry = broker.handles.pop(handle, None)
-            if entry is not None:
-                inst = entry if entry["kind"] == "server" else entry["inst"]
-                with inst["cond"]:
-                    inst["closed"] = True
-                    if entry["kind"] == "client":
-                        inst["client_gone"] = True
-                    inst["cond"].notify_all()
-                if entry["kind"] == "server":
-                    state = broker.pipes.get(inst["name"])
-                    if state is not None and inst in state["instances"]:
-                        state["instances"].remove(inst)
-            broker.events.pop(handle, None)
+            with broker.cond:
+                if any(handle in (event, op["handle"]) for event, op in broker.pending.items()):
+                    broker.violations.append(f"handle {handle} closed while an operation is pending")
+                server = broker.servers.pop(handle, None)
+                if server is not None and server["conn"] is not None:
+                    server["conn"]["server_closed"] = True
+                client = broker.clients.pop(handle, None)
+                if client is not None:
+                    client["client_closed"] = True
+                broker.events.pop(handle, None)
+                broker._changed()
             return True
 
         def create_event(manual_reset: bool, initial_state: bool) -> int:
-            with broker.lock:
-                h = broker.next_handle
-                broker.next_handle += 1
-                ev = threading.Event()
-                if initial_state:
-                    ev.set()
-                broker.events[h] = ev
-                return h
+            with broker.cond:
+                handle = broker._new_handle()
+                broker.events[handle] = threading.Event()
+                return handle
 
         def set_event(handle: int) -> bool:
-            ev = broker.events.get(handle)
-            if ev is not None:
-                ev.set()
+            broker.events[handle].set()
             return True
 
         def wait_for_any(handles: list[int], timeout_ms: int) -> int:
@@ -214,26 +206,19 @@ class _FakePipeBroker:
             return True
 
         def get_overlapped_result(handle: int, overlapped, wait: bool) -> tuple[bool, int, int]:
-            op = broker.pending.get(overlapped.hEvent)
-            if op is None:
-                return True, int(overlapped.InternalHigh or 0), 0
-            assert wait and (op["cancelled"] or op["inst"]["connected"]), "this wait would never end"
-            del broker.pending[overlapped.hEvent]
-            return (True, 0, 0) if op["inst"]["connected"] else (False, 0, 995)  # ERROR_OPERATION_ABORTED
-
-        def current_user_sid() -> bytes:
-            return b"S-1-5-21-1000"
-
-        def private_security_attributes(sid: bytes):
-            return object(), lambda: None
-
-        def verify_pipe_owner(handle: int, expected_sid: bytes) -> bool:
-            return broker.owner_matches
+            with broker.cond:
+                op = broker.pending.pop(overlapped.hEvent, None)
+                if op is None:
+                    return True, int(overlapped.InternalHigh or 0), 0
+                result = op["finish"]()
+                assert wait and (result or op["cancelled"]), "this wait would never end"
+                count, err = result or (0, 995)  # ERROR_OPERATION_ABORTED
+                return err == 0, count, err
 
         return wp.Win32PipeApi(
-            get_osfhandle=get_osfhandle,
-            get_file_type=get_file_type,
-            peek_named_pipe=peek_named_pipe,
+            get_osfhandle=lambda fd: 10 + fd,
+            get_file_type=lambda handle: file_type,
+            peek_named_pipe=lambda handle: next(peek_iter, (True, 0, 0)),
             create_named_pipe=create_named_pipe,
             connect_named_pipe=connect_named_pipe,
             disconnect_named_pipe=disconnect_named_pipe,
@@ -249,9 +234,9 @@ class _FakePipeBroker:
             wait_for_any=wait_for_any,
             cancel_io_ex=cancel_io_ex,
             get_overlapped_result=get_overlapped_result,
-            current_user_sid=current_user_sid,
-            private_security_attributes=private_security_attributes,
-            verify_pipe_owner=verify_pipe_owner,
+            current_user_sid=lambda: b"S-1-5-21-1000",
+            private_security_attributes=lambda sid: (object(), lambda: None),
+            verify_pipe_owner=lambda handle, expected_sid: broker.owner_matches,
         )
 
 
@@ -573,7 +558,7 @@ def test_win32_shutdown_ends_the_pending_connect_before_memory_and_handles_go(tm
         assert broker.pending == {} and broker.events == {}
 
 
-def test_win32_shutdown_keeps_handles_that_a_busy_connection_uses(tmp_path: Path) -> None:
+def test_win32_busy_connection_keeps_its_handles_after_shutdown_and_closes_them_last(tmp_path: Path) -> None:
     broker = _FakePipeBroker()
     api = broker.api()
     _, pipe_path = xc.channel_paths(tmp_path, "route-busy", is_win32=True)
@@ -597,6 +582,10 @@ def test_win32_shutdown_keeps_handles_that_a_busy_connection_uses(tmp_path: Path
         release.set()
         client.join(5)
     assert replies == [{"ok": True, "host": "codex", "steered": True}]
+    deadline = time.monotonic() + 5
+    while (broker.servers or broker.events) and time.monotonic() < deadline:
+        time.sleep(0.01)
+    assert broker.servers == {} and broker.events == {} and broker.violations == []
 
 
 @pytest.mark.parametrize("ends", ["time limit", "stop event"])
@@ -711,3 +700,159 @@ def test_native_win32_repeated_start_and_stop_leaves_no_pending_operation(tmp_pa
         assert status_pending not in states, f"cycle {cycle}: an operation outlived shutdown"
         assert sup._pipe_stop_event == 0, f"cycle {cycle}: shutdown left the pipe handles open"
         assert xc.control_request(pipe_path, {"op": "ping"}) is None
+
+
+def _open_client(api: wp.Win32PipeApi, pipe_path: Path) -> int:
+    deadline = time.monotonic() + 5
+    while True:
+        handle, err = api.create_file(
+            str(pipe_path), wp.GENERIC_READ | wp.GENERIC_WRITE, 0, wp.OPEN_EXISTING, wp.FILE_ATTRIBUTE_NORMAL
+        )
+        if wp.is_valid_handle(handle):
+            return handle
+        assert err == wp.ERROR_PIPE_BUSY and time.monotonic() < deadline, err
+        time.sleep(0.01)
+
+
+def _pipe_apis():
+    native = pytest.mark.skipif(sys.platform != "win32", reason="native Windows Named Pipe test")
+    return pytest.mark.parametrize("make_api", [
+        pytest.param(lambda: _FakePipeBroker().api(), id="simulated"),
+        pytest.param(lambda: wp.active_win32_pipe_api(), id="native", marks=native),
+    ])
+
+
+@_pipe_apis()
+def test_win32_eight_silent_clients_do_not_end_the_control_channel(tmp_path: Path, make_api) -> None:
+    api = make_api()
+    _, pipe_path = xc.channel_paths(tmp_path, "route-full", is_win32=True)
+    sup = _started_supervisor(pipe_path, api)
+    try:
+        for _ in range(2):  # the second round shows that no instance was lost
+            clients = [_open_client(api, pipe_path) for _ in range(8)]
+            time.sleep(0.3)
+            assert xc.control_request(pipe_path, {"op": "ping"}, timeout=0.3, is_win32=True, win32_api=api) is None
+            for client in clients:
+                api.close_handle(client)
+            # All instances end at once. The name must stay taken all the time.
+            assert xc.control_request(pipe_path, {"op": "ping"}, timeout=5, is_win32=True, win32_api=api) == {
+                "ok": True, "host": "codex"}
+    finally:
+        sup.shutdown()
+    assert sup._pipe_stop_event == 0
+
+
+def test_win32_one_failed_pipe_creation_does_not_end_the_control_channel(tmp_path: Path) -> None:
+    broker = _FakePipeBroker()
+    real = broker.api()
+    failures = [(wp.INVALID_HANDLE_VALUE, 1450)]  # ERROR_NO_SYSTEM_RESOURCES
+
+    def create_named_pipe(name, open_mode, *rest):
+        if not open_mode & wp.FILE_FLAG_FIRST_PIPE_INSTANCE and failures:
+            return failures.pop()
+        return real.create_named_pipe(name, open_mode, *rest)
+
+    api = real._replace(create_named_pipe=create_named_pipe)
+    _, pipe_path = xc.channel_paths(tmp_path, "route-create", is_win32=True)
+    sup = _started_supervisor(pipe_path, api)
+    try:
+        for _ in range(3):
+            assert xc.control_request(pipe_path, {"op": "ping"}, timeout=5, is_win32=True, win32_api=api)["ok"]
+    finally:
+        sup.shutdown()
+    assert failures == [] and broker.servers == {} and broker.violations == []
+
+
+@_pipe_apis()
+def test_win32_oversized_request_with_a_slow_reader_gets_its_answer(tmp_path: Path, make_api) -> None:
+    api = make_api()
+    _, pipe_path = xc.channel_paths(tmp_path, "route-large", is_win32=True)
+    sup = _started_supervisor(pipe_path, api)
+    try:
+        client = _open_client(api, pipe_path)
+        for _ in range(20):  # 1.25 MiB; the server stops reading the request at 1 MiB
+            assert api.write_file(client, b"x" * 65536) == (65536, 0)
+        for _ in range(3):
+            time.sleep(0.1)
+            assert api.write_file(client, b"x")[0] == 1
+        data, err = api.read_file(client, 65536)
+        api.close_handle(client)
+        assert err == 0 and "bad control request" in json.loads(data)["error"]
+    finally:
+        sup.shutdown()
+
+
+def test_win32_connection_end_has_one_time_limit_for_a_client_that_keeps_writing(tmp_path: Path, monkeypatch) -> None:
+    monkeypatch.setattr(xc, "_PIPE_CLIENT_TIMEOUT_S", 0.5)
+    api = _FakePipeBroker().api()
+    _, pipe_path = xc.channel_paths(tmp_path, "route-drip", is_win32=True)
+    sup = _started_supervisor(pipe_path, api)
+    try:
+        client = _open_client(api, pipe_path)
+        api.write_file(client, b"{}\n")
+        time.sleep(0.1)  # so that the server reads the request alone
+        started = time.monotonic()
+        while api.write_file(client, b"x")[0] and time.monotonic() - started < 5:
+            time.sleep(0.05)
+        assert 0.3 < time.monotonic() - started < 2
+        api.close_handle(client)
+    finally:
+        sup.shutdown()
+
+
+@_pipe_apis()
+def test_win32_written_answer_survives_shutdown(tmp_path: Path, make_api) -> None:
+    api = make_api()
+    _, pipe_path = xc.channel_paths(tmp_path, "route-unread", is_win32=True)
+    sup = _started_supervisor(pipe_path, api)
+    client = _open_client(api, pipe_path)
+    api.write_file(client, json.dumps({"format": xc.CONTROL_FORMAT, "op": "ping"}).encode() + b"\n")
+    time.sleep(0.3)
+    started = time.monotonic()
+    sup.shutdown()
+    assert time.monotonic() - started < 1.5  # it does not wait for this client
+    assert sup._pipe_stop_event == 0
+    data, _ = api.read_file(client, 65536)
+    api.close_handle(client)
+    assert json.loads(data) == {"ok": True, "host": "codex"}
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="native Windows Named Pipe test")
+@pytest.mark.parametrize("end", ["sup.shutdown()", "os._exit(0)"])
+def test_native_win32_written_answer_survives_the_end_of_the_process(tmp_path: Path, end: str) -> None:
+    api = wp.active_win32_pipe_api()
+    _, pipe_path = xc.channel_paths(tmp_path, "route-exit")
+    script = (
+        "import os, sys, threading\n"
+        "from pathlib import Path\n"
+        "import test_win32_exec_channel as t\n"
+        "written = threading.Event()\n"
+        "real = t.wp.write_overlapped\n"
+        "def write(*args, **kwargs):\n"
+        "    result = real(*args, **kwargs)\n"
+        "    written.set()\n"
+        "    return result\n"
+        "t.wp.write_overlapped = write\n"
+        "sup = t._started_supervisor(Path(sys.argv[1]), t.wp.active_win32_pipe_api())\n"
+        "print('ready', flush=True)\n"
+        "assert written.wait(20)\n"
+        f"{end}\n"
+    )
+    server = subprocess.Popen(
+        [sys.executable, "-c", script, str(pipe_path)],
+        stdout=subprocess.PIPE,
+        env={**os.environ, "PYTHONPATH": os.pathsep.join([str(Path(__file__).parent), *sys.path])},
+    )
+    try:
+        assert server.stdout.readline().strip() == b"ready"
+        client = _open_client(api, pipe_path)
+        api.write_file(client, json.dumps({"format": xc.CONTROL_FORMAT, "op": "ping"}).encode() + b"\n")
+        assert server.wait(timeout=30) == 0  # nothing was read yet
+        data, _ = api.read_file(client, 65536)
+        api.close_handle(client)
+        assert json.loads(data) == {"ok": True, "host": "codex"}
+    finally:
+        if server.poll() is None:
+            server.kill()
+            server.wait(timeout=10)
+        server.stdout.close()
