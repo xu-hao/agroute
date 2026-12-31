@@ -7,6 +7,8 @@ import io
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -22,6 +24,20 @@ from agroute.cli import main
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = Path(__file__).parent / "fixtures"
+
+
+def test_powershell_install_requires_windows_compatible_howhard() -> None:
+    for name in ("README.md", "docs/quickstart.md"):
+        markdown = (ROOT / name).read_text(encoding="utf-8")
+        powershell = re.findall(r"^```powershell\n(.*?)^```", markdown, re.MULTILINE | re.DOTALL)
+        installs = [
+            shlex.split(line)
+            for block in powershell
+            for line in block.splitlines()
+            if line.startswith("python -m pip install ") and "agroute" in line
+        ]
+        assert installs, f"{name} has no PowerShell install command for agroute"
+        assert all("howhard>=7.4.0" in command for command in installs), name
 
 
 def _load_script(name: str, rel: str):

@@ -28,12 +28,13 @@ semantic memory remain in `howhard`.
 ## Quickstart
 
 You need Python 3.11+, a POSIX shell (Linux/macOS) or PowerShell (Windows 10/11;
-Windows PowerShell 5.1 or PowerShell 7+, no WSL required), Git,
-[`howhard` 7.0.0+](https://pypi.org/project/howhard/7.0.0/)
-(`7.3.0+` for fixed-effort `effort = null` routes) and a current Codex, Claude Code or
-Antigravity client with native plugin support.
+Windows PowerShell 5.1 or PowerShell 7+, no WSL required), Git, and a current Codex,
+Claude Code or Antigravity client with native plugin support. Linux and macOS require
+[`howhard` 7.0.0+](https://pypi.org/project/howhard/7.0.0/) (`7.3.0+` for fixed-effort
+`effort = null` routes). Windows requires `howhard` 7.4.0 or later because earlier
+versions cannot run on Windows.
 
-Install the Python backend from [PyPI](https://pypi.org/project/agroute/0.20.0/) in your
+Install the Python backend from [PyPI](https://pypi.org/project/agroute/0.21.0/) in your
 project directory.
 
 Linux / macOS:
@@ -41,7 +42,7 @@ Linux / macOS:
 ```sh
 python3 -m venv .venv-agroute
 . .venv-agroute/bin/activate
-python -m pip install "agroute==0.20.0" "howhard>=7.0.0"
+python -m pip install "agroute==0.21.0" "howhard>=7.0.0"
 agr --version
 ```
 
@@ -50,11 +51,11 @@ Windows (PowerShell):
 ```powershell
 py -3 -m venv .venv-agroute
 .\.venv-agroute\Scripts\Activate.ps1
-python -m pip install "agroute==0.20.0" "howhard>=7.0.0"
+python -m pip install "agroute==0.21.0" "howhard>=7.4.0"
 agr --version
 ```
 
-Expect `agr 0.20.0`. Keep the environment active and start your agent from the same
+Expect `agr 0.21.0`. Keep the environment active and start your agent from the same
 shell so it can find `agr` and `howhard`. An existing GUI session may need the
 absolute path to `.venv-agroute/bin/agr` (Linux/macOS) or `.venv-agroute\Scripts\agr.exe`
 (Windows) in your project.

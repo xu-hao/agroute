@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+## 0.21.0 — 2026-12-31
+
+Press `c` in `agr tui` to graph saved credit readings and compare priced intervals.
+Native Windows support covers PowerShell installation, routing, CLI workers, and session
+hooks without WSL. It requires `howhard` 7.4.0 or later. Provider liveness stays unknown
+where Windows lock and handle evidence is unavailable, and non-npm `.cmd` and `.bat`
+shims restrict some arguments. See the [Windows support limits](https://agroute.readthedocs.io/en/latest/reference.html#supported-limits-on-native-windows).
+
+On Linux, 0.20.0 and 0.21.0 can alternate or run concurrently against the same
+state without a format migration. Both versions use the same file locks and Unix
+socket protocol. In 0.21.0, an empty `AGROUTE_STATE_DIR` is treated as unset.
+An established project can also reuse its identity lock read-only if
+opening it for writing is denied.
+
 - **End-to-end native Windows packaging, PowerShell workflow verification, and documentation (#444).**
   Added the `Operating System :: Microsoft :: Windows` classifier to `pyproject.toml`, made
   `scripts/verify-wheel.py` portable on native Windows (`Scripts\python.exe` /

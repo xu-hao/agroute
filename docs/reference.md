@@ -1926,7 +1926,8 @@ Commands that do not need the setting keep working:
   | yes | no | unset or set | your value; the variable is not used |
   | yes | yes | unset or set | the project value, after approval; the variable is not used |
 
-  `--state-dir` wins over all of them and needs no approval. "After approval" means that the
+  An empty `AGROUTE_STATE_DIR` is treated as unset. `--state-dir` wins over all of them and
+  needs no approval. "After approval" means that the
   command stops until then. Changed by this rule: a project `state_dir` used to win over
   `AGROUTE_STATE_DIR` in the fourth row, and now the variable wins there. The other rows choose
   the same directory as before.
@@ -3486,7 +3487,8 @@ contribute no close credit.
 
 `agroute` (`agr`) runs natively on Windows (`sys.platform == "win32"`, Windows PowerShell 5.1
 and PowerShell 7+ / Windows Terminal, without WSL) using Python stdlib `ctypes` for all
-Win32 OS primitives, while preserving Linux and macOS behavior unchanged.
+Win32 OS primitives. Linux and macOS use their existing state formats, file lock
+protocol, and Unix sockets.
 
 ### Verified Windows architecture and evidence
 
