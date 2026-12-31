@@ -1502,17 +1502,6 @@ def _shown(value) -> str:
     return shown if len(shown) <= _MAX_ERROR_CHARS else shown[:_MAX_ERROR_CHARS] + "..."
 
 
-def _resumed_worker_answers(socket_path) -> bool:
-    """Whether the resumed worker answers `ping` yet. On Windows a busy or silent pipe only means that it
-    is not ready; the message is already written to it, so the send must not fail here."""
-    try:
-        return control_request(socket_path, {"op": "ping"}, timeout=2.0) is not None
-    except AgRouteError:
-        if _wp.active_win32_pipe_api() is None:
-            raise  # on Linux this stays as it was
-        return False
-
-
 def deliver(config, target: dict, op: str, message: str | None, *, exec_command: list[str],
             exec_args: list[str] = (), wait_s: float = 30.0) -> dict:
     """Deliver `send`/`interrupt` to a route's live `agr exec`, resuming a finished worker for `send`."""
@@ -1604,17 +1593,31 @@ def deliver(config, target: dict, op: str, message: str | None, *, exec_command:
         child.stdin.write(message.encode("utf-8"))
         child.stdin.close()
         start_deadline = time.monotonic() + wait_s
+        ping_error: AgRouteError | None = None  # the last ping of the new exec, when that ping raised
         while time.monotonic() < start_deadline:
             fresh = load_channel_meta(state_root, route_id) or {}
             process = fresh.get("exec_process")
-            if isinstance(process, dict) and process.get("pid") == child.pid and _resumed_worker_answers(socket_path):
-                break
+            if isinstance(process, dict) and process.get("pid") == child.pid:
+                try:
+                    if control_request(socket_path, {"op": "ping"}, timeout=2.0) is not None:
+                        break
+                    ping_error = None
+                except AgRouteError as exc:
+                    if _wp.active_win32_pipe_api() is None:
+                        raise  # on Linux this stays as it was
+                    ping_error = exc  # on Windows a busy or silent pipe may still come ready: keep waiting
             if child.poll() is not None:
                 break
             time.sleep(0.05)
         if child.poll() is not None and child.returncode != 0:
             # The worker can write to this log too, so no line of it is known to be from `agr exec`.
             raise AgRouteError(f"send: resumed agr exec exited with code {child.returncode}; see {error_log}")
+        if ping_error is not None and child.poll() is None:
+            raise AgRouteError(
+                f"send: the message was written to a newly started agr exec of route '{route_id}', which did not "
+                f"answer in time (last ping: {ping_error}); delivery is not confirmed; "
+                f"look at `agr show {route_id}` before sending again"
+            )
     return {"route_id": route_id, "action": "send", "mode": "resumed", "host": meta.get("host"),
             "session_id": meta.get("session_id"), "exec_pid": child.pid}
 

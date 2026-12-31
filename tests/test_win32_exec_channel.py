@@ -1147,3 +1147,82 @@ def test_win32_request_without_its_final_newline_is_not_dispatched(tmp_path: Pat
     finally:
         api.close_handle(client)
         sup.shutdown()
+
+
+class _FakeStdin:
+    def __init__(self) -> None:
+        self.data = b""
+
+    def write(self, data: bytes) -> None:
+        self.data += data
+
+    def close(self) -> None:
+        pass
+
+
+class _FakeChild:
+    pid = 4242
+    returncode = None
+
+    def __init__(self) -> None:
+        self.stdin = _FakeStdin()
+
+    def poll(self):
+        return None  # alive for the whole readiness wait
+
+
+class _FakeLaunched:
+    def __init__(self, proc: _FakeChild) -> None:
+        self.proc = proc
+
+    def close_job(self) -> None:
+        pass
+
+
+@pytest.mark.parametrize("last_ping", ["none", "error"])
+def test_resumed_exec_that_stays_alive_without_an_answer_is_not_a_confirmed_send(
+    tmp_path: Path, monkeypatch, last_ping: str
+) -> None:
+    import contextlib
+
+    from agroute import routes as routes_module
+
+    state = tmp_path / "state"
+    (state / "exec").mkdir(parents=True)
+    child = _FakeChild()
+    launched: list[list[str]] = []
+    old_meta = {"route_id": "r1", "session_id": "s1", "steerable": True, "exec_process": {"pid": 1}}
+    new_meta = {**old_meta, "exec_process": {"pid": 4242}, "host": "codex"}
+
+    def fake_load(state_root, route_id):
+        return new_meta if launched else old_meta
+
+    def fake_launch(argv, **kwargs):
+        launched.append(list(argv))
+        return _FakeLaunched(child)
+
+    def fake_control(path, request, **kwargs):
+        if request["op"] == "ping" and launched and last_ping == "error":
+            raise AgRouteError("agr exec did not answer: timed out")
+        return None  # the live path finds no worker; a ping of the new exec gets no answer
+
+    monkeypatch.setattr(xc, "load_channel_meta", fake_load)
+    monkeypatch.setattr(xc, "exec_meta_alive", lambda meta: False)
+    monkeypatch.setattr(xc, "_route_lock", lambda state_root, route_id: contextlib.nullcontext())
+    monkeypatch.setattr(xc, "launch_process", fake_launch)
+    monkeypatch.setattr(xc, "control_request", fake_control)
+    monkeypatch.setattr(routes_module, "refuse_second_worker", lambda *args, **kwargs: None)
+    monkeypatch.setattr(wp, "active_win32_pipe_api", lambda *args, **kwargs: object())  # the Windows policy
+    config = SimpleNamespace(state_root=state, capture_root=None, config_path=None)
+    target = {"route_id": "r1"}
+
+    def send():
+        return xc.deliver(config, target, "send", "hello", exec_command=["agr"], wait_s=0.3)
+
+    if last_ping == "none":
+        assert send()["mode"] == "resumed"
+    else:
+        with pytest.raises(AgRouteError, match="delivery is not confirmed"):
+            send()
+    assert len(launched) == 1  # never a second launch
+    assert child.stdin.data == b"hello"  # the message is written once

@@ -64,7 +64,8 @@ These rules keep the memory alive long enough:
 | the deadline passes while the answer is already in the pipe | the answer is read | the answer is read: a read with no time left still takes data that is already there |
 | error while sending or receiving (for example a reset) | `AgRouteError`: `agr exec did not answer: <OS error>` | `AgRouteError`: `agr exec did not answer: win32 error <n>` |
 | the pipe closes before any byte of the answer | `AgRouteError`: `agr exec returned an unreadable control response` | `AgRouteError`: `agr exec did not answer: the pipe closed before any reply` (differs, see *Honest Limits*) |
-| an answer that is not JSON, or is cut off before its newline | `AgRouteError`: `unreadable control response` | the same |
+| an answer that is not valid JSON, or is cut off inside its JSON | `AgRouteError`: `unreadable control response` | the same |
+| a complete JSON object at the end of the stream, without its newline | the object | the same object |
 | an answer that is JSON but not an object | `None` | `None` |
 
 ## Worked Scenarios
@@ -83,6 +84,7 @@ These rules keep the memory alive long enough:
 9. **Client accepted as `shutdown` starts**: the server has connected the client but does not serve it, and cleanup closes the pipe. The server never read the request, so the message was not delivered; the client only learns that no answer came, and it raises `agr exec did not answer`. It does not get `None`, which would mean that no worker serves the route, while the route may still be live: a caller would then start a second worker.
 10. **Connection thread cannot start**: the accept loop releases the connection's pipe user and its pipe instance, so the client gets the same no-answer error and the next client is still served.
 11. **Request without its final newline**: the server dispatches a request only when it ends with a newline. A client that writes complete JSON and stalls before the newline gets `bad control request` at the server's `10 s` limit, and the message is not sent to the worker. The client's own deadline may have passed first, and then it sees a timeout; in both cases nothing was delivered.
+12. **Resumed exec that stays alive without an answer**: `send` writes the message to the new `agr exec` once and starts no second one. It keeps pinging until its readiness time (`wait_s`) is over. If the last ping raised an error and the child is still alive, the send exits with `send: the message was written to a newly started agr exec of route ..., which did not answer in time; delivery is not confirmed; look at agr show <route> before sending again`. If every ping gave `None`, the result is the same as before this change: `mode: resumed`, on every platform.
 
 ## When Inactive and Honest Limits
 
@@ -93,4 +95,5 @@ These rules keep the memory alive long enough:
 - On Linux, a connect timeout is read as no live exec and gives `None`, so a busy Linux socket can look like an ended worker. On Windows a busy name is a live exec, and the same case raises. The Linux path is left unchanged.
 - On Linux, a request that ends with its stream and is complete JSON without its newline is still dispatched. The Windows server refuses it (scenario 11). The Linux path is left unchanged.
 - The Windows client reads at most `1 MiB` of answer; a longer answer raises `unreadable control response`, while the Linux client has no cap. The answers are small, so this is not reachable today.
+- Writing the message to a newly started exec's standard input (`send` on a finished route) has no time limit. That child is agr's own process, which reads its input at start, and this code is the same as in `0.20.0`.
 - `Win32PipeApi` is injectable for Linux unit tests; real kernel Named Pipe behavior, ACL enforcement, and Job Object teardown are verified on `windows-latest` in CI.
