@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import gc
 import io
 import json
 import os
@@ -10,6 +12,7 @@ import subprocess
 import sys
 import threading
 import time
+import weakref
 
 import pytest
 
@@ -19,7 +22,11 @@ from agroute.validation import AgRouteError
 
 
 class _FakePipeBroker:
-    """In-memory Win32 Named Pipe simulator for testing `Win32PipeApi` on Linux."""
+    """In-memory Win32 Named Pipe simulator for testing `Win32PipeApi` on Linux.
+
+    A pending operation ends only in `get_overlapped_result`. Until then `violations` notes a freed
+    OVERLAPPED structure and a closed pipe or event handle.
+    """
 
     def __init__(self, *, owner_matches: bool = True):
         self.owner_matches = owner_matches
@@ -29,6 +36,17 @@ class _FakePipeBroker:
         self.events: dict[int, threading.Event] = {}
         self.written_to_unverified: list[bytes] = []
         self.lock = threading.Lock()
+        self.pending: dict[int, dict] = {}  # event handle -> operation
+        self.violations: list[str] = []
+
+    def _start_pending(self, handle: int, overlapped, inst: dict) -> None:
+        event = overlapped.hEvent
+
+        def freed(_ref) -> None:
+            if event in self.pending:
+                self.violations.append("OVERLAPPED freed while its operation is pending")
+
+        self.pending[event] = {"handle": handle, "ref": weakref.ref(overlapped, freed), "inst": inst, "cancelled": False}
 
     def api(self, *, file_type: int = wp.FILE_TYPE_PIPE, peek_seq: list[tuple[bool, int, int]] | None = None) -> wp.Win32PipeApi:
         broker = self
@@ -72,6 +90,7 @@ class _FakePipeBroker:
                     return False, wp.ERROR_PIPE_CONNECTED
                 if overlapped is not None and overlapped.hEvent in broker.events:
                     inst["event"] = broker.events[overlapped.hEvent]
+                    broker._start_pending(handle, overlapped, inst)
                     return False, wp.ERROR_IO_PENDING
                 return True, 0
 
@@ -129,10 +148,19 @@ class _FakePipeBroker:
                 inst["cond"].notify_all()
             return len(data), 0
 
-        def flush_file_buffers(handle: int) -> bool:
-            return True
+        def start_read(handle: int, buffer, overlapped) -> tuple[bool, int]:
+            data, err = read_file(handle, len(buffer))
+            ctypes.memmove(buffer, data, len(data))
+            overlapped.InternalHigh = len(data)
+            return err == 0, err
+
+        def start_write(handle: int, data: bytes, overlapped) -> tuple[bool, int]:
+            overlapped.InternalHigh, err = write_file(handle, data)
+            return err == 0, err
 
         def close_handle(handle: int) -> bool:
+            if any(handle in (event, op["handle"]) for event, op in list(broker.pending.items())):
+                broker.violations.append(f"handle {handle} closed while an operation is pending")
             entry = broker.handles.pop(handle, None)
             if entry is not None:
                 inst = entry if entry["kind"] == "server" else entry["inst"]
@@ -162,17 +190,27 @@ class _FakePipeBroker:
                 ev.set()
             return True
 
-        def wait_for_single_object(handle: int, timeout_ms: int) -> int:
-            ev = broker.events.get(handle)
-            if ev is None:
-                return wp.WAIT_TIMEOUT
-            return wp.WAIT_OBJECT_0 if ev.wait(timeout_ms / 1000.0) else wp.WAIT_TIMEOUT
+        def wait_for_any(handles: list[int], timeout_ms: int) -> int:
+            deadline = time.monotonic() + timeout_ms / 1000.0
+            while True:
+                for index, handle in enumerate(handles):
+                    if broker.events[handle].is_set():
+                        return wp.WAIT_OBJECT_0 + index
+                if time.monotonic() >= deadline:
+                    return wp.WAIT_TIMEOUT
+                time.sleep(0.001)
 
         def cancel_io_ex(handle: int, overlapped) -> bool:
+            broker.pending[overlapped.hEvent]["cancelled"] = True
             return True
 
         def get_overlapped_result(handle: int, overlapped, wait: bool) -> tuple[bool, int, int]:
-            return True, 0, 0
+            op = broker.pending.get(overlapped.hEvent)
+            if op is None:
+                return True, int(overlapped.InternalHigh or 0), 0
+            assert wait and (op["cancelled"] or op["inst"]["connected"]), "this wait would never end"
+            del broker.pending[overlapped.hEvent]
+            return (True, 0, 0) if op["inst"]["connected"] else (False, 0, 995)  # ERROR_OPERATION_ABORTED
 
         def current_user_sid() -> bytes:
             return b"S-1-5-21-1000"
@@ -194,11 +232,12 @@ class _FakePipeBroker:
             create_file=create_file,
             read_file=read_file,
             write_file=write_file,
-            flush_file_buffers=flush_file_buffers,
+            start_read=start_read,
+            start_write=start_write,
             close_handle=close_handle,
             create_event=create_event,
             set_event=set_event,
-            wait_for_single_object=wait_for_single_object,
+            wait_for_any=wait_for_any,
             cancel_io_ex=cancel_io_ex,
             get_overlapped_result=get_overlapped_result,
             current_user_sid=current_user_sid,
@@ -467,3 +506,153 @@ def test_win32_stale_endpoint_returns_none_after_shutdown(tmp_path: Path) -> Non
     sup.bind_socket()
     sup.shutdown()
     assert xc.control_request(pipe_path, {"op": "ping"}, is_win32=True, win32_api=api) is None
+
+
+class _QuietChannel:
+    host = "codex"
+    input_closed = property(lambda self: False, lambda self, value: None)  # so that it still takes messages
+    session_id = None
+
+    def __init__(self):
+        self.cond = threading.Condition()
+        self.eof = False
+
+    def bind(self, fn):
+        pass
+
+    def start(self):
+        pass
+
+    def on_eof(self):
+        self.eof = True
+
+    def can_close(self):
+        return False
+
+    def finish(self):
+        pass
+
+
+class _EndedProc:
+    def __init__(self):
+        self.stdin = io.BytesIO()
+        self.stdout = io.BytesIO()
+
+
+def _started_supervisor(pipe_path: Path, api: wp.Win32PipeApi) -> xc.ExecSupervisor:
+    sup = xc.ExecSupervisor(_QuietChannel(), _EndedProc(), io.BytesIO(), pipe_path, is_win32=True, win32_api=api)
+    sup.bind_socket()
+    sup.start()
+    return sup
+
+
+def test_win32_shutdown_ends_the_pending_connect_before_memory_and_handles_go(tmp_path: Path) -> None:
+    broker = _FakePipeBroker()
+    api = broker.api()
+    for cycle in range(20):
+        _, pipe_path = xc.channel_paths(tmp_path, f"route-stop-{cycle}", is_win32=True)
+        sup = _started_supervisor(pipe_path, api)
+        if cycle % 2:
+            assert xc.control_request(pipe_path, {"op": "ping"}, is_win32=True, win32_api=api)["ok"]
+        deadline = time.monotonic() + 5.0
+        while not broker.pending and time.monotonic() < deadline:
+            time.sleep(0.001)
+        assert broker.pending, "the server never waited for a client"
+        sup.shutdown()
+        gc.collect()
+        assert broker.violations == []
+        assert broker.pending == {} and broker.events == {}
+
+
+def test_win32_shutdown_keeps_handles_that_a_busy_connection_uses(tmp_path: Path) -> None:
+    broker = _FakePipeBroker()
+    api = broker.api()
+    _, pipe_path = xc.channel_paths(tmp_path, "route-busy", is_win32=True)
+    sup = _started_supervisor(pipe_path, api)
+    entered, release, replies = threading.Event(), threading.Event(), []
+
+    def slow_send(message):
+        entered.set()
+        release.wait(10)
+        return {"steered": True}
+
+    sup.channel.send = slow_send
+    client = threading.Thread(target=lambda: replies.append(
+        xc.control_request(pipe_path, {"op": "send", "message": "x"}, is_win32=True, win32_api=api)))
+    client.start()
+    assert entered.wait(5)
+    try:
+        sup.shutdown()
+        assert sup._pipe_stop_event in broker.events  # still open: the connection may use it
+    finally:
+        release.set()
+        client.join(5)
+    assert replies == [{"ok": True, "host": "codex", "steered": True}]
+
+
+@pytest.mark.parametrize("ends", ["time limit", "stop event"])
+def test_win32_cancelled_read_owns_its_memory_until_windows_is_done(ends: str) -> None:
+    calls: list[str] = []
+    refs: list[weakref.ref] = []
+
+    def start_read(handle, buffer, overlapped):
+        refs[:] = [weakref.ref(buffer), weakref.ref(overlapped)]
+        return False, wp.ERROR_IO_PENDING
+
+    def wait_for_any(handles, timeout_ms):
+        assert timeout_ms == 50 and handles == [7, 8]
+        return wp.WAIT_TIMEOUT if ends == "time limit" else wp.WAIT_OBJECT_0 + 1
+
+    def get_overlapped_result(handle, overlapped, wait):
+        # The data arrived before the cancel took effect: Windows still writes it here.
+        gc.collect()
+        assert wait and calls == ["cancel"]
+        ctypes.memmove(refs[0](), b"late", 4)
+        calls.append("ended")
+        return True, 4, 0
+
+    api = _FakePipeBroker().api()._replace(
+        create_event=lambda manual, initial: 7,
+        start_read=start_read,
+        wait_for_any=wait_for_any,
+        cancel_io_ex=lambda handle, overlapped: calls.append("cancel") or True,
+        get_overlapped_result=get_overlapped_result,
+        close_handle=lambda handle: calls.append(f"close {handle}") or True,
+    )
+    assert wp.read_overlapped(api, 1, 16, timeout_ms=50, stop_event=8) == (b"late", 0)
+    assert calls == ["cancel", "ended", "close 7"]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="native Windows Named Pipe test")
+def test_native_win32_repeated_start_and_stop_leaves_no_pending_operation(tmp_path: Path) -> None:
+    real = wp.active_win32_pipe_api()
+    status_pending = 0x103
+    used = []  # keeps every structure, so that a late write of Windows is seen and does no harm
+
+    def note(name: str):
+        def call(*args):
+            used.append(args[-1])
+            return getattr(real, name)(*args)
+        return call
+
+    api = real._replace(**{name: note(name) for name in ("connect_named_pipe", "start_read", "start_write")})
+    for cycle in range(400):
+        _, pipe_path = xc.channel_paths(tmp_path, f"cycle-{cycle}")
+        used.clear()
+        sup = _started_supervisor(pipe_path, api)
+        idle = wp.INVALID_HANDLE_VALUE
+        if cycle % 4 == 1:
+            assert xc.control_request(pipe_path, {"op": "ping"}) == {"ok": True, "host": "codex"}
+        elif cycle % 4 == 2:
+            idle, _ = real.create_file(
+                str(pipe_path), wp.GENERIC_READ | wp.GENERIC_WRITE, 0, wp.OPEN_EXISTING, wp.FILE_ATTRIBUTE_NORMAL
+            )
+        elif cycle % 4 == 3:
+            time.sleep(0.001)
+        sup.shutdown()
+        states = [int(overlapped.Internal or 0) for overlapped in used]
+        if wp.is_valid_handle(idle):
+            real.close_handle(idle)
+        assert status_pending not in states, f"cycle {cycle}: an operation outlived shutdown"
+        assert sup._pipe_stop_event == 0, f"cycle {cycle}: shutdown left the pipe handles open"
+        assert xc.control_request(pipe_path, {"op": "ping"}) is None

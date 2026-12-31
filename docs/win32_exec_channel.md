@@ -22,7 +22,30 @@ To preserve identical CLI contracts (`agr exec`, `agr send`, `agr interrupt`, `-
 - **Server binding**: `CreateNamedPipeW` with `PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE` (`0x40080003`), `PIPE_REJECT_REMOTE_CLIENTS` (`0x00000008`), and an SDDL security descriptor `O:<sid>D:P(A;;GA;;;<sid>)` granting `GENERIC_ALL` exclusively to the current user SID.
 - **Client verification**: Before writing any request bytes, `control_request` opens the pipe with `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` and calls `GetSecurityInfo(..., OWNER_SECURITY_INFORMATION, ...)` + `EqualSid` against `current_user_sid()`. If the endpoint is unreachable (`ERROR_FILE_NOT_FOUND = 2`) or unverified (`EqualSid` is `False`), the handle is closed immediately and no request is sent.
 
-### 3. Process Launch and Detached Resume
+### 3. Memory of Asynchronous Pipe Calls (`run_overlapped`)
+
+The server opens its pipe with `FILE_FLAG_OVERLAPPED`, so that waiting for a client can be stopped. Such a call is *asynchronous*: it can return `ERROR_IO_PENDING` (`997`) while the operation still runs. Windows then owns two pieces of memory of the Python process until the operation has ended:
+
+- the `OVERLAPPED` structure (`32` bytes on x64), into which Windows writes the final status and the byte count;
+- the data buffer of a read, into which Windows writes the data.
+
+Python frees such memory as soon as no variable refers to it, and gives it to the next object of that size. A late write then changes an unrelated object, and the process dies later at a random place. A cancel does not prevent this: `CancelIoEx` only *asks* for the end. A pending `ConnectNamedPipe` has the status `STATUS_PENDING` (`0x103`); when another thread closes the pipe, Windows writes `STATUS_PIPE_BROKEN` (`0xC000014B`) into the structure shortly after that.
+
+These rules keep the memory alive long enough:
+
+| Object | Owner | Free or closed after |
+|---|---|---|
+| `OVERLAPPED`, its event, the data buffer | the call of `run_overlapped` | `GetOverlappedResult(..., bWait=TRUE)` returned, also after a time limit or a cancel |
+| connected pipe handle | the thread of that connection | its last operation ended |
+| listening pipe handle, stop event, security descriptor | `ExecSupervisor` | the accept thread and all connection threads ended |
+
+- **One event for each operation.** Only Windows sets it. `shutdown` sets a separate stop event, and `WaitForMultipleObjects` waits for both.
+- **Time limits.** Each read or write of a connection has `10 s`. Waiting for the next client has no limit; the stop event ends it.
+- **Order in `shutdown`.** Set the stop event, wait up to `2 s` until no thread uses the handles, then close them. If a thread is still busy, for example with a slow `send`, the handles stay open and the end of the process closes them. A leaked handle is harmless there; a closed handle in use is not.
+- **End of a reply.** `DisconnectNamedPipe` drops bytes that the client has not read. The server therefore waits until the client closes its end, which a read reports as `ERROR_BROKEN_PIPE` (`109`). `FlushFileBuffers` would also wait, but without a limit.
+- **When this does not apply.** The client opens the pipe without `FILE_FLAG_OVERLAPPED`. Its calls return only when they are complete, so `read_file` and `write_file` pass no `OVERLAPPED`. Never use those two on the server's handles.
+
+### 4. Process Launch and Detached Resume
 - Foreground and supervised workers launch via `process_launch.launch_process(..., kill_on_close=True)` so a Win32 Job Object tears down the process tree on abnormal supervisor exit.
 - Resumed background `agr exec` spawns via `launch_process(..., kill_on_close=False, creationflags=0x00000008)` (`DETACHED_PROCESS`).
 
@@ -32,7 +55,11 @@ To preserve identical CLI contracts (`agr exec`, `agr send`, `agr interrupt`, `-
 2. **Unverified endpoint**: A client connects to a pipe owned by another SID; `verify_pipe_owner` returns `False`, `CloseHandle` runs, and `0` bytes are written.
 3. **Send during and after a turn**: During a turn, `control_request` delivers `{"op": "send", "message": ...}` over the Named Pipe; after the turn closes, `deliver()` spawns a detached `--resume` `agr exec` and waits for `ping` readiness.
 
+4. **Stop while no client is connected**: `ConnectNamedPipe` is pending. `shutdown` sets the stop event, the accept thread calls `CancelIoEx`, and `GetOverlappedResult` returns `ERROR_OPERATION_ABORTED` (`995`). Only now are the structure freed and the handles closed. An earlier version closed the pipe first and did not wait: in `3000` start/stop cycles on `windows-latest`, `76` to `82` structures were freed while the operation was pending, and Windows wrote into every one of them.
+5. **Stop while a client is connected but silent**: its read is cancelled in the same way, and the connection ends without a reply.
+
 ## When Inactive and Honest Limits
 
 - On Linux and macOS (`sys.platform != "win32"`), `active_win32_pipe_api()` returns `None` and the existing `select.select` + `AF_UNIX` paths run unchanged.
+- The control client has no time limit for its reads and writes on Windows: `control_request(timeout=...)` limits only the wait for a free pipe instance.
 - `Win32PipeApi` is injectable for Linux unit tests; real kernel Named Pipe behavior, ACL enforcement, and Job Object teardown are verified on `windows-latest` in CI.
