@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import importlib.util
+import errno
 import io
 import json
 import os
@@ -24,8 +25,8 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
-@pytest.mark.parametrize("event_count", [1, 2])
-def test_exec_retries_a_session_record_that_temporarily_cannot_be_written(tmp_path, monkeypatch, event_count):
+@pytest.fixture
+def session_record_route(tmp_path):
     repo = tmp_path / "repo"
     (repo / ".git" / "howhard").mkdir(parents=True)
     cfg = repo / "agroute.toml"
@@ -38,6 +39,12 @@ def test_exec_retries_a_session_record_that_temporarily_cannot_be_written(tmp_pa
         "decision_id": "a" * 64,
         "chosen": {"model": "claude/claude-sonnet-4-6", "effort": "high"},
     }, prompt="task", now="2099-01-01T00:01:00Z")
+    return router, plan
+
+
+@pytest.mark.parametrize("event_count", [1, 2])
+def test_exec_retries_a_session_record_that_temporarily_cannot_be_written(session_record_route, monkeypatch, event_count):
+    router, plan = session_record_route
     write = exec_channel.write_channel_meta
     attempts = []
 
@@ -69,6 +76,28 @@ def _load_script(name: str, rel: str):
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     return module
+
+
+def test_persistent_session_storage_failure_warns_once_like_v020(session_record_route, monkeypatch, capsys):
+    router, plan = session_record_route
+
+    def full(*args):
+        raise OSError(errno.ENOSPC, "session store full")
+
+    monkeypatch.setattr(exec_channel, "write_channel_meta", full)
+    monkeypatch.setattr(routes, "_exec_adapter_host", lambda argv: "claude")
+    program = (
+        "import json,sys; input(); "
+        "[print(json.dumps({'type':'system','subtype':'init','session_id':'pending'})) for _ in range(21)]; "
+        "sys.exit(23)"
+    )
+    assert routes.exec_plan_route(router.config, plan["route_id"], [
+        sys.executable, "-c", program, "-p", "--output-format", "stream-json", "--", "task",
+    ], stdout=io.BytesIO(), stderr=subprocess.DEVNULL) == 23
+    assert capsys.readouterr().err == (
+        f"agroute: exec: route {plan['route_id']} goes on, but its state was not stored: "
+        "[Errno 28] session store full\n"
+    )
 
 
 def _write_tar(archive: Path, entries: list[tuple[str, int, bytes, str, bytes]]) -> None:

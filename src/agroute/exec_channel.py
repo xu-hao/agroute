@@ -992,6 +992,9 @@ class ExecSupervisor:
         self._threads: list[threading.Thread] = []
         self._out_lock = threading.Lock()
         self._known_session: str | None = None
+        self._pending_session: str | None = None
+        self._session_retry_index = 0
+        self._session_retry_at = 0.0
         channel.bind(self._write_input)
 
     def _write_input(self, data: bytes) -> None:
@@ -1134,17 +1137,27 @@ class ExecSupervisor:
             if out:
                 self._write_output(out)
             self._record_session()
-        self._record_session()  # Last chance when the final event's write failed.
+        self._record_session(final=True)  # One last chance, even after event retries ran out.
         self.channel.on_eof()
         with self.channel.cond:
             self._close_input()
 
-    def _record_session(self) -> None:
+    def _record_session(self, *, final: bool = False) -> None:
         session = self.channel.session_id
         if session and session != self._known_session and self.on_session is not None:
-            # A temporary store failure leaves the session pending until an event or EOF.
+            if session != self._pending_session:
+                self._pending_session = session
+                self._session_retry_index = 0
+                self._session_retry_at = 0.0
+            if not final and time.monotonic() < self._session_retry_at:
+                return
             if self.on_session(session) is not False:
                 self._known_session = session
+            else:
+                delays = (1.0, 5.0, 30.0)
+                delay = delays[self._session_retry_index] if self._session_retry_index < len(delays) else math.inf
+                self._session_retry_index += 1
+                self._session_retry_at = time.monotonic() + delay
 
     def _tick_loop(self) -> None:
         # Close conditions with a deadline (Claude's follow-up grace) need a check without new output.

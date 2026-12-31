@@ -6,6 +6,7 @@ import io
 import json
 import os
 from pathlib import Path
+from types import SimpleNamespace
 import subprocess
 import sys
 import threading
@@ -16,6 +17,38 @@ import pytest
 from agroute import exec_channel as xc
 from agroute import win32_pipe as wp
 from agroute.validation import AgRouteError
+
+
+def test_session_save_attempts_have_growing_distance_and_one_eof_attempt(monkeypatch):
+    clock = [0.0]
+    moments = iter([0, 0.1, 0.9, 1, 1.1, 5.9, 6, 6.1, 35.9, 36, 36.1, 90])
+
+    class WorkerOutput:
+        def readline(self):
+            moment = next(moments, None)
+            if moment is None:
+                clock[0] = 100
+                return b""
+            clock[0] = moment
+            return b'{"type":"system","subtype":"init","session_id":"pending"}\n'
+
+    monkeypatch.setattr(xc, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+    proc = SimpleNamespace(stdin=io.BytesIO(), stdout=WorkerOutput(), returncode=23,
+                           wait=lambda **kwargs: 23)
+    attempts = []
+
+    def refused(session):
+        attempts.append(clock[0])
+        return False
+
+    supervisor = xc.ExecSupervisor(xc.ClaudeChannel(["claude"], "task"), proc, io.BytesIO(),
+                                   None, on_session=refused, is_win32=False)
+    try:
+        supervisor.start()
+        assert supervisor.wait() == 23
+    finally:
+        supervisor.shutdown()
+    assert attempts == [0, 1, 6, 36, 100]
 
 
 class _FakePipeBroker:

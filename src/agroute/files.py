@@ -34,6 +34,7 @@ JSON_DEPTH = 100  # far more than agroute writes, and far less than Python can r
 LOCK_SECONDS = 120.0
 _HELD_LOCKS: dict[tuple[object, ...], int] = {}  # file identity of each file locked here -> thread
 _NO_WAIT_AFTER: ContextVar[float] = ContextVar("agroute_no_wait_after", default=math.inf)
+_MUTATION_WAIT_UNTIL: ContextVar[float | None] = ContextVar("agroute_mutation_wait_until", default=None)
 
 
 def read_regular(path, *, limit: int | None = None, follow_symlinks: bool = True) -> bytes:
@@ -104,9 +105,12 @@ def locked(handle, path, seconds=None):
             time.sleep(pause)
             pause = min(pause * 2, 0.05)
     _HELD_LOCKS[key] = thread
+    deadline = _MUTATION_WAIT_UNTIL.get()
+    token = _MUTATION_WAIT_UNTIL.set(time.monotonic() + 0.985 if deadline is None else deadline)
     try:
         yield
     finally:
+        _MUTATION_WAIT_UNTIL.reset(token)
         if _HELD_LOCKS.get(key) == thread:
             _HELD_LOCKS.pop(key, None)
         unlock_file(handle)
@@ -227,8 +231,10 @@ _WIN32_MUTATION_RETRY_DELAYS = (0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.3)
 
 
 def _retry_file_mutation(operation, *args, **kwargs):
-    """Wait at most 985 ms for Windows readers; preserve the first refusal on exhaustion."""
+    """Share at most 985 ms with mutations in the same lock hold; preserve the first refusal."""
     delays = iter(_WIN32_MUTATION_RETRY_DELAYS if is_windows() else ())
+    deadline = _MUTATION_WAIT_UNTIL.get()
+    deadline = min(time.monotonic() + 0.985 if deadline is None else deadline, _NO_WAIT_AFTER.get())
     first_error = None
     while True:
         try:
@@ -239,9 +245,9 @@ def _retry_file_mutation(operation, *args, **kwargs):
             if first_error is None:
                 first_error = exc
             delay = next(delays, None)
-            if delay is None:
+            if delay is None or deadline <= time.monotonic():
                 raise first_error
-            time.sleep(delay)
+            time.sleep(min(delay, max(0.0, deadline - time.monotonic())))
 
 
 def replace_file(source, destination):
@@ -274,8 +280,12 @@ def atomic_write(path, data, *, durable=True, private=False):
             harden_private_file(name)
         replace_file(name, path)
     finally:
+        primary_error = sys.exception()
         if name and os.path.exists(name):
             try:
-                unlink_file(name)
+                os.unlink(name)  # Best effort: cleanup never spends another retry budget.
             except FileNotFoundError:
                 pass
+            except OSError:
+                if primary_error is None:
+                    raise

@@ -387,6 +387,122 @@ def test_atomic_write_private_hardens_dacl_and_retries_reader_conflicts(tmp_path
 # ---------------------------------------------------------------------------
 
 
+def test_mutations_share_one_wait_budget_through_nested_locks(tmp_path, monkeypatch):
+    from agroute import files
+
+    clock, delays, calls = [0.0], [], {}
+
+    def sleep(delay):
+        delays.append(delay)
+        clock[0] += delay
+
+    monkeypatch.setattr(files, "time", types.SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep))
+    monkeypatch.setattr(fb, "_PLATFORM_OVERRIDE", "win32")
+    real_replace = os.replace
+
+    def held_by_reader(source, target):
+        calls[target] = calls.get(target, 0) + 1
+        if calls[target] <= 8:
+            error = PermissionError(errno.EACCES, "reader holds file")
+            error.winerror = fb.ERROR_SHARING_VIOLATION
+            raise error
+        return real_replace(source, target)
+
+    monkeypatch.setattr(os, "replace", held_by_reader)
+    outer, inner = tmp_path / "outer.lock", tmp_path / "inner.lock"
+    with outer.open("a+b") as first, inner.open("a+b") as second:
+        with files.locked(first, outer):
+            for index in range(6):
+                with files.locked(second, inner):
+                    try:
+                        atomic_write(tmp_path / f"state-{index}.json", b"new", durable=False)
+                    except PermissionError:
+                        pass
+    assert 0.9 <= sum(delays) <= 1.0
+    assert len(calls) == 6
+
+
+def test_atomic_cleanup_is_immediate_and_does_not_mask_primary_error(tmp_path, monkeypatch):
+    from agroute import files
+
+    monkeypatch.setattr(fb, "_PLATFORM_OVERRIDE", "win32")
+    primary = PermissionError(errno.EACCES, "primary replacement refusal")
+    primary.winerror = fb.ERROR_SHARING_VIOLATION
+    cleanup = PermissionError(errno.EACCES, "cleanup refusal")
+    cleanup.winerror = fb.ERROR_ACCESS_DENIED
+    delays, temporary_names, cleanup_calls = [], [], []
+    real_unlink = os.unlink
+
+    def replace(source, target):
+        temporary_names.append(source)
+        raise primary
+
+    def unlink(name, **kwargs):
+        cleanup_calls.append(name)
+        raise cleanup
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "replace", replace)
+            patch.setattr(os, "unlink", unlink)
+            patch.setattr(files.time, "sleep", delays.append)
+            with pytest.raises(PermissionError) as caught:
+                atomic_write(tmp_path / "state.json", b"new")
+            assert caught.value is primary
+            assert len(cleanup_calls) == 1
+            assert 0.9 <= sum(delays) <= 1.0
+    finally:
+        if temporary_names:
+            real_unlink(temporary_names[0])
+
+
+def test_four_second_lock_waiter_survives_many_reader_conflicts(tmp_path, monkeypatch):
+    from agroute import files
+
+    monkeypatch.setattr(files, "is_windows", lambda: True)
+    error = PermissionError(errno.EACCES, "reader holds file")
+    error.winerror = fb.ERROR_SHARING_VIOLATION
+
+    def refused(*args):
+        raise error
+
+    monkeypatch.setattr(os, "replace", refused)
+    lock = tmp_path / "usage.lock"
+    ready, acquired = threading.Event(), threading.Event()
+    errors = []
+
+    def holder():
+        try:
+            with lock.open("a+b") as handle, files.locked(handle, lock):
+                ready.set()
+                for index in range(6):
+                    try:
+                        atomic_write(tmp_path / f"write-{index}.json", b"new", durable=False)
+                    except PermissionError:
+                        pass
+        except BaseException as exc:
+            errors.append(exc)
+
+    def waiter():
+        try:
+            with lock.open("a+b") as handle, files.locked(handle, lock, seconds=4):
+                acquired.set()
+        except BaseException as exc:
+            errors.append(exc)
+
+    first, second = threading.Thread(target=holder), threading.Thread(target=waiter)
+    first.start()
+    try:
+        assert ready.wait(timeout=5)
+        second.start()
+    finally:
+        first.join(timeout=15)
+        if second.ident is not None:
+            second.join(timeout=15)
+    assert not first.is_alive() and not second.is_alive()
+    assert errors == [] and acquired.is_set()
+
+
 @pytest.mark.parametrize("platform,winerror", [
     ("win32", fb.ERROR_ACCESS_DENIED), ("win32", fb.ERROR_SHARING_VIOLATION),
     ("win32", 123), ("linux", fb.ERROR_ACCESS_DENIED),

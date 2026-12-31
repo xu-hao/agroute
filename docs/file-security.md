@@ -102,12 +102,21 @@ POSIX permission bits are not meaningful for NTFS ACLs, so on Windows
 - On Windows, state-file replacement and removal retry both `ERROR_ACCESS_DENIED`
   (`5`) and `ERROR_SHARING_VIOLATION` (`32`): a reader opened without
   `FILE_SHARE_DELETE` can cause either refusal. The eight waits total `985 ms`
-  (`5 + 10 + 20 + 50 + 100 + 200 + 300 + 300`); filesystem calls add their own
-  latency. A lasting refusal raises the original error after this bounded wait.
+  (`5 + 10 + 20 + 50 + 100 + 200 + 300 + 300`). During an outermost `locked`
+  hold, every replacement and removal shares one deadline, `985 ms` after lock
+  acquisition; nested locks inherit it. Outside a lock, each mutation has its
+  own budget. An earlier `waiting_at_most` deadline shortens either budget.
+  After the deadline, an operation still gets one immediate attempt. This bounds
+  added retry waits, not filesystem-call latency or other work inside the lock.
+  A lasting refusal raises the original error. Temporary-file cleanup gets one
+  immediate attempt, with no further wait, and cannot hide a primary write error
+  if cleanup also fails; an abandoned temporary file can remain.
   Other errors and POSIX mutations are not retried. Real reader-handle tests in
   `tests/test_win32_roots_and_trust.py` verify both a `200 ms` reader and a
   reader that stays open through exhaustion; injected failures verify the wait
-  budget and preservation of the original error.
+  shared budget and preservation of the original error, including failed cleanup.
+  A concurrent waiter with a `4 s` lock budget verifies that six mutations do not
+  each consume a separate retry budget.
 - On filesystems where `st_ino` and `nFileIndex` are both zero (such as FAT32),
   post-open identity verification still enforces `FILE_TYPE_DISK`, non-directory,
   and non-reparse attributes, but cannot distinguish two distinct files swapped
