@@ -24,6 +24,45 @@ ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = Path(__file__).parent / "fixtures"
 
 
+@pytest.mark.parametrize("event_count", [1, 2])
+def test_exec_retries_a_session_record_that_temporarily_cannot_be_written(tmp_path, monkeypatch, event_count):
+    repo = tmp_path / "repo"
+    (repo / ".git" / "howhard").mkdir(parents=True)
+    cfg = repo / "agroute.toml"
+    cfg.write_text('[agents.claude]\nplan = "max_20x"\n')
+    router = Router(cfg, project=repo, include_user_config=False)
+    router.usage_set("claude", session_used_pct=0, weekly_used_pct=0,
+                     session_reset_at="2099-01-02T00:00:00Z", weekly_reset_at="2099-01-08T00:00:00Z",
+                     now="2099-01-01T00:00:00Z")
+    plan = router.plan("claude", {
+        "decision_id": "a" * 64,
+        "chosen": {"model": "claude/claude-sonnet-4-6", "effort": "high"},
+    }, prompt="task", now="2099-01-01T00:01:00Z")
+    write = exec_channel.write_channel_meta
+    attempts = []
+
+    def temporarily_locked(*args):
+        attempts.append(args[-1]["session_id"])
+        if len(attempts) == 1:
+            raise PermissionError("session record temporarily held by a reader")
+        return write(*args)
+
+    monkeypatch.setattr(exec_channel, "write_channel_meta", temporarily_locked)
+    monkeypatch.setattr(routes, "_exec_adapter_host", lambda argv: "claude")
+    program = (
+        "import json,sys; input(); "
+        "print(json.dumps({'type':'system','subtype':'init','session_id':'resume-me'})); "
+        + ("print(json.dumps({'type':'result','session_id':'resume-me','result':'done'})); " if event_count == 2 else "")
+        + "sys.stdout.flush()"
+    )
+    assert routes.exec_plan_route(router.config, plan["route_id"], [
+        sys.executable, "-c", program, "-p", "--output-format", "stream-json", "--", "task",
+    ], stdout=io.BytesIO(), stderr=subprocess.DEVNULL) == 0
+    meta = exec_channel.load_channel_meta(router.config.state_root, plan["route_id"])
+    assert exec_channel.resume_target(meta)["session_id"] == "resume-me"
+    assert attempts == ["resume-me", "resume-me"]
+
+
 def _load_script(name: str, rel: str):
     spec = importlib.util.spec_from_file_location(name, ROOT / rel)
     assert spec is not None and spec.loader is not None
@@ -354,6 +393,9 @@ def test_native_win32_cli_e2e_usage_plan_exec_send_close_list_hooks(tmp_path: Pa
         assert live["mode"] == "live" and live["delivery"] == "stdin" and live["protocol"] == "claude-stream-json"
         proc.wait(timeout=20)
         assert proc.returncode == 0
+
+        meta = exec_channel.load_channel_meta(router.config.state_root, route_id)
+        assert meta and meta.get("session_id"), proc.stderr.read().decode("utf-8", "replace")
 
         # Resume after exit with fast step timing.
         monkeypatch.setenv("FAKE_STEPS", "1")

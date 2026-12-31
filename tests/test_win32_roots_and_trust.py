@@ -8,6 +8,7 @@ and token ledger traversal) on `windows-latest`.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import ctypes
 import errno
 import json
 import os
@@ -16,6 +17,8 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import threading
+import time
 import types
 
 import pytest
@@ -352,7 +355,8 @@ def test_win32_security_descriptor_respects_preceding_deny_ace(tmp_path, monkeyp
     assert _read_store(target) == []
 
 
-def test_atomic_write_private_hardens_dacl_and_retries_only_sharing_violation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("winerror", [fb.ERROR_ACCESS_DENIED, fb.ERROR_SHARING_VIOLATION])
+def test_atomic_write_private_hardens_dacl_and_retries_reader_conflicts(tmp_path, monkeypatch, winerror):
     dacl_calls: list[tuple[str, str]] = []
     api = _make_fake_win32_api(dacl_calls=dacl_calls)
     monkeypatch.setattr(fb, "_WIN32_FILE_API", api)
@@ -366,7 +370,7 @@ def test_atomic_write_private_hardens_dacl_and_retries_only_sharing_violation(tm
         attempts["n"] += 1
         if attempts["n"] == 1:
             err = PermissionError(errno.EACCES, "sharing violation")
-            err.winerror = fb.ERROR_SHARING_VIOLATION
+            err.winerror = winerror
             raise err
         return real_replace(src, dst)
 
@@ -376,24 +380,88 @@ def test_atomic_write_private_hardens_dacl_and_retries_only_sharing_violation(tm
     assert attempts["n"] == 2
     assert len(dacl_calls) == 1 and dacl_calls[0][1] == USER_SID
 
-    # Permanent ERROR_ACCESS_DENIED (5) fails immediately without retrying.
-    denied_attempts = {"n": 0}
-
-    def denied_replace(src, dst):
-        denied_attempts["n"] += 1
-        err = PermissionError(errno.EACCES, "access denied")
-        err.winerror = fb.ERROR_ACCESS_DENIED
-        raise err
-
-    monkeypatch.setattr(os, "replace", denied_replace)
-    with pytest.raises(PermissionError):
-        atomic_write(target, b"x", private=False)
-    assert denied_attempts["n"] == 1
 
 
 # ---------------------------------------------------------------------------
 # 4. Opened-file validation, reparse points, bounded reads, and access probes
 # ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("platform,winerror", [
+    ("win32", fb.ERROR_ACCESS_DENIED), ("win32", fb.ERROR_SHARING_VIOLATION),
+    ("win32", 123), ("linux", fb.ERROR_ACCESS_DENIED),
+])
+def test_atomic_write_persistent_refusal_preserves_original_error(tmp_path, monkeypatch, platform, winerror):
+    from agroute import files
+
+    monkeypatch.setattr(fb, "_PLATFORM_OVERRIDE", platform)
+    errors, delays = [], []
+
+    def refused(*args):
+        error = PermissionError(errno.EACCES, "replacement refused")
+        error.winerror = winerror
+        errors.append(error)
+        raise error
+
+    monkeypatch.setattr(os, "replace", refused)
+    monkeypatch.setattr(files.time, "sleep", delays.append)
+    target = tmp_path / "state.json"
+    target.write_bytes(b"original")
+    with pytest.raises(PermissionError) as caught:
+        atomic_write(target, b"replacement")
+    assert caught.value is errors[0]
+    if platform == "win32" and winerror in (5, 32):
+        assert len(errors) > 1
+        assert 0.9 <= sum(delays) <= 1.0
+    else:
+        assert len(errors) == 1 and delays == []
+    assert target.read_bytes() == b"original"
+    assert list(tmp_path.iterdir()) == [target]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires real Windows file sharing")
+@pytest.mark.parametrize("release_after", [0.2, None])
+def test_native_atomic_write_waits_for_reader_without_share_delete(tmp_path, release_after):
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                  wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    target = tmp_path / "state.json"
+    target.write_bytes(b"original")
+    # Share reads and writes, deliberately omitting FILE_SHARE_DELETE (4).
+    handle = kernel.CreateFileW(str(target), 0x80000000, 1 | 2, None, 3, 0, None)
+    assert handle not in (None, ctypes.c_void_p(-1).value)
+    release = None
+    try:
+        probe = tmp_path / "probe.json"
+        probe.write_bytes(b"probe")
+        with pytest.raises(PermissionError) as blocked:
+            os.replace(probe, target)
+        assert blocked.value.winerror == fb.ERROR_ACCESS_DENIED
+        # A reader lasting longer than the old 85 ms retry window must not lose a write.
+        if release_after is not None:
+            release = threading.Timer(release_after, kernel.CloseHandle, args=(handle,))
+            release.start()
+        started = time.monotonic()
+        if release_after is None:
+            with pytest.raises(PermissionError) as refused:
+                atomic_write(target, b"replacement")
+            assert refused.value.winerror == blocked.value.winerror
+            assert 0.9 <= time.monotonic() - started < 2.0
+            assert target.read_bytes() == b"original"
+        else:
+            atomic_write(target, b"replacement")
+            assert time.monotonic() - started < 2.0
+            assert target.read_bytes() == b"replacement"
+    finally:
+        if release is None:
+            kernel.CloseHandle(handle)
+        else:
+            release.join(timeout=2)
 
 
 @pytest.mark.parametrize(
