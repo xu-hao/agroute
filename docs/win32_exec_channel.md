@@ -59,7 +59,9 @@ These rules keep the memory alive long enough:
 | Case | Linux (`AF_UNIX` socket) | Windows (Named Pipe) |
 |---|---|---|
 | no live `agr exec` at the endpoint | `None` | `None` (`ERROR_FILE_NOT_FOUND`, or the owner check fails) |
-| time over, while waiting for an instance, sending, or waiting for the answer | `AgRouteError`: `agr exec did not answer: timed out` | the same message; one deadline covers the exchange after the open |
+| time over while waiting for a free instance | `None`: the connect timeout is read as no live exec | `AgRouteError`: `agr exec did not answer: timed out`, because `ERROR_PIPE_BUSY` proves a live exec holds the name |
+| time over while sending or waiting for the answer | `AgRouteError`: `agr exec did not answer: timed out` | the same message; one deadline covers the exchange after the open |
+| the deadline passes while the answer is already in the pipe | the answer is read | the answer is read: a read with no time left still takes data that is already there |
 | error while sending or receiving (for example a reset) | `AgRouteError`: `agr exec did not answer: <OS error>` | `AgRouteError`: `agr exec did not answer: win32 error <n>` |
 | the pipe closes before any byte of the answer | `AgRouteError`: `agr exec returned an unreadable control response` | `AgRouteError`: `agr exec did not answer: the pipe closed before any reply` (differs, see *Honest Limits*) |
 | an answer that is not JSON, or is cut off before its newline | `AgRouteError`: `unreadable control response` | the same |
@@ -78,8 +80,9 @@ These rules keep the memory alive long enough:
 
 7. **Eight clients at once**: a ninth client gets `ERROR_PIPE_BUSY` (`231`) and waits for a free instance up to its own time limit. A client gives its instance back after `20 s` at the latest: `10 s` for its whole request, however slowly it sends, then `10 s` in which it neither reads the answer nor closes. A client that sends one byte every `0.1 s` therefore cannot hold an instance for longer than the first `10 s`.
 8. **Request larger than `1 MiB`**: the server stops at `1,048,576` bytes or slightly more, answers `bad control request`, and ignores the rest while the client reads the answer.
-9. **Client accepted as `shutdown` starts**: the server has connected the client but does not serve it, and cleanup closes the pipe. The client reads an empty end and raises `agr exec did not answer`, so the caller knows the message may have arrived. It does not get `None`, which would mean that no worker serves the route.
+9. **Client accepted as `shutdown` starts**: the server has connected the client but does not serve it, and cleanup closes the pipe. The server never read the request, so the message was not delivered; the client only learns that no answer came, and it raises `agr exec did not answer`. It does not get `None`, which would mean that no worker serves the route, while the route may still be live: a caller would then start a second worker.
 10. **Connection thread cannot start**: the accept loop releases the connection's pipe user and its pipe instance, so the client gets the same no-answer error and the next client is still served.
+11. **Request without its final newline**: the server dispatches a request only when it ends with a newline. A client that writes complete JSON and stalls before the newline gets `bad control request` at the server's `10 s` limit, and the message is not sent to the worker. The client's own deadline may have passed first, and then it sees a timeout; in both cases nothing was delivered.
 
 ## When Inactive and Honest Limits
 
@@ -87,4 +90,7 @@ These rules keep the memory alive long enough:
 - A request that is still being worked on `2 s` after `shutdown` began gets no answer if the process ends. On Linux the connection threads also end with the process.
 - On Windows, `control_request(timeout=...)` covers the wait for a free pipe instance and then the whole exchange with one deadline. On Linux the same timeout is set on the socket, so it applies to each socket call (the connect, the send, and each receive). A slow reply on Linux can therefore last longer than `timeout`. Linux is unchanged here.
 - On Windows, a pipe that closes before any byte of the answer raises `agr exec did not answer`. The Linux path raises `agr exec returned an unreadable control response` for the same empty close, because its code treats an empty read as a bad answer. The Windows path does not share that code, and the Linux path is left unchanged.
+- On Linux, a connect timeout is read as no live exec and gives `None`, so a busy Linux socket can look like an ended worker. On Windows a busy name is a live exec, and the same case raises. The Linux path is left unchanged.
+- On Linux, a request that ends with its stream and is complete JSON without its newline is still dispatched. The Windows server refuses it (scenario 11). The Linux path is left unchanged.
+- The Windows client reads at most `1 MiB` of answer; a longer answer raises `unreadable control response`, while the Linux client has no cap. The answers are small, so this is not reachable today.
 - `Win32PipeApi` is injectable for Linux unit tests; real kernel Named Pipe behavior, ACL enforcement, and Job Object teardown are verified on `windows-latest` in CI.

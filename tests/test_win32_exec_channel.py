@@ -742,7 +742,9 @@ def test_win32_eight_silent_clients_do_not_end_the_control_channel(tmp_path: Pat
         for _ in range(2):  # the second round shows that no instance was lost
             clients = [_open_client(api, pipe_path) for _ in range(8)]
             time.sleep(0.3)
-            assert xc.control_request(pipe_path, {"op": "ping"}, timeout=0.3, is_win32=True, win32_api=api) is None
+            # A busy name proves a live exec, so the wait for an instance times out with an error, not `None`.
+            with pytest.raises(AgRouteError, match=re.escape("agr exec did not answer: timed out")):
+                xc.control_request(pipe_path, {"op": "ping"}, timeout=0.3, is_win32=True, win32_api=api)
             for client in clients:
                 api.close_handle(client)
             # All instances end at once. The name must stay taken all the time.
@@ -869,9 +871,12 @@ def test_native_win32_written_answer_survives_the_end_of_the_process(tmp_path: P
         server.stdout.close()
 
 
-def _canned_client_api(replies, *, flags_seen: list[int] | None = None, write_error: int = 0) -> wp.Win32PipeApi:
+def _canned_client_api(
+    replies, *, flags_seen: list[int] | None = None, write_error: int = 0, write_delay: float = 0.0
+) -> wp.Win32PipeApi:
     """A client seam for one control request. Each reply is read at once; empty bytes end the
-    pipe, and `None` never comes: the read then waits until the client cancels it, as for a silent server."""
+    pipe, and `None` never comes: the read then waits until the client cancels it, as for a silent server.
+    `write_delay` seconds pass before each write completes."""
     base = _FakePipeBroker().api()
     queue = list(replies)
     cancelled: set[int] = set()
@@ -907,6 +912,7 @@ def _canned_client_api(replies, *, flags_seen: list[int] | None = None, write_er
     def start_write(handle, data, overlapped):
         if write_error:
             return False, write_error
+        time.sleep(write_delay)
         overlapped.InternalHigh = len(data)
         return True, 0
 
@@ -1079,3 +1085,65 @@ def test_win32_connection_thread_that_cannot_start_releases_its_pipe_user(tmp_pa
         sup.shutdown()
     assert sup._pipe_users == 0
     assert broker.servers == {} and broker.events == {} and broker.violations == []
+
+
+def test_win32_answer_already_there_at_the_deadline_is_taken() -> None:
+    # The write ends after the deadline, but the answer is already in the pipe: the answer wins.
+    api = _canned_client_api([b'{"ok": true, "host": "codex"}\n'], write_delay=0.3)
+    assert xc.control_request(CANNED_PIPE, {"op": "ping"}, timeout=0.2, is_win32=True, win32_api=api) == {
+        "ok": True, "host": "codex"}
+
+
+def test_win32_read_with_no_time_left_takes_what_is_already_in_the_pipe() -> None:
+    api = _FakePipeBroker().api()
+    server, err = api.create_named_pipe(
+        r"\\.\pipe\agroute-zero-time", wp.PIPE_ACCESS_DUPLEX | wp.FILE_FLAG_OVERLAPPED,
+        wp.PIPE_TYPE_BYTE, 8, 65536, 65536, 0, None,
+    )
+    assert wp.is_valid_handle(server), err
+    client, err = api.create_file(
+        r"\\.\pipe\agroute-zero-time", wp.GENERIC_READ | wp.GENERIC_WRITE, 0, wp.OPEN_EXISTING, wp.FILE_ATTRIBUTE_NORMAL
+    )
+    assert wp.is_valid_handle(client), err
+    assert api.start_write(server, b"ready\n", wp._OVERLAPPED()) == (True, 0)
+    assert wp.read_overlapped(api, client, 65536, timeout_ms=0) == (b"ready\n", 0)
+
+
+@_pipe_apis()
+def test_win32_second_supervisor_is_refused_while_all_instances_are_busy(tmp_path: Path, make_api) -> None:
+    api = make_api()
+    _, pipe_path = xc.channel_paths(tmp_path, "route-busy-second", is_win32=True)
+    sup = _started_supervisor(pipe_path, api)
+    clients: list[int] = []
+    try:
+        clients = [_open_client(api, pipe_path) for _ in range(8)]
+        time.sleep(0.2)
+        second = xc.ExecSupervisor(_QuietChannel(), _EndedProc(), io.BytesIO(), pipe_path, is_win32=True, win32_api=api)
+        with pytest.raises(AgRouteError, match="already has a live agr exec"):
+            second.bind_socket()
+    finally:
+        for client in clients:
+            api.close_handle(client)
+        sup.shutdown()
+
+
+@_pipe_apis()
+def test_win32_request_without_its_final_newline_is_not_dispatched(tmp_path: Path, make_api, monkeypatch) -> None:
+    monkeypatch.setattr(xc, "_PIPE_CLIENT_TIMEOUT_S", 0.5)
+    api = make_api()
+    _, pipe_path = xc.channel_paths(tmp_path, "route-no-newline", is_win32=True)
+    sup = _started_supervisor(pipe_path, api)
+    sent: list[str] = []
+    sup.channel.send = lambda message: sent.append(message) or {"steered": True}
+    client = _open_client(api, pipe_path)
+    try:
+        payload = json.dumps({"format": xc.CONTROL_FORMAT, "op": "send", "message": "x"}).encode("utf-8")
+        assert api.write_file(client, payload) == (len(payload), 0)  # complete JSON, but no newline
+        data, err = api.read_file(client, 65536)  # the server answers at its limit
+        assert err == 0
+        reply = json.loads(data)
+        assert reply["ok"] is False and "bad control request" in reply["error"]
+        assert sent == []
+    finally:
+        api.close_handle(client)
+        sup.shutdown()

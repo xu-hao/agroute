@@ -884,9 +884,17 @@ def _win32_control_request(
     api: _wp.Win32PipeApi,
 ) -> dict | None:
     """One request on a control pipe. `timeout` covers the busy wait for an instance, and then the whole
-    exchange (the request and the answer) with one deadline. Each time it is over, the caller gets the
-    error that the Linux path raises for the same case."""
+    exchange (the request and the answer) with one deadline. A busy name proves a live `agr exec`, so
+    when the wait for an instance is over the caller gets the timeout error, not `None`. An answer that
+    is already in the pipe when the deadline passes is still taken."""
     deadline = time.monotonic() + max(0.0, timeout)
+
+    def left_ms() -> int:
+        return max(0, int((deadline - time.monotonic()) * 1000))
+
+    def timed_out() -> AgRouteError:
+        return AgRouteError("agr exec did not answer: timed out")  # the words of the Linux socket timeout
+
     handle = _wp.INVALID_HANDLE_VALUE
     while True:
         handle, err = api.create_file(
@@ -899,18 +907,11 @@ def _win32_control_request(
         if _wp.is_valid_handle(handle):
             break
         if err == _wp.ERROR_PIPE_BUSY:
-            remaining_ms = int(max(1.0, (deadline - time.monotonic()) * 1000.0))
-            if time.monotonic() >= deadline:
-                return None
-            api.wait_named_pipe(pipe_name, min(remaining_ms, 500))
+            if left_ms() == 0:
+                raise timed_out()
+            api.wait_named_pipe(pipe_name, min(max(1, left_ms()), 500))
             continue
         return None
-
-    def left_ms() -> int:
-        return max(0, int((deadline - time.monotonic()) * 1000))
-
-    def timed_out() -> AgRouteError:
-        return AgRouteError("agr exec did not answer: timed out")  # the words of the Linux socket timeout
 
     try:
         try:
@@ -932,14 +933,13 @@ def _win32_control_request(
             offset += written
         data = b""
         while not data.endswith(b"\n") and len(data) < _MAX_REQUEST_BYTES:
-            if left_ms() == 0:
-                raise timed_out()
+            # With no time left the read still takes what is already in the pipe (a zero wait).
             chunk, err = _wp.read_overlapped(api, handle, 65536, timeout_ms=left_ms())
-            if err == _wp.ERROR_OPERATION_ABORTED:
-                raise timed_out()
             if chunk:
                 data += chunk
                 continue
+            if err == _wp.ERROR_OPERATION_ABORTED:  # our own deadline cancelled the read with nothing read
+                raise timed_out()
             if err not in (0, _wp.ERROR_BROKEN_PIPE, _wp.ERROR_NO_DATA):
                 raise AgRouteError(f"agr exec did not answer: win32 error {err}")
             break  # the server closed the pipe: a reply that is cut short ends below
@@ -1088,9 +1088,13 @@ class ExecSupervisor:
             return
         if self._win32_api is not None:
             api = self._win32_api
-            if control_request(
-                self.socket_path, {"op": "ping"}, timeout=2.0, is_win32=True, win32_api=api
-            ) is not None:
+            try:
+                live = control_request(
+                    self.socket_path, {"op": "ping"}, timeout=2.0, is_win32=True, win32_api=api
+                ) is not None
+            except AgRouteError:  # a busy or silent name is held by a live exec that did not answer in time
+                live = True
+            if live:
                 raise AgRouteError("exec: this route already has a live agr exec")
             sid = api.current_user_sid()
             sa, cleanup = api.private_security_attributes(sid)
@@ -1281,6 +1285,8 @@ class ExecSupervisor:
                 break
             data += chunk
         try:
+            if not data.endswith(b"\n"):  # cut short by the limit: complete JSON without its newline is not a request
+                raise ValueError("the request has no final newline")
             reply = self._dispatch(json.loads(data))
         except (OSError, ValueError) as exc:
             reply = {"ok": False, "error": f"bad control request: {exc}"}
@@ -1496,6 +1502,17 @@ def _shown(value) -> str:
     return shown if len(shown) <= _MAX_ERROR_CHARS else shown[:_MAX_ERROR_CHARS] + "..."
 
 
+def _resumed_worker_answers(socket_path) -> bool:
+    """Whether the resumed worker answers `ping` yet. On Windows a busy or silent pipe only means that it
+    is not ready; the message is already written to it, so the send must not fail here."""
+    try:
+        return control_request(socket_path, {"op": "ping"}, timeout=2.0) is not None
+    except AgRouteError:
+        if _wp.active_win32_pipe_api() is None:
+            raise  # on Linux this stays as it was
+        return False
+
+
 def deliver(config, target: dict, op: str, message: str | None, *, exec_command: list[str],
             exec_args: list[str] = (), wait_s: float = 30.0) -> dict:
     """Deliver `send`/`interrupt` to a route's live `agr exec`, resuming a finished worker for `send`."""
@@ -1590,8 +1607,7 @@ def deliver(config, target: dict, op: str, message: str | None, *, exec_command:
         while time.monotonic() < start_deadline:
             fresh = load_channel_meta(state_root, route_id) or {}
             process = fresh.get("exec_process")
-            if isinstance(process, dict) and process.get("pid") == child.pid and control_request(
-                    socket_path, {"op": "ping"}, timeout=2.0) is not None:
+            if isinstance(process, dict) and process.get("pid") == child.pid and _resumed_worker_answers(socket_path):
                 break
             if child.poll() is not None:
                 break
