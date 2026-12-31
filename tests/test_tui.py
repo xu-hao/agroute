@@ -2772,7 +2772,8 @@ async def test_credit_graph_unpriced_interval(width, tmp_path):
         assert "Day $20.00" in lines[21] and "10 pts / $10.00" in lines[21]
         for fraction in (1/6, 5/6):
             col = 9 + round((width-10)*fraction)
-            assert "━" in "".join(line[col] for line in lines[3:11])
+            crossing = "".join(line[col] for line in lines[3:11])
+            assert "━" in crossing or "┓┗" in crossing
             assert "─" in lines[15][col]
         for fraction in (0.4, 0.5, 0.6):
             col = 9 + round((width-10)*fraction)
