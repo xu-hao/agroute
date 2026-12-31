@@ -2,8 +2,14 @@
 
 ## Unreleased
 
-- Stop reminders skip routes with a verified live worker on all hosts and identify
-  native plans run by `agr exec` when they still need an outcome.
+## 0.21.1 — 2026-12-31
+
+- **The Stop hook no longer reminds about workers that still run (#462).** At the end of a
+  turn it leaves out each route whose recorded worker process is verifiably alive, on every
+  host. If no other route is open, the turn ends without a reminder. A route is still listed
+  when its worker has ended without an outcome or when agroute cannot tell whether it lives.
+  For a native plan that `agr exec` ran, the reminder now says so and no longer says "never
+  launched". Nothing else changes from 0.21.0, and the state formats are the same.
 
 ## 0.21.0 — 2026-12-31
 
