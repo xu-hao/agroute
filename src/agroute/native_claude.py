@@ -37,7 +37,7 @@ from .file_boundary import (
     open_regular_file,
     read_regular_file,
 )
-from .files import atomic_write, expand_path, resolve_path
+from .files import atomic_write, expand_path, resolve_path, unlink_file
 from .liveness import _binary_base, _list_live_entries, process_start_time
 from .route_token import extract_route_token
 from .routes import AGENT_EVENT_FORMAT, _spool_dir
@@ -295,12 +295,12 @@ class ClaudeNativeTracker:
         for path in self.state_dir.glob("*.json"):
             state = _read_state(path)
             if state is None or not os.path.exists(state["transcript"]):
-                path.unlink(missing_ok=True)
+                unlink_file(path, missing_ok=True)
         too_old = time.time() - _STALE_TEMP_SECONDS
         for path in self.state_dir.glob("tmp*"):
             try:
                 if _TEMP_FILE_RE.fullmatch(path.name) and path.stat().st_mtime < too_old:
-                    path.unlink()
+                    unlink_file(path)
             except OSError:
                 continue  # already gone, or not ours to remove
 

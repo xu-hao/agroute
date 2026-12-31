@@ -4,6 +4,9 @@ Uses stdlib `ctypes` only with explicit 64-bit-safe `argtypes`/`restype`,
 bounded handle cleanup, and an injectable `Win32PipeApi` seam so the full
 protocol and owner-verification logic can be exercised on Linux as well as
 native Windows.
+
+The server's pipe handles are asynchronous. Every operation on them goes through
+`run_overlapped`, which keeps the memory of an operation until Windows has finished with it.
 """
 
 from __future__ import annotations
@@ -36,6 +39,7 @@ PIPE_REJECT_REMOTE_CLIENTS = 0x00000008
 
 ERROR_FILE_NOT_FOUND = 2
 ERROR_ACCESS_DENIED = 5
+ERROR_NOT_ENOUGH_MEMORY = 8
 ERROR_BROKEN_PIPE = 109
 ERROR_PIPE_BUSY = 231
 ERROR_NO_DATA = 232
@@ -44,6 +48,7 @@ ERROR_IO_PENDING = 997
 
 WAIT_OBJECT_0 = 0x00000000
 WAIT_TIMEOUT = 0x00000102
+INFINITE = 0xFFFFFFFF
 
 TOKEN_QUERY = 0x0008
 TOKEN_USER = 1
@@ -97,11 +102,12 @@ class Win32PipeApi(NamedTuple):
     create_file: Callable[[str, int, int, int, int], tuple[int, int]]
     read_file: Callable[[int, int], tuple[bytes, int]]
     write_file: Callable[[int, bytes], tuple[int, int]]
-    flush_file_buffers: Callable[[int], bool]
+    start_read: Callable[[int, Any, Any], tuple[bool, int]]
+    start_write: Callable[[int, bytes, Any], tuple[bool, int]]
     close_handle: Callable[[int], bool]
     create_event: Callable[[bool, bool], int]
     set_event: Callable[[int], bool]
-    wait_for_single_object: Callable[[int, int], int]
+    wait_for_any: Callable[[list[int], int], int]
     cancel_io_ex: Callable[[int, Any], bool]
     get_overlapped_result: Callable[[int, Any, bool], tuple[bool, int, int]]
     current_user_sid: Callable[[], bytes]
@@ -182,9 +188,6 @@ def _default_win32_pipe_api() -> Win32PipeApi:
     ]
     kernel32.WriteFile.restype = wintypes.BOOL
 
-    kernel32.FlushFileBuffers.argtypes = [wintypes.HANDLE]
-    kernel32.FlushFileBuffers.restype = wintypes.BOOL
-
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
 
@@ -194,8 +197,13 @@ def _default_win32_pipe_api() -> Win32PipeApi:
     kernel32.SetEvent.argtypes = [wintypes.HANDLE]
     kernel32.SetEvent.restype = wintypes.BOOL
 
-    kernel32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
-    kernel32.WaitForSingleObject.restype = wintypes.DWORD
+    kernel32.WaitForMultipleObjects.argtypes = [
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.HANDLE),
+        wintypes.BOOL,
+        wintypes.DWORD,
+    ]
+    kernel32.WaitForMultipleObjects.restype = wintypes.DWORD
 
     kernel32.CancelIoEx.argtypes = [wintypes.HANDLE, ctypes.c_void_p]
     kernel32.CancelIoEx.restype = wintypes.BOOL
@@ -303,6 +311,7 @@ def _default_win32_pipe_api() -> Win32PipeApi:
         err = 0 if is_valid_handle(handle) else int(ctypes.get_last_error())
         return int(handle) if handle is not None else INVALID_HANDLE_VALUE, err
 
+    # `_read_file` and `_write_file` pass no OVERLAPPED: only for synchronous handles (the client's).
     def _read_file(handle: int, size: int) -> tuple[bytes, int]:
         buf = ctypes.create_string_buffer(size)
         read_bytes = wintypes.DWORD(0)
@@ -316,8 +325,14 @@ def _default_win32_pipe_api() -> Win32PipeApi:
         err = 0 if ok else int(ctypes.get_last_error())
         return int(written.value), err
 
-    def _flush_file_buffers(handle: int) -> bool:
-        return bool(kernel32.FlushFileBuffers(handle))
+    # The byte count stays NULL here: for an asynchronous call only GetOverlappedResult knows it.
+    def _start_read(handle: int, buffer: Any, overlapped: Any) -> tuple[bool, int]:
+        ok = bool(kernel32.ReadFile(handle, buffer, len(buffer), None, ctypes.byref(overlapped)))
+        return ok, 0 if ok else int(ctypes.get_last_error())
+
+    def _start_write(handle: int, data: bytes, overlapped: Any) -> tuple[bool, int]:
+        ok = bool(kernel32.WriteFile(handle, data, len(data), None, ctypes.byref(overlapped)))
+        return ok, 0 if ok else int(ctypes.get_last_error())
 
     def _close_handle(handle: int) -> bool:
         return bool(kernel32.CloseHandle(handle))
@@ -329,8 +344,9 @@ def _default_win32_pipe_api() -> Win32PipeApi:
     def _set_event(handle: int) -> bool:
         return bool(kernel32.SetEvent(handle))
 
-    def _wait_for_single_object(handle: int, timeout_ms: int) -> int:
-        return int(kernel32.WaitForSingleObject(handle, timeout_ms))
+    def _wait_for_any(handles: list[int], timeout_ms: int) -> int:
+        array = (wintypes.HANDLE * len(handles))(*handles)
+        return int(kernel32.WaitForMultipleObjects(len(handles), array, False, timeout_ms))
 
     def _cancel_io_ex(handle: int, overlapped: Any) -> bool:
         ov_ptr = ctypes.byref(overlapped) if overlapped is not None else None
@@ -419,11 +435,12 @@ def _default_win32_pipe_api() -> Win32PipeApi:
         create_file=_create_file,
         read_file=_read_file,
         write_file=_write_file,
-        flush_file_buffers=_flush_file_buffers,
+        start_read=_start_read,
+        start_write=_start_write,
         close_handle=_close_handle,
         create_event=_create_event,
         set_event=_set_event,
-        wait_for_single_object=_wait_for_single_object,
+        wait_for_any=_wait_for_any,
         cancel_io_ex=_cancel_io_ex,
         get_overlapped_result=_get_overlapped_result,
         current_user_sid=_current_user_sid,
@@ -439,3 +456,56 @@ def active_win32_pipe_api(win32_api: Win32PipeApi | None = None, *, is_win32: bo
     if not use_win32:
         return None
     return _default_win32_pipe_api()
+
+
+def run_overlapped(
+    api: Win32PipeApi,
+    handle: int,
+    start: Callable[[Any], tuple[bool, int]],
+    *,
+    timeout_ms: int = INFINITE,
+    stop_event: int = 0,
+) -> tuple[int, int]:
+    """Run one asynchronous operation on `handle` to its end; return `(bytes transferred, win32 error)`.
+
+    `start(overlapped)` starts it. Windows writes to the OVERLAPPED structure, and for a read to the
+    buffer, until the operation has ended. So this function returns only after that end: when the time
+    is over or `stop_event` is set, it cancels the operation and still waits for the end. `start` must
+    own the data buffer, and the caller closes `handle` and `stop_event` only after the return.
+    """
+    event = api.create_event(True, False)
+    if not is_valid_handle(event):
+        return 0, ERROR_NOT_ENOUGH_MEMORY
+    try:
+        overlapped = _OVERLAPPED()
+        overlapped.hEvent = event
+        ok, err = start(overlapped)
+        if not ok and err != ERROR_IO_PENDING:
+            return 0, err
+        ended = ok
+        try:
+            if not ended:
+                handles = [event, stop_event] if stop_event else [event]
+                ended = api.wait_for_any(handles, timeout_ms) == WAIT_OBJECT_0
+        finally:
+            if not ended:
+                api.cancel_io_ex(handle, overlapped)
+            # Also after a cancel: only this wait proves that Windows is done with the memory.
+            _, transferred, err = api.get_overlapped_result(handle, overlapped, True)
+        return transferred, err
+    finally:
+        api.close_handle(event)
+
+
+def read_overlapped(
+    api: Win32PipeApi, handle: int, size: int, *, timeout_ms: int, stop_event: int = 0
+) -> tuple[bytes, int]:
+    buffer = ctypes.create_string_buffer(size)
+    count, err = run_overlapped(
+        api, handle, lambda ov: api.start_read(handle, buffer, ov), timeout_ms=timeout_ms, stop_event=stop_event
+    )
+    return buffer.raw[:count], err
+
+
+def write_overlapped(api: Win32PipeApi, handle: int, data: bytes, *, timeout_ms: int) -> tuple[int, int]:
+    return run_overlapped(api, handle, lambda ov: api.start_write(handle, data, ov), timeout_ms=timeout_ms)

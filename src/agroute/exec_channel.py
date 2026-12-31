@@ -40,6 +40,8 @@ CONTROL_FORMAT = "agroute-exec-control-v1"
 _MAX_REQUEST_BYTES = 1 << 20
 _RESPONSE_TIMEOUT_S = 15.0
 _SEND_TIMEOUT_S = 25.0  # for all answers that one message needs; `control_request` waits 30 seconds
+_PIPE_CLIENT_TIMEOUT_S = 10.0  # one control client on Windows, like the socket's timeout in `_handle_conn`
+_PIPE_RETRY_MS = 200  # between attempts while waiting for a control client keeps failing
 _SOCKET_PATH_LIMIT = 100
 _STDIN_PROMPT_WAIT_S = 3.0
 # After Claude's background tasks end, how long to wait for the follow-up turn it starts before
@@ -986,12 +988,17 @@ class ExecSupervisor:
         self._stop = threading.Event()
         self._server: socket.socket | None = None
         self._pipe_handle: int = _wp.INVALID_HANDLE_VALUE
-        self._pipe_event: int = 0
+        self._pipe_stop_event: int = 0
+        self._pipe_users = 0  # threads that may still use the pipe handles and `_pipe_sa`
+        self._pipe_cond = threading.Condition()
+        self._pipe_cleanup_left = False  # `shutdown` ended first; the last user cleans up
         self._pipe_sa_cleanup: Callable[[], None] | None = None
         self._pipe_sa: Any = None
         self._threads: list[threading.Thread] = []
         self._out_lock = threading.Lock()
         self._known_session: str | None = None
+        self._session_retry_index = 0
+        self._session_retry_at = 0.0
         channel.bind(self._write_input)
 
     def _write_input(self, data: bytes) -> None:
@@ -1072,7 +1079,9 @@ class ExecSupervisor:
             self._pipe_sa_cleanup = cleanup
             try:
                 self._pipe_handle = self._create_pipe_instance(first=True)
-                self._pipe_event = api.create_event(True, False)
+                self._pipe_stop_event = api.create_event(True, False)
+                if not _wp.is_valid_handle(self._pipe_stop_event):
+                    raise AgRouteError("exec: failed to create the stop event of the control pipe")
             except BaseException:
                 self._cleanup_pipe_resources()
                 raise
@@ -1129,17 +1138,30 @@ class ExecSupervisor:
                     out = self.channel.handle_line(raw)
                 except AgRouteError:
                     out = raw
-                session = self.channel.session_id
                 if self.channel.can_close():
                     self._close_input()
             if out:
                 self._write_output(out)
-            if session and session != self._known_session and self.on_session is not None:
-                self._known_session = session
-                self.on_session(session)
+            self._record_session()
+        self._record_session(final=True)  # One last chance, even after event retries ran out.
         self.channel.on_eof()
         with self.channel.cond:
             self._close_input()
+
+    def _record_session(self, *, final: bool = False) -> None:
+        session = self.channel.session_id
+        if session and session != self._known_session and self.on_session is not None:
+            if not final and time.monotonic() < self._session_retry_at:
+                return
+            if self.on_session(session) is not False:
+                self._known_session = session
+                self._session_retry_index = 0
+                self._session_retry_at = 0.0
+            else:
+                delays = (1.0, 5.0, 30.0)
+                delay = delays[self._session_retry_index] if self._session_retry_index < len(delays) else math.inf
+                self._session_retry_index += 1
+                self._session_retry_at = time.monotonic() + delay
 
     def _tick_loop(self) -> None:
         # Close conditions with a deadline (Claude's follow-up grace) need a check without new output.
@@ -1161,62 +1183,124 @@ class ExecSupervisor:
                 break
             threading.Thread(target=self._handle_conn, args=(conn,), daemon=True).start()
 
+    def _add_pipe_user(self) -> bool:
+        """Count one more thread that uses the pipe handles; `False` once `shutdown` has begun."""
+        with self._pipe_cond:
+            if self._stop.is_set():
+                return False
+            self._pipe_users += 1
+            return True
+
+    def _remove_pipe_user(self) -> None:
+        with self._pipe_cond:
+            self._pipe_users -= 1
+            if self._pipe_users == 0 and self._pipe_cleanup_left:
+                self._cleanup_pipe_resources()
+            self._pipe_cond.notify_all()
+
     def _serve_pipe_loop(self) -> None:
+        if not self._add_pipe_user():
+            return
+        try:
+            self._accept_pipe_clients()
+        finally:
+            self._remove_pipe_user()
+
+    def _open_pipe_listener(self) -> bool:
+        """Have an instance for the next client; `False` when there is none and none can be made now."""
+        with self._pipe_cond:
+            if not _wp.is_valid_handle(self._pipe_handle):
+                try:
+                    self._pipe_handle = self._create_pipe_instance(first=False)
+                except AgRouteError:  # for example, all instances are in use
+                    return False
+            return True
+
+    def _accept_pipe_clients(self) -> None:
         api = self._win32_api
         assert api is not None
-        while not self._stop.is_set() and _wp.is_valid_handle(self._pipe_handle):
+        failed_before = False
+        while not self._stop.is_set():
+            if not self._open_pipe_listener():
+                api.wait_for_any([self._pipe_stop_event], _PIPE_RETRY_MS)
+                continue
             handle = self._pipe_handle
-            ov = _wp._OVERLAPPED()
-            ov.hEvent = self._pipe_event
-            ok, err = api.connect_named_pipe(handle, ov)
-            if not ok:
-                if err == _wp.ERROR_PIPE_CONNECTED:
-                    pass
-                elif err == _wp.ERROR_IO_PENDING:
-                    while not self._stop.is_set():
-                        rc = api.wait_for_single_object(self._pipe_event, 200)
-                        if rc == _wp.WAIT_OBJECT_0:
-                            break
-                    if self._stop.is_set():
-                        api.cancel_io_ex(handle, ov)
-                        break
-                    done, _, _ = api.get_overlapped_result(handle, ov, False)
-                    if not done:
-                        continue
-                else:
-                    break
-            try:
-                next_handle = self._create_pipe_instance(first=False)
-            except AgRouteError:
-                next_handle = _wp.INVALID_HANDLE_VALUE
-            self._pipe_handle = next_handle
+            _, err = _wp.run_overlapped(
+                api, handle, lambda ov: api.connect_named_pipe(handle, ov), stop_event=self._pipe_stop_event
+            )
+            if err not in (0, _wp.ERROR_PIPE_CONNECTED):
+                # For example ERROR_NO_DATA: a client came and left before this call. Free the
+                # instance for the next client; if the error lasts, wait between the attempts.
+                api.disconnect_named_pipe(handle)
+                if failed_before:
+                    api.wait_for_any([self._pipe_stop_event], _PIPE_RETRY_MS)
+                failed_before = True
+                continue
+            failed_before = False
+            if not self._add_pipe_user():  # for the connection's thread, which removes it again
+                break
+            # From here the connection's thread owns `handle`. Make the next instance before that thread
+            # can finish, so that the pipe's name always exists.
+            self._pipe_handle = _wp.INVALID_HANDLE_VALUE
+            self._open_pipe_listener()
             threading.Thread(target=self._handle_pipe_conn, args=(handle,), daemon=True).start()
 
     def _handle_pipe_conn(self, handle: int) -> None:
+        try:
+            self._answer_pipe_client(handle)
+        finally:
+            self._release_pipe_instance(handle)
+            self._remove_pipe_user()
+
+    def _answer_pipe_client(self, handle: int) -> None:
         api = self._win32_api
         assert api is not None
+        data = b""
+        while not data.endswith(b"\n") and len(data) < _MAX_REQUEST_BYTES:
+            chunk, _ = _wp.read_overlapped(
+                api, handle, 65536, timeout_ms=int(_PIPE_CLIENT_TIMEOUT_S * 1000), stop_event=self._pipe_stop_event
+            )
+            if not chunk:
+                if self._stop.is_set():
+                    return
+                break
+            data += chunk
         try:
-            data = b""
-            while not data.endswith(b"\n") and len(data) < _MAX_REQUEST_BYTES:
-                chunk, err = api.read_file(handle, 65536)
-                if not chunk:
-                    break
-                data += chunk
-            try:
-                reply = self._dispatch(json.loads(data))
-            except (OSError, ValueError) as exc:
-                reply = {"ok": False, "error": f"bad control request: {exc}"}
-            payload = json.dumps(reply).encode("utf-8") + b"\n"
-            offset = 0
-            while offset < len(payload):
-                written, _ = api.write_file(handle, payload[offset:])
-                if written <= 0:
-                    break
-                offset += written
-            api.flush_file_buffers(handle)
-        finally:
+            reply = self._dispatch(json.loads(data))
+        except (OSError, ValueError) as exc:
+            reply = {"ok": False, "error": f"bad control request: {exc}"}
+        payload = json.dumps(reply).encode("utf-8") + b"\n"
+        deadline = time.monotonic() + _PIPE_CLIENT_TIMEOUT_S  # for all that follows
+
+        def remaining_ms() -> int:
+            return max(0, int((deadline - time.monotonic()) * 1000))
+
+        offset = 0
+        while offset < len(payload):
+            written, _ = _wp.write_overlapped(api, handle, payload[offset:], timeout_ms=remaining_ms())
+            if written <= 0:
+                return
+            offset += written
+        # Wait until the client has closed its end, because a disconnect drops what it has not read.
+        # Ignore what it still sends, for example the rest of a request that is too large.
+        err = 0
+        while err == 0 and remaining_ms() > 0:
+            _, err = _wp.read_overlapped(
+                api, handle, 65536, timeout_ms=remaining_ms(), stop_event=self._pipe_stop_event
+            )
+
+    def _release_pipe_instance(self, handle: int) -> None:
+        """Close a finished connection, or let it take the next client when no other instance does."""
+        api = self._win32_api
+        assert api is not None
+        if not self._stop.is_set():
             api.disconnect_named_pipe(handle)
-            api.close_handle(handle)
+            with self._pipe_cond:
+                if not self._stop.is_set() and not _wp.is_valid_handle(self._pipe_handle):
+                    self._pipe_handle = handle
+                    return
+        # Without a disconnect, the client can still read an answer that was written before.
+        api.close_handle(handle)
 
     def _handle_conn(self, conn: socket.socket) -> None:
         with conn:
@@ -1277,21 +1361,25 @@ class ExecSupervisor:
         if _wp.is_valid_handle(self._pipe_handle):
             api.close_handle(self._pipe_handle)
             self._pipe_handle = _wp.INVALID_HANDLE_VALUE
-        if _wp.is_valid_handle(self._pipe_event):
-            api.set_event(self._pipe_event)
-            api.close_handle(self._pipe_event)
-            self._pipe_event = 0
+        if _wp.is_valid_handle(self._pipe_stop_event):
+            api.close_handle(self._pipe_stop_event)
+            self._pipe_stop_event = 0
         if self._pipe_sa_cleanup is not None:
             self._pipe_sa_cleanup()
             self._pipe_sa_cleanup = None
         self._pipe_sa = None
 
     def shutdown(self) -> None:
-        self._stop.set()
+        with self._pipe_cond:  # after this no new pipe user starts
+            self._stop.set()
         if self._win32_api is not None:
-            if _wp.is_valid_handle(self._pipe_event):
-                self._win32_api.set_event(self._pipe_event)
-            self._cleanup_pipe_resources()
+            if _wp.is_valid_handle(self._pipe_stop_event):
+                self._win32_api.set_event(self._pipe_stop_event)
+            with self._pipe_cond:
+                if self._pipe_cond.wait_for(lambda: self._pipe_users == 0, timeout=2.0):
+                    self._cleanup_pipe_resources()
+                else:  # a busy thread may still use the handles
+                    self._pipe_cleanup_left = True
         if self._server is not None:
             try:
                 self._server.close()

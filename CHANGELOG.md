@@ -33,7 +33,7 @@ opening it for writing is denied.
   POSIX-only `XDG_RUNTIME_DIR` fallback in `exec_channel.py`. Updated `README.md`,
   `docs/quickstart.md`, `docs/contributing.md`, `docs/skills.md`, and `docs/reference.md`
   with Windows PowerShell install instructions, verification evidence, and supported limits.
-- Support `agr exec`, `agr send`, `agr interrupt`, and `--resume` on native Windows using `process_launch.launch_process`, Win32 pipe readiness (`PeekNamedPipe`), and a private owner-verified Named Pipe control endpoint.
+- Support `agr exec`, `agr send`, `agr interrupt`, and `--resume` on native Windows using `process_launch.launch_process`, Win32 pipe readiness (`PeekNamedPipe`), and a private owner-verified Named Pipe control endpoint. The first failed session save warns immediately and only once; three event-driven retries spaced by 1, 5 and 30 seconds and a final EOF attempt can recover it. State-file replacement and removal tolerate WinError 5 or 32 with a shared 985 ms retry-sleep allowance per lock hold; ordinary work and nested-lock waits do not spend it. The original error survives even if immediate temporary-file cleanup also fails (#457).
 - **Windows native-agent trackers and session hook handling (#443).**
   `AgyNativeTracker`, `ClaudeNativeTracker`, and `CodexNativeTracker` now run
   read-only on native Windows without POSIX `dir_fd`/`O_DIRECTORY`/`O_NOFOLLOW`,
@@ -71,7 +71,8 @@ opening it for writing is denied.
   `WaitForSingleObject`/`GetExitCodeProcess`, `CreateToolhelp32Snapshot`,
   `QueryFullProcessImageNameW`, `NtQueryInformationProcess`, and bias-adjusted kernel
   `BootTime`), preserving the `{pid, start_token, boot_id}` schema and Linux/macOS
-  behavior. Ancestry walks enforce monotonic parent creation times to reject recycled
+  behavior (including entry-scoped executable normalization, corrected in #455).
+  Ancestry walks enforce monotonic parent creation times to reject recycled
   parent PIDs, handle Windows executables/shims/shells (`cmd.exe /c`, `pwsh.exe`,
   `.exe`/`.cmd`/`.bat`/`.ps1`, `node.exe ...\codex.js`), fail closed on exited or
   inaccessible processes, and run real native Win32 tests in the `windows-latest`
