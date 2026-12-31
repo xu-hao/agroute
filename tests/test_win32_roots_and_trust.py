@@ -391,24 +391,35 @@ def test_atomic_write_private_hardens_dacl_and_retries_reader_conflicts(tmp_path
     ("win32", fb.ERROR_ACCESS_DENIED), ("win32", fb.ERROR_SHARING_VIOLATION),
     ("win32", 123), ("linux", fb.ERROR_ACCESS_DENIED),
 ])
-def test_atomic_write_persistent_refusal_preserves_original_error(tmp_path, monkeypatch, platform, winerror):
+@pytest.mark.parametrize("operation", ["atomic", "replace", "unlink"])
+def test_state_mutation_persistent_refusal_preserves_original_error(tmp_path, monkeypatch, platform, winerror, operation):
     from agroute import files
 
     monkeypatch.setattr(fb, "_PLATFORM_OVERRIDE", platform)
     errors, delays = [], []
 
-    def refused(*args):
+    def refused(*args, **kwargs):
         error = PermissionError(errno.EACCES, "replacement refused")
         error.winerror = winerror
         errors.append(error)
         raise error
 
-    monkeypatch.setattr(os, "replace", refused)
+    if operation == "unlink":
+        monkeypatch.setattr(Path, "unlink", refused)
+    else:
+        monkeypatch.setattr(os, "replace", refused)
     monkeypatch.setattr(files.time, "sleep", delays.append)
-    target = tmp_path / "state.json"
+    store = tmp_path / "atomic-store"
+    store.mkdir()
+    target = store / "state.json"
     target.write_bytes(b"original")
     with pytest.raises(PermissionError) as caught:
-        atomic_write(target, b"replacement")
+        if operation == "atomic":
+            atomic_write(target, b"replacement")
+        elif operation == "replace":
+            files.replace_file(store / "prepared", target)
+        else:
+            files.unlink_file(target)
     assert caught.value is errors[0]
     if platform == "win32" and winerror in (5, 32):
         assert len(errors) > 1
@@ -416,13 +427,15 @@ def test_atomic_write_persistent_refusal_preserves_original_error(tmp_path, monk
     else:
         assert len(errors) == 1 and delays == []
     assert target.read_bytes() == b"original"
-    assert list(tmp_path.iterdir()) == [target]
+    assert list(store.iterdir()) == [target]
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="requires real Windows file sharing")
 @pytest.mark.parametrize("release_after", [0.2, None])
-def test_native_atomic_write_waits_for_reader_without_share_delete(tmp_path, release_after):
+@pytest.mark.parametrize("operation", ["atomic", "replace", "unlink"])
+def test_native_state_mutation_waits_for_reader_without_share_delete(tmp_path, release_after, operation):
     from ctypes import wintypes
+    from agroute import files
 
     kernel = ctypes.WinDLL("kernel32", use_last_error=True)
     kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
@@ -447,16 +460,28 @@ def test_native_atomic_write_waits_for_reader_without_share_delete(tmp_path, rel
             release = threading.Timer(release_after, kernel.CloseHandle, args=(handle,))
             release.start()
         started = time.monotonic()
+        def mutate():
+            if operation == "atomic":
+                atomic_write(target, b"replacement")
+            elif operation == "replace":
+                probe.write_bytes(b"replacement")
+                files.replace_file(probe, target)
+            else:
+                files.unlink_file(target)
+
         if release_after is None:
             with pytest.raises(PermissionError) as refused:
-                atomic_write(target, b"replacement")
-            assert refused.value.winerror == blocked.value.winerror
+                mutate()
+            assert refused.value.winerror in (fb.ERROR_ACCESS_DENIED, fb.ERROR_SHARING_VIOLATION)
             assert 0.9 <= time.monotonic() - started < 2.0
             assert target.read_bytes() == b"original"
         else:
-            atomic_write(target, b"replacement")
+            mutate()
             assert time.monotonic() - started < 2.0
-            assert target.read_bytes() == b"replacement"
+            if operation == "unlink":
+                assert not target.exists()
+            else:
+                assert target.read_bytes() == b"replacement"
     finally:
         if release is None:
             kernel.CloseHandle(handle)

@@ -19,7 +19,7 @@
   POSIX-only `XDG_RUNTIME_DIR` fallback in `exec_channel.py`. Updated `README.md`,
   `docs/quickstart.md`, `docs/contributing.md`, `docs/skills.md`, and `docs/reference.md`
   with Windows PowerShell install instructions, verification evidence, and supported limits.
-- Support `agr exec`, `agr send`, `agr interrupt`, and `--resume` on native Windows using `process_launch.launch_process`, Win32 pipe readiness (`PeekNamedPipe`), and a private owner-verified Named Pipe control endpoint.
+- Support `agr exec`, `agr send`, `agr interrupt`, and `--resume` on native Windows using `process_launch.launch_process`, Win32 pipe readiness (`PeekNamedPipe`), and a private owner-verified Named Pipe control endpoint. Session-record writes that temporarily fail are retried on later worker events and at end of output; state-file replacement and removal tolerate Windows reader conflicts (WinError 5 or 32) with a bounded 985 ms wait before raising the original error (#457).
 - **Windows native-agent trackers and session hook handling (#443).**
   `AgyNativeTracker`, `ClaudeNativeTracker`, and `CodexNativeTracker` now run
   read-only on native Windows without POSIX `dir_fd`/`O_DIRECTORY`/`O_NOFOLLOW`,

@@ -30,7 +30,7 @@ To preserve identical CLI contracts (`agr exec`, `agr send`, `agr interrupt`, `-
 
 1. **Two live supervisors**: The second `ExecSupervisor.bind_socket()` pings the first over `\\.\pipe\agroute-...` (or hits `ERROR_ACCESS_DENIED = 5` on `FILE_FLAG_FIRST_PIPE_INSTANCE`) and raises `AgRouteError("exec: this route already has a live agr exec")`.
 2. **Unverified endpoint**: A client connects to a pipe owned by another SID; `verify_pipe_owner` returns `False`, `CloseHandle` runs, and `0` bytes are written.
-3. **Send during and after a turn**: During a turn, `control_request` delivers `{"op": "send", "message": ...}` over the Named Pipe; after the turn closes, `deliver()` spawns a detached `--resume` `agr exec` and waits for `ping` readiness.
+3. **Send during and after a turn**: During a turn, `control_request` delivers `{"op": "send", "message": ...}` over the Named Pipe; after the turn closes, `deliver()` requires a persisted session ID before spawning a detached `--resume` `agr exec` and waiting for `ping` readiness. A failed session-record write leaves the session pending, so later worker events and the end of output retry it instead of treating it as saved. If every write fails, the worker continues with a storage warning and resume can remain unavailable. `test_exec_retries_a_session_record_that_temporarily_cannot_be_written` verifies a failed first write followed by a successful second attempt, including when only one event arrives.
 
 ## When Inactive and Honest Limits
 

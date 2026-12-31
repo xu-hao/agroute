@@ -1129,17 +1129,22 @@ class ExecSupervisor:
                     out = self.channel.handle_line(raw)
                 except AgRouteError:
                     out = raw
-                session = self.channel.session_id
                 if self.channel.can_close():
                     self._close_input()
             if out:
                 self._write_output(out)
-            if session and session != self._known_session and self.on_session is not None:
-                self._known_session = session
-                self.on_session(session)
+            self._record_session()
+        self._record_session()  # Last chance when the final event's write failed.
         self.channel.on_eof()
         with self.channel.cond:
             self._close_input()
+
+    def _record_session(self) -> None:
+        session = self.channel.session_id
+        if session and session != self._known_session and self.on_session is not None:
+            # A temporary store failure leaves the session pending until an event or EOF.
+            if self.on_session(session) is not False:
+                self._known_session = session
 
     def _tick_loop(self) -> None:
         # Close conditions with a deadline (Claude's follow-up grace) need a check without new output.

@@ -15,6 +15,7 @@ import threading
 import time
 
 from .file_boundary import (
+    ERROR_ACCESS_DENIED,
     ERROR_SHARING_VIOLATION,
     can_read_file,
     can_traverse_dir,
@@ -222,7 +223,35 @@ def append_jsonl(path, item):
         os.fsync(handle.fileno())
 
 
-_WIN32_REPLACE_RETRY_DELAYS = (0.005, 0.01, 0.02, 0.05)
+_WIN32_MUTATION_RETRY_DELAYS = (0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.3)
+
+
+def _retry_file_mutation(operation, *args, **kwargs):
+    """Wait at most 985 ms for Windows readers; preserve the first refusal on exhaustion."""
+    delays = iter(_WIN32_MUTATION_RETRY_DELAYS if is_windows() else ())
+    first_error = None
+    while True:
+        try:
+            return operation(*args, **kwargs)
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION):
+                raise
+            if first_error is None:
+                first_error = exc
+            delay = next(delays, None)
+            if delay is None:
+                raise first_error
+            time.sleep(delay)
+
+
+def replace_file(source, destination):
+    """Replace a state file, allowing a bounded wait for Windows reader handles."""
+    return _retry_file_mutation(os.replace, source, destination)
+
+
+def unlink_file(path, *, missing_ok=False):
+    """Remove a state file with the same bounded Windows reader tolerance."""
+    return _retry_file_mutation(Path(path).unlink, missing_ok=missing_ok)
 
 
 def atomic_write(path, data, *, durable=True, private=False):
@@ -243,24 +272,10 @@ def atomic_write(path, data, *, durable=True, private=False):
                 os.fsync(handle.fileno())
         if private:
             harden_private_file(name)
-        retries = _WIN32_REPLACE_RETRY_DELAYS if is_windows() else ()
-        attempt = 0
-        while True:
-            try:
-                os.replace(name, path)
-                break
-            except PermissionError as exc:
-                if (
-                    attempt < len(retries)
-                    and getattr(exc, "winerror", None) == ERROR_SHARING_VIOLATION
-                ):
-                    time.sleep(retries[attempt])
-                    attempt += 1
-                    continue
-                raise
+        replace_file(name, path)
     finally:
         if name and os.path.exists(name):
             try:
-                os.unlink(name)
+                unlink_file(name)
             except FileNotFoundError:
                 pass

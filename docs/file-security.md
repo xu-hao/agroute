@@ -99,9 +99,15 @@ POSIX permission bits are not meaningful for NTFS ACLs, so on Windows
 - `SetNamedSecurityInfoW` is skipped on filesystems that do not support NTFS
   ACLs (such as FAT32, which returns `ERROR_INVALID_FUNCTION` or
   `ERROR_NOT_SUPPORTED`).
-- On Windows, `atomic_write` retries `os.replace` briefly only on
-  `ERROR_SHARING_VIOLATION` (`32`), never on `ERROR_ACCESS_DENIED` (`5`), so
-  permanent permission failures still fail immediately.
+- On Windows, state-file replacement and removal retry both `ERROR_ACCESS_DENIED`
+  (`5`) and `ERROR_SHARING_VIOLATION` (`32`): a reader opened without
+  `FILE_SHARE_DELETE` can cause either refusal. The eight waits total `985 ms`
+  (`5 + 10 + 20 + 50 + 100 + 200 + 300 + 300`); filesystem calls add their own
+  latency. A lasting refusal raises the original error after this bounded wait.
+  Other errors and POSIX mutations are not retried. Real reader-handle tests in
+  `tests/test_win32_roots_and_trust.py` verify both a `200 ms` reader and a
+  reader that stays open through exhaustion; injected failures verify the wait
+  budget and preservation of the original error.
 - On filesystems where `st_ino` and `nFileIndex` are both zero (such as FAT32),
   post-open identity verification still enforces `FILE_TYPE_DISK`, non-directory,
   and non-reparse attributes, but cannot distinguish two distinct files swapped
