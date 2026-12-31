@@ -2981,9 +2981,14 @@ without a route token cannot be filtered without guessing by session and timesta
 only records linked by `route_id` are filtered.
 
 **Stop reconciliation.** `agr hook stop` (a `block` on Claude Code and Codex when
-`stop_hook_active` is false, a `continue` on Antigravity when idle) lists the coordinator's open
-routes, at most eight with a count of the rest. Each entry says whether its launch is linked
-(`launch linked`, or `no linked launch`), and gives a `finished` command to record the outcome in the owning project.
+`stop_hook_active` is false, a `continue` on Antigravity when idle) lists unsettled routes
+whose workers are no longer running or whose liveness is unknown. It skips a worker only
+when a live process matches the recorded PID and start time. A missing identity, a recycled
+PID, a model-reported launch, or a probe that fails or exceeds the hook's wait budget leaves
+the route eligible for the reminder. The header and overflow count cover only eligible
+routes, with at most eight shown. An empty list produces the usual empty hook response.
+Each entry identifies an `agr exec` worker or the native launch link status
+and gives a `finished` command to record the outcome in the owning project.
 For a receipt-matched route, fill in `howhard observe DECISION_ID <clean|loud|silent|interrupted>
 --id <EXECUTION_ID> --json`. Host-affinity overrides, continuations and a Claude route whose
 {ref}`launch reported another version <claude-native-subagents>` use the actual

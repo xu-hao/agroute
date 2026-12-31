@@ -2523,6 +2523,7 @@ class _Correlation:
         summaries: _Summaries,
         *,
         alive=None,
+        check_worker=None,
         detail: bool = True,
         seen: frozenset = frozenset(),
         agent_ends: dict | None = None,
@@ -2531,6 +2532,7 @@ class _Correlation:
         self.records, self.hh_root, self.journal = records, hh_root, journal
         self.summaries, self.detail = summaries, detail
         self.alive = is_process_alive if alive is None else alive
+        self.check_worker = self.alive if check_worker is None else check_worker
         self.seen = seen  # agents the runtime scan reports as running
         self.agent_ends, self.agent_starts, self.agent_links = agent_ends or ({}, {}, {})  # see `_agent_ends`
         self.stopped: set[tuple[str, str]] = set()  # agents a start record alone no longer shows as running
@@ -2594,7 +2596,7 @@ def _plan_routes(c: _Correlation, plans: list[dict]) -> list[dict]:
         owner_alive = alive(owner_proc) if owner_proc is not None else None
         worker_proc = worker_by_route.get(route_id)
         worker_proc = deepcopy(worker_proc) if isinstance(worker_proc, dict) else None
-        worker_alive = alive(worker_proc) if worker_proc is not None else None
+        worker_alive = c.check_worker(worker_proc) if worker_proc is not None else None
         if worker_alive and route_id in ended_by_route and not worker_proc.get("start_token"):
             worker_alive = False  # the end stands: without a start token, another process may have the pid now
         worker_name = worker_name_by_route.get(route_id) or rec.get("_inv_worker_name")
@@ -4360,6 +4362,7 @@ def load_hook_routes(
     need_observations: bool = True,
     run_trackers: bool = True,
     skip_trackers_unless_ended: bool = False,
+    check_worker=None,
 ) -> list[dict]:
     """Load only matching planned routes from `state_root` via `route_index`, skipping unrelated history."""
     db_path = state_root / DATABASE
@@ -4371,6 +4374,10 @@ def load_hook_routes(
     def alive(process: dict) -> bool:
         key = ("alive", process.get("pid"), process.get("boot_id"), process.get("start_token"))
         return reads.once(key, lambda: is_process_alive(process))
+
+    def worker_alive(process: dict) -> bool | None:
+        key = ("worker_alive", process.get("pid"), process.get("boot_id"), process.get("start_token"))
+        return reads.once(key, lambda: check_worker(process))
 
     hh_root = _resolve_howhard_root(capture_root, state_root)
     journal = _observation_root(capture_root, hh_root)
@@ -4467,6 +4474,7 @@ def load_hook_routes(
     c = _Correlation(
         capture_root, state_root, repository_id, records, agent_states, hh_root, journal,
         obs_by_decision, observations_by_id, _NullSummaries(), alive=alive, detail=detail,
+        check_worker=worker_alive if check_worker is not None else None,
         # as a list read, so that a hook does not decide differently than agr list
         seen=_running_agents(scanned_events), agent_ends=_agent_ends(records.raw),
     )

@@ -10,13 +10,14 @@ import os
 from pathlib import Path
 import re
 import shlex
+from threading import Thread
 
 from .adapters import get_adapter
 from .config import load_config
 from .file_boundary import canonical_path_key, is_windows, paths_equal
-from .liveness import discover_live_cli_worker_process, discover_owner_process, is_process_alive
+from .liveness import capture_process_identity, discover_live_cli_worker_process, discover_owner_process, is_process_alive
 from .native_claude import agent_event as claude_agent_event, route_token as claude_route_token
-from .files import waiting_at_most
+from .files import allowed_wait, waiting_at_most
 from .route_store import RouteStoreError, append_route_records, indexed_store, read_events, writable_store
 from .route_token import route_tokens_in
 from .routes import (
@@ -166,7 +167,33 @@ def _is_unsettled_route(route: dict) -> bool:
     return rs in ("routed", "review") or (rs == "done" and route.get("outcome") is None)
 
 
-def _open_routes_for_session(config, payload: dict, session_id: str) -> list[tuple[Path, Path, dict]]:
+def _open_routes_for_session(
+    config, payload: dict, session_id: str, *, for_stop: bool = False,
+) -> list[tuple[Path, Path, dict]]:
+    def check_worker(worker: dict) -> bool | None:
+        token = worker.get("start_token")
+        if not token or allowed_wait(4.0) <= 0:
+            return None
+
+        # The process backend can wait on ps or an OS query. Share the hook deadline.
+        live = None
+
+        def probe() -> None:
+            nonlocal live
+            with suppress(Exception):
+                live = capture_process_identity(worker["pid"])
+
+        thread = Thread(target=probe, daemon=True)
+        try:
+            thread.start()
+        except RuntimeError:
+            return None
+        thread.join(allowed_wait(4.0))
+        if thread.is_alive() or allowed_wait(4.0) <= 0 or not live or not live.get("start_token"):
+            return None
+        boot = worker.get("boot_id")
+        return token == live["start_token"] and (not boot or not live.get("boot_id") or boot == live["boot_id"])
+
     matched: list[tuple[Path, Path, dict]] = []
     for repo in _candidate_repositories(config, payload):
         cr = Path(repo["capture_root"])
@@ -181,9 +208,10 @@ def _open_routes_for_session(config, payload: dict, session_id: str) -> list[tup
             need_observations=True,
             run_trackers=True,
             skip_trackers_unless_ended=False,
+            check_worker=check_worker if for_stop else None,
         )
         for r in routes:
-            if not _is_unsettled_route(r):
+            if not _is_unsettled_route(r) or (for_stop and r.get("worker_alive") is True):
                 continue
             sess = r.get("owner_session")
             if isinstance(sess, dict) and sess.get("session_id") == session_id:
@@ -208,8 +236,8 @@ class LaunchLink:
     capture_root: Path | None = None
 
 
-def _linked_route_ids_for(state_root: Path, route_ids) -> set[str]:
-    """Subset of `route_ids` that already have a launch linked: an agent event, bound subagent, or worker name."""
+def _linked_route_ids_for(state_root: Path, route_ids, *, exec_routes: set[str] | None = None) -> set[str]:
+    """Find linked native launches and optionally collect separately recorded exec workers."""
     wanted = sorted({rid for rid in route_ids if isinstance(rid, str) and rid})
     if not wanted:
         return set()
@@ -231,8 +259,11 @@ def _linked_route_ids_for(state_root: Path, route_ids) -> set[str]:
         if attach_seqs:
             for rec in read_events(db, attach_seqs).values():
                 rid = rec.get("route_id")
-                if isinstance(rid, str) and rid and (rec.get("subagent_id") or rec.get("worker_name")):
-                    linked.add(rid)
+                if isinstance(rid, str) and rid:
+                    if rec.get("subagent_id") or rec.get("worker_name"):
+                        linked.add(rid)
+                    if exec_routes is not None and rec.get("recorded_by") == "exec" and rec.get("worker_process"):
+                        exec_routes.add(rid)
     return linked
 
 
@@ -1623,11 +1654,12 @@ def _stop_reminder(open_items: list[tuple[Path, Path, dict]], *, closing: str) -
     shown = open_items[:_REMINDER_MAX_ROUTES]
     ids_by_root: dict[Path, list[str]] = {}
     for _, sr, route in shown:
-        if route.get("execution_mode") == "native":
-            ids_by_root.setdefault(sr, []).append(route["route_id"])
-    linked_by_root: dict[Path, set[str]] = {
-        sr: _linked_route_ids_for(sr, rids) for sr, rids in ids_by_root.items()
-    }
+        ids_by_root.setdefault(sr, []).append(route["route_id"])
+    linked_by_root: dict[Path, set[str]] = {}
+    exec_by_root: dict[Path, set[str]] = {}
+    for sr, rids in ids_by_root.items():
+        exec_by_root[sr] = set()
+        linked_by_root[sr] = _linked_route_ids_for(sr, rids, exec_routes=exec_by_root[sr])
     lines = [
         f"{len(open_items)} agroute route(s) from this conversation have no howhard observation or "
         f"agr close yet. Whether these agents finished rests on what you report, so record the howhard outcome "
@@ -1637,16 +1669,17 @@ def _stop_reminder(open_items: list[tuple[Path, Path, dict]], *, closing: str) -
     windows_shell = is_windows()
     for cr, sr, route in shown:
         rid = route["route_id"]
-        if route.get("execution_mode") == "native":
-            if rid in linked_by_root.get(sr, ()) or route.get("subagent_id") or route.get("agent_id"):
-                state = "launch linked"
-            else:
-                state = (
-                    f"no linked launch (never launched; launched in the background, which is not "
-                    f"linked; or the launch call did not end with `agroute-route: {rid}`)"
-                )
-        else:
+        ran_exec = rid in exec_by_root.get(sr, ())
+        abandoned = "abandoned" if ran_exec else "abandoned or never launched"
+        if ran_exec or route.get("execution_mode") != "native":
             state = "wrapped agr exec worker"
+        elif rid in linked_by_root.get(sr, ()) or route.get("subagent_id") or route.get("agent_id"):
+            state = "launch linked"
+        else:
+            state = (
+                f"no linked launch (never launched; launched in the background, which is not "
+                f"linked; or the launch call did not end with `agroute-route: {rid}`)"
+            )
         if route.get("model_mismatch"):
             state += f"; launched as {route['actual_model']}, not the planned model, so record raw native feedback"
         lines.append(f"- {rid} ({route.get('target_agent')}/{route.get('model')}, {route.get('execution_mode')}): {state}")
@@ -1657,13 +1690,13 @@ def _stop_reminder(open_items: list[tuple[Path, Path, dict]], *, closing: str) -
                 f"    finished: Push-Location -LiteralPath {owner} -ErrorAction Stop; try {{ {_finished_command(route, cr, sr)} }} finally {{ Pop-Location }}"
             )
             lines.append(
-                f"    abandoned or never launched: Push-Location -LiteralPath {owner} -ErrorAction Stop; try {{ {cancel} }} finally {{ Pop-Location }}"
+                f"    {abandoned}: Push-Location -LiteralPath {owner} -ErrorAction Stop; try {{ {cancel} }} finally {{ Pop-Location }}"
             )
         else:
             owner = shell_quote(str(cr))
             cancel = shlex.join(["agr", "close", rid, "--status", "cancelled", "--state-dir"]) + " " + shell_quote(str(sr))
             lines.append(f"    finished: (cd {owner} && {_finished_command(route, cr, sr)})")
-            lines.append(f"    abandoned or never launched: (cd {owner} && {cancel})")
+            lines.append(f"    {abandoned}: (cd {owner} && {cancel})")
     if len(open_items) > _REMINDER_MAX_ROUTES:
         lines.append(
             f"- ...and {len(open_items) - _REMINDER_MAX_ROUTES} more open route(s); "
@@ -1693,7 +1726,7 @@ def _handle_stop(config, host: str, payload: dict) -> dict:
         cont_active = bool(payload.get("continuationActive", False)) or _nonneg_int(payload.get("executionNum")) > 0
         if term_reason != "NO_TOOL_CALL" or cont_active:
             return {}
-        open_items = _open_routes_for_session(config, payload, sid)
+        open_items = _open_routes_for_session(config, payload, sid, for_stop=True)
         if not open_items:
             return {}
         return {
@@ -1709,7 +1742,7 @@ def _handle_stop(config, host: str, payload: dict) -> dict:
 
     if bool(payload.get("stop_hook_active", False)):
         return {}
-    open_items = _open_routes_for_session(config, payload, sid)
+    open_items = _open_routes_for_session(config, payload, sid, for_stop=True)
     if not open_items:
         return {}
     return {
