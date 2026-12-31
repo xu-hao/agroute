@@ -883,7 +883,18 @@ def _win32_control_request(
     timeout: float,
     api: _wp.Win32PipeApi,
 ) -> dict | None:
+    """One request on a control pipe. `timeout` covers the busy wait for an instance, and then the whole
+    exchange (the request and the answer) with one deadline. A busy name proves a live `agr exec`, so
+    when the wait for an instance is over the caller gets the timeout error, not `None`. An answer that
+    is already in the pipe when the deadline passes is still taken."""
     deadline = time.monotonic() + max(0.0, timeout)
+
+    def left_ms() -> int:
+        return max(0, int((deadline - time.monotonic()) * 1000))
+
+    def timed_out() -> AgRouteError:
+        return AgRouteError("agr exec did not answer: timed out")  # the words of the Linux socket timeout
+
     handle = _wp.INVALID_HANDLE_VALUE
     while True:
         handle, err = api.create_file(
@@ -891,17 +902,17 @@ def _win32_control_request(
             _wp.GENERIC_READ | _wp.GENERIC_WRITE,
             0,
             _wp.OPEN_EXISTING,
-            _wp.FILE_ATTRIBUTE_NORMAL | _wp.SECURITY_SQOS_PRESENT | _wp.SECURITY_IDENTIFICATION,
+            _wp.FILE_ATTRIBUTE_NORMAL | _wp.FILE_FLAG_OVERLAPPED | _wp.SECURITY_SQOS_PRESENT | _wp.SECURITY_IDENTIFICATION,
         )
         if _wp.is_valid_handle(handle):
             break
         if err == _wp.ERROR_PIPE_BUSY:
-            remaining_ms = int(max(1.0, (deadline - time.monotonic()) * 1000.0))
-            if time.monotonic() >= deadline:
-                return None
-            api.wait_named_pipe(pipe_name, min(remaining_ms, 500))
+            if left_ms() == 0:
+                raise timed_out()
+            api.wait_named_pipe(pipe_name, min(max(1, left_ms()), 500))
             continue
         return None
+
     try:
         try:
             expected_sid = api.current_user_sid()
@@ -912,18 +923,28 @@ def _win32_control_request(
         payload = json.dumps({"format": CONTROL_FORMAT, **request}).encode("utf-8") + b"\n"
         offset = 0
         while offset < len(payload):
-            written, err = api.write_file(handle, payload[offset:])
+            if left_ms() == 0:
+                raise timed_out()
+            written, err = _wp.write_overlapped(api, handle, payload[offset:], timeout_ms=left_ms())
+            if err == _wp.ERROR_OPERATION_ABORTED:  # only the cancel of our own deadline ends this wait
+                raise timed_out()
             if written <= 0:
                 raise AgRouteError(f"agr exec did not answer: win32 error {err}")
             offset += written
         data = b""
         while not data.endswith(b"\n") and len(data) < _MAX_REQUEST_BYTES:
-            chunk, err = api.read_file(handle, 65536)
-            if not chunk:
-                if err not in (0, _wp.ERROR_BROKEN_PIPE, _wp.ERROR_NO_DATA):
-                    raise AgRouteError(f"agr exec did not answer: win32 error {err}")
-                break
-            data += chunk
+            # With no time left the read still takes what is already in the pipe (a zero wait).
+            chunk, err = _wp.read_overlapped(api, handle, 65536, timeout_ms=left_ms())
+            if chunk:
+                data += chunk
+                continue
+            if err == _wp.ERROR_OPERATION_ABORTED:  # our own deadline cancelled the read with nothing read
+                raise timed_out()
+            if err not in (0, _wp.ERROR_BROKEN_PIPE, _wp.ERROR_NO_DATA):
+                raise AgRouteError(f"agr exec did not answer: win32 error {err}")
+            break  # the server closed the pipe: a reply that is cut short ends below
+        if not data:
+            raise AgRouteError("agr exec did not answer: the pipe closed before any reply")
     finally:
         api.close_handle(handle)
     try:
@@ -1069,9 +1090,13 @@ class ExecSupervisor:
             return
         if self._win32_api is not None:
             api = self._win32_api
-            if control_request(
-                self.socket_path, {"op": "ping"}, timeout=2.0, is_win32=True, win32_api=api
-            ) is not None:
+            try:
+                live = control_request(
+                    self.socket_path, {"op": "ping"}, timeout=2.0, is_win32=True, win32_api=api
+                ) is not None
+            except AgRouteError:  # a busy or silent name is held by a live exec that did not answer in time
+                live = True
+            if live:
                 raise AgRouteError("exec: this route already has a live agr exec")
             sid = api.current_user_sid()
             sa, cleanup = api.private_security_attributes(sid)
@@ -1243,7 +1268,12 @@ class ExecSupervisor:
             # can finish, so that the pipe's name always exists.
             self._pipe_handle = _wp.INVALID_HANDLE_VALUE
             self._open_pipe_listener()
-            threading.Thread(target=self._handle_pipe_conn, args=(handle,), daemon=True).start()
+            try:
+                threading.Thread(target=self._handle_pipe_conn, args=(handle,), daemon=True).start()
+            except RuntimeError:  # no thread for the client: close its pipe and keep serving the others
+                self._release_pipe_instance(handle)
+                self._remove_pipe_user()
+                api.wait_for_any([self._pipe_stop_event], _PIPE_RETRY_MS)
 
     def _handle_pipe_conn(self, handle: int) -> None:
         try:
@@ -1256,9 +1286,13 @@ class ExecSupervisor:
         api = self._win32_api
         assert api is not None
         data = b""
+        request_deadline = time.monotonic() + _PIPE_CLIENT_TIMEOUT_S  # for the whole request, however it arrives
         while not data.endswith(b"\n") and len(data) < _MAX_REQUEST_BYTES:
+            left_ms = int(max(0.0, request_deadline - time.monotonic()) * 1000)
+            if left_ms == 0:
+                break
             chunk, _ = _wp.read_overlapped(
-                api, handle, 65536, timeout_ms=int(_PIPE_CLIENT_TIMEOUT_S * 1000), stop_event=self._pipe_stop_event
+                api, handle, 65536, timeout_ms=left_ms, stop_event=self._pipe_stop_event
             )
             if not chunk:
                 if self._stop.is_set():
@@ -1266,6 +1300,8 @@ class ExecSupervisor:
                 break
             data += chunk
         try:
+            if not data.endswith(b"\n"):  # cut short by the limit: complete JSON without its newline is not a request
+                raise ValueError("the request has no final newline")
             reply = self._dispatch(json.loads(data))
         except (OSError, ValueError) as exc:
             reply = {"ok": False, "error": f"bad control request: {exc}"}
@@ -1572,18 +1608,32 @@ def deliver(config, target: dict, op: str, message: str | None, *, exec_command:
         child.stdin.write(message.encode("utf-8"))
         child.stdin.close()
         start_deadline = time.monotonic() + wait_s
+        ping_error: AgRouteError | None = None  # the last ping of the new exec, when that ping raised
         while time.monotonic() < start_deadline:
             fresh = load_channel_meta(state_root, route_id) or {}
             process = fresh.get("exec_process")
-            if isinstance(process, dict) and process.get("pid") == child.pid and control_request(
-                    socket_path, {"op": "ping"}, timeout=2.0) is not None:
-                break
+            if isinstance(process, dict) and process.get("pid") == child.pid:
+                try:
+                    reply_to_ping = control_request(socket_path, {"op": "ping"}, timeout=2.0)
+                    ping_error = None  # an earlier error of a slow start does not outlive a later answer
+                    if reply_to_ping is not None:
+                        break
+                except AgRouteError as exc:
+                    if _wp.active_win32_pipe_api() is None:
+                        raise  # on Linux this stays as it was
+                    ping_error = exc  # on Windows a busy or silent pipe may still come ready: keep waiting
             if child.poll() is not None:
                 break
             time.sleep(0.05)
         if child.poll() is not None and child.returncode != 0:
             # The worker can write to this log too, so no line of it is known to be from `agr exec`.
             raise AgRouteError(f"send: resumed agr exec exited with code {child.returncode}; see {error_log}")
+        if ping_error is not None and child.poll() is None:
+            raise AgRouteError(
+                f"send: the message was written to a newly started agr exec of route '{route_id}', which did not "
+                f"answer in time (last ping: {ping_error}); delivery is not confirmed; "
+                f"look at `agr show {route_id}` before sending again"
+            )
     return {"route_id": route_id, "action": "send", "mode": "resumed", "host": meta.get("host"),
             "session_id": meta.get("session_id"), "exec_pid": child.pid}
 

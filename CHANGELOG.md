@@ -2,6 +2,27 @@
 
 ## Unreleased
 
+## 0.21.0 — 2026-12-31
+
+Press `c` in `agr tui` to graph saved credit readings and compare priced intervals.
+Native Windows support covers PowerShell installation, routing, CLI workers, and session
+hooks without WSL. It requires `howhard` 7.4.0 or later. Provider liveness stays unknown
+where Windows lock and handle evidence is unavailable, and non-npm `.cmd` and `.bat`
+shims restrict some arguments. See the [Windows support limits](https://agroute.readthedocs.io/en/latest/reference.html#supported-limits-on-native-windows).
+
+On Linux, 0.20.0 and 0.21.0 can alternate or run concurrently against the same
+state without a format migration. Both versions use the same file locks and Unix
+socket protocol. These details differ in 0.21.0 on Linux and macOS:
+
+- An empty `AGROUTE_STATE_DIR` is treated as unset.
+- An established project reuses its identity lock read-only if opening it for writing is
+  denied. If that lock does not exist and cannot be created, it uses `project.lock` in the
+  state directory, as it already did for a read-only Git directory.
+- `agr exec` tries again to save the worker's session after a failed save, up to three times
+  while output arrives and once at its end.
+- If a state file cannot be written and the removal of the temporary file fails too, the
+  first error is reported.
+
 - **End-to-end native Windows packaging, PowerShell workflow verification, and documentation (#444).**
   Added the `Operating System :: Microsoft :: Windows` classifier to `pyproject.toml`, made
   `scripts/verify-wheel.py` portable on native Windows (`Scripts\python.exe` /
@@ -14,12 +35,12 @@
   exercise the installed `agr.exe` wheel end-to-end in isolated state across `agr usage`,
   `candidates`, `plan`, `exec`, `send` (live Win32 Named Pipe and detached `--resume`),
   `close` (with supported `howhard` observation receipts), `list`, `show`, and all session
-  hooks on `windows-latest` alongside Sphinx `-W` builds. Fixed Windows `.exe`/`.cmd`/`.bat`
-  adapter recognition and `SIGINT`/Job Object handle cleanup in `routes.py` and guarded
-  POSIX-only `XDG_RUNTIME_DIR` fallback in `exec_channel.py`. Updated `README.md`,
+  hooks on `windows-latest` alongside Sphinx `-W` builds. Windows `.exe`/`.cmd`/`.bat`
+  adapter recognition and Job Object handle cleanup in `routes.py`, with the POSIX-only
+  `XDG_RUNTIME_DIR` fallback in `exec_channel.py` kept off Windows. Updated `README.md`,
   `docs/quickstart.md`, `docs/contributing.md`, `docs/skills.md`, and `docs/reference.md`
   with Windows PowerShell install instructions, verification evidence, and supported limits.
-- Support `agr exec`, `agr send`, `agr interrupt`, and `--resume` on native Windows using `process_launch.launch_process`, Win32 pipe readiness (`PeekNamedPipe`), and a private owner-verified Named Pipe control endpoint. The first failed session save warns immediately and only once; three event-driven retries spaced by 1, 5 and 30 seconds and a final EOF attempt can recover it. State-file replacement and removal tolerate WinError 5 or 32 with a shared 985 ms retry-sleep allowance per lock hold; ordinary work and nested-lock waits do not spend it. The original error survives even if immediate temporary-file cleanup also fails (#457).
+- Support `agr exec`, `agr send`, `agr interrupt`, and `--resume` on native Windows using `process_launch.launch_process`, Win32 pipe readiness (`PeekNamedPipe`), and a private owner-verified Named Pipe control endpoint. The first failed session save warns immediately and only once; three event-driven retries spaced by 1, 5 and 30 seconds and a final EOF attempt can recover it. State-file replacement and removal tolerate WinError 5 or 32 with a shared 985 ms retry-sleep allowance per lock hold; ordinary work and nested-lock waits do not spend it. The original error survives even if immediate temporary-file cleanup also fails (#457). A busy control name is reported as a timeout rather than as an ended worker, and `agr send` reports the message to a resumed `agr exec` as not confirmed when its last readiness ping ends with an error, for example a timeout (#460).
 - **Windows native-agent trackers and session hook handling (#443).**
   `AgyNativeTracker`, `ClaudeNativeTracker`, and `CodexNativeTracker` now run
   read-only on native Windows without POSIX `dir_fd`/`O_DIRECTORY`/`O_NOFOLLOW`,
@@ -32,8 +53,8 @@
   completions, and archives. `agr hook` now forces UTF-8 `stdin` on Windows,
   writes `LF`-only `CLAUDE_ENV_FILE` exports, recognizes `agr.exe`/`agr.cmd`
   route-creation commands, deduplicates Windows repository paths, and renders
-  PowerShell-safe Stop-reminder commands (compatible with PowerShell 5.1 and
-  `pwsh`). GitHub Actions runs native Windows tracker, junction, WAL SQLite,
+  PowerShell-safe Stop-reminder commands (written for PowerShell 5.1 and
+  `pwsh`; only `pwsh` is tested). GitHub Actions runs native Windows tracker, junction, WAL SQLite,
   hook subprocess, and `pwsh` checks on `windows-latest`.
 
 - **Native Windows provider CLI launcher and usage-probe supervision (#441).** Added
@@ -57,8 +78,7 @@
   `WaitForSingleObject`/`GetExitCodeProcess`, `CreateToolhelp32Snapshot`,
   `QueryFullProcessImageNameW`, `NtQueryInformationProcess`, and bias-adjusted kernel
   `BootTime`), preserving the `{pid, start_token, boot_id}` schema and Linux/macOS
-  behavior (including entry-scoped executable normalization, corrected in #455).
-  Ancestry walks enforce monotonic parent creation times to reject recycled
+  behavior, with executable normalization scoped to each process entry. Ancestry walks enforce monotonic parent creation times to reject recycled
   parent PIDs, handle Windows executables/shims/shells (`cmd.exe /c`, `pwsh.exe`,
   `.exe`/`.cmd`/`.bat`/`.ps1`, `node.exe ...\codex.js`), fail closed on exited or
   inaccessible processes, and run real native Win32 tests in the `windows-latest`

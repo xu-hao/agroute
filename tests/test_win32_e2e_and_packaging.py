@@ -8,6 +8,8 @@ import io
 import json
 import os
 from pathlib import Path
+import re
+import shlex
 import shutil
 import stat
 import subprocess
@@ -24,6 +26,50 @@ from agroute.cli import main
 
 ROOT = Path(__file__).resolve().parents[1]
 FIXTURES = Path(__file__).parent / "fixtures"
+
+
+WINDOWS_HOWHARD_FLOOR = (7, 4, 0)
+
+
+def _howhard_floor_meets_windows_minimum(requirement: str) -> bool:
+    """Whether a `howhard>=X[.Y[.Z]]` requirement admits only versions at or above 7.4.0."""
+    match = re.fullmatch(r"howhard>=(\d+(?:\.\d+){0,2})", requirement)
+    if match is None:
+        return False
+    parts = tuple(int(part) for part in match.group(1).split("."))
+    return parts + (0,) * (3 - len(parts)) >= WINDOWS_HOWHARD_FLOOR
+
+
+def test_powershell_install_requires_windows_compatible_howhard() -> None:
+    for name in ("README.md", "docs/quickstart.md"):
+        markdown = (ROOT / name).read_text(encoding="utf-8")
+        powershell = re.findall(r"^```powershell\n(.*?)^```", markdown, re.MULTILINE | re.DOTALL)
+        installs = [
+            shlex.split(line)
+            for block in powershell
+            for line in block.splitlines()
+            if line.startswith("python -m pip install ") and "agroute" in line
+        ]
+        assert installs, f"{name} has no PowerShell install command for agroute"
+        for command in installs:
+            floors = [token for token in command if token.startswith("howhard")]
+            assert floors and all(_howhard_floor_meets_windows_minimum(token) for token in floors), (name, floors)
+
+
+@pytest.mark.parametrize("requirement,accepted", [
+    ("howhard>=7.4.0", True),
+    ("howhard>=7.4", True),
+    ("howhard>=7.4.1", True),
+    ("howhard>=7.5.0", True),
+    ("howhard>=8", True),
+    ("howhard>=7.3.9", False),
+    ("howhard>=7.3", False),
+    ("howhard>=7.0.0", False),
+    ("howhard", False),
+    ("howhard==7.4.0", False),
+])
+def test_windows_howhard_floor_accepts_7_4_0_and_later_only(requirement, accepted) -> None:
+    assert _howhard_floor_meets_windows_minimum(requirement) is accepted
 
 
 @pytest.fixture
@@ -568,3 +614,11 @@ def test_native_win32_cli_e2e_usage_plan_exec_send_close_list_hooks(tmp_path: Pa
                 capture_output=True,
                 check=False,
             )
+
+
+def test_readme_links_and_pictures_are_absolute_for_the_pypi_page() -> None:
+    # PyPI renders README.md on its own page, where relative paths do not resolve.
+    markdown = (ROOT / "README.md").read_text(encoding="utf-8")
+    targets = re.findall(r"\]\(([^)\s]+)\)", markdown) + re.findall(r'src="([^"]+)"', markdown)
+    assert len(targets) >= 3
+    assert [target for target in targets if not target.startswith("https://")] == []

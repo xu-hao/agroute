@@ -18,7 +18,7 @@ A project file comes with its repository. Three of its settings can run a comman
 - `[agents.<agent>] usage_probe_cmd`
 - `state_dir`, the state directory. `agr exec` runs the worker command stored there. A relative
   value is resolved from the directory of the file. `--state-dir` replaces it, and so does
-  `AGROUTE_STATE_DIR` when your user configuration sets no `state_dir`. A `state_dir` in your
+  a non-empty `AGROUTE_STATE_DIR` when your user configuration sets no `state_dir`. A `state_dir` in your
   user configuration needs no approval; an approved project value replaces it.
 
 The same approval covers a default state directory that may have come with the files: `.agroute` in a

@@ -1,14 +1,14 @@
 # agroute
 
-<img src="docs/assets/route.svg" alt="agroute branching-route mark" width="160" height="160">
+<img src="https://raw.githubusercontent.com/xu-hao/agroute/main/docs/assets/route.svg" alt="agroute branching-route mark" width="160" height="160">
 
 *Which agent should run this task within your live usage limits?*
 
 [Read the documentation](https://agroute.readthedocs.io/en/latest/).
 
-Start with the [quickstart](docs/quickstart.md), read the
-[technical report](docs/technical-report.md) for the routing and credit model, or
-use the [evaluation guide](docs/evaluation.md) to measure it on real work.
+Start with the [quickstart](https://agroute.readthedocs.io/en/latest/quickstart.html), read the
+[technical report](https://agroute.readthedocs.io/en/latest/technical-report.html) for the routing and credit model, or
+use the [evaluation guide](https://agroute.readthedocs.io/en/latest/evaluation.html) to measure it on real work.
 
 `agroute` routes delegated coding-agent tasks across Codex (`codex`), Claude Code
 (`claude`), and Antigravity (`agy`) within live subscription quota and rate-limit
@@ -28,12 +28,13 @@ semantic memory remain in `howhard`.
 ## Quickstart
 
 You need Python 3.11+, a POSIX shell (Linux/macOS) or PowerShell (Windows 10/11;
-Windows PowerShell 5.1 or PowerShell 7+, no WSL required), Git,
-[`howhard` 7.0.0+](https://pypi.org/project/howhard/7.0.0/)
-(`7.3.0+` for fixed-effort `effort = null` routes) and a current Codex, Claude Code or
-Antigravity client with native plugin support.
+Windows PowerShell 5.1 or PowerShell 7+, no WSL required), Git, and a current Codex,
+Claude Code or Antigravity client with native plugin support. Linux and macOS require
+[`howhard` 7.0.0+](https://pypi.org/project/howhard/7.0.0/) (`7.3.0+` for fixed-effort
+`effort = null` routes). Windows requires `howhard` 7.4.0 or later because earlier
+versions cannot run on Windows.
 
-Install the Python backend from [PyPI](https://pypi.org/project/agroute/0.20.0/) in your
+Install the Python backend from [PyPI](https://pypi.org/project/agroute/0.21.0/) in your
 project directory.
 
 Linux / macOS:
@@ -41,7 +42,7 @@ Linux / macOS:
 ```sh
 python3 -m venv .venv-agroute
 . .venv-agroute/bin/activate
-python -m pip install "agroute==0.20.0" "howhard>=7.0.0"
+python -m pip install "agroute==0.21.0" "howhard>=7.0.0"
 agr --version
 ```
 
@@ -50,11 +51,16 @@ Windows (PowerShell):
 ```powershell
 py -3 -m venv .venv-agroute
 .\.venv-agroute\Scripts\Activate.ps1
-python -m pip install "agroute==0.20.0" "howhard>=7.0.0"
+python -m pip install "agroute==0.21.0" "howhard>=7.4.0"
 agr --version
 ```
 
-Expect `agr 0.20.0`. Keep the environment active and start your agent from the same
+If PowerShell says that running scripts is disabled, run
+`Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` before `Activate.ps1`, or skip the
+activation and call `.\.venv-agroute\Scripts\python.exe` and `.\.venv-agroute\Scripts\agr.exe`
+directly.
+
+Expect `agr 0.21.0`. Keep the environment active and start your agent from the same
 shell so it can find `agr` and `howhard`. An existing GUI session may need the
 absolute path to `.venv-agroute/bin/agr` (Linux/macOS) or `.venv-agroute\Scripts\agr.exe`
 (Windows) in your project.
@@ -80,7 +86,7 @@ agy plugin list
 ```
 
 The plugin supplies the `agroute` routing skill. Backend and plugin updates are
-separate; the [native installation guide](docs/skills.md) covers scopes and lifecycle
+separate; the [native installation guide](https://agroute.readthedocs.io/en/latest/skills.html) covers scopes and lifecycle
 commands.
 
 Ask your coordinating agent to use the installed `agroute` skill and `howhard` on a real, authorized task
@@ -96,13 +102,13 @@ Invoke the skill explicitly with `$agroute` or `/skills` in Codex,
 `/agroute:agroute` in Claude Code, or `/agroute` in Antigravity.
 
 To require `agroute` and `howhard` before worker delegation across sessions, paste the
-contents of [`AGENTS.snippet.md`](AGENTS.snippet.md) into your repository's `AGENTS.md` or
+contents of [`AGENTS.snippet.md`](https://github.com/xu-hao/agroute/blob/main/AGENTS.snippet.md) into your repository's `AGENTS.md` or
 `CLAUDE.md` (see
-[requiring agroute before delegation](docs/skills.md#require-agroute-before-delegation)).
+[requiring agroute before delegation](https://agroute.readthedocs.io/en/latest/skills.html#require-agroute-before-delegation)).
 It only says when to use the skills, so your instructions do not need to change when
 commands or flags do.
 
-The [complete quickstart](docs/quickstart.md) walks through quota inspection, candidate
+The [complete quickstart](https://agroute.readthedocs.io/en/latest/quickstart.html) walks through quota inspection, candidate
 emission, execution-plan resolution, feedback and memory learning. If all candidate
 routes are exhausted or a required execution control is unavailable, `agroute` refuses
 selection explicitly.
@@ -134,7 +140,7 @@ pricing page at `2026-11-12T02:18:20Z`. A release updates that timestamp wheneve
 prices are re-checked. A published scheduled change, such as `gemini-4-argon` on
 2026-12-01, takes effect on its date. A price you configure always wins. A model with no
 price stays unpriced, and one unpriced cell turns `howhard`'s cost comparison off for the
-whole inventory. The [rate-card contract](docs/reference.md#rate-cards-on-emitted-candidates)
+whole inventory. The [rate-card contract](https://agroute.readthedocs.io/en/latest/reference.html#rate-cards-on-emitted-candidates)
 lists every price, the category mapping and the precedence rules.
 
 ### Guessed prices
@@ -173,7 +179,7 @@ cache_write_1h = 2.0
 The rates shown are placeholders; replace them with your own price. agroute refuses a
 partial, unknown or negative entry when it loads the configuration. A price on a
 configured candidate beats a per-model price, and both beat calling-agent resolved and
-built-in prices. The [per-model price guide](docs/reference.md#per-model-user-prices) has
+built-in prices. The [per-model price guide](https://agroute.readthedocs.io/en/latest/reference.html#per-model-user-prices) has
 the details.
 
 ### Resolving newly discovered models offline (`agr prices`)
@@ -192,7 +198,7 @@ state directory stays isolated. `"priced"` and `"alias"` entries carry a 30-day 
 while `"unlisted"` negative-cache entries require a live web lookup with `checked_sources`
 and carry a 1-day default TTL (and are superseded automatically if a newer built-in catalog
 card is shipped) so unpriced internal models do not re-prompt on every call. See
-[calling-agent price resolution](docs/reference.md#calling-agent-price-resolution).
+[calling-agent price resolution](https://agroute.readthedocs.io/en/latest/reference.html#calling-agent-price-resolution).
 
 ### Subscription cost and quota credit
 
@@ -205,19 +211,19 @@ checked against the live credit budget.
 
 Calibration estimates each plan's quota-credit ceiling from the list price of local work
 between quota readings, including sessions outside `agr`. Explicit usage updates can
-refresh the [token ledger](docs/token-ledger.md) for Claude Code and Codex. Unverified
+refresh the [token ledger](https://agroute.readthedocs.io/en/latest/token-ledger.html) for Claude Code and Codex. Unverified
 intervals, including those for Antigravity, leave existing estimates intact. Explicit
 `[agents.<name>].credit` overrides remain exact. The emitted `credit_budget` names its
 available balance `available_credit_usd` and provides the separate
 `session_5h_remaining_credit_usd` / `weekly_7d_remaining_credit_usd` values when known.
-Per-agent [credit reserves](docs/configuration.md#credit-reserves) keep at least a fixed amount
+Per-agent [credit reserves](https://agroute.readthedocs.io/en/latest/configuration.html#credit-reserves) keep at least a fixed amount
 of credit in every window: `host_reserve_credit_usd` while the agent is the routing root and
-`min_remaining_credit_usd` for any root. See [configuration](docs/configuration.md) and the
-[routing reference](docs/reference.md) for preset values, migration details and exact output
+`min_remaining_credit_usd` for any root. See [configuration](https://agroute.readthedocs.io/en/latest/configuration.html) and the
+[routing reference](https://agroute.readthedocs.io/en/latest/reference.html) for preset values, migration details and exact output
 fields.
 
-The [routing and storage contracts](docs/reference.md) and
-[configuration guide](docs/configuration.md) describe the CLI/API, live model discovery,
+The [routing and storage contracts](https://agroute.readthedocs.io/en/latest/reference.html) and
+[configuration guide](https://agroute.readthedocs.io/en/latest/configuration.html) describe the CLI/API, live model discovery,
 native versus CLI candidate surfaces, `host_affinity_epsilon`, `[inventories]`
 generation for `howhard.toml`, and the realtime model-route TUI. Contributors use
-[isolated worktrees and the documentation-only exemption](docs/contributing.md).
+[isolated worktrees and the documentation-only exemption](https://agroute.readthedocs.io/en/latest/contributing.html).
