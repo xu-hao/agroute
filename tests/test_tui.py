@@ -2548,15 +2548,16 @@ async def test_credit_graph_weekly(width, tmp_path):
         await settle(app, pilot)
         await pilot.press("c")
         await settle(app, pilot)
+        await pilot.press("minus")  # Include all three days.
         graph = "\n".join(_screen_lines(app))
         assert "Remaining" in graph and "5h" not in graph
         assert "$50.00" in graph and "$66.67" in graph and "15 pts" in graph
         assert "Day $10.00" in graph and "12-01" in graph and "12-03" in graph
-        assert "Δ" in _screen_lines(app)[2] and "━" in graph
-        assert _screen_lines(app)[5].index("┄") == _screen_lines(app)[16].index("━")
+        assert "Δ" in _screen_lines(app)[2] and "─" in graph
+        assert _screen_lines(app)[5].index("┄") == _screen_lines(app)[15].index("─")
         assert _screen_lines(app)[3].index("•") < _screen_lines(app)[7].index("●")
         assert "+50%" in graph and "-33%" in graph and "$0.42/h" in graph
-        assert "█" in graph and "─" in graph and "┄" in graph
+        assert "█" in graph and "━" in graph and "┄" in graph
         _assert_credit_ink(app)
         await pilot.press("left")
         assert "2026-12-02" in "\n".join(_screen_lines(app))
@@ -2588,11 +2589,12 @@ async def test_credit_graph_reset_gaps(width, tmp_path):
         await settle(app, pilot)
         await pilot.press("c")
         await settle(app, pilot)
+        await pilot.press("minus", "minus", "minus")  # Include both resets.
         lines = _screen_lines(app)
         assert "R" in lines[2] and "E" in lines[2]
         assert "95% left" in lines[20] and "No measured rate" in lines[21]
         assert "100%" in lines[3] and "0%" in lines[10]
-        assert "─" in "".join(lines[3:11])
+        assert "━" in "".join(lines[3:11])
         assert all(line[width//3] == " " for line in lines[3:11])
         await pilot.press("left", "left")
         assert "100% left" in "\n".join(_screen_lines(app))
@@ -2674,12 +2676,14 @@ async def test_credit_graph_sampling(case, tmp_path):
         await settle(app, pilot)
         await pilot.press("c")
         await settle(app, pilot)
+        if case in ("mixed", "late"):
+            await pilot.press("minus", "minus")  # Include the earlier priced interval.
         lines = _screen_lines(app)
         assert "$100" in lines[3] and "┄" in lines[3]
-        assert "━" in "".join(lines[16:19])
+        assert "─" in "".join(lines[15:18])
         if case in ("missing", "late"):
             assert "No measured rate" in lines[21]
-            assert all(line[65] == " " for line in lines[3:11] + lines[16:19])
+            assert all(line[65] == " " for line in lines[3:11] + lines[15:18])
             await pilot.press("left")
             if case == "missing":
                 assert "unknown left" in _screen_lines(app)[20]
@@ -2694,7 +2698,7 @@ async def test_credit_graph_sampling(case, tmp_path):
             assert "100% left" in _screen_lines(app)[20]
         else:
             assert "10 pts / $10.00" in lines[21] and "10.00 pts/$10" in lines[21]
-            assert "━" in lines[16][40:45]
+            assert "─" in lines[15][40:45]
             if case == "midday":
                 await pilot.press("left")
                 assert "09:00" in _screen_lines(app)[20]
@@ -2768,11 +2772,11 @@ async def test_credit_graph_unpriced_interval(width, tmp_path):
         assert "Day $20.00" in lines[21] and "10 pts / $10.00" in lines[21]
         for fraction in (1/6, 5/6):
             col = 9 + round((width-10)*fraction)
-            assert "─" in "".join(line[col] for line in lines[3:11])
-            assert "━" in lines[16][col]
+            assert "━" in "".join(line[col] for line in lines[3:11])
+            assert "─" in lines[15][col]
         for fraction in (0.4, 0.5, 0.6):
             col = 9 + round((width-10)*fraction)
-            assert all(line[col] == " " for line in lines[3:11] + lines[16:19])
+            assert all(line[col] == " " for line in lines[3:11] + lines[15:18])
         await pilot.press("left")
         lines = _screen_lines(app)
         assert "80% ≈ $80.00" in lines[20] and "No measured rate" in lines[21]
@@ -2810,3 +2814,140 @@ async def test_credit_graph_plan_tie(width):
         assert "plan changed" in lines[22] and "first" in lines[0]
         await pilot.press("end")
         assert "73%" in _screen_lines(app)[20]
+
+
+@pytest.mark.asyncio
+async def test_credit_graph_dense_keys():
+    """Read the composed screen after real key events, including co-located observations."""
+    from datetime import timedelta
+    from time import perf_counter
+
+    from agroute.validation import parse_timestamp
+    from textual.events import Key
+
+    report = _credit_report()
+    row = report["periods"][0]
+    end = parse_timestamp(row["end"])
+    samples = [dict(at=end - timedelta(days=day), left=85, boundary=None, opening=50)
+               for day in range(45, 0, -1)]
+    samples += [dict(at=end - timedelta(milliseconds=20000-i), left=80, boundary=None, opening=50)
+                for i in range(20000)]
+    row.update(samples=samples, start=samples[0]["at"].isoformat())
+    report.update(periods=[row], events=[])
+    loads = []
+
+    def load(progress):
+        loads.append(True)
+        return report
+
+    app = build_app(_make_snapshot, credit_factory=load, refresh_interval=3600)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await settle(app, pilot)
+        await pilot.press("c")
+        await settle(app, pilot)
+        await pilot.press("left")
+        selected = len(samples)-1
+        for key, zoom in [(None, "1d"), ("+", "6h"), ("-", "1d"), ("-", "3d"),
+                          ("-", "7d"), ("-", "21d"), ("-", "all")]:
+            if key:
+                await pilot.press(key)
+            before = _screen_lines(app)
+            assert before[1].startswith(f"{zoom}  {selected}/{len(samples)} ")
+            started = perf_counter()
+            for _ in range(8):
+                app.post_message(Key("left", None))
+            await pilot.pause()
+            after = _screen_lines(app)
+            elapsed = perf_counter() - started
+            print(f"{zoom} eight queued arrows to composed screen: {elapsed*1000:.1f} ms")
+            assert before != after, "Eight exact readings passed with no visible change"
+            selected -= 8
+            assert after[1].startswith(f"{zoom}  {selected}/{len(samples)} ")
+            assert "●" in "".join(after[3:11]) and "◆" in after[19]
+            if zoom == "all":
+                assert "·" not in after[19]
+            else:
+                assert "·" in after[19]
+        await pilot.press("right", "enter", "enter")
+        assert f"{selected+1}/{len(samples)}" in _screen_lines(app)[1]
+        assert len(loads) == 1
+
+
+@pytest.mark.asyncio
+async def test_credit_graph_pan_edges_resize():
+    from datetime import timedelta
+
+    from agroute.validation import parse_timestamp
+
+    report = _credit_report()
+    row = report["periods"][0]
+    end = parse_timestamp(row["end"])
+    samples = [dict(at=end - timedelta(hours=i), left=50+i/2, boundary=None, opening=50)
+               for i in [96, 72, 48, 24, 12, 6, 0]]
+    row.update(samples=samples, start=samples[0]["at"].isoformat())
+    report.update(periods=[row], events=[])
+    app = build_app(_make_snapshot, credit_factory=lambda progress: report, refresh_interval=3600)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await settle(app, pilot)
+        await pilot.press("c")
+        await settle(app, pilot)
+        lines = _screen_lines(app)
+        assert "1d  7/7" in lines[1]
+        assert "11-19 00:00" in lines[18] and "11-20 00:00" in lines[18]
+        assert lines[19].endswith("◆") and lines[19].count("━") == 18
+        assert "+/- zoom" in lines[-1] and "PgUp/PgDn pan" in lines[-1]
+        await pilot.press("left", "left", "left")
+        lines = _screen_lines(app)
+        assert "11-19 00:00" in lines[18] and lines[19].index("◆") == 9+52
+        await pilot.press("left")
+        lines = _screen_lines(app)
+        assert "11-18 00:00" in lines[18] and "11-19 00:00" in lines[18]
+        await pilot.press("pageup")
+        lines = _screen_lines(app)
+        assert "11-17 00:00" in lines[18] and "2/7" in lines[1]
+        await pilot.press("pagedown", "+", "+")
+        lines = _screen_lines(app)
+        assert "6h  3/7" in lines[1] and "11-17 21:00" in lines[18] and "11-18 03:00" in lines[18]
+        await pilot.press("pageup")  # Skip hours without observations.
+        assert "6h  2/7" in _screen_lines(app)[1]
+        await pilot.press("end")
+        await pilot.resize_terminal(48, 16)
+        await settle(app, pilot)
+        lines = _screen_lines(app)
+        assert "6h  7/7" in lines[1] and "◆" in lines[-5]
+        assert "50% ≈ $25.00" in lines[-4]
+        assert "Enter log" in lines[-1] and "PgUp" in lines[-1]
+
+
+@pytest.mark.asyncio
+async def test_credit_graph_dense_extrema_and_marks():
+    from datetime import timedelta
+
+    from agroute.validation import parse_timestamp
+
+    report = _credit_report()
+    row = report["periods"][0]
+    end = parse_timestamp(row["end"])
+    samples = [dict(at=end - timedelta(milliseconds=1000-i), left=50, boundary=None, opening=50)
+               for i in range(1000)]
+    samples[0].update(boundary="break")
+    samples[125].update(opening=100, left=100)
+    samples[333].update(left=0)
+    samples[212].update(boundary="reset")
+    samples[555].update(boundary="break", left=None)
+    samples.insert(0, dict(at=end-timedelta(days=60), left=75, boundary=None, opening=50))
+    row.update(samples=samples, start=samples[0]["at"].isoformat())
+    report.update(periods=[row], events=[])
+    app = build_app(_make_snapshot, credit_factory=lambda progress: report, refresh_interval=3600)
+    async with app.run_test(size=(120, 24)) as pilot:
+        await settle(app, pilot)
+        await pilot.press("c")
+        await settle(app, pilot)
+        await pilot.press("-", "-", "-", "-", "-")
+        lines = _screen_lines(app)
+        assert "all  1001/1001" in lines[1]
+        assert lines[2].endswith("R")
+        assert "$100" in lines[3] and lines[3].endswith("•")
+        assert lines[10].endswith("•") and lines[8].endswith("●")
+        assert "50% ≈ $25.00" in lines[20]
+        assert all(line[60] == " " for line in lines[3:11])

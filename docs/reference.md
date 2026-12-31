@@ -2391,8 +2391,13 @@ and target directory) that correct it (`--status done` if the route actually ran
       `note`, and `task_text` are omitted from the rows of `agr list --json` and loaded on demand
       when inspecting a single route.
   - **Credit history (`c`).** The graph opens on one agent, login, pool and window.
-    Use ←/→ to inspect readings, `End` for the latest and `Enter` to switch
-    between the graph and the period log. When a plan change and reading
+    It starts on the latest day. Use ←/→ for individual readings, `End` for
+    the latest, `Page Up` or `Page Down` to pan one window earlier or later
+    and `Enter` to switch between the graph and the period log. Zoom in with
+    `+` or out with `-` through 6h, 1d, 3d, 7d, 21d and all history. Zoom
+    keeps the selected reading. The count shows its position, even when
+    several readings share a cell. The bottom overview spans the whole
+    series and marks the window with `━` and the reading with `◆`. When a plan change and reading
     coincide, ← from the reading selects the plan marker. Select a different login or period
     in the log and press `Enter` to graph it. Times are UTC. The solid line shows
     remaining credit and the dashed line the estimated full allowance. Select

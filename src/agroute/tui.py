@@ -1975,6 +1975,10 @@ def build_app(
             Binding("left", "app.inspect_credit(-1)", show=False),
             Binding("right", "app.inspect_credit(1)", show=False),
             Binding("end", "app.inspect_credit(0)", show=False),
+            Binding("plus", "app.zoom_credit(-1)", show=False),
+            Binding("minus", "app.zoom_credit(1)", show=False),
+            Binding("pageup", "app.pan_credit(-1)", show=False),
+            Binding("pagedown", "app.pan_credit(1)", show=False),
             Binding("enter", "app.toggle_log", show=False),
             Binding("tab", "app.toggle_view", show=False),
         ]
@@ -2072,6 +2076,8 @@ def build_app(
             self._view: str = "routes"
             self._rows: dict[str, dict] = {}
             self._graph = False
+            self._credit_view = None
+            self._graph_pending = False
             self._points = []
             self._daily = {}
             self._cursor = 0
@@ -2840,18 +2846,45 @@ def build_app(
                         self._cursor = i
                         if point["at"] == old:
                             break
+            zoom = self._credit_view.zoom if self._credit_view else 1
+            self._credit_view = (credit_graph.GraphView(self._points, self._daily, self._cursor, zoom)
+                                 if self._points else None)
             self._draw_graph()
+
+        def action_zoom_credit(self, direction):
+            if self._points:
+                self._credit_view.magnify(direction, self._cursor)
+                self._schedule_graph()
+
+        def action_pan_credit(self, direction):
+            if self._points:
+                self._cursor = self._credit_view.pan(direction, self._cursor)
+                self._schedule_graph()
 
         def action_inspect_credit(self, direction):
             if self._points:
                 last = len(self._points)-1
                 self._cursor = min(last, max(0, self._cursor + direction)) if direction else last
-                self._draw_graph()
+                self._credit_view.reveal(self._cursor)
+                self._schedule_graph()
+
+        def _schedule_graph(self):
+            # Apply every key, but paint only once for a burst of queued input.
+            if not self._graph_pending:
+                self._graph_pending = True
+                self.call_later(self._draw_graph)
 
         def _draw_graph(self):
+            self._graph_pending = False
             graph = self._main_widget("#credit-graph")
             if not self._graph or graph is None:
                 return
+            keys = "←/→ inspect   +/- zoom   PgUp/PgDn pan   End latest   Enter log   ? keys"
+            if graph.size.width < len(keys):
+                keys = "←→  +/- zoom  PgUp/Dn pan  End  Enter log  ?"
+            hints = self._main_widget("#credit-keys")
+            if keys != hints.content:
+                hints.update(keys, layout=False)
             subject = "CREDIT HISTORY"
             status = ""
             if self._points:
@@ -2859,8 +2892,16 @@ def build_app(
                 row = self._visible_credits[point["index"]]
                 subject += (f" · {row['agent']} / {row['login'] or 'default'} · "
                             f"{row['plan_used'] or row['plan_reported'] or 'unknown'} · {_credit_limit(row if row['pool'] else point)}")
-                graph.update(credit_graph.render(self._points, self._daily, self._cursor,
-                                                 graph.size.width, graph.size.height))
+                if len(subject) + 2 > graph.size.width:
+                    subject = subject.removeprefix("CREDIT HISTORY · ")
+                plot = credit_graph.render(self._credit_view, self._cursor, graph.size.width, graph.size.height)
+                content = Text(no_wrap=True)
+                summary = len(plot) - 2 if graph.size.height >= 7 else 1
+                for i, line in enumerate(plot):
+                    if i:
+                        content.append("\n")
+                    content.append(line, style="bold" if i in (0, summary) else "")
+                graph.update(content, layout=False)
                 if "change" in point:
                     status = (f"vs prior  {point['burn_change']:+.0f}% quota/$10 ≡ "
                               f"{point['change']:+.0f}% ceiling")
@@ -2871,8 +2912,10 @@ def build_app(
                 status += " · Other devices can skew rates"
             else:
                 graph.update(self._credit_status or "No quota history available for this selection.")
-            self._main_widget("#route-subject").update(subject)
-            self._main_widget("#route-status").update(self._credit_status or status)
+            heading = self._main_widget("#route-subject")
+            if subject != heading.content:
+                heading.update(subject)
+            self._main_widget("#route-status").update(self._credit_status or status, layout=False)
 
         def _show_graph(self, show):
             self._graph = show
@@ -2880,9 +2923,9 @@ def build_app(
             graph.display = show
             self.query_one("#route-rule").display = not show
             self.query_one("#detail-pane").display = not show
-            self.query_one("#credit-keys").update(
-                " ←/→ inspect · End latest · Enter log · a agent · l limit · r refresh · ? keys"
-                if show else " ←/→ scroll explanation · ↑/↓ period · Enter graph · d details · ? keys")
+            if not show:
+                self.query_one("#credit-keys").update(
+                    " ←/→ scroll explanation · ↑/↓ period · Enter graph · d details · ? keys")
             if show:
                 self.query_one("#credits").display = False
                 graph.focus()
@@ -2943,6 +2986,9 @@ def build_app(
                 table.display = name == view
                 if table.display:
                     table.focus()
+            if view == "credits":
+                self._points = []
+                self._credit_view = None
             self._show_graph(view == "credits")
             if view == "routes":
                 self._cancel_credits()
@@ -3235,6 +3281,8 @@ def build_app(
                 for key, description in [
                     ("enter", "show selected route details, quota breakdown or switch credit graph/log"),
                     ("←/→ · End", "inspect a reading · latest (log arrows scroll explanation)"),
+                    ("+ / -", "zoom credit graph through 6h, 1d, 3d, 7d, 21d, all"),
+                    ("PgUp / PgDn", "pan one credit window earlier / later"),
                     ("d in log", "full credit period details"),
                     ("g", "show selected agent message log"),
                     ("u / tab", "toggle routes / quotas view"),
