@@ -3507,6 +3507,10 @@ Win32 behavioral verification on GitHub Actions `windows-latest` (Python 3.11 an
 
 ### Supported limits on native Windows
 
+- **What the Windows checks do not cover.** GitHub Actions runs the end-to-end script in
+  PowerShell 7 with a stand-in `claude.cmd` and stand-in provider data. The real Codex,
+  Claude Code and Antigravity clients, Windows PowerShell 5.1 and an installed `howhard`
+  are not part of these checks.
 - **Read-only native lock and handle observers stay `unknown`.** Native Windows exposes no
   unprivileged equivalent of Linux `/proc/locks` or `/proc/<pid>/fd`, and live provider
   Windows lock byte ranges and sharing modes are not assumed. Active Antigravity rows,

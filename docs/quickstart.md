@@ -28,6 +28,11 @@ python -m pip install "agroute==0.21.0" "howhard>=7.4.0"
 agr --version
 ```
 
+If PowerShell says that running scripts is disabled, run
+`Set-ExecutionPolicy -Scope CurrentUser RemoteSigned` before `Activate.ps1`, or skip the
+activation and call `.\.venv-agroute\Scripts\python.exe` and `.\.venv-agroute\Scripts\agr.exe`
+directly.
+
 Expect `agr 0.21.0`. The Python package is available on
 [PyPI](https://pypi.org/project/agroute/0.21.0/).
 
