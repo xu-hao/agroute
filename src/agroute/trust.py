@@ -31,7 +31,7 @@ from .file_boundary import (
     roaming_config_home,
     verify_private_file_fd,
 )
-from .files import TEMPORARY_NAME, atomic_write, expand_path, locked, read_regular, resolve_path
+from .files import TEMPORARY_NAME, atomic_write, expand_path, locked, read_regular, resolve_path, unlink_file
 from .state import StoreWriteError, default_state_directory, git_path, named_git_places
 from .validation import AgRouteError, displayable
 
@@ -447,7 +447,7 @@ class DefaultStore:
             except BaseException:
                 self._usable = False
                 if needed:
-                    (self.path / "store.json").unlink(missing_ok=True)
+                    unlink_file(self.path / "store.json", missing_ok=True)
                 raise
 
     def _require_no_state(self) -> None:

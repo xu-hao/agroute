@@ -8,6 +8,7 @@ and token ledger traversal) on `windows-latest`.
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+import ctypes
 import errno
 import json
 import os
@@ -16,6 +17,8 @@ import sqlite3
 import stat
 import subprocess
 import sys
+import threading
+import time
 import types
 
 import pytest
@@ -352,7 +355,8 @@ def test_win32_security_descriptor_respects_preceding_deny_ace(tmp_path, monkeyp
     assert _read_store(target) == []
 
 
-def test_atomic_write_private_hardens_dacl_and_retries_only_sharing_violation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("winerror", [fb.ERROR_ACCESS_DENIED, fb.ERROR_SHARING_VIOLATION])
+def test_atomic_write_private_hardens_dacl_and_retries_reader_conflicts(tmp_path, monkeypatch, winerror):
     dacl_calls: list[tuple[str, str]] = []
     api = _make_fake_win32_api(dacl_calls=dacl_calls)
     monkeypatch.setattr(fb, "_WIN32_FILE_API", api)
@@ -366,7 +370,7 @@ def test_atomic_write_private_hardens_dacl_and_retries_only_sharing_violation(tm
         attempts["n"] += 1
         if attempts["n"] == 1:
             err = PermissionError(errno.EACCES, "sharing violation")
-            err.winerror = fb.ERROR_SHARING_VIOLATION
+            err.winerror = winerror
             raise err
         return real_replace(src, dst)
 
@@ -376,24 +380,267 @@ def test_atomic_write_private_hardens_dacl_and_retries_only_sharing_violation(tm
     assert attempts["n"] == 2
     assert len(dacl_calls) == 1 and dacl_calls[0][1] == USER_SID
 
-    # Permanent ERROR_ACCESS_DENIED (5) fails immediately without retrying.
-    denied_attempts = {"n": 0}
-
-    def denied_replace(src, dst):
-        denied_attempts["n"] += 1
-        err = PermissionError(errno.EACCES, "access denied")
-        err.winerror = fb.ERROR_ACCESS_DENIED
-        raise err
-
-    monkeypatch.setattr(os, "replace", denied_replace)
-    with pytest.raises(PermissionError):
-        atomic_write(target, b"x", private=False)
-    assert denied_attempts["n"] == 1
 
 
 # ---------------------------------------------------------------------------
 # 4. Opened-file validation, reparse points, bounded reads, and access probes
 # ---------------------------------------------------------------------------
+
+
+def test_mutations_share_one_wait_budget_through_nested_locks(tmp_path, monkeypatch):
+    from agroute import files
+
+    clock, delays, calls = [0.0], [], {}
+
+    def sleep(delay):
+        delays.append(delay)
+        clock[0] += delay
+
+    monkeypatch.setattr(files, "time", types.SimpleNamespace(monotonic=lambda: clock[0], sleep=sleep))
+    monkeypatch.setattr(fb, "_PLATFORM_OVERRIDE", "win32")
+    real_replace = os.replace
+
+    def held_by_reader(source, target):
+        calls[target] = calls.get(target, 0) + 1
+        if calls[target] <= 8:
+            error = PermissionError(errno.EACCES, "reader holds file")
+            error.winerror = fb.ERROR_SHARING_VIOLATION
+            raise error
+        return real_replace(source, target)
+
+    monkeypatch.setattr(os, "replace", held_by_reader)
+    outer, inner = tmp_path / "outer.lock", tmp_path / "inner.lock"
+    with outer.open("a+b") as first, inner.open("a+b") as second:
+        with files.locked(first, outer):
+            for index in range(6):
+                with files.locked(second, inner):
+                    try:
+                        atomic_write(tmp_path / f"state-{index}.json", b"new", durable=False)
+                    except PermissionError:
+                        pass
+    assert 0.9 <= sum(delays) <= 1.0
+    assert len(calls) == 6
+
+
+@pytest.mark.parametrize("other_work", ["ordinary", "nested-lock-wait"])
+def test_retry_sleep_budget_survives_other_work(tmp_path, monkeypatch, other_work):
+    from agroute import files
+
+    clock = [0.0]
+    monkeypatch.setattr(files, "time", types.SimpleNamespace(
+        monotonic=lambda: clock[0], sleep=lambda delay: clock.__setitem__(0, clock[0] + delay)))
+    monkeypatch.setattr(files, "is_windows", lambda: True)
+    outer, inner = tmp_path / "outer.lock", tmp_path / "inner.lock"
+    real_lock, real_replace = files.lock_file, os.replace
+    attempts = []
+
+    def contended_lock(handle, **kwargs):
+        if other_work == "nested-lock-wait" and Path(handle.name) == inner and clock[0] < 1.2:
+            raise BlockingIOError("nested lock is held")
+        return real_lock(handle, **kwargs)
+
+    def brief_refusal(source, target):
+        attempts.append(clock[0])
+        if len(attempts) == 1:
+            error = PermissionError(errno.EACCES, "brief reader")
+            error.winerror = fb.ERROR_SHARING_VIOLATION
+            raise error
+        return real_replace(source, target)
+
+    monkeypatch.setattr(files, "lock_file", contended_lock)
+    monkeypatch.setattr(os, "replace", brief_refusal)
+    target = tmp_path / "state.json"
+    with outer.open("a+b") as first, inner.open("a+b") as second:
+        with files.locked(first, outer):
+            if other_work == "ordinary":
+                clock[0] += 1.2
+            with files.locked(second, inner):
+                atomic_write(target, b"saved", durable=False)
+    assert target.read_bytes() == b"saved"
+    assert len(attempts) == 2 and attempts[0] >= 1.2
+
+
+def test_atomic_cleanup_is_immediate_and_does_not_mask_primary_error(tmp_path, monkeypatch):
+    from agroute import files
+
+    monkeypatch.setattr(fb, "_PLATFORM_OVERRIDE", "win32")
+    primary = PermissionError(errno.EACCES, "primary replacement refusal")
+    primary.winerror = fb.ERROR_SHARING_VIOLATION
+    cleanup = PermissionError(errno.EACCES, "cleanup refusal")
+    cleanup.winerror = fb.ERROR_ACCESS_DENIED
+    delays, temporary_names, cleanup_calls = [], [], []
+    real_unlink = os.unlink
+
+    def replace(source, target):
+        temporary_names.append(source)
+        raise primary
+
+    def unlink(name, **kwargs):
+        cleanup_calls.append(name)
+        raise cleanup
+
+    try:
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "replace", replace)
+            patch.setattr(os, "unlink", unlink)
+            patch.setattr(files.time, "sleep", delays.append)
+            with pytest.raises(PermissionError) as caught:
+                atomic_write(tmp_path / "state.json", b"new")
+            assert caught.value is primary
+            assert len(cleanup_calls) == 1
+            assert 0.9 <= sum(delays) <= 1.0
+    finally:
+        if temporary_names:
+            real_unlink(temporary_names[0])
+
+
+def test_four_second_lock_waiter_survives_many_reader_conflicts(tmp_path, monkeypatch):
+    from agroute import files
+
+    monkeypatch.setattr(files, "is_windows", lambda: True)
+    error = PermissionError(errno.EACCES, "reader holds file")
+    error.winerror = fb.ERROR_SHARING_VIOLATION
+
+    def refused(*args):
+        raise error
+
+    monkeypatch.setattr(os, "replace", refused)
+    lock = tmp_path / "usage.lock"
+    ready, acquired = threading.Event(), threading.Event()
+    errors = []
+
+    def holder():
+        try:
+            with lock.open("a+b") as handle, files.locked(handle, lock):
+                ready.set()
+                for index in range(6):
+                    try:
+                        atomic_write(tmp_path / f"write-{index}.json", b"new", durable=False)
+                    except PermissionError:
+                        pass
+        except BaseException as exc:
+            errors.append(exc)
+
+    def waiter():
+        try:
+            with lock.open("a+b") as handle, files.locked(handle, lock, seconds=4):
+                acquired.set()
+        except BaseException as exc:
+            errors.append(exc)
+
+    first, second = threading.Thread(target=holder), threading.Thread(target=waiter)
+    first.start()
+    try:
+        assert ready.wait(timeout=5)
+        second.start()
+    finally:
+        first.join(timeout=15)
+        if second.ident is not None:
+            second.join(timeout=15)
+    assert not first.is_alive() and not second.is_alive()
+    assert errors == [] and acquired.is_set()
+
+
+@pytest.mark.parametrize("platform,winerror", [
+    ("win32", fb.ERROR_ACCESS_DENIED), ("win32", fb.ERROR_SHARING_VIOLATION),
+    ("win32", 123), ("linux", fb.ERROR_ACCESS_DENIED),
+])
+@pytest.mark.parametrize("operation", ["atomic", "replace", "unlink"])
+def test_state_mutation_persistent_refusal_preserves_original_error(tmp_path, monkeypatch, platform, winerror, operation):
+    from agroute import files
+
+    monkeypatch.setattr(fb, "_PLATFORM_OVERRIDE", platform)
+    errors, delays = [], []
+
+    def refused(*args, **kwargs):
+        error = PermissionError(errno.EACCES, "replacement refused")
+        error.winerror = winerror
+        errors.append(error)
+        raise error
+
+    if operation == "unlink":
+        monkeypatch.setattr(Path, "unlink", refused)
+    else:
+        monkeypatch.setattr(os, "replace", refused)
+    monkeypatch.setattr(files.time, "sleep", delays.append)
+    store = tmp_path / "atomic-store"
+    store.mkdir()
+    target = store / "state.json"
+    target.write_bytes(b"original")
+    with pytest.raises(PermissionError) as caught:
+        if operation == "atomic":
+            atomic_write(target, b"replacement")
+        elif operation == "replace":
+            files.replace_file(store / "prepared", target)
+        else:
+            files.unlink_file(target)
+    assert caught.value is errors[0]
+    if platform == "win32" and winerror in (5, 32):
+        assert len(errors) > 1
+        assert 0.9 <= sum(delays) <= 1.0
+    else:
+        assert len(errors) == 1 and delays == []
+    assert target.read_bytes() == b"original"
+    assert list(store.iterdir()) == [target]
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="requires real Windows file sharing")
+@pytest.mark.parametrize("release_after", [0.2, None])
+@pytest.mark.parametrize("operation", ["atomic", "replace", "unlink"])
+def test_native_state_mutation_waits_for_reader_without_share_delete(tmp_path, release_after, operation):
+    from ctypes import wintypes
+    from agroute import files
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.CreateFileW.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD,
+                                  wintypes.LPVOID, wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE]
+    kernel.CreateFileW.restype = wintypes.HANDLE
+    kernel.CloseHandle.argtypes = [wintypes.HANDLE]
+    kernel.CloseHandle.restype = wintypes.BOOL
+    target = tmp_path / "state.json"
+    target.write_bytes(b"original")
+    # Share reads and writes, deliberately omitting FILE_SHARE_DELETE (4).
+    handle = kernel.CreateFileW(str(target), 0x80000000, 1 | 2, None, 3, 0, None)
+    assert handle not in (None, ctypes.c_void_p(-1).value)
+    release = None
+    try:
+        probe = tmp_path / "probe.json"
+        probe.write_bytes(b"probe")
+        with pytest.raises(PermissionError) as blocked:
+            os.replace(probe, target)
+        assert blocked.value.winerror == fb.ERROR_ACCESS_DENIED
+        # A reader lasting longer than the old 85 ms retry window must not lose a write.
+        if release_after is not None:
+            release = threading.Timer(release_after, kernel.CloseHandle, args=(handle,))
+            release.start()
+        started = time.monotonic()
+        def mutate():
+            if operation == "atomic":
+                atomic_write(target, b"replacement")
+            elif operation == "replace":
+                probe.write_bytes(b"replacement")
+                files.replace_file(probe, target)
+            else:
+                files.unlink_file(target)
+
+        if release_after is None:
+            with pytest.raises(PermissionError) as refused:
+                mutate()
+            assert refused.value.winerror in (fb.ERROR_ACCESS_DENIED, fb.ERROR_SHARING_VIOLATION)
+            assert 0.9 <= time.monotonic() - started < 2.0
+            assert target.read_bytes() == b"original"
+        else:
+            mutate()
+            assert time.monotonic() - started < 2.0
+            if operation == "unlink":
+                assert not target.exists()
+            else:
+                assert target.read_bytes() == b"replacement"
+    finally:
+        if release is None:
+            kernel.CloseHandle(handle)
+        else:
+            release.join(timeout=2)
 
 
 @pytest.mark.parametrize(

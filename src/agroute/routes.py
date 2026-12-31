@@ -23,7 +23,8 @@ from typing import NamedTuple
 from .adapters import get_adapter
 from .config import load_config
 from .files import (
-    atomic_write, locked, parse_json, read_regular, read_stdin, repository_is_open, same_name_in_utf8,
+    atomic_write, locked, parse_json, read_regular, read_stdin, replace_file, repository_is_open,
+    same_name_in_utf8, unlink_file,
     shared_spool_dir as _spool_dir,
 )
 from .liveness import (
@@ -1123,7 +1124,7 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
 
         def discard(path) -> None:
             with suppress(OSError):  # usually already renamed
-                path.unlink()
+                unlink_file(path)
 
         def kept_running(record, *args) -> bool:
             """Store something about the worker. A store that fails now is no reason to stop it."""
@@ -1134,9 +1135,19 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
                 say(f"route {route_id} goes on, but its state was not stored: {exc}")
                 return False
 
+        session_store_warned = False
+
         def record_session(session_id):
+            nonlocal session_store_warned
             channel_meta["session_id"] = session_id
-            kept_running(xc.write_channel_meta, route_id, channel_meta)
+            try:
+                xc.write_channel_meta(config.state_root, route_id, channel_meta)
+            except (AgRouteError, OSError) as exc:
+                if not session_store_warned:
+                    say(f"route {route_id} goes on, but its state was not stored: {exc}")
+                    session_store_warned = True
+                return False
+            return True
 
         supervisor, proc, returncode = None, None, None
         prior_handlers, unstored = {}, []
@@ -1205,7 +1216,7 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
                 }
                 if session is not None:
                     attach["owner_session"] = session
-                kept_running(lambda _: os.replace(prepared, record))
+                kept_running(lambda _: replace_file(prepared, record))
                 if not kept_running(append_route_records, [attach]):
                     unstored.append(attach)
 
