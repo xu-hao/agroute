@@ -7,7 +7,7 @@ import ctypes
 from datetime import datetime, timedelta
 from email.utils import parsedate
 import os
-from pathlib import Path, PureWindowsPath
+from pathlib import Path, PurePosixPath, PureWindowsPath
 import re
 import subprocess
 import sys
@@ -38,6 +38,10 @@ _SUPERVISOR_BOUNDARIES = frozenset(
         "kitty",
         "alacritty",
         "wezterm-gui",
+    }
+)
+_WIN32_SUPERVISOR_BOUNDARIES = _SUPERVISOR_BOUNDARIES | frozenset(
+    {
         "wininit",
         "services",
         "smss",
@@ -57,7 +61,6 @@ _SUPERVISOR_BOUNDARIES = frozenset(
 _TRANSIENT_WRAPPERS = frozenset(
     {
         "agr",
-        "agroute",
         "codex-code-mode",
         "env",
         "nice",
@@ -71,7 +74,8 @@ _TRANSIENT_WRAPPERS = frozenset(
         "uv",
     }
 )
-_SHELL_NAMES = frozenset({"sh", "bash", "dash", "zsh", "ksh", "fish", "cmd", "powershell", "pwsh"})
+_SHELL_NAMES = frozenset({"sh", "bash", "dash", "zsh", "ksh", "fish"})
+_WIN32_SHELL_NAMES = frozenset({"cmd", "powershell", "pwsh"})
 _HOST_INIT_NAMES = frozenset({
     "systemd", "init", "launchd", "openrc-init", "runit", "s6-svscan", "dinit", "shepherd",
 })
@@ -952,30 +956,24 @@ def is_process_alive(
 
 
 def _normalize_binary(token: str, *, is_win32: bool = False, include_script_suffixes: bool = False) -> str:
+    if not is_win32:
+        return PurePosixPath(token).name.lstrip("-")
     base = _path_basename(token).lstrip("-")
     if not base:
         return ""
     lower = base.lower()
-    win_like = is_win32 or sys.platform == "win32" or "\\" in token or lower.endswith(_WIN32_EXEC_SUFFIXES)
-    if win_like:
-        for ext in _WIN32_EXEC_SUFFIXES:
-            if lower.endswith(ext):
-                base = base[: -len(ext)]
-                lower = base.lower()
-                break
-        if include_script_suffixes:
-            for ext in _WIN32_SCRIPT_SUFFIXES:
-                if lower.endswith(ext):
-                    base = base[: -len(ext)]
-                    lower = base.lower()
-                    break
-        return lower
+    for ext in _WIN32_EXEC_SUFFIXES:
+        if lower.endswith(ext):
+            base = base[: -len(ext)]
+            lower = base.lower()
+            break
     if include_script_suffixes:
         for ext in _WIN32_SCRIPT_SUFFIXES:
             if lower.endswith(ext):
                 base = base[: -len(ext)]
+                lower = base.lower()
                 break
-    return base
+    return lower
 
 
 def _binary_base(entry: dict) -> str:
@@ -983,11 +981,11 @@ def _binary_base(entry: dict) -> str:
     comm_raw = str(entry.get("comm") or "").strip()
     if " (" in comm_raw and not is_win32:
         comm_raw = comm_raw.split(" (", 1)[0].strip()
-    comm = _normalize_binary(comm_raw, is_win32=is_win32)
+    comm = _normalize_binary(comm_raw, is_win32=True) if is_win32 else comm_raw.lstrip("-")
     argv = entry.get("argv") or []
     first = _normalize_binary(str(argv[0]), is_win32=is_win32) if argv else ""
     binaries = host_agent_binaries()
-    if first in _JS_RUNTIMES and len(argv) > 1:
+    if is_win32 and first in _JS_RUNTIMES and len(argv) > 1:
         for tok in argv[1:5]:
             tok_s = str(tok)
             if tok_s.startswith("-"):
@@ -998,20 +996,25 @@ def _binary_base(entry: dict) -> str:
             break
     if first in binaries or first in _SHELL_NAMES or first in _TRANSIENT_WRAPPERS:
         return first
+    if is_win32 and (first in _WIN32_SHELL_NAMES or first == "agroute"):
+        return first
     return comm or first
 
 
 def _is_supervisor_boundary(entry: dict) -> bool:
     comm_raw = str(entry.get("comm") or "").strip()
-    comm_lower = comm_raw.lower()
-    comm_norm = _normalize_binary(comm_raw, is_win32=True)
     argv = entry.get("argv") or []
-    arg0 = _normalize_binary(str(argv[0]), is_win32=True) if argv else ""
-    return (
-        comm_lower in _SUPERVISOR_BOUNDARIES
-        or comm_norm in _SUPERVISOR_BOUNDARIES
-        or arg0 in _SUPERVISOR_BOUNDARIES
-    )
+    if entry.get("platform") == "win32":
+        comm = _normalize_binary(comm_raw, is_win32=True)
+        arg0 = _normalize_binary(str(argv[0]), is_win32=True) if argv else ""
+        return (
+            comm_raw.lower() in _WIN32_SUPERVISOR_BOUNDARIES
+            or comm in _WIN32_SUPERVISOR_BOUNDARIES
+            or arg0 in _WIN32_SUPERVISOR_BOUNDARIES
+        )
+    # Preserve the original POSIX supervisor matching, including tmux's comm labels.
+    arg0 = PurePosixPath(argv[0]).name.lower() if argv else ""
+    return comm_raw.lower() in _SUPERVISOR_BOUNDARIES or arg0 in _SUPERVISOR_BOUNDARIES
 
 
 def _is_daemon_agent(entry: dict) -> bool:
@@ -1107,9 +1110,10 @@ def _is_transient_wrapper(entry: dict) -> bool:
     if base in _TRANSIENT_WRAPPERS:
         return True
     argv = entry.get("argv") or []
-    if _is_python_agr_wrapper(base, argv):
+    is_win32 = entry.get("platform") == "win32"
+    if is_win32 and (base == "agroute" or _is_python_agr_wrapper(base, argv)):
         return True
-    if base in ("cmd", "powershell", "pwsh"):
+    if is_win32 and base in _WIN32_SHELL_NAMES:
         return _is_win32_shell_transient(base, argv)
     if base in _SHELL_NAMES:
         # Options such as -o consume the next argument; after -- an operand is a script.
@@ -1272,14 +1276,14 @@ def _extract_cli_worker_args(entry: dict) -> tuple[str, str | None] | None:
         adapter = get_adapter(name)
         if adapter.cli_binary:
             by_binary[adapter.cli_binary] = adapter
-            norm_cli = _normalize_binary(adapter.cli_binary, is_win32=True)
+            norm_cli = _normalize_binary(adapter.cli_binary, is_win32=is_win32)
             by_binary.setdefault(norm_cli, adapter)
 
     argv = entry.get("argv") or []
     is_js_runtime = bool(argv) and _normalize_binary(str(argv[0]), is_win32=is_win32) in _JS_RUNTIMES
     matched_adapter = None
     rest: list[str] = []
-    for idx, token in enumerate(argv[:6]):
+    for idx, token in enumerate(argv[:6 if is_win32 else 4]):
         base = _normalize_binary(
             str(token),
             is_win32=is_win32,
@@ -1293,7 +1297,7 @@ def _extract_cli_worker_args(entry: dict) -> tuple[str, str | None] | None:
         comm_raw = str(entry.get("comm") or "").strip()
         if " (" in comm_raw and not is_win32:
             comm_raw = comm_raw.split(" (", 1)[0].strip()
-        comm = _normalize_binary(comm_raw, is_win32=is_win32)
+        comm = _normalize_binary(comm_raw, is_win32=True) if is_win32 else comm_raw.lstrip("-")
         if comm in by_binary:
             matched_adapter = by_binary[comm]
             rest = list(argv[1:])

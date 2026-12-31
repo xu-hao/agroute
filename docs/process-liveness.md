@@ -138,6 +138,14 @@ The Win32 mechanism stays **inactive** when any of these holds:
   `_WIN32_PROCESS_API is None`: `/proc` and `ps` paths run unchanged.
 - **Explicit `proc_root` fixture calls** (when `win32_api is None` and `_WIN32_PROCESS_API is
   None`): synthetic `/proc` tests execute the `/proc` parser on every platform.
+- **POSIX process entries**, even on a Windows test host: executable case folding,
+  Windows path separators, executable/script suffix removal, JavaScript shim discovery,
+  Python `agr` wrappers, and Windows shell/supervisor rules require the entry's
+  `platform = "win32"`. A Linux child `tail -f codex.exe exec` is a file reader,
+  not a Codex worker. POSIX worker matching retains its first-four-token limit;
+  Windows matching inspects six tokens for shim prefixes. The existing POSIX
+  supervisor-name comparison remains case-insensitive. See
+  `tests/test_owner_liveness_regressions.py` and `tests/test_win32_liveness.py`.
 - **Legacy `owner_process = None`**: `is_process_alive(None)` returns `True` so pre-liveness
   route records stay valid.
 - **PID-only identity (`start_token` missing or empty)**: `is_same_process` returns `False`
