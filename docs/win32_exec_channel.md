@@ -20,7 +20,7 @@ To preserve identical CLI contracts (`agr exec`, `agr send`, `agr interrupt`, `-
 ### 2. Private Local Control Endpoint (`\\.\pipe\agroute-<hash>-<route_id>`)
 - **Endpoint naming**: `digest = sha256(os.fsencode(Path(state_root).resolve()))[:16]`, forming `\\.\pipe\agroute-<digest>-<route_id>`.
 - **Server binding**: `CreateNamedPipeW` with `PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE` (`0x40080003`), `PIPE_REJECT_REMOTE_CLIENTS` (`0x00000008`), and an SDDL security descriptor `O:<sid>D:P(A;;GA;;;<sid>)` granting `GENERIC_ALL` exclusively to the current user SID.
-- **Client verification**: Before writing any request bytes, `control_request` opens the pipe with `SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` and calls `GetSecurityInfo(..., OWNER_SECURITY_INFORMATION, ...)` + `EqualSid` against `current_user_sid()`. If the endpoint is unreachable (`ERROR_FILE_NOT_FOUND = 2`) or unverified (`EqualSid` is `False`), the handle is closed immediately and no request is sent.
+- **Client verification**: Before writing any request bytes, `control_request` opens the pipe with `FILE_FLAG_OVERLAPPED | SECURITY_SQOS_PRESENT | SECURITY_IDENTIFICATION` and calls `GetSecurityInfo(..., OWNER_SECURITY_INFORMATION, ...)` + `EqualSid` against `current_user_sid()`. If the endpoint is unreachable (`ERROR_FILE_NOT_FOUND = 2`) or unverified (`EqualSid` is `False`), the handle is closed immediately and no request is sent.
 
 ### 3. Memory of Asynchronous Pipe Calls (`run_overlapped`)
 
@@ -35,21 +35,35 @@ These rules keep the memory alive long enough:
 
 | Object | Owner | Free or closed after |
 |---|---|---|
-| `OVERLAPPED`, its event, the data buffer | the call of `run_overlapped` | `GetOverlappedResult(..., bWait=TRUE)` returned, also after a time limit or a cancel |
-| connected pipe handle | the thread of that connection | its last operation ended |
+| `OVERLAPPED`, its event, the data buffer | the call of `run_overlapped` (server and control client alike) | `GetOverlappedResult(..., bWait=TRUE)` returned, also after a time limit or a cancel |
+| connected pipe handle of a server connection | the thread of that connection | its last operation ended |
+| pipe handle of the control client | `control_request` | the exchange has ended, so every call has returned |
 | listening pipe handle, stop event, security descriptor | `ExecSupervisor` | the accept thread and all connection threads ended |
 
 - **One event for each operation.** Only Windows sets it. `shutdown` sets a separate stop event, and `WaitForMultipleObjects` waits for both.
-- **Time limits.** Each read or write of a connection has `10 s`. Waiting for the next client has no limit; the stop event ends it.
+- **Time limits.** A connection has `10 s` to read its whole request, however slowly it arrives, and then `10 s` for its answer (see *End of a reply*). Waiting for the next client has no limit; the stop event ends it. The control client has one limit for the whole exchange, which is set by its `timeout`.
 - **Order in `shutdown`.** Set the stop event, wait up to `2 s` until no thread uses the handles, then close them. If a thread is still busy, for example with a slow `send`, the handles stay open, and the last thread closes them. If the process ends before that, Windows closes them.
 - **End of a reply.** `DisconnectNamedPipe` drops bytes that the client has not read. The server therefore reads and ignores input until the client closes its end, which a read reports as `ERROR_BROKEN_PIPE` (`109`). One limit of `10 s` covers writing the answer and this wait, however often the client sends more. `FlushFileBuffers` would also wait, but without a limit.
 - **End of a reply during `shutdown`.** The server does not wait for the client then. It closes its handle without a disconnect. Windows keeps an answer that was already written readable for the client, also after the server process has ended.
-- **The name is never free while the server runs.** At most `8` instances exist. The next instance is made before a connection's thread starts. If that fails, the server tries again every `200 ms`, and the first connection that finishes gives its instance back instead of closing it. So one instance of this server always exists, and no other process can create the first one. After `shutdown` the name is free. If another account then takes it, the client's owner check fails, no request is sent, and `control_request` returns `None`, as for an ended worker.
-- **When this does not apply.** The client opens the pipe without `FILE_FLAG_OVERLAPPED`. Its calls return only when they are complete, so `read_file` and `write_file` pass no `OVERLAPPED`. Never use those two on the server's handles.
+- **The name is never free while the server runs.** At most `8` instances exist. The next instance is made before a connection's thread starts. If that fails, the server tries again every `200 ms`, and the first connection that finishes gives its instance back instead of closing it. So one instance of this server always exists, and no other process can create the first one. After `shutdown` the name is free only when the last connection has ended; a connection that is still busy keeps the name taken until it ends. If another account then takes it, the client's owner check fails, no request is sent, and `control_request` returns `None`, as for an ended worker.
+- **When this does not apply.** The synchronous `read_file` and `write_file` of `Win32PipeApi` pass no `OVERLAPPED`. They are used only by test clients, whose handles are synchronous. Never use them on the server's or the control client's handles.
 
 ### 4. Process Launch and Detached Resume
 - Foreground and supervised workers launch via `process_launch.launch_process(..., kill_on_close=True)` so a Win32 Job Object tears down the process tree on abnormal supervisor exit.
 - Resumed background `agr exec` spawns via `launch_process(..., kill_on_close=False, creationflags=0x00000008)` (`DETACHED_PROCESS`).
+
+### 5. Control Client Results
+
+`control_request(socket_path, request, timeout=...)` returns the same kinds of result on both platforms. The Windows column describes the Named Pipe path:
+
+| Case | Linux (`AF_UNIX` socket) | Windows (Named Pipe) |
+|---|---|---|
+| no live `agr exec` at the endpoint | `None` | `None` (`ERROR_FILE_NOT_FOUND`, or the owner check fails) |
+| time over, while waiting for an instance, sending, or waiting for the answer | `AgRouteError`: `agr exec did not answer: timed out` | the same message; one deadline covers the exchange after the open |
+| error while sending or receiving (for example a reset) | `AgRouteError`: `agr exec did not answer: <OS error>` | `AgRouteError`: `agr exec did not answer: win32 error <n>` |
+| the pipe closes before any byte of the answer | `AgRouteError`: `agr exec returned an unreadable control response` | `AgRouteError`: `agr exec did not answer: the pipe closed before any reply` (differs, see *Honest Limits*) |
+| an answer that is not JSON, or is cut off before its newline | `AgRouteError`: `unreadable control response` | the same |
+| an answer that is JSON but not an object | `None` | `None` |
 
 ## Worked Scenarios
 
@@ -62,12 +76,15 @@ These rules keep the memory alive long enough:
 
 6. **Client leaves before the server waits**: `ConnectNamedPipe` fails with `ERROR_NO_DATA` (`232`). The server calls `DisconnectNamedPipe` and waits for the next client on the same pipe instance, so the worker stays reachable. If the error lasts, it tries again every `200 ms`; the stop event ends that wait at once.
 
-7. **Eight clients at once**: a ninth client gets `ERROR_PIPE_BUSY` (`231`) and waits for a free instance up to its own time limit. A silent client gives its instance back after `20 s` at the latest: `10 s` without a request, then `10 s` in which it neither reads the error nor closes.
+7. **Eight clients at once**: a ninth client gets `ERROR_PIPE_BUSY` (`231`) and waits for a free instance up to its own time limit. A client gives its instance back after `20 s` at the latest: `10 s` for its whole request, however slowly it sends, then `10 s` in which it neither reads the answer nor closes. A client that sends one byte every `0.1 s` therefore cannot hold an instance for longer than the first `10 s`.
 8. **Request larger than `1 MiB`**: the server stops at `1,048,576` bytes or slightly more, answers `bad control request`, and ignores the rest while the client reads the answer.
+9. **Client accepted as `shutdown` starts**: the server has connected the client but does not serve it, and cleanup closes the pipe. The client reads an empty end and raises `agr exec did not answer`, so the caller knows the message may have arrived. It does not get `None`, which would mean that no worker serves the route.
+10. **Connection thread cannot start**: the accept loop releases the connection's pipe user and its pipe instance, so the client gets the same no-answer error and the next client is still served.
 
 ## When Inactive and Honest Limits
 
 - On Linux and macOS (`sys.platform != "win32"`), `active_win32_pipe_api()` returns `None` and the existing `select.select` + `AF_UNIX` paths run unchanged.
 - A request that is still being worked on `2 s` after `shutdown` began gets no answer if the process ends. On Linux the connection threads also end with the process.
-- The control client has no time limit for its reads and writes on Windows: `control_request(timeout=...)` limits only the wait for a free pipe instance.
+- On Windows, `control_request(timeout=...)` covers the wait for a free pipe instance and then the whole exchange with one deadline. On Linux the same timeout is set on the socket, so it applies to each socket call (the connect, the send, and each receive). A slow reply on Linux can therefore last longer than `timeout`. Linux is unchanged here.
+- On Windows, a pipe that closes before any byte of the answer raises `agr exec did not answer`. The Linux path raises `agr exec returned an unreadable control response` for the same empty close, because its code treats an empty read as a bad answer. The Windows path does not share that code, and the Linux path is left unchanged.
 - `Win32PipeApi` is injectable for Linux unit tests; real kernel Named Pipe behavior, ACL enforcement, and Job Object teardown are verified on `windows-latest` in CI.

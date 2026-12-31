@@ -8,10 +8,12 @@ import io
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import sys
 import threading
 import time
+from types import SimpleNamespace
 import weakref
 
 import pytest
@@ -19,6 +21,14 @@ import pytest
 from agroute import exec_channel as xc
 from agroute import win32_pipe as wp
 from agroute.validation import AgRouteError
+
+
+def _endpoint(broker: _FakePipeBroker, handle: int):
+    """The connection of a server or client handle, with the key of the bytes it reads, the key of the
+    bytes it writes, and the key that is set once the other end has closed."""
+    if handle in broker.clients:
+        return broker.clients[handle], "s2c", "c2s", "server_closed"
+    return broker.servers[handle]["conn"], "c2s", "s2c", "client_closed"
 
 
 class _FakePipeBroker:
@@ -137,19 +147,20 @@ class _FakePipeBroker:
             return len(data), 0
 
         def start_read(handle: int, buffer, overlapped) -> tuple[bool, int]:
-            conn = broker.servers[handle]["conn"]
+            with broker.cond:
+                conn, inbound, _, closed = _endpoint(broker, handle)
             target, size = weakref.ref(buffer), len(buffer)
 
             def finish(peek: bool = False):
-                if not conn["c2s"]:
-                    return (0, wp.ERROR_BROKEN_PIPE) if conn["client_closed"] else None
-                data = bytes(conn["c2s"][:size])
+                if not conn[inbound]:
+                    return (0, wp.ERROR_BROKEN_PIPE) if conn[closed] else None
+                data = bytes(conn[inbound][:size])
                 if not peek:
                     if target() is None:
                         broker.violations.append("buffer freed while its read is pending")
                     else:
                         ctypes.memmove(target(), data, len(data))
-                    del conn["c2s"][:len(data)]
+                    del conn[inbound][:len(data)]
                 return len(data), 0
 
             with broker.cond:
@@ -159,10 +170,10 @@ class _FakePipeBroker:
 
         def start_write(handle: int, data: bytes, overlapped) -> tuple[bool, int]:
             with broker.cond:
-                conn = broker.servers[handle]["conn"]
-                if conn["client_closed"]:
+                conn, _, outbound, closed = _endpoint(broker, handle)
+                if conn[closed]:
                     return False, wp.ERROR_NO_DATA
-                conn["s2c"].extend(data)
+                conn[outbound].extend(data)
                 overlapped.InternalHigh = len(data)
                 broker._changed()
             return True, 0
@@ -856,3 +867,215 @@ def test_native_win32_written_answer_survives_the_end_of_the_process(tmp_path: P
             server.kill()
             server.wait(timeout=10)
         server.stdout.close()
+
+
+def _canned_client_api(replies, *, flags_seen: list[int] | None = None, write_error: int = 0) -> wp.Win32PipeApi:
+    """A client seam for one control request. Each reply is read at once; empty bytes end the
+    pipe, and `None` never comes: the read then waits until the client cancels it, as for a silent server."""
+    base = _FakePipeBroker().api()
+    queue = list(replies)
+    cancelled: set[int] = set()
+
+    def take():
+        return queue.pop(0) if queue else b""
+
+    def create_file(name, access, share, creation, flags):
+        if flags_seen is not None:
+            flags_seen.append(flags)
+        return 77, 0
+
+    def read_file(handle, size):  # the synchronous path that the reference code uses
+        item = take()
+        if item is None:
+            time.sleep(0.3)
+            return b"", 0
+        return item[:size], 0 if item else wp.ERROR_BROKEN_PIPE
+
+    def write_file(handle, data):
+        return (0, write_error) if write_error else (len(data), 0)
+
+    def start_read(handle, buffer, overlapped):
+        item = take()
+        if item is None:
+            return False, wp.ERROR_IO_PENDING
+        if not item:
+            return False, wp.ERROR_BROKEN_PIPE
+        ctypes.memmove(buffer, item, len(item))
+        overlapped.InternalHigh = len(item)
+        return True, 0
+
+    def start_write(handle, data, overlapped):
+        if write_error:
+            return False, write_error
+        overlapped.InternalHigh = len(data)
+        return True, 0
+
+    def wait_for_any(handles, timeout_ms):
+        time.sleep(timeout_ms / 1000)
+        return wp.WAIT_TIMEOUT
+
+    def cancel_io_ex(handle, overlapped):
+        cancelled.add(id(overlapped))
+        return True
+
+    def get_overlapped_result(handle, overlapped, wait):
+        if id(overlapped) in cancelled:
+            return False, 0, 995  # ERROR_OPERATION_ABORTED
+        return True, int(overlapped.InternalHigh or 0), 0
+
+    return base._replace(
+        create_file=create_file, read_file=read_file, write_file=write_file, start_read=start_read,
+        start_write=start_write, wait_for_any=wait_for_any, cancel_io_ex=cancel_io_ex,
+        get_overlapped_result=get_overlapped_result,
+    )
+
+
+CANNED_PIPE = r"\\.\pipe\agroute-canned-route"
+
+
+@pytest.mark.parametrize(
+    "replies, timeout, expected",
+    [
+        pytest.param([b'{"ok": true, "host": "codex"}\n'], 5, {"ok": True, "host": "codex"}, id="answer"),
+        pytest.param([b"[1]\n"], 5, None, id="answer that is not an object"),
+        pytest.param([b"not json\n"], 5, "unreadable control response", id="bad answer"),
+        pytest.param([b'{"ok": tr'], 5, "unreadable control response", id="answer cut off"),
+        pytest.param([b""], 5, "agr exec did not answer", id="no answer"),
+        pytest.param([None], 0.2, "agr exec did not answer: timed out", id="time over"),
+    ],
+)
+def test_win32_control_client_gives_the_linux_result_for_each_reply(replies, timeout, expected) -> None:
+    api = _canned_client_api(replies)
+    if isinstance(expected, str):
+        with pytest.raises(AgRouteError) as caught:
+            xc.control_request(CANNED_PIPE, {"op": "ping"}, timeout=timeout, is_win32=True, win32_api=api)
+        assert expected in str(caught.value)
+    else:
+        assert xc.control_request(CANNED_PIPE, {"op": "ping"}, timeout=timeout, is_win32=True, win32_api=api) == expected
+
+
+def test_win32_control_client_write_failure_is_no_answer() -> None:
+    api = _canned_client_api([], write_error=232)  # ERROR_NO_DATA: the server went away
+    with pytest.raises(AgRouteError, match=re.escape("agr exec did not answer: win32 error 232")):
+        xc.control_request(CANNED_PIPE, {"op": "ping"}, timeout=5, is_win32=True, win32_api=api)
+
+
+def test_win32_control_client_opens_the_pipe_overlapped_with_its_security_flags() -> None:
+    flags_seen: list[int] = []
+    api = _canned_client_api([b'{"ok": true}\n'], flags_seen=flags_seen)
+    assert xc.control_request(CANNED_PIPE, {"op": "ping"}, timeout=5, is_win32=True, win32_api=api) == {"ok": True}
+    (flags,) = flags_seen
+    assert flags & wp.FILE_FLAG_OVERLAPPED
+    assert flags & wp.SECURITY_SQOS_PRESENT and flags & wp.SECURITY_IDENTIFICATION
+
+
+@_pipe_apis()
+def test_win32_control_request_time_limit_covers_the_whole_exchange(tmp_path: Path, make_api) -> None:
+    api = make_api()
+    _, pipe_path = xc.channel_paths(tmp_path, "route-hang", is_win32=True)
+    sup = _started_supervisor(pipe_path, api)
+    release = threading.Event()
+    sup.channel.send = lambda message: (release.wait(10), {"steered": True})[1]  # accepts, never answers
+    try:
+        started = time.monotonic()
+        with pytest.raises(AgRouteError, match=re.escape("agr exec did not answer: timed out")):
+            xc.control_request(pipe_path, {"op": "send", "message": "x"}, timeout=0.5, is_win32=True, win32_api=api)
+        assert time.monotonic() - started < 3
+    finally:
+        release.set()
+        sup.shutdown()
+
+
+@_pipe_apis()
+def test_win32_client_accepted_as_shutdown_starts_gets_no_answer(tmp_path: Path, make_api) -> None:
+    api = make_api()
+    _, pipe_path = xc.channel_paths(tmp_path, "route-late", is_win32=True)
+    sup = xc.ExecSupervisor(_QuietChannel(), _EndedProc(), io.BytesIO(), pipe_path, is_win32=True, win32_api=api)
+    sup.bind_socket()
+    real_add, calls = sup._add_pipe_user, []
+
+    def add_user_then_refuse() -> bool:  # the first user is the accept loop, the second the accepted client
+        calls.append(None)
+        return real_add() if len(calls) == 1 else False
+
+    sup._add_pipe_user = add_user_then_refuse
+    sup.start()
+    outcome: list = []
+
+    def ask() -> None:
+        try:
+            outcome.append(xc.control_request(pipe_path, {"op": "ping"}, timeout=5, is_win32=True, win32_api=api))
+        except AgRouteError as exc:
+            outcome.append(exc)
+
+    client = threading.Thread(target=ask)
+    client.start()
+    try:
+        deadline = time.monotonic() + 5
+        while len(calls) < 2 and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert len(calls) == 2
+    finally:
+        sup.shutdown()
+        client.join(10)
+    assert isinstance(outcome[0], AgRouteError) and "did not answer" in str(outcome[0])
+
+
+@_pipe_apis()
+def test_win32_slow_request_has_one_time_limit_for_all_clients(tmp_path: Path, make_api, monkeypatch) -> None:
+    monkeypatch.setattr(xc, "_PIPE_CLIENT_TIMEOUT_S", 0.5)
+    api = make_api()
+    _, pipe_path = xc.channel_paths(tmp_path, "route-drip-all", is_win32=True)
+    sup = _started_supervisor(pipe_path, api)
+    stop = threading.Event()
+    clients: list[int] = []
+    drips: list[threading.Thread] = []
+
+    def drip(client: int) -> None:  # one byte every 0.1 s: no single read waits 0.5 s, the request never ends
+        while not stop.is_set():
+            written, _ = api.write_file(client, b"x")
+            if written != 1:
+                return
+            stop.wait(0.1)
+
+    try:
+        for _ in range(8):
+            clients.append(_open_client(api, pipe_path))
+            drips.append(threading.Thread(target=drip, args=(clients[-1],), daemon=True))
+            drips[-1].start()
+        time.sleep(0.3)
+        reply = xc.control_request(pipe_path, {"op": "ping"}, timeout=3, is_win32=True, win32_api=api)
+        assert reply == {"ok": True, "host": "codex"}
+    finally:
+        stop.set()
+        for thread in drips:
+            thread.join(5)
+        for client in clients:
+            api.close_handle(client)
+        sup.shutdown()
+
+
+def test_win32_connection_thread_that_cannot_start_releases_its_pipe_user(tmp_path: Path, monkeypatch) -> None:
+    broker = _FakePipeBroker()
+    api = broker.api()
+    _, pipe_path = xc.channel_paths(tmp_path, "route-no-thread", is_win32=True)
+    sup = _started_supervisor(pipe_path, api)
+
+    class _CannotStart(threading.Thread):
+        def start(self):
+            if getattr(self._target, "__name__", "") == "_handle_pipe_conn":
+                raise RuntimeError("can't start new thread")
+            super().start()
+
+    try:
+        monkeypatch.setattr(xc, "threading", SimpleNamespace(**{**vars(threading), "Thread": _CannotStart}))
+        with pytest.raises(AgRouteError, match="did not answer"):
+            xc.control_request(pipe_path, {"op": "ping"}, timeout=5, is_win32=True, win32_api=api)
+        monkeypatch.setattr(xc, "threading", threading)
+        assert xc.control_request(pipe_path, {"op": "ping"}, timeout=5, is_win32=True, win32_api=api) == {
+            "ok": True, "host": "codex"}
+    finally:
+        monkeypatch.setattr(xc, "threading", threading)
+        sup.shutdown()
+    assert sup._pipe_users == 0
+    assert broker.servers == {} and broker.events == {} and broker.violations == []

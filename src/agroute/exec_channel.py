@@ -883,6 +883,9 @@ def _win32_control_request(
     timeout: float,
     api: _wp.Win32PipeApi,
 ) -> dict | None:
+    """One request on a control pipe. `timeout` covers the busy wait for an instance, and then the whole
+    exchange (the request and the answer) with one deadline. Each time it is over, the caller gets the
+    error that the Linux path raises for the same case."""
     deadline = time.monotonic() + max(0.0, timeout)
     handle = _wp.INVALID_HANDLE_VALUE
     while True:
@@ -891,7 +894,7 @@ def _win32_control_request(
             _wp.GENERIC_READ | _wp.GENERIC_WRITE,
             0,
             _wp.OPEN_EXISTING,
-            _wp.FILE_ATTRIBUTE_NORMAL | _wp.SECURITY_SQOS_PRESENT | _wp.SECURITY_IDENTIFICATION,
+            _wp.FILE_ATTRIBUTE_NORMAL | _wp.FILE_FLAG_OVERLAPPED | _wp.SECURITY_SQOS_PRESENT | _wp.SECURITY_IDENTIFICATION,
         )
         if _wp.is_valid_handle(handle):
             break
@@ -902,6 +905,13 @@ def _win32_control_request(
             api.wait_named_pipe(pipe_name, min(remaining_ms, 500))
             continue
         return None
+
+    def left_ms() -> int:
+        return max(0, int((deadline - time.monotonic()) * 1000))
+
+    def timed_out() -> AgRouteError:
+        return AgRouteError("agr exec did not answer: timed out")  # the words of the Linux socket timeout
+
     try:
         try:
             expected_sid = api.current_user_sid()
@@ -912,18 +922,29 @@ def _win32_control_request(
         payload = json.dumps({"format": CONTROL_FORMAT, **request}).encode("utf-8") + b"\n"
         offset = 0
         while offset < len(payload):
-            written, err = api.write_file(handle, payload[offset:])
+            if left_ms() == 0:
+                raise timed_out()
+            written, err = _wp.write_overlapped(api, handle, payload[offset:], timeout_ms=left_ms())
+            if err == _wp.ERROR_OPERATION_ABORTED:  # only the cancel of our own deadline ends this wait
+                raise timed_out()
             if written <= 0:
                 raise AgRouteError(f"agr exec did not answer: win32 error {err}")
             offset += written
         data = b""
         while not data.endswith(b"\n") and len(data) < _MAX_REQUEST_BYTES:
-            chunk, err = api.read_file(handle, 65536)
-            if not chunk:
-                if err not in (0, _wp.ERROR_BROKEN_PIPE, _wp.ERROR_NO_DATA):
-                    raise AgRouteError(f"agr exec did not answer: win32 error {err}")
-                break
-            data += chunk
+            if left_ms() == 0:
+                raise timed_out()
+            chunk, err = _wp.read_overlapped(api, handle, 65536, timeout_ms=left_ms())
+            if err == _wp.ERROR_OPERATION_ABORTED:
+                raise timed_out()
+            if chunk:
+                data += chunk
+                continue
+            if err not in (0, _wp.ERROR_BROKEN_PIPE, _wp.ERROR_NO_DATA):
+                raise AgRouteError(f"agr exec did not answer: win32 error {err}")
+            break  # the server closed the pipe: a reply that is cut short ends below
+        if not data:
+            raise AgRouteError("agr exec did not answer: the pipe closed before any reply")
     finally:
         api.close_handle(handle)
     try:
@@ -1228,7 +1249,12 @@ class ExecSupervisor:
             # can finish, so that the pipe's name always exists.
             self._pipe_handle = _wp.INVALID_HANDLE_VALUE
             self._open_pipe_listener()
-            threading.Thread(target=self._handle_pipe_conn, args=(handle,), daemon=True).start()
+            try:
+                threading.Thread(target=self._handle_pipe_conn, args=(handle,), daemon=True).start()
+            except RuntimeError:  # no thread for the client: close its pipe and keep serving the others
+                self._release_pipe_instance(handle)
+                self._remove_pipe_user()
+                api.wait_for_any([self._pipe_stop_event], _PIPE_RETRY_MS)
 
     def _handle_pipe_conn(self, handle: int) -> None:
         try:
@@ -1241,9 +1267,13 @@ class ExecSupervisor:
         api = self._win32_api
         assert api is not None
         data = b""
+        request_deadline = time.monotonic() + _PIPE_CLIENT_TIMEOUT_S  # for the whole request, however it arrives
         while not data.endswith(b"\n") and len(data) < _MAX_REQUEST_BYTES:
+            left_ms = int(max(0.0, request_deadline - time.monotonic()) * 1000)
+            if left_ms == 0:
+                break
             chunk, _ = _wp.read_overlapped(
-                api, handle, 65536, timeout_ms=int(_PIPE_CLIENT_TIMEOUT_S * 1000), stop_event=self._pipe_stop_event
+                api, handle, 65536, timeout_ms=left_ms, stop_event=self._pipe_stop_event
             )
             if not chunk:
                 if self._stop.is_set():
