@@ -15,6 +15,7 @@ import threading
 import time
 
 from .file_boundary import (
+    ERROR_ACCESS_DENIED,
     ERROR_SHARING_VIOLATION,
     can_read_file,
     can_traverse_dir,
@@ -33,6 +34,8 @@ JSON_DEPTH = 100  # far more than agroute writes, and far less than Python can r
 LOCK_SECONDS = 120.0
 _HELD_LOCKS: dict[tuple[object, ...], int] = {}  # file identity of each file locked here -> thread
 _NO_WAIT_AFTER: ContextVar[float] = ContextVar("agroute_no_wait_after", default=math.inf)
+# A mutable remaining sleep allowance shared by nested holds in the same context.
+_MUTATION_SLEEP_BUDGET: ContextVar[list[float] | None] = ContextVar("agroute_mutation_sleep_budget", default=None)
 
 
 def read_regular(path, *, limit: int | None = None, follow_symlinks: bool = True) -> bytes:
@@ -103,9 +106,12 @@ def locked(handle, path, seconds=None):
             time.sleep(pause)
             pause = min(pause * 2, 0.05)
     _HELD_LOCKS[key] = thread
+    budget = _MUTATION_SLEEP_BUDGET.get()
+    token = _MUTATION_SLEEP_BUDGET.set([0.985] if budget is None else budget)
     try:
         yield
     finally:
+        _MUTATION_SLEEP_BUDGET.reset(token)
         if _HELD_LOCKS.get(key) == thread:
             _HELD_LOCKS.pop(key, None)
         unlock_file(handle)
@@ -222,7 +228,42 @@ def append_jsonl(path, item):
         os.fsync(handle.fileno())
 
 
-_WIN32_REPLACE_RETRY_DELAYS = (0.005, 0.01, 0.02, 0.05)
+_WIN32_MUTATION_RETRY_DELAYS = (0.005, 0.01, 0.02, 0.05, 0.1, 0.2, 0.3, 0.3)
+
+
+def _retry_file_mutation(operation, *args, **kwargs):
+    """Share 985 ms of retry sleep within one lock hold; preserve the first refusal."""
+    delays = iter(_WIN32_MUTATION_RETRY_DELAYS if is_windows() else ())
+    budget = _MUTATION_SLEEP_BUDGET.get()
+    if budget is None:
+        budget = [0.985]
+    first_error = None
+    while True:
+        try:
+            return operation(*args, **kwargs)
+        except PermissionError as exc:
+            if getattr(exc, "winerror", None) not in (ERROR_ACCESS_DENIED, ERROR_SHARING_VIOLATION):
+                raise
+            if first_error is None:
+                first_error = exc
+            delay = next(delays, None)
+            if delay is None:
+                raise first_error
+            delay = min(delay, budget[0], allowed_wait(math.inf))
+            if delay <= 0:
+                raise first_error
+            budget[0] = max(0.0, budget[0] - delay)
+            time.sleep(delay)
+
+
+def replace_file(source, destination):
+    """Replace a state file, allowing a bounded wait for Windows reader handles."""
+    return _retry_file_mutation(os.replace, source, destination)
+
+
+def unlink_file(path, *, missing_ok=False):
+    """Remove a state file with the same bounded Windows reader tolerance."""
+    return _retry_file_mutation(Path(path).unlink, missing_ok=missing_ok)
 
 
 def atomic_write(path, data, *, durable=True, private=False):
@@ -243,24 +284,14 @@ def atomic_write(path, data, *, durable=True, private=False):
                 os.fsync(handle.fileno())
         if private:
             harden_private_file(name)
-        retries = _WIN32_REPLACE_RETRY_DELAYS if is_windows() else ()
-        attempt = 0
-        while True:
-            try:
-                os.replace(name, path)
-                break
-            except PermissionError as exc:
-                if (
-                    attempt < len(retries)
-                    and getattr(exc, "winerror", None) == ERROR_SHARING_VIOLATION
-                ):
-                    time.sleep(retries[attempt])
-                    attempt += 1
-                    continue
-                raise
+        replace_file(name, path)
     finally:
+        primary_error = sys.exception()
         if name and os.path.exists(name):
             try:
-                os.unlink(name)
+                os.unlink(name)  # Best effort: cleanup never spends another retry budget.
             except FileNotFoundError:
                 pass
+            except OSError:
+                if primary_error is None:
+                    raise

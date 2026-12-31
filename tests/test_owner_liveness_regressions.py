@@ -25,6 +25,79 @@ def _proc(proc: Path, pid: int, ppid: int, argv: list[str], nspid: str | None = 
         (directory / "status").write_text(f"Name:\t{name}\nNSpid:\t{nspid}\n")
 
 
+@pytest.mark.parametrize("filename", ["codex.exe", "Codex.cmd", "codex.ps1", r"data\codex", "CODEX"])
+def test_linux_file_operand_is_not_a_windows_cli_worker(tmp_path, filename):
+    from agroute.liveness import discover_live_cli_worker_process
+
+    proc = tmp_path / "proc"
+    _proc(proc, 1, 0, ["systemd"])
+    _proc(proc, 10, 1, ["bash"])
+    _proc(proc, 11, 10, ["tail", "-f", filename, "exec"])
+    assert discover_live_cli_worker_process("codex", owner_pid=10, proc_root=proc) is None
+
+
+@pytest.mark.parametrize("argv", [
+    ["node", "codex.js", "exec"],
+    ["node", "Codex", "exec"],
+    ["python3", "agr-script.py", "plan"],
+    ["python3", "-m", "agroute", "plan"],
+    ["tmux.exe"],
+    ["explorer"],
+    ["pwsh", "-c", "task"],
+    ["agroute", "plan"],
+])
+def test_posix_owner_names_keep_their_original_meaning(tmp_path, argv):
+    proc = tmp_path / "proc"
+    _proc(proc, 1, 0, ["systemd"])
+    _proc(proc, 10, 1, ["bash"])
+    _proc(proc, 11, 10, argv)
+    _proc(proc, 12, 11, ["agr", "plan"])
+    assert discover_owner_process(12, proc_root=proc) == capture_process_identity(11, proc_root=proc)
+
+
+def test_windows_javascript_agroute_shim_remains_transient():
+    from test_win32_liveness import _FakeWin32ProcessEnv
+
+    env = _FakeWin32ProcessEnv()
+    env.add_proc(10, 0, "bash.exe", cmd_line="bash.exe", creation_time=134_100_000_000_010_000)
+    env.add_proc(11, 10, "node.exe", cmd_line="node.exe -- agroute.js --print", creation_time=134_100_000_000_020_000)
+    env.add_proc(12, 11, "agr.exe", cmd_line="agr.exe plan", creation_time=134_100_000_000_030_000)
+    assert discover_owner_process(12, win32_api=env.api())["pid"] == 10
+
+
+def test_posix_custom_adapter_does_not_gain_a_normalized_alias(tmp_path, monkeypatch):
+    from agroute.adapters import CodexAdapter, default_registry
+    from agroute.liveness import discover_live_cli_worker_process
+
+    class ReviewAdapter(CodexAdapter):
+        name = "review"
+        cli_binary = "-review"
+
+    monkeypatch.setitem(default_registry._adapters, "review", ReviewAdapter())
+    proc = tmp_path / "proc"
+    _proc(proc, 10, 1, ["bash"])
+    _proc(proc, 11, 10, ["review", "exec"])
+    assert discover_live_cli_worker_process("review", owner_pid=10, proc_root=proc) is None
+
+
+def test_posix_worker_comm_trims_dash_before_label(tmp_path):
+    from agroute.liveness import discover_live_cli_worker_process
+
+    proc = tmp_path / "proc"
+    _proc(proc, 10, 1, ["bash"])
+    _proc(proc, 11, 10, ["alias", "exec"])
+    (proc / "11" / "comm").write_text("- codex (x)")
+    assert discover_live_cli_worker_process("codex", owner_pid=10, proc_root=proc)["pid"] == 11
+
+
+def test_posix_worker_can_have_an_unreadable_owner_row(tmp_path):
+    from agroute.liveness import discover_live_cli_worker_process
+
+    proc = tmp_path / "proc"
+    _proc(proc, 11, 10, ["codex", "exec"])
+    assert discover_live_cli_worker_process("codex", owner_pid=10, proc_root=proc)["pid"] == 11
+
+
 @pytest.mark.parametrize("options", [["-c"], ["-lc"], ["-cl"], ["-elc"], ["-eucl"], ["--login", "-c"], ["-o", "pipefail", "-lc"], ["-eu", "-o", "pipefail", "-c"], ["+o", "pipefail", "-c"]])
 def test_command_shell_bundles_select_managed_daemon(tmp_path, options):
     proc = tmp_path / "proc"

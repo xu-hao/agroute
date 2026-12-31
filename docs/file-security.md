@@ -99,9 +99,30 @@ POSIX permission bits are not meaningful for NTFS ACLs, so on Windows
 - `SetNamedSecurityInfoW` is skipped on filesystems that do not support NTFS
   ACLs (such as FAT32, which returns `ERROR_INVALID_FUNCTION` or
   `ERROR_NOT_SUPPORTED`).
-- On Windows, `atomic_write` retries `os.replace` briefly only on
-  `ERROR_SHARING_VIOLATION` (`32`), never on `ERROR_ACCESS_DENIED` (`5`), so
-  permanent permission failures still fail immediately.
+- On Windows, state-file replacement and removal retry both `ERROR_ACCESS_DENIED`
+  (`5`) and `ERROR_SHARING_VIOLATION` (`32`): a reader opened without
+  `FILE_SHARE_DELETE` can cause either refusal. The eight waits total `985 ms`
+  (`5 + 10 + 20 + 50 + 100 + 200 + 300 + 300`). During an outermost `locked`
+  hold, every replacement and removal shares `985 ms` of retry-sleep allowance;
+  nested locks inherit the same remaining balance. Each retry subtracts its own
+  sleep. Ordinary work and time spent acquiring a nested lock do not consume it,
+  so a slow identity capture or hook does not disable subsequent reader retries.
+  Outside a lock, each mutation has its own allowance. An explicit
+  `waiting_at_most` deadline can further limit a retry. Once the sleep allowance
+  is spent, an operation still gets one immediate attempt. This bounds requested
+  retry sleeps, not filesystem-call or scheduling latency or other work inside
+  the lock.
+  A lasting refusal raises the original error. Temporary-file cleanup gets one
+  immediate attempt, with no further wait, and cannot hide a primary write error
+  if cleanup also fails; an abandoned temporary file can remain.
+  Other errors and POSIX mutations are not retried. Real reader-handle tests in
+  `tests/test_win32_roots_and_trust.py` verify both a `200 ms` reader and a
+  reader that stays open through exhaustion; injected failures verify the wait
+  shared budget and preservation of the original error, including failed cleanup.
+  A concurrent waiter with a `4 s` lock budget verifies that six mutations do not
+  each consume a separate retry budget. Other regressions verify a brief refusal
+  after `1.2 s` of ordinary work or nested-lock waiting, and `agr exec` publication
+  after `1.5 s` spent capturing the worker identity.
 - On filesystems where `st_ino` and `nFileIndex` are both zero (such as FAT32),
   post-open identity verification still enforces `FILE_TYPE_DISK`, non-directory,
   and non-reparse attributes, but cannot distinguish two distinct files swapped
