@@ -1599,9 +1599,10 @@ def deliver(config, target: dict, op: str, message: str | None, *, exec_command:
             process = fresh.get("exec_process")
             if isinstance(process, dict) and process.get("pid") == child.pid:
                 try:
-                    if control_request(socket_path, {"op": "ping"}, timeout=2.0) is not None:
+                    reply_to_ping = control_request(socket_path, {"op": "ping"}, timeout=2.0)
+                    ping_error = None  # an earlier error of a slow start does not outlive a later answer
+                    if reply_to_ping is not None:
                         break
-                    ping_error = None
                 except AgRouteError as exc:
                     if _wp.active_win32_pipe_api() is None:
                         raise  # on Linux this stays as it was

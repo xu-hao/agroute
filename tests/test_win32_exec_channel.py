@@ -1179,7 +1179,7 @@ class _FakeLaunched:
         pass
 
 
-@pytest.mark.parametrize("last_ping", ["none", "error"])
+@pytest.mark.parametrize("last_ping", ["none", "error", "error_then_answer"])
 def test_resumed_exec_that_stays_alive_without_an_answer_is_not_a_confirmed_send(
     tmp_path: Path, monkeypatch, last_ping: str
 ) -> None:
@@ -1201,9 +1201,15 @@ def test_resumed_exec_that_stays_alive_without_an_answer_is_not_a_confirmed_send
         launched.append(list(argv))
         return _FakeLaunched(child)
 
+    pings: list[int] = []
+
     def fake_control(path, request, **kwargs):
-        if request["op"] == "ping" and launched and last_ping == "error":
-            raise AgRouteError("agr exec did not answer: timed out")
+        if request["op"] == "ping" and launched:
+            pings.append(1)
+            if last_ping == "error" or (last_ping == "error_then_answer" and len(pings) == 1):
+                raise AgRouteError("agr exec did not answer: timed out")
+            if last_ping == "error_then_answer":
+                return {"ok": True, "host": "codex"}  # the slow start is over
         return None  # the live path finds no worker; a ping of the new exec gets no answer
 
     monkeypatch.setattr(xc, "load_channel_meta", fake_load)
@@ -1219,7 +1225,7 @@ def test_resumed_exec_that_stays_alive_without_an_answer_is_not_a_confirmed_send
     def send():
         return xc.deliver(config, target, "send", "hello", exec_command=["agr"], wait_s=0.3)
 
-    if last_ping == "none":
+    if last_ping in ("none", "error_then_answer"):
         assert send()["mode"] == "resumed"
     else:
         with pytest.raises(AgRouteError, match="delivery is not confirmed"):
