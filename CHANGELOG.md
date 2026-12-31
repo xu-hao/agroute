@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Stop reminders skip routes with a verified live worker on all hosts and identify
+  native plans run by `agr exec` when they still need an outcome.
+
 ## 0.21.0 — 2026-12-31
 
 Press `c` in `agr tui` to graph saved credit readings and compare priced intervals.

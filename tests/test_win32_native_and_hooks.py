@@ -9,6 +9,7 @@ subprocess hook invocation, and PowerShell command execution) on `windows-latest
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import errno
 import io
 import json
@@ -18,6 +19,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+from threading import Event
 import types
 
 import pytest
@@ -26,6 +28,10 @@ from agroute import Router
 from agroute.cli import main
 from agroute import file_boundary as fb
 from agroute import hooks
+from agroute.files import waiting_at_most
+from agroute.liveness import capture_process_identity
+from agroute.route_store import append_route_records
+from agroute.state import claim
 from agroute.native_agy import AgyNativeTracker
 from agroute.native_claude import ClaudeNativeTracker, default_tasks_root
 from agroute.native_codex import CodexNativeTracker, _RealPaths, _safe_file_within, _sqlite_uri
@@ -570,7 +576,7 @@ def test_hooks_win32_seam_lf_env_powershell_rendering_repo_dedup_and_cmd_matchin
     }
     monkeypatch.setattr(hooks, "_resolve_howhard_root", lambda p, s: p / ".git" / "howhard")
     monkeypatch.setattr(hooks, "_observation_root", lambda p, j: j)
-    monkeypatch.setattr(hooks, "_linked_route_ids_for", lambda sr, rids: set())
+    monkeypatch.setattr(hooks, "_linked_route_ids_for", lambda sr, rids, *, exec_routes=None: set())
     proj = Path(r"C:\Work\O'Brien [café]")
     sr = proj / ".git" / "agroute"
     reminder = hooks._stop_reminder([(proj, sr, route)], closing="Done.")
@@ -632,7 +638,7 @@ def test_hooks_posix_rendering_unchanged_and_plugin_manifests_shell_free(tmp_pat
     }
     monkeypatch.setattr(hooks, "_resolve_howhard_root", lambda p, s: p / ".git" / "howhard")
     monkeypatch.setattr(hooks, "_observation_root", lambda p, j: j)
-    monkeypatch.setattr(hooks, "_linked_route_ids_for", lambda sr, rids: set())
+    monkeypatch.setattr(hooks, "_linked_route_ids_for", lambda sr, rids, *, exec_routes=None: set())
     proj = tmp_path / "my repo"
     sr = proj / ".git" / "agroute"
     reminder = hooks._stop_reminder([(proj, sr, route)], closing="Done.")
@@ -965,3 +971,200 @@ def test_win32_hook_subprocess_unicode_and_pwsh_stop_command(tmp_path, monkeypat
     # 3. session-end marks the route stale cleanly via stdin UTF-8 payload["cwd"].
     assert run_hook_proc("session-end", "agy", {"conversationId": "win-sess-unicode", "cwd": str(repo)}, use_agr_bin=True) == {}
     assert router.show_route(planned["route_id"], all_repos=False)["route_status"] == "stale"
+
+
+@pytest.fixture
+def stop_worker_store(tmp_path, monkeypatch):
+    for key in tuple(os.environ):
+        if key.startswith(("PORTULA_", "AGROUTE_", "HOWHARD_", "XDG_")):
+            monkeypatch.delenv(key)
+    for key in (
+        "HOME", "USERPROFILE", "APPDATA", "LOCALAPPDATA", "CODEX_HOME", "CLAUDE_CONFIG_DIR",
+        "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_STATE_HOME", "XDG_CACHE_HOME", "XDG_RUNTIME_DIR",
+    ):
+        directory = tmp_path / key
+        directory.mkdir()
+        monkeypatch.setenv(key, str(directory))
+    monkeypatch.chdir(tmp_path)
+    subprocess.run(["git", "init", "-q"], check=True, timeout=10)
+    router = Router(None, project=tmp_path, include_user_config=False)
+    claim(router.config)
+    return router.config.state_root
+
+
+def _stop_worker_plan(index):
+    return {
+        "format": "agroute-route-plan-v1",
+        "route_id": f"route-{index:012x}",
+        "created_at": f"2026-12-25T08:00:{index:02d}Z",
+        "host_agent": "claude",
+        "target_agent": "claude",
+        "execution_mode": "native",
+        "resolved_target": {"agent": "claude", "model": "claude-opus-5-5", "effort": "high"},
+        "owner_session": {"host": "claude", "session_id": "stop-workers"},
+    }
+
+
+def _stop_worker_attach(route, identity):
+    return {
+        "format": "agroute-route-attach-v1",
+        "route_id": route["route_id"],
+        "attached_at": "2026-12-25T08:01:00Z",
+        "worker_process": identity,
+        "recorded_by": "attach",
+    }
+
+
+@contextmanager
+def _stop_worker_child():
+    with subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE
+    ) as proc:
+        try:
+            yield proc
+        finally:
+            proc.stdin.close()
+            try:
+                proc.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=5)
+
+
+def _stop_worker_identity(proc):
+    identity = capture_process_identity(proc.pid)
+    if sys.platform == "win32" and not (identity or {}).get("start_token"):
+        pytest.skip("Win32 could not read the test child's process creation time")
+    assert (identity or {}).get("start_token")
+    return identity
+
+
+def _run_worker_stop(monkeypatch, capsys, host, session="stop-workers"):
+    payload = {"session_id": session}
+    if host == "agy":
+        payload = {"conversationId": session, "fullyIdle": True}
+    monkeypatch.setattr(sys, "stdin", io.StringIO(json.dumps(payload)))
+    assert main(["hook", "stop", "--host", host, "--no-user-config"]) == 0
+    return capsys.readouterr().out
+
+
+@pytest.mark.parametrize(("host", "decision"), [("claude", "block"), ("agy", "continue")])
+def test_stop_with_live_then_ended_worker(stop_worker_store, monkeypatch, capsys, host, decision):
+    route = _stop_worker_plan(1)
+    with _stop_worker_child() as proc:
+        append_route_records(stop_worker_store, [route, _stop_worker_attach(route, _stop_worker_identity(proc))])
+        live_output = _run_worker_stop(monkeypatch, capsys, host)
+    ended = json.loads(_run_worker_stop(monkeypatch, capsys, host))
+    assert ended["decision"] == decision
+    assert route["route_id"] in ended["reason"]
+    # Use the host's existing output for no routes as the silence contract.
+    assert live_output == _run_worker_stop(monkeypatch, capsys, host, session="no-routes")
+
+
+def test_stop_mixed_live_and_unsettled_workers_counts_only_listed_routes(stop_worker_store, monkeypatch, capsys):
+    live, ended = _stop_worker_plan(11), _stop_worker_plan(10)
+    with _stop_worker_child() as proc:
+        ended_identity = _stop_worker_identity(proc)
+    with _stop_worker_child() as proc:
+        append_route_records(stop_worker_store, [live, _stop_worker_attach(live, _stop_worker_identity(proc)), ended, _stop_worker_attach(ended, ended_identity)])
+        reason = json.loads(_run_worker_stop(monkeypatch, capsys, "claude"))["reason"]
+        assert reason.startswith("1 agroute route(s)")
+        assert ended["route_id"] in reason
+        assert live["route_id"] not in reason
+        append_route_records(stop_worker_store, [_stop_worker_plan(index) for index in range(1, 10)])
+        reason = json.loads(_run_worker_stop(monkeypatch, capsys, "claude"))["reason"]
+        assert reason.startswith("10 agroute route(s)")
+        assert reason.count("\n- route-") == 8
+        assert "...and 2 more open route(s)" in reason
+        assert live["route_id"] not in reason
+
+
+@pytest.mark.parametrize("evidence", ["missing", "recycled", "model"])
+def test_stop_lists_unverified_workers(stop_worker_store, monkeypatch, capsys, evidence):
+    route = _stop_worker_plan(1)
+    with _stop_worker_child() as proc:
+        if evidence == "missing":
+            record = _stop_worker_attach(route, {"pid": proc.pid, "start_token": None})
+        elif evidence == "recycled":
+            record = _stop_worker_attach(route, {**_stop_worker_identity(proc), "start_token": "1"})
+        else:
+            record = _stop_worker_attach(route, {})
+            del record["worker_process"]
+            record["subagent_id"] = "model-reported-worker"
+        append_route_records(stop_worker_store, [route, record])
+        reason = json.loads(_run_worker_stop(monkeypatch, capsys, "claude"))["reason"]
+    assert reason.startswith("1 agroute route(s)")
+    assert route["route_id"] in reason
+
+
+def test_stop_names_exec_on_an_ended_native_plan(stop_worker_store, monkeypatch, capsys):
+    route = _stop_worker_plan(1)
+    append_route_records(stop_worker_store, [route])
+    before = json.loads(_run_worker_stop(monkeypatch, capsys, "claude"))["reason"]
+    assert "never launched" in before
+    assert main([
+        "exec", route["route_id"], "--no-channel", "--no-user-config", "--",
+        sys.executable, "-c", "import time; time.sleep(0.1)",
+    ]) == 0
+    capsys.readouterr()
+    reason = json.loads(_run_worker_stop(monkeypatch, capsys, "claude"))["reason"]
+    assert route["route_id"] in reason
+    assert "agr exec" in reason
+    assert "never launched" not in reason
+
+
+@pytest.mark.parametrize(("stored", "live", "listed"), [
+    ("Fri Dec 25 16:00:00 2026", "Fri Dec 25 08:00:00 2026 UTC", False),
+    ("Sat Dec 26 08:00:00 2026", "Fri Dec 25 08:00:00 2026 UTC", True),
+    ("Fri Dec 25 16:00:00 2026", None, True),
+])
+def test_stop_with_legacy_ps_worker_identity(stop_worker_store, monkeypatch, capsys, stored, live, listed):
+    route = _stop_worker_plan(1)
+    with _stop_worker_child() as proc:
+        append_route_records(stop_worker_store, [route, _stop_worker_attach(route, {
+            "pid": proc.pid,
+            "start_token": stored,
+        })])
+
+        def capture(pid):
+            assert pid == proc.pid
+            assert proc.poll() is None
+            return {"pid": pid, "start_token": live}
+
+        monkeypatch.setattr(hooks, "capture_process_identity", capture)
+        result = json.loads(_run_worker_stop(monkeypatch, capsys, "claude"))
+        if listed:
+            assert result["decision"] == "block"
+            assert route["route_id"] in result["reason"]
+        else:
+            assert result == {}
+
+
+@pytest.mark.parametrize("failure", ["unavailable", "timeout"])
+def test_stop_lists_worker_when_process_probe_cannot_confirm_identity(
+    stop_worker_store, monkeypatch, capsys, failure,
+):
+    release = Event()
+    finished = Event()
+
+    def probe(pid):
+        try:
+            if failure == "unavailable":
+                raise OSError("process lookup unavailable")
+            release.wait(5)
+            return identity
+        finally:
+            finished.set()
+
+    with _stop_worker_child() as proc:
+        identity = _stop_worker_identity(proc)
+        route = _stop_worker_plan(1)
+        append_route_records(stop_worker_store, [route, _stop_worker_attach(route, identity)])
+        monkeypatch.setattr(hooks, "capture_process_identity", probe)
+        try:
+            with waiting_at_most(1.0):
+                reason = json.loads(_run_worker_stop(monkeypatch, capsys, "claude"))["reason"]
+            assert route["route_id"] in reason
+        finally:
+            release.set()
+        assert finished.wait(2)
