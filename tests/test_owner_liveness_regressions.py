@@ -25,6 +25,16 @@ def _proc(proc: Path, pid: int, ppid: int, argv: list[str], nspid: str | None = 
         (directory / "status").write_text(f"Name:\t{name}\nNSpid:\t{nspid}\n")
 
 
+def test_linux_file_operand_is_not_a_windows_cli_worker(tmp_path):
+    from agroute.liveness import discover_live_cli_worker_process
+
+    proc = tmp_path / "proc"
+    _proc(proc, 1, 0, ["systemd"])
+    _proc(proc, 10, 1, ["bash"])
+    _proc(proc, 11, 10, ["tail", "-f", "codex.exe", "exec"])
+    assert discover_live_cli_worker_process("codex", owner_pid=10, proc_root=proc) is None
+
+
 @pytest.mark.parametrize("options", [["-c"], ["-lc"], ["-cl"], ["-elc"], ["-eucl"], ["--login", "-c"], ["-o", "pipefail", "-lc"], ["-eu", "-o", "pipefail", "-c"], ["+o", "pipefail", "-c"]])
 def test_command_shell_bundles_select_managed_daemon(tmp_path, options):
     proc = tmp_path / "proc"
