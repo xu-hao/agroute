@@ -305,6 +305,64 @@ interval appears above its period explanation. In the log, press `d`
 for the full period evidence. The CLI report and quota arrows still
 use whole periods.
 
+### Inspecting dense history
+
+The graph aims to minimize the time in milliseconds between a keypress
+and visible feedback while keeping every reading selectable. It spends
+memory and time building an index when the series changes. The design
+assumes a fixed history until refresh, ordered UTC timestamps and a
+terminal that can show one symbol per cell.
+
+The graph opens on the latest day. `+` zooms in and `-` zooms out
+through 6h, 1d, 3d, 7d, 21d and all history. Zoom centers the same
+reading where possible and stops at the history limits. The window
+never extends beyond recorded history, so zooming out on a short series
+can leave the same dates visible. Arrows scroll only when the selection
+crosses an edge. The window then moves at least a quarter of its span,
+where history permits, so a nearby cluster of readings needs only one
+new projection. Page Up and Page Down shift a window, selecting the
+reading closest to the previous position in the new window. An empty
+window skips to the next reading in that direction. At a history limit
+the page key does nothing.
+
+The bottom track shows the selected window (`━`) and the selected reading
+(`◆`) across the whole series. A **projection** assigns a reading to a
+column by rounding its fraction of elapsed time times the distance
+between the first and last columns. With seven readings spanning four
+days on an 80-column terminal, nine columns hold the axis and 71 remain.
+There are 70 steps between the endpoints. The last day starts at
+three quarters of 70, or 52.5 steps, rounded to the even step 52.
+That leaves 18 strokes and a diamond at the end. The latest reading
+is 7/7. Three left arrows move it to 4/7 at the start of that day.
+The window stays put. One more arrow reaches a reading a day earlier
+and scrolls the window. If all timestamps coincide, one position
+represents all readings and the count still changes.
+
+A **range index** stores representative positions for blocks of 32
+readings and then for pairs of blocks, pairs of pairs and so on.
+The smallest and largest value in two blocks must occur among their
+individual extremes. This lets each column retain the extremes of
+percentages, dollar amounts, ceilings and rates, plus endpoints and
+event types, without scanning the interior. A separate index takes
+the highest daily work bar where dates coincide. For a fixed width,
+the number of block levels grows logarithmically with history length.
+Arrows inside the same window reuse its projection. A burst of queued
+keys moves the exact selection for every key and can share a redraw.
+
+For example, with 1,000 readings in a second after a long gap, a
+USD 100 peak and a zero balance in the middle of the cluster can fall
+in the same column as the latest USD 25 balance. Keeping only the
+last observation would hide both extremes. The graph shows both and
+puts the solid dot at USD 25. A reset and a gap can also coincide.
+Plan, early reset, reset, gap and rate change have descending priority
+in the marker row. Inspect individual readings for their order and
+details. A single cell cannot show the duration of a gap or separate
+multiple events. Very short terminals omit the secondary traces.
+An empty history shows a message. Refresh with `r` to pick up new data.
+The index cannot reduce the cost of loading a large history or bound
+terminal latency. Reproduce both examples with
+`python -m pytest -q tests/test_tui.py -k credit_graph`.
+
 ### Reading the three plots
 
 1. **Remaining credit** is the observed fraction left times the estimated
@@ -348,9 +406,7 @@ on both dollar traces and the rate plot.
 
 ### When to trust a step
 
-To keep the terminal legible, the graph shows up to 21 days around the
-cursor. It retains individual observations, including several on one UTC
-day. Lines guide the eye between readings. A missing percentage or a new
+Lines guide the eye between readings. A missing percentage or a new
 period ends an interval. So does a gap longer than 36 hours between actual
 observations. This heuristic allows a daily check to drift by half a day.
 For example, two readings 25 hours apart can still yield an estimate. A

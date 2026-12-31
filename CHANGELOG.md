@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Credit history stays responsive on dense series (#466).** Press `c` in
+  `agr tui` to open the latest day. Use `+` and `-` to zoom from six hours
+  to all history, Page Up and Page Down to pan and End for the latest
+  reading. The overview tracks the visible window and the reading number
+  changes even when several observations share a cell.
+
 ## 0.21.1 — 2026-12-31
 
 - **The Stop hook no longer reminds about workers that still run (#462).** At the end of a
