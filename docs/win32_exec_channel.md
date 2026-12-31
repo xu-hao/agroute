@@ -55,7 +55,7 @@ These rules keep the memory alive long enough:
 2. **Unverified endpoint**: A client connects to a pipe owned by another SID; `verify_pipe_owner` returns `False`, `CloseHandle` runs, and `0` bytes are written.
 3. **Send during and after a turn**: During a turn, `control_request` delivers `{"op": "send", "message": ...}` over the Named Pipe; after the turn closes, `deliver()` spawns a detached `--resume` `agr exec` and waits for `ping` readiness.
 
-4. **Stop while no client is connected**: `ConnectNamedPipe` is pending. `shutdown` sets the stop event, the accept thread calls `CancelIoEx`, and `GetOverlappedResult` returns `ERROR_OPERATION_ABORTED` (`995`). Only now are the structure freed and the handles closed. An earlier version closed the pipe first and did not wait: in `3000` start/stop cycles on `windows-latest`, `76` to `82` structures were freed while the operation was pending, and Windows wrote into every one of them.
+4. **Stop while no client is connected**: `ConnectNamedPipe` is pending. `shutdown` sets the stop event, the accept thread calls `CancelIoEx`, and `GetOverlappedResult` returns `ERROR_OPERATION_ABORTED` (`995`). Only now are the structure freed and the handles closed. An earlier version closed the pipe first and did not wait: in six runs of `3000` start/stop cycles on `windows-latest`, each run freed `18` to `82` structures while the operation was pending, and Windows wrote into every one of them.
 5. **Stop while a client is connected but silent**: its read is cancelled in the same way, and the connection ends without a reply.
 
 ## When Inactive and Honest Limits
