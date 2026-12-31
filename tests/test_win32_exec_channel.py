@@ -126,7 +126,7 @@ class _FakePipeBroker:
             inst = entry if entry["kind"] == "server" else entry["inst"]
             buf_key = "c2s" if entry["kind"] == "server" else "s2c"
             with inst["cond"]:
-                deadline = time.monotonic() + 2.0
+                deadline = time.monotonic() + 10.0  # longer than `shutdown` waits
                 while not inst[buf_key] and not inst["closed"] and time.monotonic() < deadline:
                     inst["cond"].wait(timeout=0.05)
                 if not inst[buf_key]:
@@ -631,8 +631,10 @@ def test_native_win32_repeated_start_and_stop_leaves_no_pending_operation(tmp_pa
 
     def note(name: str):
         def call(*args):
-            used.append(args[-1])
-            return getattr(real, name)(*args)
+            ok, err = getattr(real, name)(*args)
+            if ok or err == wp.ERROR_IO_PENDING:  # an operation that failed at once is not pending
+                used.append(args[-1])
+            return ok, err
         return call
 
     api = real._replace(**{name: note(name) for name in ("connect_named_pipe", "start_read", "start_write")})
