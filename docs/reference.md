@@ -2982,9 +2982,11 @@ only records linked by `route_id` are filtered.
 
 **Stop reconciliation.** `agr hook stop` (a `block` on Claude Code and Codex when
 `stop_hook_active` is false, a `continue` on Antigravity when idle) lists unsettled routes
-whose workers are no longer running or whose liveness is unknown. It skips a worker only
-when a live process matches the recorded PID and start time. A missing identity, a recycled
-PID, a model-reported launch, or a probe that fails or exceeds the hook's wait budget leaves
+whose workers are no longer running or whose liveness is unknown. It skips a worker when
+the recorded PID is live and both identities have start tokens that agree under the process
+liveness rules. These rules accept a legacy local-time `ps` token when it could represent
+the current UTC start time. A missing identity or start token, a recycled PID, a
+model-reported launch, or a probe that fails or exceeds the hook's wait budget leaves
 the route eligible for the reminder. The header and overflow count cover only eligible
 routes, with at most eight shown. An empty list produces the usual empty hook response.
 Each entry identifies an `agr exec` worker or the native launch link status

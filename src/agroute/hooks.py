@@ -15,7 +15,13 @@ from threading import Thread
 from .adapters import get_adapter
 from .config import load_config
 from .file_boundary import canonical_path_key, is_windows, paths_equal
-from .liveness import capture_process_identity, discover_live_cli_worker_process, discover_owner_process, is_process_alive
+from .liveness import (
+    capture_process_identity,
+    discover_live_cli_worker_process,
+    discover_owner_process,
+    is_process_alive,
+    process_identity_matches,
+)
 from .native_claude import agent_event as claude_agent_event, route_token as claude_route_token
 from .files import allowed_wait, waiting_at_most
 from .route_store import RouteStoreError, append_route_records, indexed_store, read_events, writable_store
@@ -172,7 +178,7 @@ def _open_routes_for_session(
 ) -> list[tuple[Path, Path, dict]]:
     def check_worker(worker: dict) -> bool | None:
         token = worker.get("start_token")
-        if not token or allowed_wait(4.0) <= 0:
+        if not isinstance(token, str) or not token or allowed_wait(4.0) <= 0:
             return None
 
         # The process backend can wait on ps or an OS query. Share the hook deadline.
@@ -191,8 +197,7 @@ def _open_routes_for_session(
         thread.join(allowed_wait(4.0))
         if thread.is_alive() or allowed_wait(4.0) <= 0 or not live or not live.get("start_token"):
             return None
-        boot = worker.get("boot_id")
-        return token == live["start_token"] and (not boot or not live.get("boot_id") or boot == live["boot_id"])
+        return process_identity_matches(worker, live)
 
     matched: list[tuple[Path, Path, dict]] = []
     for repo in _candidate_repositories(config, payload):

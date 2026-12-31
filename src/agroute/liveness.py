@@ -931,6 +931,17 @@ def _may_be_local_time_of(stored: str, live: str) -> bool:
     return abs(distance) <= timedelta(hours=14)  # no zone is further from UTC
 
 
+def process_identity_matches(recorded: dict, live: dict) -> bool:
+    """Check for conflicting boot or start tokens after capturing the recorded PID."""
+    rec_boot = recorded.get("boot_id")
+    if isinstance(rec_boot, str) and rec_boot and live.get("boot_id") and rec_boot != live["boot_id"]:
+        return False
+    rec_start, live_start = recorded.get("start_token"), live.get("start_token")
+    if isinstance(rec_start, str) and rec_start and live_start and rec_start != live_start:
+        return live_start.endswith(_PS_ZONE) and _may_be_local_time_of(rec_start, live_start)
+    return True
+
+
 def is_process_alive(
     owner_process: dict | None,
     *,
@@ -944,15 +955,7 @@ def is_process_alive(
     if isinstance(pid, bool) or not isinstance(pid, int) or pid <= 0:
         return False
     live = capture_process_identity(pid, proc_root=proc_root, win32_api=win32_api)
-    if live is None:
-        return False
-    rec_boot = owner_process.get("boot_id")
-    if isinstance(rec_boot, str) and rec_boot and live.get("boot_id") and rec_boot != live["boot_id"]:
-        return False
-    rec_start, live_start = owner_process.get("start_token"), live.get("start_token")
-    if isinstance(rec_start, str) and rec_start and live_start and rec_start != live_start:
-        return live_start.endswith(_PS_ZONE) and _may_be_local_time_of(rec_start, live_start)
-    return True
+    return live is not None and process_identity_matches(owner_process, live)
 
 
 def _normalize_binary(token: str, *, is_win32: bool = False, include_script_suffixes: bool = False) -> str:

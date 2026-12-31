@@ -1113,6 +1113,33 @@ def test_stop_names_exec_on_an_ended_native_plan(stop_worker_store, monkeypatch,
     assert "never launched" not in reason
 
 
+@pytest.mark.parametrize(("stored", "live", "listed"), [
+    ("Fri Dec 25 16:00:00 2026", "Fri Dec 25 08:00:00 2026 UTC", False),
+    ("Sat Dec 26 08:00:00 2026", "Fri Dec 25 08:00:00 2026 UTC", True),
+    ("Fri Dec 25 16:00:00 2026", None, True),
+])
+def test_stop_with_legacy_ps_worker_identity(stop_worker_store, monkeypatch, capsys, stored, live, listed):
+    route = _stop_worker_plan(1)
+    with _stop_worker_child() as proc:
+        append_route_records(stop_worker_store, [route, _stop_worker_attach(route, {
+            "pid": proc.pid,
+            "start_token": stored,
+        })])
+
+        def capture(pid):
+            assert pid == proc.pid
+            assert proc.poll() is None
+            return {"pid": pid, "start_token": live}
+
+        monkeypatch.setattr(hooks, "capture_process_identity", capture)
+        result = json.loads(_run_worker_stop(monkeypatch, capsys, "claude"))
+        if listed:
+            assert result["decision"] == "block"
+            assert route["route_id"] in result["reason"]
+        else:
+            assert result == {}
+
+
 @pytest.mark.parametrize("failure", ["unavailable", "timeout"])
 def test_stop_lists_worker_when_process_probe_cannot_confirm_identity(
     stop_worker_store, monkeypatch, capsys, failure,
