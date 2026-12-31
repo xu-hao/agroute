@@ -1276,8 +1276,9 @@ def _extract_cli_worker_args(entry: dict) -> tuple[str, str | None] | None:
         adapter = get_adapter(name)
         if adapter.cli_binary:
             by_binary[adapter.cli_binary] = adapter
-            norm_cli = _normalize_binary(adapter.cli_binary, is_win32=is_win32)
-            by_binary.setdefault(norm_cli, adapter)
+            if is_win32:
+                norm_cli = _normalize_binary(adapter.cli_binary, is_win32=True)
+                by_binary.setdefault(norm_cli, adapter)
 
     argv = entry.get("argv") or []
     is_js_runtime = bool(argv) and _normalize_binary(str(argv[0]), is_win32=is_win32) in _JS_RUNTIMES
@@ -1295,9 +1296,11 @@ def _extract_cli_worker_args(entry: dict) -> tuple[str, str | None] | None:
             break
     if matched_adapter is None:
         comm_raw = str(entry.get("comm") or "").strip()
+        if not is_win32:
+            comm_raw = comm_raw.lstrip("-")
         if " (" in comm_raw and not is_win32:
             comm_raw = comm_raw.split(" (", 1)[0].strip()
-        comm = _normalize_binary(comm_raw, is_win32=True) if is_win32 else comm_raw.lstrip("-")
+        comm = _normalize_binary(comm_raw, is_win32=True) if is_win32 else comm_raw
         if comm in by_binary:
             matched_adapter = by_binary[comm]
             rest = list(argv[1:])
@@ -1375,11 +1378,14 @@ def _is_descendant_of(
     inspect: Callable[[int], dict | None],
     *,
     ancestor_identity: dict | None = None,
+    require_ancestor_entry: bool = False,
 ) -> bool:
     cur = pid
     visited: set[int] = set()
     child_ct: int | None = None
     while cur > 0 and cur not in visited and len(visited) < 64:
+        if cur == ancestor_pid and not require_ancestor_entry:
+            return True
         visited.add(cur)
         entry = inspect(cur)
         if entry is None:
@@ -1450,7 +1456,9 @@ def is_this_process_or_ancestor(
     api = _use_win32(proc_root=proc_root, win32_api=win32_api)
     if api is not None:
         inspect = _win32_cached_inspector(api, allow_cache=(win32_api is None and _WIN32_PROCESS_API is None))
-        return _is_descendant_of(os.getpid(), target_pid, inspect, ancestor_identity=identity)
+        return _is_descendant_of(
+            os.getpid(), target_pid, inspect, ancestor_identity=identity, require_ancestor_entry=True
+        )
     inspect_posix = (lambda p: _inspect_pid(p, proc_root=proc_root)) if proc_root is not None else _inspect_pid
     return _is_descendant_of(os.getpid(), target_pid, inspect_posix)
 
@@ -1477,7 +1485,7 @@ def capture_cli_attach_process(
         ):
             return identity, False
         return identity, _is_descendant_of(
-            pid, owner_process["pid"], inspect, ancestor_identity=owner_process
+            pid, owner_process["pid"], inspect, ancestor_identity=owner_process, require_ancestor_entry=True
         )
 
     entry = _inspect_pid(pid, proc_root=proc_root)
@@ -1537,7 +1545,8 @@ def discover_live_cli_worker_process(
         if model and proc_model and proc_model != model:
             continue
         if pid == owner_pid or not _is_descendant_of(
-            pid, owner_pid, entries.get, ancestor_identity=owner_identity
+            pid, owner_pid, entries.get, ancestor_identity=owner_identity,
+            require_ancestor_entry=(entry.get("platform") == "win32"),
         ):
             continue
         raw_start = entry.get("start_token")

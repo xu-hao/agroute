@@ -144,7 +144,11 @@ The Win32 mechanism stays **inactive** when any of these holds:
   `platform = "win32"`. A Linux child `tail -f codex.exe exec` is a file reader,
   not a Codex worker. POSIX worker matching retains its first-four-token limit;
   Windows matching inspects six tokens for shim prefixes. The existing POSIX
-  supervisor-name comparison remains case-insensitive. See
+  supervisor-name comparison remains case-insensitive. POSIX worker lookup uses the
+  adapter's literal executable name; process-name fallback removes leading dashes
+  before trimming a parenthesized label. A POSIX parent PID matching the known owner
+  is sufficient even when that parent's snapshot row is unreadable; Windows requires
+  the ancestor row and identity checks. See
   `tests/test_owner_liveness_regressions.py` and `tests/test_win32_liveness.py`.
 - **Legacy `owner_process = None`**: `is_process_alive(None)` returns `True` so pre-liveness
   route records stay valid.
