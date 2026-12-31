@@ -422,6 +422,44 @@ def test_mutations_share_one_wait_budget_through_nested_locks(tmp_path, monkeypa
     assert len(calls) == 6
 
 
+@pytest.mark.parametrize("other_work", ["ordinary", "nested-lock-wait"])
+def test_retry_sleep_budget_survives_other_work(tmp_path, monkeypatch, other_work):
+    from agroute import files
+
+    clock = [0.0]
+    monkeypatch.setattr(files, "time", types.SimpleNamespace(
+        monotonic=lambda: clock[0], sleep=lambda delay: clock.__setitem__(0, clock[0] + delay)))
+    monkeypatch.setattr(files, "is_windows", lambda: True)
+    outer, inner = tmp_path / "outer.lock", tmp_path / "inner.lock"
+    real_lock, real_replace = files.lock_file, os.replace
+    attempts = []
+
+    def contended_lock(handle, **kwargs):
+        if other_work == "nested-lock-wait" and Path(handle.name) == inner and clock[0] < 1.2:
+            raise BlockingIOError("nested lock is held")
+        return real_lock(handle, **kwargs)
+
+    def brief_refusal(source, target):
+        attempts.append(clock[0])
+        if len(attempts) == 1:
+            error = PermissionError(errno.EACCES, "brief reader")
+            error.winerror = fb.ERROR_SHARING_VIOLATION
+            raise error
+        return real_replace(source, target)
+
+    monkeypatch.setattr(files, "lock_file", contended_lock)
+    monkeypatch.setattr(os, "replace", brief_refusal)
+    target = tmp_path / "state.json"
+    with outer.open("a+b") as first, inner.open("a+b") as second:
+        with files.locked(first, outer):
+            if other_work == "ordinary":
+                clock[0] += 1.2
+            with files.locked(second, inner):
+                atomic_write(target, b"saved", durable=False)
+    assert target.read_bytes() == b"saved"
+    assert len(attempts) == 2 and attempts[0] >= 1.2
+
+
 def test_atomic_cleanup_is_immediate_and_does_not_mask_primary_error(tmp_path, monkeypatch):
     from agroute import files
 

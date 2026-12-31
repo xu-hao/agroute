@@ -1135,18 +1135,18 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
                 say(f"route {route_id} goes on, but its state was not stored: {exc}")
                 return False
 
-        session_store_error = None
+        session_store_warned = False
 
         def record_session(session_id):
-            nonlocal session_store_error
+            nonlocal session_store_warned
             channel_meta["session_id"] = session_id
             try:
                 xc.write_channel_meta(config.state_root, route_id, channel_meta)
             except (AgRouteError, OSError) as exc:
-                if session_store_error is None:
-                    session_store_error = exc
+                if not session_store_warned:
+                    say(f"route {route_id} goes on, but its state was not stored: {exc}")
+                    session_store_warned = True
                 return False
-            session_store_error = None
             return True
 
         supervisor, proc, returncode = None, None, None
@@ -1239,8 +1239,6 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
                 supervisor.on_session = record_session
                 supervisor.start()
                 returncode = supervisor.wait()
-                if session_store_error is not None:
-                    say(f"route {route_id} goes on, but its state was not stored: {session_store_error}")
             else:
                 proc.wait()
         finally:

@@ -12,6 +12,7 @@ import shutil
 import stat
 import subprocess
 import sys
+import threading
 import tarfile
 import time
 import zipfile
@@ -98,6 +99,88 @@ def test_persistent_session_storage_failure_warns_once_like_v020(session_record_
         f"agroute: exec: route {plan['route_id']} goes on, but its state was not stored: "
         "[Errno 28] session store full\n"
     )
+
+
+def test_exec_publication_retries_after_slow_identity_capture(session_record_route, monkeypatch, capsys):
+    from types import SimpleNamespace
+    from agroute import files
+
+    router, plan = session_record_route
+    clock, refusals = [0.0], []
+    monkeypatch.setattr(files, "time", SimpleNamespace(
+        monotonic=lambda: clock[0], sleep=lambda delay: clock.__setitem__(0, clock[0] + delay)))
+    monkeypatch.setattr(files, "is_windows", lambda: True)
+    real_capture, real_replace = routes.capture_process_identity, os.replace
+    record, _ = exec_channel.channel_paths(router.config.state_root, plan["route_id"])
+
+    def slow_capture(pid):
+        identity = real_capture(pid)
+        clock[0] += 1.5
+        return identity
+
+    def brief_refusal(source, target):
+        if Path(target) == record and Path(source).suffix == ".new" and not refusals:
+            refusals.append(clock[0])
+            error = PermissionError(errno.EACCES, "brief reader at publication")
+            error.winerror = 32
+            raise error
+        return real_replace(source, target)
+
+    monkeypatch.setattr(routes, "capture_process_identity", slow_capture)
+    monkeypatch.setattr(os, "replace", brief_refusal)
+    assert routes.exec_plan_route(router.config, plan["route_id"], [sys.executable, "-c", "pass"],
+                                 no_channel=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL) == 0
+    assert exec_channel.load_channel_meta(router.config.state_root, plan["route_id"]) is not None
+    assert len(refusals) == 1 and refusals[0] >= 1.5
+    assert capsys.readouterr().err == ""
+
+
+def test_session_warning_is_immediate_and_not_repeated(session_record_route, tmp_path, monkeypatch, capsys):
+    router, plan = session_record_route
+    recorded = threading.Event()
+    finish = tmp_path / "finish"
+    real_start, real_wait = exec_channel.ExecSupervisor.start, exec_channel.ExecSupervisor.wait
+
+    def full(*args):
+        raise OSError(errno.ENOSPC, "session store full")
+
+    def start(supervisor):
+        callback = supervisor.on_session
+
+        def record(session):
+            try:
+                return callback(session)
+            finally:
+                recorded.set()
+
+        supervisor.on_session = record
+        return real_start(supervisor)
+
+    def wait(supervisor):
+        try:
+            assert recorded.wait(timeout=5)
+            assert capsys.readouterr().err == (
+                f"agroute: exec: route {plan['route_id']} goes on, but its state was not stored: "
+                "[Errno 28] session store full\n"
+            )
+        finally:
+            finish.write_text("finish")
+        return real_wait(supervisor)
+
+    monkeypatch.setattr(exec_channel, "write_channel_meta", full)
+    monkeypatch.setattr(exec_channel.ExecSupervisor, "start", start)
+    monkeypatch.setattr(exec_channel.ExecSupervisor, "wait", wait)
+    monkeypatch.setattr(routes, "_exec_adapter_host", lambda argv: "claude")
+    program = (
+        "import json,sys,time\nfrom pathlib import Path\ninput()\n"
+        "print(json.dumps({'type':'system','subtype':'init','session_id':'pending'}),flush=True)\n"
+        f"while not Path({str(finish)!r}).exists(): time.sleep(0.01)\n"
+        "raise SystemExit(23)\n"
+    )
+    assert routes.exec_plan_route(router.config, plan["route_id"], [
+        sys.executable, "-c", program, "-p", "--output-format", "stream-json", "--", "task",
+    ], stdout=io.BytesIO(), stderr=subprocess.DEVNULL) == 23
+    assert capsys.readouterr().err == ""
 
 
 def _write_tar(archive: Path, entries: list[tuple[str, int, bytes, str, bytes]]) -> None:
