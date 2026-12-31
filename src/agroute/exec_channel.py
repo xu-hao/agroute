@@ -41,6 +41,7 @@ _MAX_REQUEST_BYTES = 1 << 20
 _RESPONSE_TIMEOUT_S = 15.0
 _SEND_TIMEOUT_S = 25.0  # for all answers that one message needs; `control_request` waits 30 seconds
 _PIPE_CLIENT_TIMEOUT_S = 10.0  # one control client on Windows, like the socket's timeout in `_handle_conn`
+_PIPE_RETRY_MS = 200  # between attempts while waiting for a control client keeps failing
 _SOCKET_PATH_LIMIT = 100
 _STDIN_PROMPT_WAIT_S = 3.0
 # After Claude's background tasks end, how long to wait for the follow-up turn it starts before
@@ -1190,13 +1191,21 @@ class ExecSupervisor:
     def _accept_pipe_clients(self) -> None:
         api = self._win32_api
         assert api is not None
+        failed_before = False
         while not self._stop.is_set() and _wp.is_valid_handle(self._pipe_handle):
             handle = self._pipe_handle
             _, err = _wp.run_overlapped(
                 api, handle, lambda ov: api.connect_named_pipe(handle, ov), stop_event=self._pipe_stop_event
             )
             if err not in (0, _wp.ERROR_PIPE_CONNECTED):
-                break
+                # For example ERROR_NO_DATA: a client came and left before this call. Free the
+                # instance for the next client; if the error lasts, wait between the attempts.
+                api.disconnect_named_pipe(handle)
+                if failed_before:
+                    api.wait_for_any([self._pipe_stop_event], _PIPE_RETRY_MS)
+                failed_before = True
+                continue
+            failed_before = False
             if not self._add_pipe_user():  # for the connection's thread, which removes it again
                 break
             # From here the connection's thread owns `handle` and closes it.

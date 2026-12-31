@@ -86,8 +86,13 @@ class _FakePipeBroker:
             if inst is None:
                 return False, wp.ERROR_BROKEN_PIPE
             with inst["cond"]:
+                if inst.get("client_gone"):
+                    return False, wp.ERROR_NO_DATA
                 if inst["connected"]:
                     return False, wp.ERROR_PIPE_CONNECTED
+                instances = broker.pipes[inst["name"]]["instances"]
+                if inst not in instances:  # after a disconnect it takes a client again
+                    instances.append(inst)
                 if overlapped is not None and overlapped.hEvent in broker.events:
                     inst["event"] = broker.events[overlapped.hEvent]
                     broker._start_pending(handle, overlapped, inst)
@@ -99,6 +104,8 @@ class _FakePipeBroker:
             if inst is not None:
                 with inst["cond"]:
                     inst["connected"] = False
+                    if inst.pop("client_gone", False):
+                        inst["closed"] = False
                     inst["cond"].notify_all()
             return True
 
@@ -166,6 +173,8 @@ class _FakePipeBroker:
                 inst = entry if entry["kind"] == "server" else entry["inst"]
                 with inst["cond"]:
                     inst["closed"] = True
+                    if entry["kind"] == "client":
+                        inst["client_gone"] = True
                     inst["cond"].notify_all()
                 if entry["kind"] == "server":
                     state = broker.pipes.get(inst["name"])
@@ -621,6 +630,50 @@ def test_win32_cancelled_read_owns_its_memory_until_windows_is_done(ends: str) -
     )
     assert wp.read_overlapped(api, 1, 16, timeout_ms=50, stop_event=8) == (b"late", 0)
     assert calls == ["cancel", "ended", "close 7"]
+
+
+def _ping_after_a_client_that_left_early(pipe_path: Path, api: wp.Win32PipeApi) -> dict | None:
+    sup = xc.ExecSupervisor(_QuietChannel(), _EndedProc(), io.BytesIO(), pipe_path, is_win32=True, win32_api=api)
+    sup.bind_socket()
+    try:
+        client, err = api.create_file(
+            str(pipe_path), wp.GENERIC_READ | wp.GENERIC_WRITE, 0, wp.OPEN_EXISTING, wp.FILE_ATTRIBUTE_NORMAL
+        )
+        assert wp.is_valid_handle(client), err
+        api.close_handle(client)
+        sup.start()  # only now does the server call ConnectNamedPipe
+        time.sleep(0.3)
+        return xc.control_request(pipe_path, {"op": "ping"}, timeout=5, is_win32=True, win32_api=api)
+    finally:
+        sup.shutdown()
+
+
+def test_win32_client_that_leaves_early_does_not_end_the_control_channel(tmp_path: Path) -> None:
+    broker = _FakePipeBroker()
+    _, pipe_path = xc.channel_paths(tmp_path, "route-early", is_win32=True)
+    assert _ping_after_a_client_that_left_early(pipe_path, broker.api()) == {"ok": True, "host": "codex"}
+    assert broker.violations == []
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="native Windows Named Pipe test")
+def test_native_win32_client_that_leaves_early_does_not_end_the_control_channel(tmp_path: Path) -> None:
+    _, pipe_path = xc.channel_paths(tmp_path, "native-early")
+    assert _ping_after_a_client_that_left_early(pipe_path, wp.active_win32_pipe_api()) == {"ok": True, "host": "codex"}
+
+
+def test_win32_lasting_connect_error_is_retried_slowly_and_stops_at_once(tmp_path: Path) -> None:
+    calls: list[int] = []
+    api = _FakePipeBroker().api()._replace(
+        connect_named_pipe=lambda handle, overlapped: calls.append(handle) or (False, wp.ERROR_NO_DATA)
+    )
+    _, pipe_path = xc.channel_paths(tmp_path, "route-error", is_win32=True)
+    sup = _started_supervisor(pipe_path, api)
+    time.sleep(0.5)
+    started = time.monotonic()
+    sup.shutdown()
+    assert time.monotonic() - started < 1.0
+    assert 2 <= len(calls) <= 5
+    assert sup._pipe_stop_event == 0
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="native Windows Named Pipe test")

@@ -58,6 +58,8 @@ These rules keep the memory alive long enough:
 4. **Stop while no client is connected**: `ConnectNamedPipe` is pending. `shutdown` sets the stop event, the accept thread calls `CancelIoEx`, and `GetOverlappedResult` returns `ERROR_OPERATION_ABORTED` (`995`). Only now are the structure freed and the handles closed. An earlier version closed the pipe first and did not wait: in six runs of `3000` start/stop cycles on `windows-latest`, each run freed `18` to `82` structures while the operation was pending, and Windows wrote into every one of them.
 5. **Stop while a client is connected but silent**: its read is cancelled in the same way, and the connection ends without a reply.
 
+6. **Client leaves before the server waits**: `ConnectNamedPipe` fails with `ERROR_NO_DATA` (`232`). The server calls `DisconnectNamedPipe` and waits for the next client on the same pipe instance, so the worker stays reachable. If the error lasts, it tries again every `200 ms`; the stop event ends that wait at once.
+
 ## When Inactive and Honest Limits
 
 - On Linux and macOS (`sys.platform != "win32"`), `active_win32_pipe_api()` returns `None` and the existing `select.select` + `AF_UNIX` paths run unchanged.
