@@ -15,7 +15,7 @@ Linux / macOS:
 ```sh
 python3 -m venv .venv-agroute
 . .venv-agroute/bin/activate
-python -m pip install "agroute==0.21.1" "howhard>=7.0.0"
+python -m pip install "agroute==0.22.0" "howhard>=7.0.0"
 agr --version
 ```
 
@@ -24,7 +24,7 @@ Windows (PowerShell):
 ```powershell
 py -3 -m venv .venv-agroute
 .\.venv-agroute\Scripts\Activate.ps1
-python -m pip install "agroute==0.21.1" "howhard>=7.4.0"
+python -m pip install "agroute==0.22.0" "howhard>=7.4.0"
 agr --version
 ```
 
@@ -33,8 +33,8 @@ If PowerShell says that running scripts is disabled, run
 activation and call `.\.venv-agroute\Scripts\python.exe` and `.\.venv-agroute\Scripts\agr.exe`
 directly.
 
-Expect `agr 0.21.1`. The Python package is available on
-[PyPI](https://pypi.org/project/agroute/0.21.1/).
+Expect `agr 0.22.0`. The Python package is available on
+[PyPI](https://pypi.org/project/agroute/0.22.0/).
 
 Keep this environment active and start your coding agent from the same shell so it
 can find `agr` and `howhard`. If an existing GUI session cannot find it, configure

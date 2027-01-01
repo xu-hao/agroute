@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.22.0 — 2027-01-01
+
 - **Credit history stays responsive on dense series (#466).** Press `c` in
   `agr tui` to open the latest day. Use `+` and `-` to zoom from six hours
   to all history, Page Up and Page Down to pan and End for the latest
