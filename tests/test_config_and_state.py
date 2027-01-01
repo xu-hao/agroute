@@ -23,7 +23,8 @@ def test_default_config_loads_in_plain_directory(tmp_path):
     assert cfg.namespace_separator == "/"
     assert cfg.capture_root == tmp_path.resolve()
     assert cfg.state_root == (tmp_path / ".agroute").resolve()
-    assert set(cfg.agents) == {"codex", "claude", "agy"}
+    assert set(cfg.agents) == {"codex", "claude", "agy", "openhands"}
+    assert not cfg.agents["openhands"]["enabled"]
     for agent in ("codex", "claude", "agy"):
         assert cfg.agents[agent]["plan"] == "auto"
 

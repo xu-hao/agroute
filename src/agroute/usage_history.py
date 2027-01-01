@@ -447,6 +447,9 @@ def read_usage_history(config, *, agent=None, window=None, now=None, progress=No
                 row[key] = float(value)
         for share in row["mix"]:
             share["share_pct"] = float(share["share_pct"])
+    if window is None and agent in (None, "openhands") and config.agents.get("openhands", {}).get("enabled"):
+        from .meter import history
+        results.append(history(config, now, graph))
     return dict(periods=sorted(results, key=lambda r: parse_timestamp(r["end"]), reverse=True),
                 events=events[::-1], progress=[s for s, _ in accounts.values()], caveats=caveats)
 

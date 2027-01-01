@@ -105,6 +105,8 @@ _CLAUDE_TOOL_RULE = re.compile(
 
 
 def _agent_optional_keys(agent: str) -> tuple[str, ...]:
+    if agent == "openhands":
+        return ("meter",)
     return _AGENT_OPTIONAL_KEYS + (_CLAUDE_KEYS if agent == "claude" else ())
 
 
@@ -704,6 +706,9 @@ def _validate_merged(raw):
             "credit_overrides": deepcopy(override_credit),
             "exclude_quota_groups": exclude_quota_groups,
         }
+        if name == "openhands":
+            from .meter import configure
+            configure(agents[name], spec.get("meter"))
         if name == "claude":
             agents[name].update(_validate_claude_cli_permissions(spec, where))
     return default_host, epsilon, separator, agents
@@ -723,6 +728,7 @@ def _load_default_config_dict() -> dict:
     merged = tomllib.loads(default_bytes)
     for name in registered_agents():
         merged.setdefault("agents", {}).setdefault(name, deepcopy(_DEFAULT_AGENT_SPEC))
+    merged["agents"]["openhands"]["enabled"] = False
     return merged
 
 
@@ -773,6 +779,9 @@ def load_config(path=None, *, project=None, state_directory=None, include_user_c
         merged = _merge_config(merged, override, "config")
         # This file can come with a repository, which must not switch off a worker's permission checks
         # or replace the user's allowlist, not even with an empty one.
+        local_worker = override.get("agents", {}).get("openhands", {})
+        if set(local_worker) - {"enabled"} or local_worker.get("enabled"):
+            raise AgRouteError("agents.openhands: enable paid workers and configure prices only in user config")
         claude = override.get("agents", {}).get("claude", {})
         user_only = None
         if claude.get("cli_permission_mode") == "bypassPermissions":

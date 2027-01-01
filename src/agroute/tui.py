@@ -22,7 +22,7 @@ from .routes import (
     format_close_command, load_route_detail, state_name,
 )
 from .trust import shell_quote, shown_path
-from .validation import AgRouteError, displayable, parse_timestamp, registered_agents
+from .validation import AgRouteError, displayable, inventory_agents, parse_timestamp, registered_agents
 
 App = None
 Text = None  # type: ignore[assignment,misc]
@@ -913,8 +913,8 @@ _ROLE_FILTER_CYCLE: tuple[str, ...] = ("all", "target", "host", "agy", "claude",
 
 
 def role_filter_cycle() -> tuple[str, ...]:
-    """Return the active TUI role filter cycle including every registered backend."""
-    return ("all", "target", "host", *sorted(registered_agents()))
+    """Cycle through backends with subscription quota windows."""
+    return ("all", "target", "host", *sorted(set(registered_agents()) - {"openhands"}))
 
 
 def _auth_login_required(info: dict) -> bool:
@@ -946,7 +946,7 @@ def _automatic_check_wait(agents_info: dict) -> str:
 
 def _agent_status_summary(agents_info: dict) -> str:
     parts = []
-    for name in registered_agents():
+    for name in inventory_agents(registered_agents(), agents_info):
         info = agents_info.get(name) or {}
         if not info.get("enabled", True):
             st = "OFF"
@@ -1088,6 +1088,8 @@ def _build_quota_rows(snapshot: dict, *, role_filter: str = "all", now: datetime
 
     for name in registered_agents():
         info = agents.get(name) or {}
+        if name == "openhands":
+            continue  # Metered dollars have a rolling credits graph and no subscription windows.
         limits = info.get("quota_limits") or {}
         excluded_groups = set(limits.get("exclude_quota_groups") or ())
 
@@ -1406,6 +1408,8 @@ def _badge_credit_suffix(name: str, info: dict) -> str:
 def _agent_quota_badge(name: str, info: dict) -> str:
     if not info.get("enabled", True):
         return f"{name} off"
+    if info.get("meter"):
+        return f"{name} ${info['meter']['available_usd']:.2f}"
     if _auth_login_required(info):
         return f"{name} login"
     if _on_free_plan(info):
@@ -1427,6 +1431,11 @@ def _usage_modal_body(snapshot: dict) -> str:
     agents = snapshot.get("agents") or {}
     for name in registered_agents():
         info = agents.get(name) or {}
+        if name == "openhands":
+            if counter := info.get("meter"):
+                lines.append(f"[{name}] ${counter['spent_usd']:.6g} spent, "
+                             f"${counter['reserved_usd']:.6g} reserved, ${counter['available_usd']:.6g} available")
+            continue
         s5 = info.get("session_5h") or {}
         w7 = info.get("weekly_7d") or {}
         primary = _primary_credit_pool(name, info)
@@ -1548,9 +1557,9 @@ READ_REST_FACTOR = 4.0
 READ_REST_MAX_SECONDS = 5.0
 
 
-_CREDIT_SIGNS = {"higher": "▲", "lower": "▼", "same": "=", "other models": "≠",
+_CREDIT_SIGNS = {"metered": "$", "higher": "▲", "lower": "▼", "same": "=", "other models": "≠",
                  "not measured": "—", "not enough data": "?"}
-_CREDIT_WINDOWS = {"session_5h": "5h", "weekly_7d": "7d", None: "all"}
+_CREDIT_WINDOWS = {"rolling": "rolling", "session_5h": "5h", "weekly_7d": "7d", None: "all"}
 
 
 def _credit_limit(row):
@@ -1574,6 +1583,8 @@ def _credit_change(row):
 def _credit_detail(row, caveats):
     identity = (f"{row['agent']} / {row['login'] or 'default'} · plan {row['plan_used'] or 'unknown'} "
                 f"(reported {row['plan_reported'] or 'unknown'}) · {_credit_limit(row)}")
+    if "meter" in row:
+        return f"{identity}\n{row['reason']}"
     if "event" in row:
         return f"{identity}\n{row['at']} · {_credit_change(row)}. {row['reason']}"
     lines = [identity + f" ({row['window_minutes']:g} minutes)",
@@ -3169,7 +3180,7 @@ def build_app(
             if not self.is_running:
                 return
             agents = {str(row["target_agent"]) for row in self._filter_rows()}
-            agents.update(registered_agents())
+            agents.update(inventory_agents(registered_agents(), (self._snapshot or {}).get("agents") or {}))
             if self._agent_filter is not None:
                 agents.add(self._agent_filter)
             choices = [(ag, ag) for ag in sorted(agents)]

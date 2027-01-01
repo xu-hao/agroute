@@ -360,7 +360,7 @@ def render(view, cursor, width, height):
                     for k in range(min(last[1], opening)+1, max(last[1], opening)):
                         grid[k][left] = "┊" if ink == "┄" else "│"
                 last = left, opening
-            last = _trace(grid, last, x(p["at"]), y, ink, step=ink != "━")
+            last = _trace(grid, last, x(p["at"]), y, ink, step=ink != "━" or p["window"] == "rolling")
             if ink != "┄":
                 grid[y][last[0]] = "•" if grid is credit else "▪"
 

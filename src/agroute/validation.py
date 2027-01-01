@@ -114,6 +114,11 @@ def registered_agents() -> tuple[str, ...]:
     return tuple(ordered + extras)
 
 
+def inventory_agents(names, settings):
+    """Omit inactive paid workers from the inventory while retaining explicit ID validation."""
+    return tuple(name for name in names if name != "openhands" or settings.get(name, {}).get("enabled"))
+
+
 def agent_id(value, where="agent"):
     text(value, where, label=True, max_length=32)
     valid = registered_agents()

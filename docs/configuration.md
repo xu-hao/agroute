@@ -163,6 +163,44 @@ workers edit files or run commands. Both are unset by default. `cli_allowed_tool
 anyone who runs `agr` in that checkout. Read
 {ref}`what each mode allows <claude-cli-permissions>` before you set them.
 
+## Local OpenHands workers on Fireworks
+
+OpenHands is a paid CLI target, disabled by default. Install the OpenHands CLI
+and supply `FIREWORKS_API_KEY` to `agr exec` through the environment. Headless
+execution automatically approves tool calls in the selected workspace. Enable
+the worker only in your **user configuration**. A project can disable it.
+
+The following example uses illustrative USD rates per million tokens. Replace
+them with your account's input, cached input and output rates. The limit,
+window and per-task hold are all required.
+
+```toml
+[agents.openhands]
+enabled = true
+
+[agents.openhands.meter]
+cap_usd = 10
+window_seconds = 86400
+reserve_usd = 2
+input = 2
+cache_read = 0.50
+output = 8
+```
+
+Use `agr models` and `agr candidates --host codex` to inspect
+`openhands/deepseek-v4p1-flash`. Select the cell with no effort override and
+supply the task via `agr plan --prompt` or `--prompt-file`. Run the planned
+command with `agr exec ROUTE_ID`. The worker uses the Fireworks inference
+endpoint and a temporary home. Only the final answer goes to standard output.
+Failures return nonzero. A second launch requires another plan.
+
+Inspect the meter via `agr usage show --agent openhands --json` or open Credits
+in `agr tui`. Each state directory accounts for its own reservations and
+estimated charges. All jobs sharing one limit must use the same store and
+configuration. Closing an unlaunched plan releases its hold. A launched job
+without readable usage keeps its hold. An individual job can exceed its
+reservation. See the {ref}`rolling allowance calculation <openhands-rolling-limit>`.
+
 ## Example `agroute.toml`
 
 ```toml
