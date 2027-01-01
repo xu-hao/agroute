@@ -34,7 +34,7 @@ Claude Code or Antigravity client with native plugin support. Linux and macOS re
 `effort = null` routes). Windows requires `howhard` 7.4.0 or later because earlier
 versions cannot run on Windows.
 
-Install the Python backend from [PyPI](https://pypi.org/project/agroute/0.22.0/) in your
+Install the Python backend from [GitHub Releases](https://github.com/xu-hao/agroute/releases/tag/v0.23.0) in your
 project directory.
 
 Linux / macOS:
@@ -42,7 +42,7 @@ Linux / macOS:
 ```sh
 python3 -m venv .venv-agroute
 . .venv-agroute/bin/activate
-python -m pip install "agroute==0.22.0" "howhard>=7.0.0"
+python -m pip install "https://github.com/xu-hao/agroute/releases/download/v0.23.0/agroute-0.23.0-py3-none-any.whl" "howhard>=7.0.0"
 agr --version
 ```
 
@@ -51,7 +51,7 @@ Windows (PowerShell):
 ```powershell
 py -3 -m venv .venv-agroute
 .\.venv-agroute\Scripts\Activate.ps1
-python -m pip install "agroute==0.22.0" "howhard>=7.4.0"
+python -m pip install "https://github.com/xu-hao/agroute/releases/download/v0.23.0/agroute-0.23.0-py3-none-any.whl" "howhard>=7.4.0"
 agr --version
 ```
 
@@ -60,7 +60,7 @@ If PowerShell says that running scripts is disabled, run
 activation and call `.\.venv-agroute\Scripts\python.exe` and `.\.venv-agroute\Scripts\agr.exe`
 directly.
 
-Expect `agr 0.22.0`. Keep the environment active and start your agent from the same
+Expect `agr 0.23.0`. Keep the environment active and start your agent from the same
 shell so it can find `agr` and `howhard`. An existing GUI session may need the
 absolute path to `.venv-agroute/bin/agr` (Linux/macOS) or `.venv-agroute\Scripts\agr.exe`
 (Windows) in your project.
