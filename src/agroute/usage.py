@@ -1923,6 +1923,8 @@ def format_stored_refusal_status_reason(agent: str, state: dict, now_dt: datetim
 
 
 def usage_warnings(agent, state, cfg, now_dt):
+    if agent == "openhands":
+        return []
     probe = state.get("probe", {})
     success = probe.get("succeeded_at")
     data_time = state.get("updated_at")
@@ -2160,6 +2162,8 @@ def _refresh_trigger(agent_name, state, cfg, now_dt, *, is_host=False):
     too, but only once per freshness interval, and `scoped_only` is true while another bucket stays fresh: the
     scoped window then excludes only the candidates that consume it.
     """
+    if agent_name == "openhands":
+        return None, False
     if not _auth_failure_reason(agent_name, state) and _fresh_free_plan(state, cfg, now_dt):
         return None, False
     reason = _freshness_reason(state, cfg, now_dt, is_host=is_host, scopes="shared")
@@ -2175,6 +2179,8 @@ def candidate_freshness_reason(agent_name, raw_state, cfg, candidate, now_dt, *,
     """Return a per-bucket freshness or parse exclusion reason for `candidate`, or None if fresh."""
     from .adapters import get_adapter
 
+    if agent_name == "openhands":
+        return None
     model_id = str(candidate["model"])
     adapter = get_adapter(agent_name)
     quota_pools = adapter.resolve_quota_pools(model_id, candidate, raw_state)
@@ -2327,6 +2333,8 @@ def _fresh_global_block(state, cfg, now_dt, *, agent_name=None):
 
 def routing_freshness_reason(state, cfg, now_dt, *, agent_name="agent", is_host=False):
     """Return an agent-wide routing freshness failure, or None when at least one bucket is fresh."""
+    if agent_name == "openhands":
+        return None
     if _fresh_global_block(state, cfg, now_dt, agent_name=agent_name):
         return None
     wide = _agent_wide_freshness_reason(agent_name, state, cfg, now_dt, is_host=is_host)
@@ -2581,6 +2589,8 @@ def evaluate_agent_quota(agent_name, agent_cfg, effective_state, *, is_host=Fals
     """Return (eligible: bool, reason: str | None) for the agent as a whole."""
     if not agent_cfg["enabled"]:
         return False, "agent is disabled in configuration"
+    if agent_name == "openhands":
+        return (False, "OpenHands is CLI only") if is_host else (True, None)
     access_reason = _access_failure_reason(agent_name, effective_state)
     if access_reason:
         return False, access_reason
@@ -3109,6 +3119,14 @@ def resolve_model_quota(
 
     if not agent_cfg["enabled"]:
         return _result(False, "agent is disabled in configuration")
+    if agent_name == "openhands":
+        balance = agent_cfg["balance"]
+        reason = balance["blocked"]
+        result = _result(not reason and not is_host, reason)
+        result["quota_group"] = "metered"
+        result["meter"] = balance
+        result["credit_budget"] = {"available_credit_usd": balance["available_usd"]}
+        return result
 
     access_reason = _access_failure_reason(agent_name, effective_state)
     if access_reason:

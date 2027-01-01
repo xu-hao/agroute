@@ -167,6 +167,65 @@ series, or an older plan report refused by the live state cannot become a
 measurement. When a compressed run spans a clock rollback, only its first
 measurement is known to have happened before the new clock time.
 
+## A rolling dollar limit for OpenHands
+
+The question at launch is whether another job fits while every outstanding
+job still has its reservation. The question at graph time is how much of the
+same limit was available at each instant. Both answers come from the route
+journal. Fireworks can serve other clients, so this series describes only
+jobs recorded in this AGR state directory.
+
+Let B be the configured dollar limit, W the window duration in seconds and
+R the amount set aside for one job. At time t, add the charges for jobs
+that finished **after** t − W and **at or before** t. Call that sum S.
+Add the outstanding reservations H separately. A reservation represents work
+whose final cost is unknown, so age alone cannot release it.
+
+Available dollars are max(0, B − S − H). Admit a new job when its reservation
+fits, including an exact fit. Checking and reserving together prevents two
+planners from both taking the last slot. Increasing R reduces the risk of
+overcommitting and leaves fewer jobs able to run concurrently. A job can
+still cost more than R. If S + H exceeds B, show zero available and retain
+the full charges until they expire.
+
+### Read a week of activity
+
+Suppose B is $20, W is 604800 seconds (seven days), and R is $5.
+All times below are UTC. The dashed line stays at $20. The solid line
+uses the last column.
+
+| Event | Spend in window | Reserved | Available |
+| --- | ---: | ---: | ---: |
+| Tuesday 14:00, first job planned | $0 | $5 | $15 |
+| Tuesday 14:10, first job finishes | $3 | $0 | $17 |
+| Thursday 09:00, second job planned | $3 | $5 | $12 |
+| Thursday 09:30, second job finishes | $9 | $0 | $11 |
+| Following Tuesday 14:10, first charge expires | $6 | $0 | $14 |
+| Following Thursday 09:30, second charge expires | $0 | $0 | $20 |
+
+The second job cost $6. Settling it replaces its $5 reservation with a
+$6 charge, so the graph drops by one dollar. Each job contributes one
+charge at completion. The first job's tools may have made several requests
+before 14:10. Using the completion time keeps the whole estimate in the
+window until the last of those requests has aged out. Graph zoom changes
+the visible time span independently of W.
+
+### Recompute the charge
+
+OpenHands reports prompt tokens including cache hits. Subtract cache hits
+before pricing ordinary input. With illustrative prices of $2 per million
+ordinary input tokens, $0.50 per million cached tokens and $8 per million
+output tokens, a job reporting 1,000,000 prompt tokens, 400,000 cache hits
+and 200,000 output tokens costs an estimated
+(600,000 × 2 + 400,000 × 0.50 + 200,000 × 8) / 1,000,000 = $3.
+The prices attached to the plan keep later price edits from repricing that
+job. A missing usage record leaves a launched job's reservation outstanding.
+Cancelling a plan before launch releases its reservation immediately.
+
+This is a local estimate. Missing provider usage, discounts and traffic
+outside AGR can all make the provider's bill differ. The estimate cannot
+enforce a maximum charge inside an active model request.
+
 ## Limits
 
 The [token ledger](token-ledger.md) also imports past Codex measurements as

@@ -502,6 +502,8 @@ def record_plan_route(
         "fallback": deepcopy(plan.get("fallback")),
         "feedback": deepcopy(plan["feedback"]),
     }
+    if "meter" in plan:
+        record["meter"] = deepcopy(plan["meter"])
     if plan.get("meta"):
         record["meta"] = deepcopy(plan["meta"])
     if plan.get("profile") is not None:
@@ -1080,6 +1082,17 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
         if any(token.startswith("route-") and route_id.startswith(token) for token in after_exec):
             raise AgRouteError("exec: refusing recursive agr exec command")
 
+    metered = target.get("target_agent") == "openhands"
+    if metered:
+        from . import meter
+        from tempfile import TemporaryDirectory, TemporaryFile
+
+        if not config.agents["openhands"]["enabled"] or "meter" not in target:
+            raise AgRouteError("exec: paid OpenHands worker disabled or missing reservation")
+        if command != stored_command(target) or command[-1] == "-t":
+            raise AgRouteError("exec: OpenHands requires the planned command and an explicit prompt")
+    elif Path(command[0]).stem.lower() == "openhands":
+        raise AgRouteError("exec: OpenHands requires an explicitly metered plan")
     host = _exec_adapter_host(command)
     channel, reason = None, "disabled by --no-channel" if no_channel else None
     if host is None and not no_channel:
@@ -1149,6 +1162,11 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
                 return False
             return True
 
+        launch_options = {}
+        if metered:
+            home = files.enter_context(TemporaryDirectory(prefix="agr-openhands-"))
+            launch_options["env"] = meter.environment(home)
+            transcript = files.enter_context(TemporaryFile())
         supervisor, proc, returncode = None, None, None
         prior_handlers, unstored = {}, []
         started = time.monotonic()
@@ -1162,6 +1180,8 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
             with _usage_locked(config):
                 refuse_second_worker(config.state_root, route_id)  # again: one may have started since
                 claim(config)
+                if metered:
+                    meter.check_launch(config, route_id, _now_utc(now))
                 try:
                     # Written before the worker starts, so that no worker starts without one, but in its place only
                     # after that: until then `agr send` must not take this process for one with a worker.
@@ -1182,6 +1202,10 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
                             child_stdout.fileno(), child_stderr.fileno()):
                         child_stderr = child_stdout  # one position in the file, so that neither overwrites the other
                     launched = None
+                    if metered:
+                        result_stream = child_stdout
+                        child_stdout = transcript
+                        child_stderr = subprocess.DEVNULL
                     if supervisor is not None:
                         supervisor.output = child_stdout
                         if sys.platform == "win32":
@@ -1197,11 +1221,12 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
                     else:
                         if sys.platform == "win32":
                             launched = launch_process(
-                                command, cwd=cwd, stdin=stdin, stdout=child_stdout, stderr=child_stderr,
+                                command, cwd=cwd, stdin=stdin, stdout=child_stdout, stderr=child_stderr, **launch_options,
                             )
                             proc = launched.proc
                         else:
-                            proc = subprocess.Popen(command, cwd=cwd, stdin=stdin, stdout=child_stdout, stderr=child_stderr)
+                            proc = subprocess.Popen(command, cwd=cwd, stdin=stdin, stdout=child_stdout,
+                                                    stderr=child_stderr, **launch_options)
                 except OSError as exc:
                     raise AgRouteError(f"exec: failed to launch {command[0]!r}: {exc}") from exc
                 started = time.monotonic()
@@ -1255,7 +1280,26 @@ def exec_plan_route(config, identifier, worker_argv=None, *, cwd=None, output_fi
                     launched.close_job()
                 if returncode is None:
                     returncode = proc.returncode
+                settlement = {}
+                if metered:
+                    charge = meter.measure(home, target["meter"])
+                    if charge is not None:
+                        settlement["meter_usd"] = charge
+                    else:
+                        say("OpenHands usage unavailable, reservation retained")
+                    answer = meter.final_answer(transcript, home)
+                    if not returncode and answer and charge is not None:
+                        with suppress(OSError, ValueError):
+                            if result_stream is None:
+                                print(answer, flush=True)
+                            else:
+                                result_stream.write((answer + "\n").encode())
+                                result_stream.flush()
+                    else:
+                        say("OpenHands task failed or returned incomplete evidence")
+                        returncode = returncode or 1
                 unstored.append({
+                    **settlement,
                     "format": ROUTE_ENDED_FORMAT,
                     "route_id": route_id,
                     "ended_at": format_timestamp(_now_utc()),

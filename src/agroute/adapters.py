@@ -1480,6 +1480,37 @@ class CodexAdapter(AgentAdapter):
         return None
 
 
+class OpenHandsAdapter(AgentAdapter):
+    """Local CLI-only Fireworks worker."""
+
+    name = "openhands"
+    display_name = "OpenHands"
+    cli_binary = "openhands"
+    capture_adapter = "openhands-json"
+    model = "deepseek-v4p1-flash"
+
+    def discover_candidates(self, surface, **kwargs):
+        return []
+
+    def build_native_invocation(self, *args, **kwargs):
+        raise AgRouteError("OpenHands supports CLI workers only")
+
+    def build_cli_invocation(self, model, effort, *, prompt=None):
+        if model != self.model or effort is not None:
+            raise AgRouteError("OpenHands requires DeepSeek V4.1 Flash with no effort override")
+        argv = ["openhands", "--headless", "--override-with-envs", "--json", "-t"]
+        if prompt is not None:
+            argv.append(prompt)
+        return {"argv": argv, "prompt_delivery": "argv" if prompt else "append_arg",
+                "capture_adapter": self.capture_adapter}
+
+    def discover_live_usage_patch(self, now=None):
+        return {}
+
+    def probe_usage(self, cwd, **kwargs):
+        return None
+
+
 class AgentRegistry:
     """Registry of AgentAdapter instances supporting lookup and registration."""
 
@@ -1514,6 +1545,7 @@ default_registry = AgentRegistry()
 default_registry.register(AgyAdapter())
 default_registry.register(ClaudeAdapter())
 default_registry.register(CodexAdapter())
+default_registry.register(OpenHandsAdapter())
 
 
 def get_adapter(name: str) -> AgentAdapter:

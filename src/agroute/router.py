@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 import subprocess
 
+from . import meter
 from .adapters import get_adapter
 from .calibration import build_agent_calibration_summary, read_calibration_store
 from .config import (
@@ -493,6 +494,8 @@ class Router:
                         "eligible": q["eligible"],
                         "exclusion_reason": q["exclusion_reason"],
                     }
+                    if "meter" in q:
+                        entry["meter"] = q["meter"]
                     if surface == "native":
                         entry["native_eligible"] = q["eligible"]
                         entry["native_exclusion_reason"] = q["exclusion_reason"]
@@ -530,7 +533,7 @@ class Router:
         agents_out = {}
         warnings = []
         for name in names:
-            cfg = self.config.agents[name]
+            cfg = meter.settings(self.config, name, now_dt)
             warnings.extend(usage_warnings(name, store["agents"][name], cfg, now_dt))
             eff = visible_agent_state(name, store["agents"][name], cfg, now_dt)
             reserved_by_pool = active_reserved_credit_by_pool(self.config, name, eff, now_dt)
@@ -621,6 +624,8 @@ class Router:
                 "host_native_exclusion_reason": reason_host,
                 "models": models_map,
             }
+            if "balance" in cfg:
+                agents_out[name]["meter"] = cfg["balance"]
             agents_out[name] = state_for_output(agents_out[name])
             login_key = _agent_login_key(name)
             if login_key is not None:
@@ -713,7 +718,7 @@ class Router:
 
         store = read_store(self.config, _now_utc(now))
         for name, cfg in self.config.agents.items():
-            if not cfg["enabled"]:
+            if not cfg["enabled"] or name == "openhands":
                 continue
             scoped_only = False
             if not manual:
@@ -849,7 +854,7 @@ class Router:
             warnings.append(price_warning)
 
         for name in agent_order:
-            cfg = self.config.agents[name]
+            cfg = meter.settings(self.config, name, now_dt, exclude=exclude_route_ids)
             adapter = get_adapter(name)
             warnings.extend(usage_warnings(name, store["agents"][name], cfg, now_dt))
             eff = visible_agent_state(name, store["agents"][name], cfg, now_dt)
@@ -977,6 +982,8 @@ class Router:
                     continue
                 qualified = f"{name}{sep}{cand['model']}"
                 cell = {"model": qualified, "effort": cand["effort"], "agent": name}
+                if "meter" in mq:
+                    credit_calibration_out[name] = {"meter": mq["meter"]}
                 cell["cost_per_credit"] = mq.get("cost_per_credit", 1.0)
                 if priced:
                     if is_discovered:
@@ -1730,7 +1737,15 @@ class Router:
                         decision_id, own_conflict, state_root=self.config.state_root, repository=self.config.capture_root
                     )
             live_mq = None
-            if needs_reservation or pending_refresh is not None:
+            if target_agent == "openhands":
+                worker = meter.settings(self.config, target_agent, now_dt, exclude=excluded_route_ids)
+                current = worker["balance"]
+                if current["blocked"]:
+                    raise AgRouteError(current["blocked"])
+                result["meter"] = worker["meter"]
+                result["credit_budget"] = {"available_credit_usd": current["available_usd"]}
+                _check_credit_fit(result["credit_budget"], {}, {})
+            elif needs_reservation or pending_refresh is not None:
                 live_store = _read_store_locked(self.config, now_dt)
                 live_eff = visible_agent_state(
                     target_agent, live_store["agents"][target_agent], self.config.agents[target_agent], now_dt
@@ -1918,7 +1933,7 @@ class Router:
         cal_store = read_calibration_store(self.config)
         out = {}
         for name in registered_agents():
-            cfg = self.config.agents[name]
+            cfg = meter.settings(self.config, name, now_dt)
             eff = effective_agent_state(store["agents"][name], now_dt)
             reserved_by_pool = active_reserved_credit_by_pool(self.config, name, eff, now_dt)
             effective_plan, _ = resolve_effective_plan_credit(
@@ -1959,6 +1974,8 @@ class Router:
         store = read_store(self.config, now_dt)
         agents_out = {}
         for name in registered_agents():
+            if name == "openhands" and not self.config.agents[name]["enabled"]:
+                continue
             cfg = {
                 k: v
                 for k, v in deepcopy(self.config.agents[name]).items()

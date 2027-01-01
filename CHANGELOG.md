@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- **OpenHands CLI workers (#470).** Opt into DeepSeek on Fireworks with a rolling
+  USD limit, task reservations and token-based settlement. Credits graphs show
+  estimated available dollars as individual charges expire.
+
 ## 0.22.0 — 2027-01-01
 
 - **Credit history stays responsive on dense series (#466).** Press `c` in
