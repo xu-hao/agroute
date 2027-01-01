@@ -61,6 +61,8 @@ def plan(router, index=1):
 
 
 def test_admission_and_exec(router, tmp_path):
+    assert router.models()["agents"]["openhands"]["enabled"]
+    assert "openhands" in router.usage_show()["agents"]
     cells = router.candidates("codex", include_agents=["openhands"])["candidates"]
     assert cells[0]["credit_budget"]["available_credit_usd"] == 1
     route = plan(router)
@@ -146,6 +148,7 @@ def test_staggered_expiry_and_exact_limit(router, monkeypatch):
 
 def test_disabled_by_default(tmp_path):
     worker = Router(project=tmp_path, include_user_config=False)
-    assert not worker.models()["agents"]["openhands"]["enabled"]
+    for report in (worker.models(), worker.usage_show(), worker.config_show()):
+        assert "openhands" not in report["agents"]
     with pytest.raises(AgRouteError, match="disabled"):
         worker.candidates("codex", include_agents=["openhands"])
