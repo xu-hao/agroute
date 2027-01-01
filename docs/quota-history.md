@@ -167,6 +167,7 @@ series, or an older plan report refused by the live state cannot become a
 measurement. When a compressed run spans a clock rollback, only its first
 measurement is known to have happened before the new clock time.
 
+(openhands-rolling-limit)=
 ## A rolling dollar limit for OpenHands
 
 The question at launch is whether another job fits while every outstanding

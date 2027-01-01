@@ -199,7 +199,7 @@ in `agr tui`. Each state directory accounts for its own reservations and
 estimated charges. All jobs sharing one limit must use the same store and
 configuration. Closing an unlaunched plan releases its hold. A launched job
 without readable usage keeps its hold. An individual job can exceed its
-reservation. See the [rolling allowance calculation](quota-history.md#a-rolling-dollar-limit-for-openhands).
+reservation. See the {ref}`rolling allowance calculation <openhands-rolling-limit>`.
 
 ## Example `agroute.toml`
 
