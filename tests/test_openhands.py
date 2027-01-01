@@ -3,6 +3,8 @@
 import os
 from datetime import datetime, timedelta, timezone
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
+from threading import Event
 
 import pytest
 
@@ -55,9 +57,9 @@ if os.environ.get("FAIL"):
     return Router(project=tmp_path, state_directory=tmp_path / "state")
 
 
-def plan(router, index=1):
+def plan(router, index=1, **kwargs):
     decision = dict(decision_id=f"{index:064x}", chosen=dict(model="openhands/deepseek-v4p1-flash", effort=None))
-    return router.plan("codex", decision, include_agents=["openhands"], prompt="do task")
+    return router.plan("codex", decision, include_agents=["openhands"], prompt="do task", **kwargs)
 
 
 def test_admission_and_exec(router, tmp_path):
@@ -100,19 +102,56 @@ def test_unlaunched_cancellation(router):
     assert router.usage_show("openhands")["agents"]["openhands"]["meter"]["reserved_usd"] == 0
 
 
-def test_concurrent_admission(router):
-    # Establish the project identity before competing to publish plans.
+def test_concurrent_admission(router, monkeypatch):
+    """An earlier eligibility check must observe a later plan that publishes first."""
+    from agroute import router as routing
+
+    # Establish identity before competing to publish plans.
     router.close_route(plan(router, 3)["route_id"], status="cancelled")
+    ready, resume = Event(), Event()
+    clock = [datetime.now(timezone.utc) + timedelta(seconds=1)]
+    original = routing.pre_plan_locked
 
-    def admit(index):
+    @contextmanager
+    def defer_first(config):
+        if not ready.is_set():
+            ready.set()
+            assert resume.wait(10)
+        with original(config):
+            yield
+
+    monkeypatch.setattr(routing, "_now_utc", lambda now=None: now or clock[0])
+    monkeypatch.setattr(routing, "pre_plan_locked", defer_first)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        delayed = pool.submit(plan, router, 1)
         try:
-            return plan(router, index)["route_id"]
-        except AgRouteError as exc:
-            assert "spending limit" in str(exc)
-            return None
+            assert ready.wait(10)
+            clock[0] += timedelta(seconds=1)
+            plan(router, 2)
+        finally:
+            resume.set()
+        with pytest.raises(AgRouteError, match="spending limit"):
+            delayed.result()
+    assert router.usage_show("openhands", now=clock[0])["agents"]["openhands"]["meter"]["reserved_usd"] == 1
 
-    with ThreadPoolExecutor(max_workers=2) as pool:
-        assert sum(bool(rid) for rid in pool.map(admit, [1, 2])) == 1
+
+def test_replacement_before_launch(router, monkeypatch):
+    """An exec already holding the old command must re-resolve the plan under the lock."""
+    from agroute import routes
+
+    old = plan(router)
+    original = routes.refuse_second_worker
+    replaced = []
+
+    def replace_once(*args, **kwargs):
+        if not replaced:
+            replaced.append(plan(router, 2, replaces=old["route_id"]))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(routes, "refuse_second_worker", replace_once)
+    with pytest.raises(AgRouteError, match="closed|switched"):
+        router.exec_route(old["route_id"])
+    assert router.exec_route(replaced[0]["route_id"]) == 0
 
 
 def test_only_user_may_enable(tmp_path):

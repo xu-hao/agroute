@@ -184,7 +184,11 @@ whose final cost is unknown, so age alone cannot release it.
 
 Available dollars are max(0, B − S − H). Admit a new job when its reservation
 fits, including an exact fit. Checking and reserving together prevents two
-planners from both taking the last slot. Increasing R reduces the risk of
+planners from both taking the last slot. Sample the clock after acquiring the
+publication lock. If a candidate was evaluated at 10:00:00 and another plan
+claimed the last $5 at 10:00:01, publishing at 10:00:02 must include that
+claim. The worker checks again under the launch lock, so replacing a plan
+before its process starts invalidates the old command. Increasing R reduces the risk of
 overcommitting and leaves fewer jobs able to run concurrently. A job can
 still cost more than R. If S + H exceeds B, show zero available and retain
 the full charges until they expire.

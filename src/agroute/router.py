@@ -1739,7 +1739,9 @@ class Router:
                     )
             live_mq = None
             if target_agent == "openhands":
-                worker = meter.settings(self.config, target_agent, now_dt, exclude=excluded_route_ids)
+                # Another plan can commit between eligibility and publication. Reading the
+                # journal at the old evaluation time would silently skip its later hold.
+                worker = meter.settings(self.config, target_agent, _now_utc(now), exclude=excluded_route_ids)
                 current = worker["balance"]
                 if current["blocked"]:
                     raise AgRouteError(current["blocked"])
