@@ -104,16 +104,19 @@ def validate_meta(meta):
     return dict(meta)
 
 
-def registered_agents(settings=None) -> tuple[str, ...]:
-    """List supported IDs, omitting inactive opt-in workers for an inventory or snapshot."""
+def registered_agents() -> tuple[str, ...]:
+    """Return canonical registered agent names, built-ins first in standard order."""
     from .adapters import default_registry
 
     names = default_registry.list()
-    if settings is not None and not settings.get("openhands", {}).get("enabled"):
-        names = [name for name in names if name != "openhands"]
     ordered = [agent for agent in AGENTS if agent in names]
     extras = [agent for agent in names if agent not in AGENTS]
     return tuple(ordered + extras)
+
+
+def inventory_agents(names, settings):
+    """Omit inactive paid workers from the inventory while retaining explicit ID validation."""
+    return tuple(name for name in names if name != "openhands" or settings.get(name, {}).get("enabled"))
 
 
 def agent_id(value, where="agent"):

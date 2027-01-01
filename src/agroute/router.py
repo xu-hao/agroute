@@ -89,6 +89,7 @@ from .validation import (
     effort_id,
     format_timestamp,
     number,
+    inventory_agents,
     registered_agents,
     validate_meta,
     table,
@@ -529,7 +530,7 @@ class Router:
         now_dt = _now_utc(now)
         store = read_store(self.config, now_dt)
         cal_store = read_calibration_store(self.config)
-        names = [agent_id(agent, "agent")] if agent is not None else list(registered_agents(self.config.agents))
+        names = [agent_id(agent, "agent")] if agent is not None else list(inventory_agents(registered_agents(), self.config.agents))
         agents_out = {}
         warnings = []
         for name in names:
@@ -815,7 +816,7 @@ class Router:
             agent_order = [agent_id(a, "include_agents") for a in include_agents]
         else:
             # Put host agent first so native candidates appear first in deterministic order
-            agent_order = [host] + [a for a in registered_agents(self.config.agents) if a != host]
+            agent_order = [host] + [a for a in inventory_agents(registered_agents(), self.config.agents) if a != host]
 
         excluded = []
         remaining_agents = []
@@ -1146,7 +1147,7 @@ class Router:
                 raise AgRouteError("include_agents: expected a non-empty list of agent IDs")
             agent_order = [agent_id(a, "include_agents") for a in include_agents]
         else:
-            agent_order = [host] + [a for a in registered_agents(self.config.agents) if a != host]
+            agent_order = [host] + [a for a in inventory_agents(registered_agents(), self.config.agents) if a != host]
 
         snapshot, price_warning = read_effective_snapshot(self.config, now_dt)
         warnings = [price_warning] if price_warning is not None else []
@@ -1932,7 +1933,7 @@ class Router:
         store = read_store(self.config, now_dt)
         cal_store = read_calibration_store(self.config)
         out = {}
-        for name in registered_agents(self.config.agents):
+        for name in inventory_agents(registered_agents(), self.config.agents):
             cfg = meter.settings(self.config, name, now_dt)
             eff = effective_agent_state(store["agents"][name], now_dt)
             reserved_by_pool = active_reserved_credit_by_pool(self.config, name, eff, now_dt)
@@ -1973,7 +1974,7 @@ class Router:
         now_dt = _now_utc(now)
         store = read_store(self.config, now_dt)
         agents_out = {}
-        for name in registered_agents(self.config.agents):
+        for name in inventory_agents(registered_agents(), self.config.agents):
             cfg = {
                 k: v
                 for k, v in deepcopy(self.config.agents[name]).items()

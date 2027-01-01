@@ -22,7 +22,7 @@ from .routes import (
     format_close_command, load_route_detail, state_name,
 )
 from .trust import shell_quote, shown_path
-from .validation import AgRouteError, displayable, parse_timestamp, registered_agents
+from .validation import AgRouteError, displayable, inventory_agents, parse_timestamp, registered_agents
 
 App = None
 Text = None  # type: ignore[assignment,misc]
@@ -946,7 +946,7 @@ def _automatic_check_wait(agents_info: dict) -> str:
 
 def _agent_status_summary(agents_info: dict) -> str:
     parts = []
-    for name in registered_agents(agents_info):
+    for name in inventory_agents(registered_agents(), agents_info):
         info = agents_info.get(name) or {}
         if not info.get("enabled", True):
             st = "OFF"
@@ -3180,7 +3180,7 @@ def build_app(
             if not self.is_running:
                 return
             agents = {str(row["target_agent"]) for row in self._filter_rows()}
-            agents.update(registered_agents((self._snapshot or {}).get("agents") or {}))
+            agents.update(inventory_agents(registered_agents(), (self._snapshot or {}).get("agents") or {}))
             if self._agent_filter is not None:
                 agents.add(self._agent_filter)
             choices = [(ag, ag) for ag in sorted(agents)]
