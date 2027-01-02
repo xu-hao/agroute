@@ -2,10 +2,20 @@
 
 ## Unreleased
 
+- **Redesign Credit History view and Braille graph in `agr tui` (#477).** Credit History now
+  uses the shared `frame.py` editorial light shell (inverted `.subject` bar, `#ffffff` canvas,
+  `── SELECTED READING` `.detail-rule`, `#detail-pane`, `.status` strip, and view-scoped native
+  `Footer` keeping `a agent` and `l limit` visible across 48–120 columns). `credit_graph.py`
+  renders `2×4` Unicode Braille curves under a dotted ceiling (`┄`) with cursor `●`, a
+  window-aligned `Burn` row (omitted cleanly when local token counts are unavailable), vertical
+  boundary hairlines (`┊`) connecting down to bracket-free X-axis event ticks (`E HH:MM`,
+  `R HH:MM`, `P HH:MM`), and a full-width, width-adaptive week-snapped per-day overview scrubber
+  (`1w`, `2w`, `3w`, …, raw `< 7d` fallback, or `All`) with aligned `$/day` minimap (`$X/d`
+  peak in the left gutter), `◀`/`▶` overflow indicators, `[` / `]` overview paging, and
+  `←/→` / `PgUp/PgDn` / `Home/End` auto-follow.
 - The shared skill now directs Codex to try the planned native launch with
   `reasoning_effort` even when the tool listing omits it, and to verify the launch
   outcome before using CLI fallback (#482).
-
 - **Detect counter-only early resets and suppress idle sliding reset noise (#475).**
   Credit history now splits the period, emits an `early reset` (`E`) marker, and
   breaks the remaining-credit trace instead of drawing a gradual upward ramp when

@@ -176,30 +176,6 @@ def _sync_columns(table: DataTable, wanted: list[tuple[str, int]]) -> None:
     )
 
 
-_CREDIT_GRAPH_KEYS = (
-    "←/→ inspect  +/- zoom  PgUp/PgDn pan  End latest  Enter log  a agent  l limit  ? keys",
-    "←/→ inspect  +/- zoom  PgUp/PgDn pan  End  Enter log  a agent  l limit  ? keys",
-    "←→ +/- PgUp/Dn End Enter log a agent l limit ?",
-    "Enter log  a agent  l limit  ?",
-)
-_CREDIT_LOG_KEYS = (
-    " ←/→ scroll explanation · ↑/↓ period · Enter graph · a agent · l limit · d details · ? keys",
-    " ←/→ scroll explanation · ↑/↓ period · Enter graph · a agent · l limit · d · ?",
-    "←/→ scroll · ↑/↓ · Enter graph · a agent · l limit · d · ?",
-    "←→ scroll ↑↓ Enter graph a agent l limit d ?",
-    "Enter graph · a agent · l limit · ?",
-)
-
-
-def _credit_keys_line(graph: bool, width: int) -> str:
-    """Pick the widest credit-view key hint line that fits `width`."""
-    candidates = _CREDIT_GRAPH_KEYS if graph else _CREDIT_LOG_KEYS
-    for line in candidates:
-        if len(line) <= width:
-            return line
-    return candidates[-1]
-
-
 def _short_model(model: object, width: int) -> str:
     """Drop the maker prefix, then cut the middle so sibling models stay distinct."""
     name = displayable(str(model or "—"))
@@ -1714,7 +1690,6 @@ def build_app(
                 yield Static("Enter close", markup=False, id="show-keys", classes="status")
 
         def on_mount(self) -> None:
-            self.set_class(self.app._view == "credits", "credit-view")
             if self.wide:
                 self.query_one("#show", Vertical).styles.height = "94%"
                 self.query_one("#show-scroll", VerticalScroll).styles.height = "1fr"
@@ -1877,7 +1852,6 @@ def build_app(
                 )
 
         def on_mount(self) -> None:
-            self.set_class(self.app._view == "credits", "credit-view")
             self._render_options("")
             self.query_one("#filter-query", Input).focus()
 
@@ -2005,17 +1979,58 @@ def build_app(
             *DataTable.BINDINGS[1:],
         ]
 
+    class _FittingFooter(Footer):
+        """Native Footer that hides trailing entries rather than clipping them mid-label."""
+
+        def compose(self) -> ComposeResult:
+            yield from super().compose()
+            self.call_after_refresh(self._fit_keys)
+
+        def on_resize(self, _event: Resize) -> None:
+            self.call_after_refresh(self._fit_keys)
+
+        def _fit_keys(self) -> None:
+            if not self.is_mounted:
+                return
+            avail = self.size.width or (self.app.size.width if self.app else 0)
+            if avail <= 0:
+                return
+            used = 0
+            overflowed = False
+            for child in self.children:
+                if overflowed:
+                    child.display = False
+                    continue
+                child.display = True
+                margin = child.styles.margin
+                pad = child.styles.padding
+                text_w = child.render().cell_len if hasattr(child, "render") else 0
+                w = text_w + pad.left + pad.right + margin.left + margin.right
+                if w <= 0:
+                    continue
+                if used + w > avail and used > 0:
+                    child.display = False
+                    overflowed = True
+                else:
+                    used += w
+
     class CreditGraph(Static, can_focus=True):
         BINDINGS = [
-            Binding("left", "app.inspect_credit(-1)", show=False),
-            Binding("right", "app.inspect_credit(1)", show=False),
-            Binding("end", "app.inspect_credit(0)", show=False),
-            Binding("plus", "app.zoom_credit(-1)", show=False),
-            Binding("minus", "app.zoom_credit(1)", show=False),
-            Binding("pageup", "app.pan_credit(-1)", show=False),
-            Binding("pagedown", "app.pan_credit(1)", show=False),
-            Binding("enter", "app.toggle_log", show=False),
-            Binding("tab", "app.toggle_view", show=False),
+            Binding("enter", "app.toggle_log", "log", key_display="Enter"),
+            Binding("a", "app.agent", "agent"),
+            Binding("l", "app.credit_limit", "limit"),
+            Binding("pageup", "app.pan_credit(-1)", "pan", key_display="PgUp/PgDn"),
+            Binding("pagedown", "app.pan_credit(1)", "pan", show=False),
+            Binding("question_mark", "app.keys", "keys", key_display="?"),
+            Binding("[", "app.pan_overview(-1)", "weeks", key_display="[/]"),
+            Binding("]", "app.pan_overview(1)", "weeks", show=False),
+            Binding("plus", "app.zoom_credit(-1)", "zoom", key_display="+/-"),
+            Binding("minus", "app.zoom_credit(1)", "zoom", show=False),
+            Binding("left", "app.inspect_credit(-1)", "inspect", key_display="←/→"),
+            Binding("right", "app.inspect_credit(1)", "inspect", show=False),
+            Binding("home", "app.inspect_credit('home')", "first", show=False),
+            Binding("end", "app.inspect_credit(0)", "latest", show=False),
+            Binding("tab", "app.toggle_view", "switch view", show=False),
         ]
 
         def on_resize(self, event):
@@ -2023,10 +2038,15 @@ def build_app(
 
     class CreditTable(QuotaTable):
         BINDINGS = [
-            Binding("enter", "app.toggle_log", show=False),
-            Binding("d", "select_cursor", show=False),
-            Binding("left", "detail(-1)", show=False),
-            Binding("right", "detail(1)", show=False),
+            Binding("enter", "app.toggle_log", "graph", key_display="Enter"),
+            Binding("a", "app.agent", "agent"),
+            Binding("l", "app.credit_limit", "limit"),
+            Binding("d", "select_cursor", "details"),
+            Binding("question_mark", "app.keys", "keys", key_display="?"),
+            Binding("left", "detail(-1)", "scroll", key_display="←/→"),
+            Binding("right", "detail(1)", "scroll", show=False),
+            Binding("tab", "app.toggle_view", "switch view", show=False),
+            *DataTable.BINDINGS[1:],
         ]
 
         def action_detail(self, direction: int):
@@ -2035,28 +2055,11 @@ def build_app(
     class RouterApp(App):
         TITLE = "AGRoute"
         CSS = frame.CSS + """
-        #credit-graph { height: 1fr; background: white; color: black; }
-        #credits:focus, #credits:focus > .datatable--header { background-tint: transparent; }
-        #credits > .datatable--header-hover, #credits > .datatable--header-cursor,
-        #credits > .datatable--header, #credits > .datatable--cursor, #credits > .datatable--hover {
-            background: #ffffff; color: #000000; text-style: bold underline; }
-        #credits, .credit-view #route-subject, .credit-view #route-detail,
-        .credit-view #route-status, .credit-view #route-rule { background: #ffffff; color: #000000; }
+        #credit-graph { height: 1fr; background: #ffffff; color: #111111; }
         #routes, #quotas, #credits { min-height: 4; height: 1fr; }
-        #detail-pane { height: 8; overflow: hidden hidden; }
-        #route-detail { height: 8; }
-        .credit-view #route-detail { height: auto; }
-        .credit-view #detail-pane { overflow-y: auto; }
-        .credit-view Footer, #credit-keys { display: none; }
-        .credit-view #credit-keys { display: block; height: 1; background: white; color: black; }
-        .credit-view, .credit-view #detail-pane, .credit-view #show, .credit-view #show-title,
-        .credit-view #show-scroll, .credit-view #show-body, .credit-view #show-keys {
-            background: white; color: black; }
-        .credit-view #show { border: double black; }
-        #credits, .credit-view #detail-pane, .credit-view #show-scroll,
-        .credit-view #filter-options {
-            scrollbar-color: black; scrollbar-color-hover: black; scrollbar-color-active: black;
-            scrollbar-background: white; scrollbar-background-hover: white; scrollbar-background-active: white; }
+        #detail-pane { height: 8; overflow: hidden auto; background: #ffffff; }
+        #detail-pane.graph-detail { height: auto; max-height: 6; overflow: hidden hidden; }
+        #route-detail { height: auto; }
 
         #filter-picker { width: 76%; max-width: 96; height: 70%; max-height: 24;
                          padding: 0 1; background: #ffffff; color: #111111;
@@ -2066,21 +2069,8 @@ def build_app(
         #filter-query { margin: 1 1 0 1; }
         #filter-options { height: 1fr; margin: 0 1; background: #ffffff;
                           color: #111111; }
+        #filter-options > .option-list--option-highlighted { background: #111111; color: #ffffff; }
         #filter-keys { height: 1; }
-        .credit-view #filter-picker, .credit-view #filter-title, .credit-view #filter-keys,
-        .credit-view #filter-query, .credit-view #filter-options,
-        .credit-view #filter-query > .input--placeholder,
-        .credit-view #filter-query > .input--cursor,
-        .credit-view #filter-query > .input--selection,
-        .credit-view #filter-options > .option-list--option-hover,
-        .credit-view #filter-options > .option-list--option-highlighted {
-            background: white; color: black; background-tint: transparent; }
-        .credit-view #filter-picker { border: double black; }
-        .credit-view #filter-query, .credit-view #filter-options { border: solid black; }
-        .credit-view #filter-query:focus, .credit-view #filter-options:focus { border: heavy black; }
-        .credit-view #filter-query > .input--cursor { text-style: underline; }
-        .credit-view #filter-query > .input--selection,
-        .credit-view #filter-options > .option-list--option-highlighted { text-style: bold underline; }
         #trace-body { height: auto; background: #ffffff; color: #000000; }
         """
         ENABLE_COMMAND_PALETTE = False
@@ -2181,8 +2171,20 @@ def build_app(
                     classes="status",
                     id="route-status",
                 )
-                yield Static(_CREDIT_LOG_KEYS[1], markup=False, id="credit-keys")
-            yield Footer()
+            yield _FittingFooter()
+
+        def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
+            if len(self.screen_stack) > 1:
+                return True
+            if action == "credit_limit":
+                return self._view == "credits"
+            if action == "cycle_role_filter":
+                return self._view == "quotas"
+            if action in ("decision_trace", "messages", "repository", "model", "state", "history"):
+                return self._view == "routes"
+            if action in ("probe", "states"):
+                return self._view != "credits"
+            return True
 
         def _main_widget(
             self,
@@ -2651,7 +2653,7 @@ def build_app(
                     if self._graph:
                         self._draw_graph()
                         return
-                    subject.update(f"CREDIT HISTORY · {self._agent_filter or 'all agents'} · "
+                    subject.update(f"CREDIT HISTORY │ {self._agent_filter or 'all agents'} · "
                                    f"{self._limit_filter or 'all limits'} · a agent · l limit · d details")
                     status.update(self._credit_status or "Newest first · r refresh · u quotas · c routes")
                 return
@@ -2716,6 +2718,23 @@ def build_app(
             if rule_widget is None or detail_widget is None:
                 return
             width = max(1, self.size.width - 2)
+            if self._view == "credits" and self._graph:
+                self._stop_detail_timer()
+                prefix = "── SELECTED READING "
+                rule = prefix + "─" * (width - len(prefix)) if width > len(prefix) + 2 else "─" * width
+                rule_widget.update(rule)
+                if self._points:
+                    point = self._points[self._cursor]
+                    row = self._visible_credits[point["index"]]
+                    body = credit_graph.describe_detail(
+                        point, row, self._daily, width=max(1, self.size.width - 4)
+                    )
+                else:
+                    body = self._credit_status or "No quota history available for this selection."
+                if body != detail_widget.content:
+                    detail_widget.update(body)
+                    detail_widget.parent.scroll_home(animate=False)
+                return
             rule = "─" * width
             rule_widget.update(rule)
             if self._view == "credits":
@@ -2871,7 +2890,6 @@ def build_app(
                     )):
                         table.move_cursor(row=index)
                         break
-            self._update_credit_keys()
             self._update_detail()
 
         def _set_series(self, selected):
@@ -2906,10 +2924,20 @@ def build_app(
                 self._cursor = self._credit_view.pan(direction, self._cursor)
                 self._schedule_graph()
 
+        def action_pan_overview(self, direction):
+            if self._points and self._credit_view is not None:
+                self._cursor = self._credit_view.pan_overview(direction, self._cursor)
+                self._schedule_graph()
+
         def action_inspect_credit(self, direction):
             if self._points:
                 last = len(self._points)-1
-                self._cursor = min(last, max(0, self._cursor + direction)) if direction else last
+                if direction == "home":
+                    self._cursor = 0
+                elif direction == 0:
+                    self._cursor = last
+                else:
+                    self._cursor = min(last, max(0, self._cursor + direction))
                 self._credit_view.reveal(self._cursor)
                 self._schedule_graph()
 
@@ -2919,41 +2947,34 @@ def build_app(
                 self._graph_pending = True
                 self.call_later(self._draw_graph)
 
-        def _update_credit_keys(self) -> None:
-            hints = self._main_widget("#credit-keys", Static)
-            if hints is None or self._view != "credits":
-                return
-            graph = self._main_widget("#credit-graph")
-            table = self._main_widget("#credits")
-            ref = graph if self._graph else table
-            width = self.size.width or (ref.size.width if ref is not None and ref.size.width > 0 else _COMPACT_TABLE_WIDTH)
-            keys = _credit_keys_line(self._graph, width)
-            if keys != hints.content:
-                hints.update(keys, layout=False)
+        def _update_footer_compact(self) -> None:
+            footer = self._main_widget("Footer", Footer)
+            if footer is not None:
+                footer.compact = self._view == "credits" and self.size.width <= 80
+                if hasattr(footer, "_fit_keys"):
+                    footer.call_after_refresh(footer._fit_keys)
 
         def _draw_graph(self):
             self._graph_pending = False
             graph = self._main_widget("#credit-graph")
             if not self._graph or graph is None:
                 return
-            self._update_credit_keys()
-            subject = "CREDIT HISTORY"
+            self._update_footer_compact()
+            subject = f"CREDITS │ {self._agent_filter or 'all agents'} · {self._limit_filter or 'all limits'}"
             status = ""
             if self._points:
                 point = self._points[self._cursor]
                 row = self._visible_credits[point["index"]]
-                subject += (f" · {row['agent']} / {row['login'] or 'default'} · "
-                            f"{row['plan_used'] or row['plan_reported'] or 'unknown'} · {_credit_limit(row if row['pool'] else point)}")
+                account = row["agent"] if not row["login"] else f"{row['agent']}/{row['login']}"
+                plan = row["plan_used"] or row["plan_reported"] or "unknown"
+                limit = _credit_limit(row if row["pool"] else point)
+                zoom = credit_graph.ZOOMS[self._credit_view.zoom][0]
+                pos = f"{self._cursor + 1}/{len(self._points)}"
+                subject = f"CREDITS │ {account} · {plan} · {limit} · {zoom} · {pos}"
                 if len(subject) + 2 > graph.size.width:
-                    subject = subject.removeprefix("CREDIT HISTORY · ")
+                    subject = subject.removeprefix("CREDITS │ ")
                 plot = credit_graph.render(self._credit_view, self._cursor, graph.size.width, graph.size.height)
-                content = Text(no_wrap=True)
-                summary = len(plot) - 2 if graph.size.height >= 7 else 1
-                for i, line in enumerate(plot):
-                    if i:
-                        content.append("\n")
-                    content.append(line, style="bold" if i in (0, summary) else "")
-                graph.update(content, layout=False)
+                graph.update(Text("\n".join(plot), no_wrap=True), layout=False)
                 if "change" in point:
                     status = (f"vs prior  {point['burn_change']:+.0f}% quota/$10 ≡ "
                               f"{point['change']:+.0f}% ceiling")
@@ -2965,20 +2986,26 @@ def build_app(
             else:
                 graph.update(self._credit_status or "No quota history available for this selection.")
             heading = self._main_widget("#route-subject")
-            if subject != heading.content:
+            if heading is not None and subject != heading.content:
                 heading.update(subject)
-            self._main_widget("#route-status").update(self._credit_status or status, layout=False)
+            status_widget = self._main_widget("#route-status")
+            if status_widget is not None:
+                status_widget.update(self._credit_status or status, layout=False)
+            self._update_detail()
 
         def _show_graph(self, show):
             self._graph = show
             graph = self.query_one("#credit-graph")
             graph.display = show
-            self.query_one("#route-rule").display = not show
-            self.query_one("#detail-pane").display = not show
-            self._update_credit_keys()
+            self.query_one("#route-rule").display = True
+            detail_pane = self.query_one("#detail-pane")
+            detail_pane.display = True
+            detail_pane.set_class(show, "graph-detail")
             if show:
                 self.query_one("#credits").display = False
                 graph.focus()
+            self._update_footer_compact()
+            self.refresh_bindings()
 
         def action_toggle_log(self):
             selected = self._selected_credit()
@@ -2992,6 +3019,8 @@ def build_app(
                 self._show_graph(True)
                 self._set_series(selected)
             self._update_subject_and_status(self._snapshot or {})
+            self._update_footer_compact()
+            self.refresh_bindings()
 
         def _selected_credit(self):
             if self._graph:
@@ -3029,7 +3058,6 @@ def build_app(
             if not self.is_running or len(self.screen_stack) > 1:
                 return
             self.query_one("#detail-pane").scroll_home(animate=False)
-            self.screen.set_class(view == "credits", "credit-view")
             self._view = view
             for name in ("routes", "quotas", "credits"):
                 table = self.query_one("#" + name, DataTable)
@@ -3052,6 +3080,8 @@ def build_app(
             else:
                 self._update_subject_and_status({})
             self._update_detail()
+            self._update_footer_compact()
+            self.refresh_bindings()
 
         def action_cycle_role_filter(self) -> None:
             cycle = role_filter_cycle()
@@ -3065,8 +3095,7 @@ def build_app(
                 self._render_snapshot(self._snapshot)
 
         def on_resize(self, _event: Resize) -> None:
-            if self._view == "credits":
-                self._update_credit_keys()
+            self._update_footer_compact()
             self._update_detail()
 
         def on_data_table_row_highlighted(
@@ -3332,9 +3361,10 @@ def build_app(
                 f"{key:14} {description}"
                 for key, description in [
                     ("enter", "show selected route details, quota breakdown or switch credit graph/log"),
-                    ("←/→ · End", "inspect a reading · latest (log arrows scroll explanation)"),
+                    ("←/→ · Home/End", "inspect a reading · first / latest (log arrows scroll explanation)"),
                     ("+ / -", "zoom credit graph through 6h, 1d, 3d, 7d, 21d, all"),
                     ("PgUp / PgDn", "pan one credit window earlier / later"),
+                    ("[ / ]", "pan credit overview earlier / later by one week-snapped window"),
                     ("d in log", "full credit period details"),
                     ("g", "show selected agent message log"),
                     ("u / tab", "toggle routes / quotas view"),
