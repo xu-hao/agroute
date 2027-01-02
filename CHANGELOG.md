@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The shared skill now directs Codex to try the planned native launch with
+  `reasoning_effort` even when the tool listing omits it, and to verify the launch
+  outcome before using CLI fallback (#482).
+
 - **Detect counter-only early resets and suppress idle sliding reset noise (#475).**
   Credit history now splits the period, emits an `early reset` (`E`) marker, and
   breaks the remaining-credit trace instead of drawing a gradual upward ramp when
