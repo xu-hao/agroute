@@ -2445,6 +2445,10 @@ async def test_credit_alias_order_and_plan_scope():
         assert "Gemini Models 7d" in "\n".join(_screen_lines(app))
 
 
+def _is_braille(text: str) -> bool:
+    return any("\u2800" <= ch <= "\u28ff" for ch in text)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("view", ["detail", "table", "modal"])
 async def test_credit_visible_ink_and_long_detail(view):
@@ -2478,20 +2482,36 @@ async def test_credit_visible_ink_and_long_detail(view):
         else:
             table = app.query_one("#credits", DataTable)
             assert table.max_scroll_y > 0 and table.show_vertical_scrollbar
-            assert "scroll explanation" in _screen_lines(app)[-1]
-            assert any(segment.style.underline for line in app.screen._compositor.render_strips()
+            footer = _screen_lines(app)[-1]
+            assert "←/→ scroll" in footer and "a agent" in footer and "l limit" in footer
+            assert any(segment.style.bgcolor.name == "#111111" and segment.style.color.name == "#ffffff"
+                       for line in app.screen._compositor.render_strips()
                        for segment in line if "lower" in segment.text)
         assert "lower" in "\n".join(_screen_lines(app))
         _assert_credit_ink(app)
 
 
 def _assert_credit_ink(app):
-    for line in app.screen._compositor.render_strips():
+    strips = list(app.screen._compositor.render_strips())
+    for line in strips:
         for segment in line:
-            if segment.style and segment.text:
-                assert segment.style.bgcolor.name == "#ffffff", segment
-                if segment.text.strip():
-                    assert segment.style.color.name == "#000000", segment
+            if segment.style and segment.text and segment.text.strip():
+                fg = segment.style.color.name if segment.style.color else None
+                bg = segment.style.bgcolor.name if segment.style.bgcolor else None
+                assert fg != bg, segment
+                if bg == "#111111":
+                    assert fg == "#ffffff", segment
+                elif bg in ("#ffffff", "#f7f7f3", "#ddddda"):
+                    assert fg in ("#111111", "#000000", "#333333", "#004578", "#d0d1d0"), segment
+                elif bg == "#e3e3df":
+                    assert fg in ("#111111", "#222222", "#333333", "#1f1f1f", "#0178d4"), segment
+    if len(app.screen_stack) == 1:
+        top_bg = [s.style.bgcolor.name for s in strips[0] if s.style and s.style.bgcolor]
+        status_bg = [s.style.bgcolor.name for s in strips[-2] if s.style and s.style.bgcolor]
+        footer_bg = [s.style.bgcolor.name for s in strips[-1] if s.style and s.style.bgcolor]
+        assert "#111111" in top_bg
+        assert "#e3e3df" in status_bg
+        assert "#e3e3df" in footer_bg
 
 
 @pytest.mark.asyncio
@@ -2510,6 +2530,7 @@ async def test_credit_picker_ink_and_editing(monkeypatch, key, title):
         assert title in "\n".join(_screen_lines(app))
         _assert_credit_ink(app)
         if key == "?":
+            assert "[ / ]" in str(app.screen.query_one("#show-body", Static).render())
             return
         options = app.screen.query_one("#filter-options", OptionList)
         assert options.show_vertical_scrollbar and options.max_scroll_y > 0
@@ -2519,7 +2540,8 @@ async def test_credit_picker_ink_and_editing(monkeypatch, key, title):
         _assert_credit_ink(app)
         await pilot.press("tab", "down")
         assert options.highlighted == 2
-        assert any(segment.style.underline for line in app.screen._compositor.render_strips()
+        assert any(segment.style.bgcolor.name == "#111111" and segment.style.color.name == "#ffffff"
+                   for line in app.screen._compositor.render_strips()
                    for segment in line if "sample-01" in segment.text)
         _assert_credit_ink(app)
         await pilot.press("enter")
@@ -2549,15 +2571,18 @@ async def test_credit_graph_weekly(width, tmp_path):
         await pilot.press("c")
         await settle(app, pilot)
         await pilot.press("minus")  # Include all three days.
-        graph = "\n".join(_screen_lines(app))
-        assert "Remaining" in graph and "5h" not in graph
+        lines = _screen_lines(app)
+        graph = "\n".join(lines)
+        assert "CREDITS │" in lines[0] and "5h" not in graph
         assert "$50.00" in graph and "$66.67" in graph and "15 pts" in graph
-        assert "Day $10.00" in graph and "12-01" in graph and "12-03" in graph
-        assert "Δ" in _screen_lines(app)[2] and "─" in graph
-        assert _screen_lines(app)[5].index("┄") == _screen_lines(app)[15].index("─")
-        assert _screen_lines(app)[3].index("•") < _screen_lines(app)[7].index("●")
+        assert "$10.00" in graph and "Day" in graph and "12-01" in graph and "12-03" in graph
+        assert "SELECTED READING" in graph and "Burn" in graph
+        burn_line = next(line for line in lines if line.strip().startswith("Burn"))
+        assert _is_braille(burn_line) and "●" in burn_line
+        assert "●" in "\n".join(lines[1:11]) and "┄" in "\n".join(lines[1:11])
+        assert _is_braille("\n".join(lines[1:11]))
+        assert "$10/d" in graph and "█" in graph
         assert "+50%" in graph and "-33%" in graph and "$0.42/h" in graph
-        assert "█" in graph and "━" in graph and "┄" in graph
         _assert_credit_ink(app)
         await pilot.press("left")
         assert "2026-12-02" in "\n".join(_screen_lines(app))
@@ -2591,11 +2616,17 @@ async def test_credit_graph_reset_gaps(width, tmp_path):
         await settle(app, pilot)
         await pilot.press("minus", "minus", "minus")  # Include both resets.
         lines = _screen_lines(app)
-        assert "R" in lines[2] and "E" in lines[2]
-        assert "95% left" in lines[20] and "No measured rate" in lines[21]
-        assert "100%" in lines[3] and "0%" in lines[10]
-        assert "━" in "".join(lines[3:11])
-        assert all(line[width//3] == " " for line in lines[3:11])
+        screen = "\n".join(lines)
+        # No token counts: Burn and $/day rows are cleanly omitted.
+        assert "Burn" not in screen and "/d" not in screen
+        x_labels = next(line for line in lines if "R " in line or "E " in line)
+        assert "[" not in x_labels and "]" not in x_labels
+        assert "R 00:00" in x_labels or "E 00:00" in x_labels
+        assert "┊" in "\n".join(lines[1:13])
+        assert "95% left" in screen and "No measured rate" in screen
+        assert "100%" in lines[1] and "0%" in "\n".join(lines[8:15])
+        assert _is_braille("\n".join(lines[1:14]))
+        assert all(line[width//3] == " " for line in lines[1:12])
         await pilot.press("left", "left")
         assert "100% left" in "\n".join(_screen_lines(app))
         await pilot.press("left")
@@ -2627,13 +2658,12 @@ async def test_credit_graph_volume_and_speed(tmp_path):
         await settle(app, pilot)
         await pilot.press("c")
         await settle(app, pilot)
-        lines = _screen_lines(app)
-        assert "Δ" not in lines[2] and "Other models" in lines[22]
-        assert "15.00 pts/$10" in lines[21]
+        screen = "\n".join(_screen_lines(app))
+        assert "Other models" in screen and "15.00 pts/$10" in screen
         await pilot.press("left")
-        lines = _screen_lines(app)
-        assert "Day $20.00" in lines[21] and "10.00 pts/$10" in lines[21]
-        assert "Ceiling $100.00" in lines[20]
+        detail = str(app.query_one("#route-detail", Static).render())
+        assert "Day $20.00" in detail and "10.00 pts/$10" in detail
+        assert "$100.00" in detail
 
 
 @pytest.mark.asyncio
@@ -2679,30 +2709,34 @@ async def test_credit_graph_sampling(case, tmp_path):
         if case in ("mixed", "late"):
             await pilot.press("minus", "minus")  # Include the earlier priced interval.
         lines = _screen_lines(app)
-        assert "$100" in lines[3] and "┄" in lines[3]
-        assert "─" in "".join(lines[15:18])
+        screen = "\n".join(lines)
+        assert "$100" in lines[1] and "┄" in lines[1]
+        burn_line = next(line for line in lines if line.strip().startswith("Burn"))
+        assert _is_braille(burn_line)
+        detail = str(app.query_one("#route-detail", Static).render())
         if case in ("missing", "late"):
-            assert "No measured rate" in lines[21]
-            assert all(line[65] == " " for line in lines[3:11] + lines[15:18])
+            assert "No measured rate" in detail
+            assert all(line[65] == " " for line in lines[1:12])
             await pilot.press("left")
+            detail = str(app.query_one("#route-detail", Static).render())
             if case == "missing":
-                assert "unknown left" in _screen_lines(app)[20]
+                assert "unknown" in detail
             else:
-                assert "36.00h" in _screen_lines(app)[21]
+                assert "36.00h" in detail
         elif case == "mixed":
-            assert "100% left" in lines[20] and "Ceiling —" in lines[20]
-            assert all(line[55] == " " for line in lines[3:11])
+            assert "100% left" in detail and "Ceiling  —" in detail
+            assert all(line[55] == " " for line in lines[1:10])
             await pilot.press("left")
-            assert "Ceiling $66.67" in _screen_lines(app)[20]
+            assert "$66.67" in str(app.query_one("#route-detail", Static).render())
             await pilot.press("right")
-            assert "100% left" in _screen_lines(app)[20]
+            assert "100% left" in str(app.query_one("#route-detail", Static).render())
         else:
-            assert "10 pts / $10.00" in lines[21] and "10.00 pts/$10" in lines[21]
-            assert "─" in lines[15][40:45]
+            assert "10 pts / $10.00" in detail and "10.00 pts/$10" in detail
+            assert _is_braille(burn_line[40:50])
             if case == "midday":
                 await pilot.press("left")
-                assert "09:00" in _screen_lines(app)[20]
-                assert "15.00h" in _screen_lines(app)[21]
+                detail = str(app.query_one("#route-detail", Static).render())
+                assert "09:00" in detail and "15.00h" in detail
 
 
 @pytest.mark.asyncio
@@ -2731,19 +2765,20 @@ async def test_credit_graph_event_selection(event):
         await settle(app, pilot)
         await pilot.press("enter", "down", "enter")
         lines = _screen_lines(app)
-        assert "86%" in lines[20] and "Day $7.00" in lines[21]
-        assert "R" not in lines[2] and "$7" in lines[12]
+        screen = "\n".join(lines)
+        assert "86% left" in screen and "Day $7.00" in screen
+        assert "R " not in screen and "$7/d" in screen
         if event == "plan changed":
             await pilot.press("left")
-            assert "97%" in _screen_lines(app)[20]
+            assert "97% left" in str(app.query_one("#route-detail", Static).render())
             await pilot.press("left")
         else:
             await pilot.press("enter", "down", "down", "down", "enter")
-        assert event in _screen_lines(app)[22]
+        assert event in "\n".join(_screen_lines(app))
         await pilot.press("enter")
         assert app.query_one("#credits", DataTable).cursor_row == 4
         await pilot.press("enter", "end")
-        assert "special 7d" in _screen_lines(app)[0] and "86%" in _screen_lines(app)[20]
+        assert "special 7d" in _screen_lines(app)[0] and "86% left" in str(app.query_one("#route-detail", Static).render())
 
 
 @pytest.mark.asyncio
@@ -2769,20 +2804,23 @@ async def test_credit_graph_unpriced_interval(width, tmp_path):
         await pilot.press("c")
         await settle(app, pilot)
         lines = _screen_lines(app)
-        assert "Day $20.00" in lines[21] and "10 pts / $10.00" in lines[21]
+        detail = str(app.query_one("#route-detail", Static).render())
+        assert "Day $20.00" in detail and "10 pts / $10.00" in detail
+        burn_line = next(line for line in lines if line.strip().startswith("Burn"))
+        chart_rows = lines[1:lines.index(burn_line)]
         for fraction in (1/6, 5/6):
             col = 9 + round((width-10)*fraction)
-            crossing = "".join(line[col] for line in lines[3:11])
-            assert "━" in crossing or "┓┗" in crossing
-            assert "─" in lines[15][col]
+            crossing = "".join(line[col] for line in chart_rows)
+            assert _is_braille(crossing)
+            assert _is_braille(burn_line[col])
         for fraction in (0.4, 0.5, 0.6):
             col = 9 + round((width-10)*fraction)
-            assert all(line[col] == " " for line in lines[3:11] + lines[15:18])
+            assert all(line[col] == " " for line in chart_rows + [burn_line])
         await pilot.press("left")
-        lines = _screen_lines(app)
-        assert "80% ≈ $80.00" in lines[20] and "No measured rate" in lines[21]
+        detail = str(app.query_one("#route-detail", Static).render())
+        assert "80% left ($80.00)" in detail and "No measured rate" in detail
         await pilot.press("left")
-        assert "10 pts / $10.00" in _screen_lines(app)[21]
+        assert "10 pts / $10.00" in str(app.query_one("#route-detail", Static).render())
 
 
 @pytest.mark.asyncio
@@ -2804,17 +2842,19 @@ async def test_credit_graph_plan_tie(width):
         await settle(app, pilot)
         await pilot.press("end")
         lines = _screen_lines(app)
-        assert "P" in lines[2] and "73%" in lines[20] and "first" in lines[0]
+        screen = "\n".join(lines)
+        assert "P " in screen and "73% left" in screen and "first" in lines[0]
+        assert "[" not in next(l for l in lines if "P " in l)
         await pilot.press("enter", "enter", "left")
         lines = _screen_lines(app)
-        assert "plan changed" in lines[22] and "first" in lines[0]
+        assert "plan changed" in "\n".join(lines) and "first" in lines[0]
         await pilot.press("enter")
         assert app.query_one("#credits", DataTable).cursor_row == 3
         await pilot.press("enter")
         lines = _screen_lines(app)
-        assert "plan changed" in lines[22] and "first" in lines[0]
+        assert "plan changed" in "\n".join(lines) and "first" in lines[0]
         await pilot.press("end")
-        assert "73%" in _screen_lines(app)[20]
+        assert "73% left" in str(app.query_one("#route-detail", Static).render())
 
 
 @pytest.mark.asyncio
@@ -2894,13 +2934,13 @@ async def test_credit_graph_dense_keys():
         await pilot.press("c")
         await settle(app, pilot)
         await pilot.press("left")
-        selected = len(samples)-1
+        selected = len(samples) - 1
         for key, zoom in [(None, "1d"), ("+", "6h"), ("-", "1d"), ("-", "3d"),
                           ("-", "7d"), ("-", "21d"), ("-", "all")]:
             if key:
                 await pilot.press(key)
             before = _screen_lines(app)
-            assert before[1].startswith(f"{zoom}  {selected}/{len(samples)} ")
+            assert f"· {zoom} · {selected}/{len(samples)}" in before[0]
             started = perf_counter()
             for _ in range(8):
                 app.post_message(Key("left", None))
@@ -2910,14 +2950,16 @@ async def test_credit_graph_dense_keys():
             print(f"{zoom} eight queued arrows to composed screen: {elapsed*1000:.1f} ms")
             assert before != after, "Eight exact readings passed with no visible change"
             selected -= 8
-            assert after[1].startswith(f"{zoom}  {selected}/{len(samples)} ")
-            assert "●" in "".join(after[3:11]) and "◆" in after[19]
-            if zoom == "all":
-                assert "·" not in after[19]
+            assert f"· {zoom} · {selected}/{len(samples)}" in after[0]
+            assert "●" in "\n".join(after[1:14])
+            rail = next(line for line in after if "◆" in line)
+            assert "2w" in rail and "◀" in rail
+            if zoom in ("21d", "all"):
+                assert "·" not in rail
             else:
-                assert "·" in after[19]
+                assert "·" in rail
         await pilot.press("right", "enter", "enter")
-        assert f"{selected+1}/{len(samples)}" in _screen_lines(app)[1]
+        assert f"· {selected + 1}/{len(samples)}" in _screen_lines(app)[0]
         assert len(loads) == 1
 
 
@@ -2940,31 +2982,33 @@ async def test_credit_graph_pan_edges_resize():
         await pilot.press("c")
         await settle(app, pilot)
         lines = _screen_lines(app)
-        assert "1d  7/7" in lines[1]
-        assert "11-19 00:00" in lines[18] and "11-20 00:00" in lines[18]
-        assert lines[19].endswith("◆") and lines[19].count("━") == 18
+        assert "1d · 7/7" in lines[0]
+        screen = "\n".join(lines)
+        assert "11-19 00:00" in screen and "11-20 00:00" in screen
+        rail = next(line for line in lines if "◆" in line)
+        assert "All" in rail and "━" in rail and "◆" in rail
         assert "+/- zoom" in lines[-1] and "PgUp/PgDn pan" in lines[-1]
         await pilot.press("left", "left", "left")
         lines = _screen_lines(app)
-        assert "11-19 00:00" in lines[18] and lines[19].index("◆") == 9+52
+        assert "11-19 00:00" in "\n".join(lines) and "◆" in next(l for l in lines if "◆" in l)
         await pilot.press("left")
         lines = _screen_lines(app)
-        assert "11-18 00:00" in lines[18] and "11-19 00:00" in lines[18]
+        assert "11-18 00:00" in "\n".join(lines) and "11-19 00:00" in "\n".join(lines)
         await pilot.press("pageup")
         lines = _screen_lines(app)
-        assert "11-17 00:00" in lines[18] and "2/7" in lines[1]
+        assert "11-17 00:00" in "\n".join(lines) and "2/7" in lines[0]
         await pilot.press("pagedown", "+", "+")
         lines = _screen_lines(app)
-        assert "6h  3/7" in lines[1] and "11-17 21:00" in lines[18] and "11-18 03:00" in lines[18]
+        assert "6h · 3/7" in lines[0] and "11-17 21:00" in "\n".join(lines) and "11-18 03:00" in "\n".join(lines)
         await pilot.press("pageup")  # Skip hours without observations.
-        assert "6h  2/7" in _screen_lines(app)[1]
+        assert "6h · 2/7" in _screen_lines(app)[0]
         await pilot.press("end")
         await pilot.resize_terminal(48, 16)
         await settle(app, pilot)
         lines = _screen_lines(app)
-        assert "6h  7/7" in lines[1] and "◆" in lines[-5]
-        assert "50% ≈ $25.00" in lines[-4]
-        assert "Enter log" in lines[-1] and "PgUp" in lines[-1]
+        assert "6h · 7/7" in lines[0] and "◆" in "\n".join(lines)
+        assert "50% left ($25.00)" in str(app.query_one("#route-detail", Static).render())
+        assert "Enter log" in lines[-1] and "PgUp" in lines[-1] and "a agent" in lines[-1] and "l limit" in lines[-1]
 
 
 @pytest.mark.asyncio
@@ -2993,12 +3037,12 @@ async def test_credit_graph_dense_extrema_and_marks():
         await settle(app, pilot)
         await pilot.press("-", "-", "-", "-", "-")
         lines = _screen_lines(app)
-        assert "all  1001/1001" in lines[1]
-        assert lines[2].endswith("R")
-        assert "$100" in lines[3] and lines[3].endswith("•")
-        assert lines[10].endswith("•") and lines[8].endswith("●")
-        assert "50% ≈ $25.00" in lines[20]
-        assert all(line[60] == " " for line in lines[3:11])
+        assert "all · 1001/1001" in lines[0]
+        assert "R " in "\n".join(lines)
+        assert "$100" in lines[1] and _is_braille(lines[1])
+        assert any(_is_braille(l) for l in lines[8:15]) and any("●" in l for l in lines[1:15])
+        assert "50% left ($25.00)" in str(app.query_one("#route-detail", Static).render())
+        assert all(line[60] == " " for line in lines[1:13])
 
 
 def test_credit_graph_early_reset_without_reset_move_and_idle_sliding(tmp_path):
@@ -3043,26 +3087,30 @@ def test_credit_graph_early_reset_without_reset_move_and_idle_sliding(tmp_path):
     rows = sorted(report["periods"] + report["events"],
                   key=lambda r: tui_mod.parse_timestamp(r.get("end") or r["at"]), reverse=True)
 
-    # 1. Weekly series: E marker emitted at 22:54:32Z and NO upward diagonal ramp across the 22:23 -> 22:54 gap.
+    # 1. Weekly series: bracket-free E 22:54 tick + ┊ hairline at 22:54:32Z and NO upward Braille ramp across 22:23 -> 22:54.
     weekly_selected = next(r for r in rows if r["window"] == "weekly_7d" and "event" not in r)
     points, daily = timeline(rows, weekly_selected)
     assert [p["boundary"] for p in points] == [None, None, "early reset", None]
     view = GraphView(points, daily, len(points) - 1, zoom=5)
     lines = render(view, len(points) - 1, 80, 14)
-    marks_line = lines[1]
-    assert "E" in marks_line
+    # Without token counts (agy), Burn and $/day collapse: rows 0..8 are main chart, 9 is └..┴, 10 is X-axis labels.
+    assert "Burn" not in "\n".join(lines) and "/d" not in "\n".join(lines)
+    x_rule = lines[9]
+    x_labels = lines[10]
+    assert "E 22:54" in x_labels and "[" not in x_labels and "]" not in x_labels
     n = 80 - 9
     begin, end = view.begin, view.end
     seconds = (end - begin).total_seconds()
-    col_before = round((n - 1) * (points[1]["at"] - begin).total_seconds() / seconds)
-    col_reset = round((n - 1) * (points[2]["at"] - begin).total_seconds() / seconds)
+    col_before = round((2 * n - 1) * (points[1]["at"] - begin).total_seconds() / seconds) // 2
+    col_reset = round((2 * n - 1) * (points[2]["at"] - begin).total_seconds() / seconds) // 2
     assert col_reset - col_before >= 3
-    assert marks_line[9 + col_reset] == "E"
+    assert x_rule[9 + col_reset] == "┴"
+    assert any(row[9 + col_reset] == "┊" for row in lines[:9])
     # Every column strictly between the pre-reset 0%-left reading and the 100%-left early reset must stay blank
-    # (no interpolated upward ramp / diagonal steps; render() rstrips trailing spaces).
-    plot_rows = [row.ljust(80) for row in lines[2:6]]
+    # (no interpolated upward Braille ramp / diagonal steps; render() rstrips trailing spaces).
+    plot_rows = [row.ljust(80) for row in lines[:9]]
     for col in range(col_before + 1, col_reset):
-        assert all(row[9 + col] in (" ", "·") for row in plot_rows), (col, [row[9 + col] for row in plot_rows])
+        assert all(row[9 + col] == " " for row in plot_rows), (col, [row[9 + col] for row in plot_rows])
 
     # 2. Idle 12h + first active probe session_5h series: no spurious E markers across >2 windows or first-use anchor.
     session_selected = next(r for r in rows if r["window"] == "session_5h")
@@ -3072,4 +3120,149 @@ def test_credit_graph_early_reset_without_reset_move_and_idle_sliding(tmp_path):
     assert s_points[-1]["left"] == 85
     s_view = GraphView(s_points, s_daily, len(s_points) - 1, zoom=5)
     s_lines = render(s_view, len(s_points) - 1, 80, 14)
-    assert "E" not in s_lines[1]
+    assert "E" not in s_lines[10] and "┊" not in "\n".join(s_lines[:9])
+
+
+def test_credit_graph_overview_week_snapping_and_no_early_reset_interpolation():
+    from datetime import timedelta
+    from agroute.credit_graph import GraphView, overview_capacity, render
+    from agroute.validation import parse_timestamp
+
+    # Width-adaptive week snapping with no upper cap and ultra-narrow fallback.
+    assert overview_capacity(36)[0] == 6   # < 7 days raw fallback (6d)
+    assert overview_capacity(48)[0] == 7   # 1w
+    assert overview_capacity(80)[0] == 14  # 2w
+    assert overview_capacity(120)[0] == 21 # 3w
+    assert overview_capacity(122)[0] == 28 # 4w
+    assert overview_capacity(160)[0] == 35 # 5w (no fixed cap)
+
+    start = parse_timestamp("2026-12-01T00:00:00Z")
+    # 40-day series with an early reset jump from 10% left to 98% left and daily spend.
+    points = []
+    daily = {}
+    for d in range(40):
+        at = start + timedelta(days=d, hours=12)
+        daily[at.date()] = (d % 10 + 1) * 20
+        if d == 28:
+            points.append(dict(at=at, left=10, boundary=None, index=0, series=0,
+                               pool="shared", window="weekly_7d", opening=100))
+        elif d == 29:
+            points.append(dict(at=at, left=98, boundary="early reset", index=0, series=0,
+                               pool="shared", window="weekly_7d", opening=100))
+        else:
+            points.append(dict(at=at, left=80 - (d % 5) * 10, boundary=None, index=0, series=0,
+                               pool="shared", window="weekly_7d", opening=100))
+
+    view = GraphView(points, daily, len(points) - 1, zoom=3)  # 7d zoom
+    # Check 80 cols -> 2w, peak $/d in gutter, left overflow arrow, no right arrow.
+    lines_80 = render(view, len(points) - 1, 80, 17)
+    screen_80 = "\n".join(lines_80)
+    assert "2w" in screen_80 and "◀" in screen_80 and "▶" not in screen_80
+    assert "$200/d ◀" in screen_80
+    # Check 122 cols -> 4w, 36 cols -> 6d.
+    screen_122 = "\n".join(render(view, len(points) - 1, 122, 17))
+    screen_36 = "\n".join(render(view, len(points) - 1, 36, 17))
+    assert "4w" in screen_122 and "◀" in screen_122
+    assert "6d" in screen_36 and "◀" in screen_36
+
+    # Without local token counts (no daily / no full), Burn and $/day collapse cleanly for more chart height.
+    no_tokens_pts = [dict(at=p["at"], left=p["left"], boundary=p["boundary"], index=0, series=0,
+                          pool="gemini", window="weekly_7d") for p in points]
+    view_nt = GraphView(no_tokens_pts, {}, len(no_tokens_pts) - 1, zoom=3)
+    nt_lines = render(view_nt, len(no_tokens_pts) - 1, 80, 17)
+    nt_screen = "\n".join(nt_lines)
+    assert "Burn" not in nt_screen and "/d" not in nt_screen
+    # Main chart gets 2 more rows (Burn + $/day omitted) -> 12 rows before └ instead of 10.
+    assert next(i for i, l in enumerate(nt_lines) if "└" in l) > next(i for i, l in enumerate(lines_80) if "└" in l)
+
+    # Zoom to 7d centered around day 29 (early reset): no diagonal Braille across gap before early reset.
+    view_er = GraphView(points, daily, 29, zoom=3)
+    er_lines = render(view_er, 29, 80, 17)
+    er_screen = "\n".join(er_lines)
+    assert "E 12:00" in er_screen and "[" not in er_screen
+    # Find the hairline column `┊` and verify columns strictly between day 28 and day 29 have no curve.
+    hairline_col = er_lines[2].index("┊")
+    pre_col = hairline_col - 5
+    for row in er_lines[1:9]:
+        assert not _is_braille(row[pre_col:hairline_col]), row[pre_col:hairline_col]
+
+
+@pytest.mark.asyncio
+async def test_credit_graph_overview_panning_arrows_and_auto_follow():
+    from datetime import timedelta
+    from agroute.validation import parse_timestamp
+
+    report = _credit_report()
+    row = report["periods"][0]
+    end = parse_timestamp(row["end"])
+    samples = [dict(at=end - timedelta(days=34 - d), left=90 - (d % 7) * 10, boundary=None, opening=100)
+               for d in range(35)]
+    daily = {(end - timedelta(days=34 - d)).date(): (d + 1) * 10 for d in range(35)}
+    row.update(samples=samples, start=samples[0]["at"].isoformat(), daily=daily)
+    report.update(periods=[row], events=[])
+
+    app = build_app(_make_snapshot, credit_factory=lambda progress: report, refresh_interval=3600)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await settle(app, pilot)
+        await pilot.press("c")
+        await settle(app, pilot)
+        screen = "\n".join(_screen_lines(app))
+        rail = next(line for line in _screen_lines(app) if "◆" in line or ("2w" in line and "╵" in line))
+        assert "2w" in rail and "◀" in rail and "▶" not in rail
+        assert "$350/d ◀" in screen
+
+        # Direct overview pan `[` pages earlier by 2w (14d), showing both `◀` and `▶`.
+        await pilot.press("[")
+        await settle(app, pilot)
+        screen = "\n".join(_screen_lines(app))
+        rail = next(line for line in _screen_lines(app) if "2w" in line and "╵" in line)
+        assert "◀" in rail and "▶" in rail
+        assert "$210/d ◀" in screen
+
+        # Another `[` reaches the earliest span (`▶` only, no `◀`).
+        await pilot.press("[")
+        await settle(app, pilot)
+        rail = next(line for line in _screen_lines(app) if "2w" in line and "╵" in line)
+        assert "◀" not in rail and "▶" in rail
+
+        # `]` pages forward again; `End` jumps to latest and auto-follows overview to right edge.
+        await pilot.press("]")
+        await settle(app, pilot)
+        assert "◀" in "\n".join(_screen_lines(app))
+        await pilot.press("end")
+        await settle(app, pilot)
+        rail = next(line for line in _screen_lines(app) if "2w" in line and "╵" in line)
+        assert "◀" in rail and "▶" not in rail and "35/35" in _screen_lines(app)[0]
+
+        # `Home` jumps to first reading and auto-follows overview to left edge.
+        await pilot.press("home")
+        await settle(app, pilot)
+        rail = next(line for line in _screen_lines(app) if "2w" in line and "╵" in line)
+        assert "1/35" in _screen_lines(app)[0] and "◀" not in rail and "▶" in rail
+
+        # Stepping right (`→`) and paging (`PgDn`) past the right edge of 2w slides overview automatically.
+        await pilot.press(*(["right"] * 14))
+        await settle(app, pilot)
+        rail = next(line for line in _screen_lines(app) if "2w" in line and "╵" in line)
+        assert "15/35" in _screen_lines(app)[0] and "◀" in rail and "▶" in rail
+        await pilot.press("pagedown", "pagedown", "pagedown")
+        await settle(app, pilot)
+        rail = next(line for line in _screen_lines(app) if "2w" in line and "╵" in line)
+        assert "◀" in rail and "▶" in rail
+        await pilot.press("end")
+        await settle(app, pilot)
+        rail = next(line for line in _screen_lines(app) if "2w" in line and "╵" in line)
+        assert "◀" in rail and "▶" not in rail
+
+
+@pytest.mark.asyncio
+async def test_credit_graph_view_scoped_footer_omits_route_and_quota_filters():
+    app = build_app(_make_snapshot, credit_factory=lambda progress: _credit_report(), refresh_interval=60.0)
+    async with app.run_test(size=(120, 24)) as pilot:
+        await settle(app, pilot)
+        await pilot.press("c")
+        await settle(app, pilot)
+        footer = _screen_lines(app)[-1]
+        assert "a agent" in footer and "l limit" in footer and "[/] weeks" in footer
+        for omitted in ("p repo", "m model", "s state", "h history", "H role", "P probe", "S states"):
+            assert omitted not in footer

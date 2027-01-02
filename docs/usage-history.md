@@ -309,11 +309,13 @@ are excluded from the repository.
 
 Press `c` in `agr tui`. The graph separates how much work you did
 from how much quota each unit of work consumed. It reads one login,
-pool and window at a time. Use ←/→ to inspect observations, `End` for
-the latest and `Enter` to switch to the log and back. The selected
-interval appears above its period explanation. In the log, press `d`
-for the full period evidence. The CLI report and quota arrows still
-use whole periods.
+pool and window at a time. Credit History shares the same editorial light
+chrome as Routes and Quotas: inverted dark subject bar, `#ffffff` canvas,
+`── SELECTED READING` detail pane, `.status` strip, and view-scoped native
+`Footer` (including `a agent` and `l limit`). Use `←/→` to inspect
+observations, `Home`/`End` for the first and latest reading, and `Enter`
+to switch to the log and back. In the log, press `d` for the full period
+evidence. The CLI report and quota arrows still use whole periods.
 
 ### Inspecting dense history
 
@@ -335,17 +337,22 @@ reading closest to the previous position in the new window. An empty
 window skips to the next reading in that direction. At a history limit
 the page key does nothing.
 
-The bottom track shows the selected window (`━`) and the selected reading
-(`◆`) across the whole series. A **projection** assigns a reading to a
-column by rounding its fraction of elapsed time times the distance
-between the first and last columns. With seven readings spanning four
-days on an 80-column terminal, nine columns hold the axis and 71 remain.
-There are 70 steps between the endpoints. The last day starts at
-three quarters of 70, or 52.5 steps, rounded to the even step 52.
-That leaves 18 strokes and a diamond at the end. The latest reading
-is 7/7. Three left arrows move it to 4/7 at the start of that day.
-The window stays put. One more arrow reaches a reading a day earlier
-and scrolls the window. If all timestamps coincide, one position
+Below the X-axis, a width-adaptive per-day overview rail and `$/day`
+minimap span the full chart width, with peak daily spend (such as
+`$220/d`) and the visible span right-aligned in the left gutter. Every
+day keeps at least four columns for its bar (`▁▂▃▄▅▆▇█`), midnight tick
+(`╵`), and non-colliding day label; capacity snaps down to a multiple of
+seven days (`1w`, `2w`, `3w`, `4w`, …) whenever at least seven days fit,
+falling back to the raw day count (`5d`, `6d`) only on ultra-narrow
+terminals or `All` when total history fits. When history exceeds the
+visible span, `◀` and `▶` edge arrows indicate off-screen days. Moving
+the cursor (`←/→`), panning (`PgUp`/`PgDn`), or jumping (`Home`/`End`)
+past either edge slides the overview automatically, and `[` / `]` page
+the overview strip earlier or later by one week-snapped window while
+moving the active window and cursor into the newly panned span.
+A **projection** assigns a reading to a subpixel column (`2×4` Braille)
+by rounding its fraction of elapsed time times the distance between the
+first and last columns. If all timestamps coincide, one position
 represents all readings and the count still changes.
 
 A **range index** stores representative positions for blocks of 32
@@ -362,38 +369,48 @@ keys moves the exact selection for every key and can share a redraw.
 For example, with 1,000 readings in a second after a long gap, a
 USD 100 peak and a zero balance in the middle of the cluster can fall
 in the same column as the latest USD 25 balance. Keeping only the
-last observation would hide both extremes. The graph shows both and
-puts the solid dot at USD 25. A reset and a gap can also coincide.
-Plan, early reset, reset, gap and rate change have descending priority
-in the marker row. Inspect individual readings for their order and
-details. A single cell cannot show the duration of a gap or separate
-multiple events. Very short terminals omit the secondary traces.
-An empty history shows a message. Refresh with `r` to pick up new data.
-The index cannot reduce the cost of loading a large history or bound
-terminal latency. Reproduce both examples with
+last observation would hide both extremes. The graph renders both in
+Braille and puts the solid dot (`●`) at USD 25. A reset and a gap can
+also coincide. Plan (`P`), early reset (`E`), reset (`R`), and gap (`×`)
+have descending priority for the vertical hairline (`┊`) and bracket-free
+X-axis event ticks (`P HH:MM`, `E HH:MM`, `R HH:MM`), while rate shifts (`Δ`)
+appear in the selected reading detail pane and status bar. Inspect
+individual readings for their order and details. Very short terminals
+omit the `Burn` and `$/day` rows or spacer cleanly. An empty history
+shows a message. Refresh with `r` to pick up new data. The index cannot
+reduce the cost of loading a large history or bound terminal latency.
+Reproduce both examples with
 `python -m pytest -q tests/test_tui.py -k credit_graph`.
 
 ### Reading the three plots
 
 1. **Remaining credit** is the observed fraction left times the estimated
-   ceiling, before reserves. The solid line and dashed ceiling share one
-   dollar scale. An unpriced reading leaves a gap on that scale.
-   Select it to see the percentage. If no visible reading has a dollar
-   estimate, the whole plot uses percentages. `R` marks the first reading after an announced reset and
-   `E` an early reset (either a reset time that moved early after usage began or a counter reset before `reset_at`). A plan change (`P`) or interruption
-   (`×`) also breaks the line. Neither a reset nor a gap establishes a
-   change in the allowance.
-2. **Work per day** sums priced local responses within observed spans by
-   UTC date of the last response in each token slice. An interval spanning
-   midnight can therefore differ from the selected day's bar. Partial
-   days cover only observed spans. A blank bar can mean missing coverage,
-   unknown prices or no observed work. The graph omits the bar on a UTC
+   ceiling, before reserves, plotted as a high-resolution Unicode Braille
+   curve under a dotted ceiling (`┄`) with a crisp cursor dot (`●`). An
+   unpriced reading leaves a gap on that scale; select it to see the
+   percentage. If no visible reading has a dollar estimate, the whole plot
+   uses percentages. A vertical hairline (`┊`) connects down to
+   bracket-free X-axis ticks: `R HH:MM` marks the first reading after an
+   announced reset, `E HH:MM` an early reset (either a reset time that
+   moved early after usage began or a counter reset before `reset_at`),
+   `P HH:MM` a plan change, and `× HH:MM` an interruption (`>36h` gap or
+   missing window). The curve breaks cleanly across every boundary without
+   diagonal interpolation. Neither a reset nor a gap establishes a change
+   in the allowance.
+2. **Work per day (`$/day`)** sums priced local responses within observed
+   spans by UTC date of the last response in each token slice and draws
+   an eight-level (`▁`–`█`) minimap aligned to the per-day overview
+   scrubber, with the visible span's peak daily total in the left gutter.
+   When local token counts are unavailable (for example `agy`), this row
+   is omitted cleanly so the main chart gains extra height. Partial days
+   cover only observed spans. A blank slot can mean missing coverage,
    day with a plan change to avoid combining plans.
-3. **Quota used per USD 10** is ten times the increase in used percentage
-   points divided by local work in USD. Higher means less work for the
-   same allowance. The ceiling equals 1,000 divided by this rate. These
-   are reciprocal views of one estimate. USD per hour divides the same
-   work by elapsed hours, including idle time.
+3. **Burn (`1000 / full_usd`)** sits directly beneath the main chart as a
+   window-aligned Braille curve showing quota used per USD 10 of work,
+   and is omitted cleanly when local token counts are unavailable. Higher
+   means less work for the same allowance. The ceiling equals 1,000
+   divided by this rate. These are reciprocal views of one estimate. USD
+   per hour divides the same work by elapsed hours, including idle time.
 
 Take readings at 23:59 UTC on three consecutive days in a weekly
 window. Used quota rises from 0% to 10% and then 25%. Local work costs

@@ -2417,29 +2417,39 @@ and target directory) that correct it (`--status done` if the route actually ran
       row's detail pane and `Enter` modal in `agr tui`). Specifically, `forecasts`, `invocation`,
       `note`, and `task_text` are omitted from the rows of `agr list --json` and loaded on demand
       when inspecting a single route.
-  - **Credit history (`c`).** The graph opens on one agent, login, pool and window.
-    It starts on the latest day. Use ←/→ for individual readings, `End` for
-    the latest, `Page Up` or `Page Down` to pan one window earlier or later
-    and `Enter` to switch between the graph and the period log. Zoom in with
-    `+` or out with `-` through 6h, 1d, 3d, 7d, 21d and all history. Zoom
-    keeps the selected reading. The count shows its position, even when
-    several readings share a cell. The bottom overview spans the whole
-    series and marks the window with `━` and the reading with `◆`. When a plan change and reading
-    coincide, ← from the reading selects the plan marker. Select a different login or period
-    in the log and press `Enter` to graph it. Times are UTC. The solid line shows
-    remaining credit and the dashed line the estimated full allowance. Select
-    a gap to read any observed percentage. If the visible history has no
-    dollar estimates, the graph uses a percentage scale. The log keeps
-    the selected reset event and the graph keeps its pool and window
-    when you return from an account-wide plan marker.
-    The bars show local work at list prices per day. A higher step below them
-    means more quota consumed for the same USD 10 of work.
+  - **Credit history (`c`).** Credit History shares the app's editorial light chrome
+    (inverted `#111111` `.subject` top bar, `#ffffff` canvas, `#f7f7f3` `.detail-rule`,
+    `#detail-pane` below `── SELECTED READING`, `#e3e3df` `.status` strip, and view-scoped
+    native `Footer`). The graph opens on one agent, login, pool and window on the latest day.
+    Use ←/→ for individual readings, `Home`/`End` for the first/latest reading, `Page Up` or
+    `Page Down` to pan one window earlier or later, `[` or `]` to page the overview strip
+    earlier or later by one week-snapped window, and `Enter` to switch between the graph and
+    the period log. Zoom in with `+` or out with `-` through 6h, 1d, 3d, 7d, 21d and all
+    history; zoom keeps the selected reading, and the top bar shows the zoom and reading
+    position even when several readings share a cell. Remaining credit renders as a `2×4`
+    Unicode Braille curve under a dotted ceiling (`┄`) with cursor `●`; vertical hairlines
+    (`┊`) connect reset (`R`), early reset (`E`), plan change (`P`), and gap (`×`)
+    boundaries down to bracket-free X-axis ticks (`R HH:MM`, `E HH:MM`, `P HH:MM`), breaking
+    the curve cleanly across boundaries without diagonal interpolation. When local token
+    counts are available, a window-aligned Braille `Burn` row sits beneath the main chart and
+    a full-width `$/day` minimap (`▁`–`█` with visible-span `$X/d` peak in the left gutter)
+    sits above the per-day overview rail (`━` active window, `╵` midnight ticks, `◆` cursor);
+    both rows are omitted cleanly when token counts are unavailable (e.g. `agy`). The
+    overview adapts to terminal width (`>= 4` columns per day), snapping down to multiples of
+    7 days (`1w`, `2w`, `3w`, `4w`, …) when at least 7 days fit, falling back to raw days
+    (`< 7d`) on ultra-narrow screens or `All` when total history fits, with `◀`/`▶` overflow
+    indicators and automatic cursor follow. `#detail-pane` shows the selected reading's Time,
+    Event, Quota left, Ceiling, Rate/Burn comparison, and Day spend. Select a different login
+    or period in the log and press `Enter` to graph it. Times are UTC. If the visible history
+    has no dollar estimates, the graph uses a percentage scale. The log keeps the selected
+    reset event and the graph keeps its pool and window when you return from an account-wide
+    plan marker.
     See [work per subscription window](usage-history.md)
     for gaps, reset marks, uncertainty and a worked example. The log shows
-    `agr usage history` periods newest first. The credit history bottom bar lists `a agent` and
+    `agr usage history` periods newest first. The native `Footer` lists `a agent` and
     `l limit` in both graph and log views (including compact widths): open `a` to
     choose an agent and `l` to choose a pool and window. Type to narrow either list,
-    press `Tab` to move to the choices and use ↑/↓ to move the underline.
+    press `Tab` to move to the choices and use ↑/↓ to move the highlight.
     `Enter` applies the selection and `Esc` keeps the current filter. Account-wide plan changes
     remain visible across window filters. Use ↑/↓ to select a row and ←/→
     to scroll its explanation. Press
