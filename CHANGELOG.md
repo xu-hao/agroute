@@ -2,6 +2,16 @@
 
 ## Unreleased
 
+- **Detect counter-only early resets and suppress idle sliding reset noise (#475).**
+  Credit history now splits the period, emits an `early reset` (`E`) marker, and
+  breaks the remaining-credit trace instead of drawing a gradual upward ramp when
+  `used_pct` resets before `reset_at` without `reset_at` moving (a drop of at least
+  50 percentage points, or from at least 25% used back to 5% or less), while
+  preserving genuine minor counter retractions in place and keeping pre- and
+  post-reset periods independent in baseline comparisons. Sliding `reset_at`
+  updates while a window remains idle at 0% used (including across multi-window
+  idle spans and when `reset_at` anchors forward on first positive usage) no
+  longer emit spurious `E` events.
 - **Compress unchanged transcript readings in quota history (#474).** Transcript
   backfill now run-length compresses consecutive unchanged readings in the same series
   while preserving live reconciliation and 60-second reset jitter tolerance. The
