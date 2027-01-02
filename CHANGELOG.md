@@ -2,6 +2,14 @@
 
 ## Unreleased
 
+- **Compress unchanged transcript readings in quota history (#474).** Transcript
+  backfill now run-length compresses consecutive unchanged readings in the same series
+  while preserving live reconciliation and 60-second reset jitter tolerance. The
+  history store adds a `(first_measured_at, id)` index automatically on write open,
+  and `agroute.quota_history.compact_quota_history(config)` compacts existing
+  unchanged transcript backfill runs safely. `read_usage_history()` reads epoch
+  timestamps directly without ISO-8601 round-tripping and reports progress during
+  large loads.
 - **Show agent and limit filter keys in the TUI bottom bar (#476).** `agr tui` now
   shows `a agent` and `l limit` in the credit history key bar across both graph and log
   views (including compact widths), and prioritizes `a agent` alongside concise key

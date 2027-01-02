@@ -1550,3 +1550,178 @@ def test_colliding_claude_scopes_have_independent_clocks(router):
     assert [(r["used_pct"], r["last_measured_at"]) for r in dotted] == [(10, at(0)), (11, at(1))]
     dashed = read_quota_history(router.config, agent="claude", pool="Model-A")
     assert [(r["used_pct"], r["last_measured_at"]) for r in dashed] == [(20, at(6))]
+
+
+def test_backfill_transcript_compresses_unchanged_runs_and_creates_order_index(router):
+    import sqlite3
+    from datetime import timedelta
+    from agroute.quota_history import (
+        QuotaReading, QuotaReport, backfill_transcript, history_writer, quota_history_path,
+    )
+    from agroute.token_ledger import _SCHEMA as LEDGER_SCHEMA
+
+    config = router.config
+    with history_writer(config) as db:
+        for sql in LEDGER_SCHEMA:
+            db.execute(sql)
+        def push(offset_s, pct, reset_offset_s=7 * 86400, plan="pro"):
+            measured = START + timedelta(seconds=offset_s)
+            reset = (START + timedelta(seconds=reset_offset_s)).isoformat().replace("+00:00", "Z")
+            reading = QuotaReading(
+                pool="shared", window=WEEK, measured_at=measured, window_minutes=10080.0,
+                used_pct=pct, reset_at=reset, present=True, source="transcript",
+            )
+            report = QuotaReport(
+                agent="codex", login=None, plan_reported=plan, plan_used=plan,
+                source="transcript", measured_at=measured, readings=(reading,),
+            )
+            backfill_transcript(db, report, (START + timedelta(days=2)).timestamp())
+
+        # 30 unchanged readings with reset jitter inside 60s tolerance -> 1 row.
+        for i in range(30):
+            push(i * 30, 10.0, reset_offset_s=7 * 86400 + (30 if i % 2 else 0))
+        # Interior replay timestamp should be ignored without splitting the run.
+        push(45, 10.0)
+        # Percentage change starts a second run.
+        for i in range(20):
+            push(1000 + i * 30, 12.0)
+        # Reset jump beyond 60s tolerance starts a third run.
+        push(2000, 12.0, reset_offset_s=7 * 86400 + 120)
+        db.commit()
+
+    rows = read_quota_history(config, agent="codex", pool="shared", window=WEEK)
+    assert [(r["used_pct"], r["first_measured_at"], r["last_measured_at"]) for r in rows] == [
+        (10.0, (START + timedelta(seconds=0)).isoformat().replace("+00:00", "Z"),
+         (START + timedelta(seconds=29 * 30)).isoformat().replace("+00:00", "Z")),
+        (12.0, (START + timedelta(seconds=1000)).isoformat().replace("+00:00", "Z"),
+         (START + timedelta(seconds=1000 + 19 * 30)).isoformat().replace("+00:00", "Z")),
+        (12.0, (START + timedelta(seconds=2000)).isoformat().replace("+00:00", "Z"),
+         (START + timedelta(seconds=2000)).isoformat().replace("+00:00", "Z")),
+    ]
+    with sqlite3.connect(quota_history_path(config)) as db:
+        indexes = {
+            r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'")
+        }
+    assert "quota_readings_order" in indexes
+
+
+def test_backfill_does_not_merge_past_intervening_live_reading_and_live_reconcile_preserves_tail(router):
+    from datetime import timedelta
+    from agroute.quota_history import (
+        QuotaReading, QuotaReport, backfill_transcript, history_writer,
+    )
+    from agroute.token_ledger import _SCHEMA as LEDGER_SCHEMA
+
+    config = router.config
+    reset = (START + timedelta(days=7)).isoformat().replace("+00:00", "Z")
+    def report_at(offset_s, pct):
+        measured = START + timedelta(seconds=offset_s)
+        return QuotaReport(
+            agent="codex", login=None, plan_reported="pro", plan_used="pro",
+            source="transcript", measured_at=measured,
+            readings=(QuotaReading(
+                pool="shared", window=WEEK, measured_at=measured, window_minutes=10080.0,
+                used_pct=pct, reset_at=reset, present=True, source="transcript",
+            ),),
+        )
+
+    with history_writer(config) as db:
+        for sql in LEDGER_SCHEMA:
+            db.execute(sql)
+        backfill_transcript(db, report_at(0, 10.0), (START + timedelta(days=1)).timestamp())
+        backfill_transcript(db, report_at(60, 10.0), (START + timedelta(days=1)).timestamp())
+        db.commit()
+
+    # Live transcript reading arrives at t=0 (start of compressed backfill run [0, 60]):
+    # must NOT discard t=60.
+    from agroute.quota_history import record_quota_history
+    record_quota_history(config, [report_at(0, 10.0)], START + timedelta(seconds=0))
+
+    rows = read_quota_history(config, agent="codex", pool="shared", window=WEEK)
+    assert any(r["first_measured_at"] == (START + timedelta(seconds=0)).isoformat().replace("+00:00", "Z")
+               and r["used_pct"] == 10.0 for r in rows)
+    assert any(r["last_measured_at"] == (START + timedelta(seconds=60)).isoformat().replace("+00:00", "Z")
+               and r["used_pct"] == 10.0 for r in rows)
+
+    # Intervening live reading at t=120 with a different pct (15.0) must prevent t=180 (10.0)
+    # from merging backwards into the earlier 10.0 backfill row.
+    record_quota_history(config, [report_at(120, 15.0)], START + timedelta(seconds=120))
+    with history_writer(config) as db:
+        backfill_transcript(db, report_at(180, 10.0), (START + timedelta(days=1)).timestamp())
+        db.commit()
+    rows = read_quota_history(config, agent="codex", pool="shared", window=WEEK)
+    assert [r["used_pct"] for r in rows] == [10.0, 10.0, 15.0, 10.0]
+
+
+def test_compact_quota_history_merges_legacy_uncompressed_transcript_runs(router):
+    import sqlite3
+    from datetime import timedelta
+    from agroute.quota_history import (
+        compact_quota_history, history_writer, quota_history_path,
+    )
+    from agroute.usage_history import read_usage_history
+
+    config = router.config
+    path = quota_history_path(config)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    # Create a legacy v1 DB without quota_readings_order and with uncompressed transcript rows.
+    with history_writer(config) as db:
+        reset = (START + timedelta(days=7)).timestamp()
+        for i in range(10):
+            t = (START + timedelta(seconds=i * 30)).timestamp()
+            db.execute(
+                """INSERT INTO quota_readings (
+                    agent, login, pool, window, plan_reported, plan_used, window_reported,
+                    window_minutes, used_pct, reset_at, first_measured_at, last_measured_at,
+                    seen_at, source, present, latest
+                ) VALUES ('codex', NULL, 'shared', ?, 'pro', 'pro', NULL, 10080.0, 20.0, ?, ?, ?, ?, 'transcript', 1, 0)""",
+                (WEEK, reset, t, t, t),
+            )
+        # Intervening live row (latest=1) with different pct must stay untouched and break the run.
+        t_live = (START + timedelta(seconds=330)).timestamp()
+        db.execute(
+            """INSERT INTO quota_readings (
+                agent, login, pool, window, plan_reported, plan_used, window_reported,
+                window_minutes, used_pct, reset_at, first_measured_at, last_measured_at,
+                seen_at, source, present, latest, rejection_active
+            ) VALUES ('codex', NULL, 'shared', ?, 'pro', 'pro', NULL, 10080.0, 25.0, ?, ?, ?, ?, 'probe', 1, 1, 0)""",
+            (WEEK, reset, t_live, t_live, t_live),
+        )
+        # Second uncompressed transcript run after the live row.
+        for i in range(5):
+            t = (START + timedelta(seconds=360 + i * 30)).timestamp()
+            db.execute(
+                """INSERT INTO quota_readings (
+                    agent, login, pool, window, plan_reported, plan_used, window_reported,
+                    window_minutes, used_pct, reset_at, first_measured_at, last_measured_at,
+                    seen_at, source, present, latest
+                ) VALUES ('codex', NULL, 'shared', ?, 'pro', 'pro', NULL, 10080.0, 20.0, ?, ?, ?, ?, 'transcript', 1, 0)""",
+                (WEEK, reset, t, t, t),
+            )
+        db.commit()
+
+    # Simulate legacy DB lacking the new ordering index.
+    with sqlite3.connect(path) as db:
+        db.execute("DROP INDEX IF EXISTS quota_readings_order")
+        db.commit()
+
+    now = START + timedelta(hours=1)
+    before = read_usage_history(config, agent="codex", now=now, graph=True)
+
+    stats = compact_quota_history(config)
+    assert stats == {"merged": 13, "updated": 2}
+    # Second run is a no-op.
+    assert compact_quota_history(config) == {"merged": 0, "updated": 0}
+
+    with sqlite3.connect(path) as db:
+        indexes = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='index'")}
+        total = db.execute("SELECT COUNT(*) FROM quota_readings").fetchone()[0]
+    assert "quota_readings_order" in indexes
+    assert total == 3
+
+    after = read_usage_history(config, agent="codex", now=now, graph=True)
+    assert len(after["periods"]) == len(before["periods"])
+    assert len(after["events"]) == len(before["events"])
+    assert [(p["start"], p["end"], p["used_points"], p["reset_at"]) for p in after["periods"]] == [
+        (p["start"], p["end"], p["used_points"], p["reset_at"]) for p in before["periods"]
+    ]

@@ -57,6 +57,9 @@ WHERE latest = 1
 _SERIES_INDEX = """
 CREATE INDEX quota_readings_series ON quota_readings (agent, login, pool, window, id)
 """
+_ORDER_INDEX = """
+CREATE INDEX IF NOT EXISTS quota_readings_order ON quota_readings (first_measured_at, id)
+"""
 _LABEL = re.compile(r"[A-Za-z0-9 ._+-]{1,64}")
 
 
@@ -274,10 +277,24 @@ def _record(db, report, reading, previous, now):
     ).fetchone():
         # Consume the matching historical copy only after accepting the live
         # timestamp. The normal live path can then compress or promote it.
+        # When a compressed backfill run spans past this timestamp, keep its
+        # other endpoint instead of discarding the rest of the run.
         db.execute(
             "DELETE FROM quota_readings WHERE agent=? AND login IS ? AND pool IS ? AND window IS ? "
-            "AND first_measured_at=? AND used_pct IS ? AND latest=0 AND seen_at IS NOT NULL",
-            (report.agent, report.login, reading.pool, reading.window, measured, reading.used_pct),
+            "AND first_measured_at=? AND last_measured_at=? AND used_pct IS ? AND latest=0 AND seen_at IS NOT NULL",
+            (report.agent, report.login, reading.pool, reading.window, measured, measured, reading.used_pct),
+        )
+        db.execute(
+            "UPDATE quota_readings SET first_measured_at=last_measured_at "
+            "WHERE agent=? AND login IS ? AND pool IS ? AND window IS ? "
+            "AND first_measured_at=? AND last_measured_at>? AND used_pct IS ? AND latest=0 AND seen_at IS NOT NULL",
+            (report.agent, report.login, reading.pool, reading.window, measured, measured, reading.used_pct),
+        )
+        db.execute(
+            "UPDATE quota_readings SET last_measured_at=first_measured_at, seen_at=first_measured_at "
+            "WHERE agent=? AND login IS ? AND pool IS ? AND window IS ? "
+            "AND first_measured_at<? AND last_measured_at=? AND used_pct IS ? AND latest=0 AND seen_at IS NOT NULL",
+            (report.agent, report.login, reading.pool, reading.window, measured, measured, reading.used_pct),
         )
     active = False
     companion_id = None
@@ -448,9 +465,12 @@ def history_writer(config):
             db.execute(_SCHEMA)
             db.execute(_LATEST_INDEX)
             db.execute(_SERIES_INDEX)
+            db.execute(_ORDER_INDEX)
             db.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
         elif version != SCHEMA_VERSION:
             raise AgRouteError("unsupported history version")
+        else:
+            db.execute(_ORDER_INDEX)
         yield db
 
 
@@ -467,37 +487,204 @@ def record_quota_history(config, reports, now_dt):
         return
 
 
+def _is_backfill_row(row):
+    return (
+        row["source"] == "transcript"
+        and row["present"] == 1
+        and row["latest"] == 0
+        and row["seen_at"] is not None
+        and row["rate_limited"] is None
+    )
+
+
+def _same_backfill_run(previous, *, plan_reported, plan_used, window_reported,
+                       window_minutes, used_pct, reset_at):
+    return (
+        previous["plan_reported"] == plan_reported
+        and previous["plan_used"] == plan_used
+        and previous["window_reported"] == window_reported
+        and previous["window_minutes"] == window_minutes
+        and _same_percentage(previous["used_pct"], used_pct)
+        and _same_reset(previous["reset_at"], reset_at)
+    )
+
+
 def backfill_transcript(db, report, now):
     """Insert dated evidence without changing the live comparison state or inferring removals."""
     latest = None
-    for reading in report.readings:
-        at = reading.measured_at.timestamp()
-        if at > now or not reading.pool or _matching_window(db, report, reading):
-            continue
-        if reading.window is None:
-            if latest is None:
-                # The ledger compares cursor tuples after every batch. History
-                # reads install sqlite3.Row, so restore the ledger's factories.
-                factories = db.row_factory, db.text_factory
-                try:
+    factories = db.row_factory, db.text_factory
+    try:
+        for reading in report.readings:
+            at = reading.measured_at.timestamp()
+            if at > now or not reading.pool or _matching_window(db, report, reading):
+                continue
+            if reading.window is None:
+                if latest is None:
+                    # The ledger compares cursor tuples after every batch. History
+                    # reads install sqlite3.Row, so restore the ledger's factories.
                     latest = _latest_rows(db, report)
-                finally:
-                    db.row_factory, db.text_factory = factories
-            _, window = _series_key(report.agent, latest, reading.pool, None, now)
-            reading = replace(reading, window=window)
-        series = (report.agent, report.login, reading.pool, reading.window)
-        db.execute(
-            """INSERT INTO quota_readings (
-                agent, login, pool, window, plan_reported, plan_used, window_reported, window_minutes,
-                used_pct, reset_at, first_measured_at, last_measured_at, seen_at, source, present, latest
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'transcript', 1, 0)""",
-            (*series, report.plan_reported, report.plan_used, reading.window_reported, reading.window_minutes,
-             reading.used_pct, _epoch(reading.reset_at), at, at, at),
+                _, window = _series_key(report.agent, latest, reading.pool, None, now)
+                reading = replace(reading, window=window)
+            reset = _epoch(reading.reset_at)
+            # Ignore a replay timestamp already covered by a compressed run with the same pct.
+            if db.execute(
+                "SELECT 1 FROM quota_readings "
+                "WHERE agent=? AND login IS ? AND pool=? AND window=? "
+                "AND first_measured_at <= ? AND last_measured_at >= ? "
+                "AND used_pct IS ? AND present=1 LIMIT 1",
+                (report.agent, report.login, reading.pool, reading.window, at, at, reading.used_pct),
+            ).fetchone():
+                continue
+            # Extend the immediately preceding unchanged backfill run when no
+            # other reading in this series falls between it and the new timestamp.
+            db.row_factory = sqlite3.Row
+            db.text_factory = lambda value: value.decode("utf-8", errors="surrogateescape")
+            prev = db.execute(
+                f"SELECT {_READING_COLUMNS}, seen_at FROM quota_readings "
+                "WHERE agent=? AND login IS ? AND pool=? AND window=? AND last_measured_at <= ? "
+                "ORDER BY last_measured_at DESC, id DESC LIMIT 1",
+                (report.agent, report.login, reading.pool, reading.window, at),
+            ).fetchone()
+            if (
+                prev is not None
+                and _valid_row(prev)
+                and _is_backfill_row(prev)
+                and _same_backfill_run(
+                    prev,
+                    plan_reported=report.plan_reported,
+                    plan_used=report.plan_used,
+                    window_reported=reading.window_reported,
+                    window_minutes=reading.window_minutes,
+                    used_pct=reading.used_pct,
+                    reset_at=reset,
+                )
+                and not db.execute(
+                    "SELECT 1 FROM quota_readings "
+                    "WHERE agent=? AND login IS ? AND pool=? AND window=? "
+                    "AND first_measured_at > ? AND first_measured_at <= ? LIMIT 1",
+                    (report.agent, report.login, reading.pool, reading.window, prev["last_measured_at"], at),
+                ).fetchone()
+            ):
+                if at > prev["last_measured_at"]:
+                    db.execute(
+                        "UPDATE quota_readings SET last_measured_at = ?, seen_at = ? WHERE id = ?",
+                        (at, at, prev["id"]),
+                    )
+                continue
+            db.execute(
+                """INSERT INTO quota_readings (
+                    agent, login, pool, window, plan_reported, plan_used, window_reported, window_minutes,
+                    used_pct, reset_at, first_measured_at, last_measured_at, seen_at, source, present, latest
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'transcript', 1, 0)""",
+                (report.agent, report.login, reading.pool, reading.window,
+                 report.plan_reported, report.plan_used, reading.window_reported, reading.window_minutes,
+                 reading.used_pct, reset, at, at, at),
+            )
+    finally:
+        db.row_factory, db.text_factory = factories
+
+
+def compact_transcript_runs(db):
+    """Merge consecutive unchanged transcript backfill rows in place inside an active transaction."""
+    factories = db.row_factory, db.text_factory
+    delete_ids = []
+    updates = []
+    merged = 0
+    updated = 0
+
+    def flush():
+        nonlocal merged, updated
+        if updates:
+            db.executemany(
+                "UPDATE quota_readings SET last_measured_at = ?, seen_at = ? WHERE id = ?",
+                updates,
+            )
+            updated += len(updates)
+            updates.clear()
+        if delete_ids:
+            db.executemany("DELETE FROM quota_readings WHERE id = ?", delete_ids)
+            merged += len(delete_ids)
+            delete_ids.clear()
+
+    try:
+        db.row_factory = sqlite3.Row
+        db.text_factory = lambda value: value.decode("utf-8", errors="surrogateescape")
+        cursor = db.execute(
+            f"SELECT {_READING_COLUMNS}, seen_at FROM quota_readings "
+            "WHERE pool IS NOT NULL AND window IS NOT NULL "
+            "ORDER BY agent, login, pool, window, first_measured_at, last_measured_at, id"
         )
+        run_key = None
+        run_row = None
+        run_last = None
+        run_changed = False
+
+        def commit_run():
+            nonlocal run_row, run_last, run_changed
+            if run_row is not None and run_changed:
+                updates.append((run_last, run_last, run_row["id"]))
+            run_row = None
+            run_last = None
+            run_changed = False
+
+        for row in cursor:
+            if not _valid_row(row):
+                commit_run()
+                continue
+            key = (row["agent"], row["login"], row["pool"], row["window"])
+            if key != run_key:
+                commit_run()
+                run_key = key
+            if not _is_backfill_row(row):
+                commit_run()
+                continue
+            if run_row is not None and _same_backfill_run(
+                run_row,
+                plan_reported=row["plan_reported"],
+                plan_used=row["plan_used"],
+                window_reported=row["window_reported"],
+                window_minutes=row["window_minutes"],
+                used_pct=row["used_pct"],
+                reset_at=row["reset_at"],
+            ):
+                delete_ids.append((row["id"],))
+                if row["last_measured_at"] > run_last:
+                    run_last = row["last_measured_at"]
+                    run_changed = True
+                if len(delete_ids) >= 1000:
+                    if run_row is not None and run_changed:
+                        updates.append((run_last, run_last, run_row["id"]))
+                        run_changed = False
+                    flush()
+            else:
+                commit_run()
+                run_row = row
+                run_last = row["last_measured_at"]
+                run_changed = False
+        commit_run()
+        flush()
+        return {"merged": merged, "updated": updated}
+    finally:
+        db.row_factory, db.text_factory = factories
 
 
-def read_quota_history(config, *, agent=None, login=..., pool=None, window=None, since=None, now=None):
-    """Read rows in measurement order. Omit login for all logins, or pass None for the default."""
+def compact_quota_history(config):
+    """Safely compact consecutive unchanged transcript backfill runs in the history store."""
+    with history_writer(config) as db:
+        stats = compact_transcript_runs(db)
+        db.commit()
+    return stats
+
+
+class _ProgressAbort(Exception):
+    """Carry a callback exception past SQLite's readonly OSError fallback."""
+
+    def __init__(self, exc):
+        self.exc = exc
+
+
+def _read_quota_rows(config, *, agent=None, login=..., pool=None, window=None, since=None, now=None, progress=None):
+    """Read validated rows in measurement order with epoch timestamps and int flags."""
     clauses = ["first_measured_at <= ?"]
     cutoff = datetime.now(timezone.utc).timestamp() if now is None else _epoch(now)
     params = [cutoff]
@@ -514,32 +701,55 @@ def read_quota_history(config, *, agent=None, login=..., pool=None, window=None,
             return []
         clauses.append("last_measured_at >= ?")
         params.append(earliest)
+    where = " AND ".join(clauses)
     try:
         path = quota_history_path(config)
         with open_sqlite_readonly(path, timeout=_BUSY_SECONDS) as db:
             if db.execute("PRAGMA user_version").fetchone()[0] != SCHEMA_VERSION:
                 return []
-            rows = list(_history_rows(
-                db, f"SELECT {_READING_COLUMNS} FROM quota_readings WHERE "
-                + " AND ".join(clauses) + " ORDER BY first_measured_at, id", params,
-            ))
+            total = None
+            step = None
+            if progress is not None:
+                count = db.execute(f"SELECT COUNT(*) FROM quota_readings WHERE {where}", params).fetchone()[0]
+                if count >= 1000:
+                    total = count
+                    step = max(1, total // 100)
+            result = []
+            for idx, row in enumerate(_history_rows(
+                db, f"SELECT {_READING_COLUMNS} FROM quota_readings WHERE {where} ORDER BY first_measured_at, id",
+                params,
+            ), 1):
+                item = dict(row)
+                del item["latest"]
+                if item["last_measured_at"] > cutoff:
+                    # A backwards clock change can split a compressed run. The first
+                    # observation is the only earlier measurement whose exact time we know.
+                    item["last_measured_at"] = item["first_measured_at"]
+                    if earliest is not None and item["last_measured_at"] < earliest:
+                        continue
+                result.append(item)
+                if step is not None and (idx % step == 0 or idx == total):
+                    try:
+                        progress(idx, total)
+                    except BaseException as exc:
+                        # Do not let the readonly OSError handler swallow callback
+                        # cancellations such as InterruptedError (an OSError subclass).
+                        raise _ProgressAbort(exc) from exc
+            return result
+    except _ProgressAbort as abort:
+        raise abort.exc
     except (OSError, AgRouteError):
         return []
-    result = []
-    for row in rows:
-        item = dict(row)
-        del item["latest"]
-        if item["last_measured_at"] > cutoff:
-            # A backwards clock change can split a compressed run. The first
-            # observation is the only earlier measurement whose exact time we know.
-            item["last_measured_at"] = item["first_measured_at"]
-            if earliest is not None and item["last_measured_at"] < earliest:
-                continue
+
+
+def read_quota_history(config, *, agent=None, login=..., pool=None, window=None, since=None, now=None):
+    """Read rows in measurement order. Omit login for all logins, or pass None for the default."""
+    rows = _read_quota_rows(config, agent=agent, login=login, pool=pool, window=window, since=since, now=now)
+    for item in rows:
         for key in ("reset_at", "first_measured_at", "last_measured_at"):
             if item[key] is not None:
                 item[key] = format_timestamp(datetime.fromtimestamp(item[key], timezone.utc))
         for key in ("present", "rate_limited"):
             if item[key] is not None:
                 item[key] = bool(item[key])
-        result.append(item)
-    return result
+    return rows
