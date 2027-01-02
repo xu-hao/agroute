@@ -19,6 +19,9 @@ from .validation import AgRouteError, format_timestamp, parse_timestamp
 
 _WINDOWS = {"5h": "session_5h", "7d": "weekly_7d"}
 _DURATION = {"session_5h": 300, "weekly_7d": 10080}
+_EARLY_RESET_DROP_POINTS = Fraction(50)
+_EARLY_RESET_MIN_USED_PCT = Fraction(25)
+_EARLY_RESET_MAX_AFTER_PCT = Fraction(5)
 _CAVEATS = [
     "A full limit measures local work at standard list prices. It does not establish a provider change.",
     "Use on another machine or on the web, missing records, other models, fast mode and models "
@@ -64,6 +67,7 @@ def _observations(rows):
 def _periods(rows, window, *, graph=False):
     periods, events = [], []
     active, plans = {}, {}
+    reset_epochs = defaultdict(int)
     for at, row in _observations(rows):
         account = row["agent"], row["login"]
         previous = plans.get(account, (None, None))
@@ -99,21 +103,40 @@ def _periods(rows, window, *, graph=False):
         elif current:
             old = current["reset"]
             points = current["points"]
-            elapsed = (at - current["first"]).total_seconds()
-            expired = (old and at >= old) or elapsed >= current["window_minutes"] * 60
+            used_any = any(p > 0 for _, p in points)
             shifted = old and reset and abs((reset - old).total_seconds()) > RESET_JITTER_TOLERANCE_SECONDS
+            idle_sliding = bool(
+                shifted and at < old and not used_any
+                and (pct in (None, 0) or reset > old)
+            )
+            elapsed = (at - current.get("active_since", current["first"])).total_seconds()
+            expired = (old and at >= old) or (not idle_sliding and elapsed >= current["window_minutes"] * 60)
             dropped = points and pct is not None and pct < math.nextafter(points[-1][1], -math.inf)
+            counter_early_reset = False
+            if dropped and old is not None and at < old and not shifted:
+                prev_pct, curr_pct = Fraction(str(points[-1][1])), Fraction(str(pct))
+                counter_early_reset = (
+                    prev_pct - curr_pct >= _EARLY_RESET_DROP_POINTS
+                    or (prev_pct >= _EARLY_RESET_MIN_USED_PCT and curr_pct <= _EARLY_RESET_MAX_AFTER_PCT)
+                )
             if duration and duration != current["window_minutes"]:
                 changes.append(("duration changed", f"Window length changed to {duration:g} minutes."))
-            if shifted and at < old:
+            if shifted and at < old and not idle_sliding:
                 changes.append(("early reset", "The reset time moved before the expected reset."))
-            if shifted or expired or changes or (dropped and old is None):
+            elif counter_early_reset:
+                changes.append(("early reset", "The counter reset before the expected reset time."))
+            if (shifted and not idle_sliding) or counter_early_reset or expired or changes or (dropped and old is None):
                 boundary = "break"
-                if shifted and at < old:
+                if (shifted and at < old and not idle_sliding) or counter_early_reset:
                     boundary = "early reset"
+                    if counter_early_reset:
+                        reset_epochs[key] += 1
                 elif old and at >= old:
                     boundary = "reset"
                 current = None
+            elif idle_sliding:
+                current["active_since"] = at
+                current["resets"] = []
             elif dropped:
                 current["retracted"] = True
         for event, reason in changes:
@@ -122,6 +145,7 @@ def _periods(rows, window, *, graph=False):
             continue
         if current is None:
             current = dict(identity, pool_key=pool, first=at, reset=reset,
+                           reset_epoch=reset_epochs[key],
                            window_minutes=duration or _DURATION[row["window"]], points=[], resets=[],
                            samples=[], boundary=boundary)
             active[key] = current
@@ -323,7 +347,7 @@ def _representatives(series):
             _compare(row, [], _RULE)
             continue
         # Without a reset timestamp retain the counter-based period boundaries.
-        key = groups.get(period["reset"], index)
+        key = (groups[period["reset"]], period.get("reset_epoch", 0)) if period["reset"] in groups else index
         candidates[key].append(index)
         row["reason"] = "Another segment represents this reset in comparisons."
     return {max(indices, key=lambda i: series[i][1]["used_points"]) for indices in candidates.values()}

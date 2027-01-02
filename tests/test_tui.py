@@ -2999,3 +2999,77 @@ async def test_credit_graph_dense_extrema_and_marks():
         assert lines[10].endswith("•") and lines[8].endswith("●")
         assert "50% ≈ $25.00" in lines[20]
         assert all(line[60] == " " for line in lines[3:11])
+
+
+def test_credit_graph_early_reset_without_reset_move_and_idle_sliding(tmp_path):
+    from datetime import timedelta
+
+    from agroute.credit_graph import GraphView, render, timeline
+    from agroute.usage_history import read_usage_history
+
+    router = Router(state_directory=tmp_path / "state")
+    reset_at = "2027-01-02T21:51:50Z"
+    for ts, used in [
+        ("2027-01-01T17:17:05Z", 100.0),
+        ("2027-01-01T22:23:39Z", 100.0),
+        ("2027-01-01T22:54:32Z", 0.0),
+        ("2027-01-01T23:47:07Z", 6.41),
+    ]:
+        router.usage_ingest("agy", json.dumps({"quota": {
+            "gemini-weekly": {"remaining_fraction": round((100 - used) / 100, 6), "reset_time": reset_at}
+        }}), now=ts)
+
+    # Also record 12h of 30m idle session_5h probes (>2 full 5h windows) with sliding reset_at = now + 5h at 0% used,
+    # followed by an active 15% probe with sliding reset_at = now + 5h.
+    base_dt = tui_mod.parse_timestamp("2027-01-01T06:00:00Z")
+    for step in range(25):  # 06:00 .. 18:00 UTC (12 hours)
+        ts_dt = base_dt + timedelta(minutes=30 * step)
+        sliding_dt = ts_dt + timedelta(hours=5)
+        router.usage_ingest("agy", json.dumps({"quota": {
+            "gemini-5h": {
+                "remaining_fraction": 1.0,
+                "reset_time": sliding_dt.isoformat().replace("+00:00", "Z"),
+            }
+        }}), now=ts_dt.isoformat().replace("+00:00", "Z"))
+    active_dt = base_dt + timedelta(hours=12, minutes=20)
+    router.usage_ingest("agy", json.dumps({"quota": {
+        "gemini-5h": {
+            "remaining_fraction": 0.85,
+            "reset_time": (active_dt + timedelta(hours=5)).isoformat().replace("+00:00", "Z"),
+        }
+    }}), now=active_dt.isoformat().replace("+00:00", "Z"))
+
+    report = read_usage_history(router.config, agent="agy", now="2027-01-02T00:00:00Z", graph=True)
+    rows = sorted(report["periods"] + report["events"],
+                  key=lambda r: tui_mod.parse_timestamp(r.get("end") or r["at"]), reverse=True)
+
+    # 1. Weekly series: E marker emitted at 22:54:32Z and NO upward diagonal ramp across the 22:23 -> 22:54 gap.
+    weekly_selected = next(r for r in rows if r["window"] == "weekly_7d" and "event" not in r)
+    points, daily = timeline(rows, weekly_selected)
+    assert [p["boundary"] for p in points] == [None, None, "early reset", None]
+    view = GraphView(points, daily, len(points) - 1, zoom=5)
+    lines = render(view, len(points) - 1, 80, 14)
+    marks_line = lines[1]
+    assert "E" in marks_line
+    n = 80 - 9
+    begin, end = view.begin, view.end
+    seconds = (end - begin).total_seconds()
+    col_before = round((n - 1) * (points[1]["at"] - begin).total_seconds() / seconds)
+    col_reset = round((n - 1) * (points[2]["at"] - begin).total_seconds() / seconds)
+    assert col_reset - col_before >= 3
+    assert marks_line[9 + col_reset] == "E"
+    # Every column strictly between the pre-reset 0%-left reading and the 100%-left early reset must stay blank
+    # (no interpolated upward ramp / diagonal steps; render() rstrips trailing spaces).
+    plot_rows = [row.ljust(80) for row in lines[2:6]]
+    for col in range(col_before + 1, col_reset):
+        assert all(row[9 + col] in (" ", "·") for row in plot_rows), (col, [row[9 + col] for row in plot_rows])
+
+    # 2. Idle 12h + first active probe session_5h series: no spurious E markers across >2 windows or first-use anchor.
+    session_selected = next(r for r in rows if r["window"] == "session_5h")
+    s_points, s_daily = timeline(rows, session_selected)
+    assert len(s_points) == 26
+    assert [p["boundary"] for p in s_points] == [None] * 26
+    assert s_points[-1]["left"] == 85
+    s_view = GraphView(s_points, s_daily, len(s_points) - 1, zoom=5)
+    s_lines = render(s_view, len(s_points) - 1, 80, 14)
+    assert "E" not in s_lines[1]
