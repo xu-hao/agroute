@@ -176,6 +176,30 @@ def _sync_columns(table: DataTable, wanted: list[tuple[str, int]]) -> None:
     )
 
 
+_CREDIT_GRAPH_KEYS = (
+    "←/→ inspect  +/- zoom  PgUp/PgDn pan  End latest  Enter log  a agent  l limit  ? keys",
+    "←/→ inspect  +/- zoom  PgUp/PgDn pan  End  Enter log  a agent  l limit  ? keys",
+    "←→ +/- PgUp/Dn End Enter log a agent l limit ?",
+    "Enter log  a agent  l limit  ?",
+)
+_CREDIT_LOG_KEYS = (
+    " ←/→ scroll explanation · ↑/↓ period · Enter graph · a agent · l limit · d details · ? keys",
+    " ←/→ scroll explanation · ↑/↓ period · Enter graph · a agent · l limit · d · ?",
+    "←/→ scroll · ↑/↓ · Enter graph · a agent · l limit · d · ?",
+    "←→ scroll ↑↓ Enter graph a agent l limit d ?",
+    "Enter graph · a agent · l limit · ?",
+)
+
+
+def _credit_keys_line(graph: bool, width: int) -> str:
+    """Pick the widest credit-view key hint line that fits `width`."""
+    candidates = _CREDIT_GRAPH_KEYS if graph else _CREDIT_LOG_KEYS
+    for line in candidates:
+        if len(line) <= width:
+            return line
+    return candidates[-1]
+
+
 def _short_model(model: object, width: int) -> str:
     """Drop the maker prefix, then cut the middle so sibling models stay distinct."""
     name = displayable(str(model or "—"))
@@ -2061,23 +2085,33 @@ def build_app(
         """
         ENABLE_COMMAND_PALETTE = False
         BINDINGS = [
-            Binding("d", "decision_trace", "decision trace"),
-            Binding("g", "messages", "agent messages"),
-            Binding("c", "credit_history", "credit history"),
+            Binding("d", "decision_trace", "decision trace", show=False),
+            Binding("g", "messages", "agent messages", show=False),
             Binding("l", "credit_limit", "credit pool/window", show=False),
             Binding("u", "toggle_view", "quotas/routes"),
-            Binding("H", "cycle_role_filter", "cycle quota role filter"),
-            Binding("h", "history", "hide/show history"),
-            Binding("p", "repository", "repository filter"),
+            Binding("a", "agent", "agent"),
+            Binding("c", "credit_history", "credits"),
+            Binding("p", "repository", "repo"),
+            Binding("m", "model", "model"),
+            Binding("s", "state", "state"),
+            Binding("h", "history", "history"),
+            Binding("H", "cycle_role_filter", "role"),
             Binding("P", "probe", "probe"),
-            Binding("a", "agent", "agent filter"),
-            Binding("m", "model", "model filter"),
-            Binding("s", "state", "state filter"),
-            Binding("S", "states", "states screen"),
+            Binding("S", "states", "states"),
             Binding("r", "refresh", "refresh"),
             Binding("q", "quit", "quit"),
             Binding("question_mark", "keys", "keys"),
         ]
+        _KEY_HELP = {
+            "a": "agent filter",
+            "c": "credit history",
+            "p": "repository filter",
+            "m": "model filter",
+            "s": "state filter",
+            "h": "hide/show history",
+            "H": "cycle quota role filter",
+            "S": "states screen",
+        }
 
         def __init__(self) -> None:
             super().__init__()
@@ -2147,8 +2181,7 @@ def build_app(
                     classes="status",
                     id="route-status",
                 )
-                yield Static(" ←/→ scroll explanation · ↑/↓ period · Enter details · ? keys · q quit",
-                             id="credit-keys")
+                yield Static(_CREDIT_LOG_KEYS[1], markup=False, id="credit-keys")
             yield Footer()
 
         def _main_widget(
@@ -2838,6 +2871,7 @@ def build_app(
                     )):
                         table.move_cursor(row=index)
                         break
+            self._update_credit_keys()
             self._update_detail()
 
         def _set_series(self, selected):
@@ -2885,17 +2919,24 @@ def build_app(
                 self._graph_pending = True
                 self.call_later(self._draw_graph)
 
+        def _update_credit_keys(self) -> None:
+            hints = self._main_widget("#credit-keys", Static)
+            if hints is None or self._view != "credits":
+                return
+            graph = self._main_widget("#credit-graph")
+            table = self._main_widget("#credits")
+            ref = graph if self._graph else table
+            width = self.size.width or (ref.size.width if ref is not None and ref.size.width > 0 else _COMPACT_TABLE_WIDTH)
+            keys = _credit_keys_line(self._graph, width)
+            if keys != hints.content:
+                hints.update(keys, layout=False)
+
         def _draw_graph(self):
             self._graph_pending = False
             graph = self._main_widget("#credit-graph")
             if not self._graph or graph is None:
                 return
-            keys = "←/→ inspect   +/- zoom   PgUp/PgDn pan   End latest   Enter log   ? keys"
-            if graph.size.width < len(keys):
-                keys = "←→  +/- zoom  PgUp/Dn pan  End  Enter log  ?"
-            hints = self._main_widget("#credit-keys")
-            if keys != hints.content:
-                hints.update(keys, layout=False)
+            self._update_credit_keys()
             subject = "CREDIT HISTORY"
             status = ""
             if self._points:
@@ -2934,9 +2975,7 @@ def build_app(
             graph.display = show
             self.query_one("#route-rule").display = not show
             self.query_one("#detail-pane").display = not show
-            if not show:
-                self.query_one("#credit-keys").update(
-                    " ←/→ scroll explanation · ↑/↓ period · Enter graph · d details · ? keys")
+            self._update_credit_keys()
             if show:
                 self.query_one("#credits").display = False
                 graph.focus()
@@ -3026,6 +3065,8 @@ def build_app(
                 self._render_snapshot(self._snapshot)
 
         def on_resize(self, _event: Resize) -> None:
+            if self._view == "credits":
+                self._update_credit_keys()
             self._update_detail()
 
         def on_data_table_row_highlighted(
@@ -3297,7 +3338,7 @@ def build_app(
                     ("d in log", "full credit period details"),
                     ("g", "show selected agent message log"),
                     ("u / tab", "toggle routes / quotas view"),
-                    *((b.key, b.description) for b in self.BINDINGS if b.key != "u"),
+                    *((b.key, self._KEY_HELP.get(b.key, b.description)) for b in self.BINDINGS if b.key not in ("u", "g")),
                 ]
             ]
             self.push_screen(

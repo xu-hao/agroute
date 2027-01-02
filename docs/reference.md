@@ -2268,7 +2268,8 @@ and target directory) that correct it (`--status done` if the route actually ran
     history (`stale`, terminal `done`/`switched`/`cancelled`, unplanned `hh-*` receipts, and
     standalone raw rows), except rows that are working or waiting. Filter pickers select repository
     (`p`), target agent (`a`), model (`m`), and state (`s`); a state filter shows its rows also when
-    history is hidden. `?` explains keybindings and states. The `d` trace loads the full linked howhard receipt on demand and shows one
+    history is hidden. The main footer prioritizes `a` (`agent`) and concise filter labels so `a`
+    remains visible at standard 80–120 column widths (`l` applies only in credit history). `?` explains keybindings and states. The `d` trace loads the full linked howhard receipt on demand and shows one
     scrollable graph ordered weakest to strongest by capability. `#rank`, `P_clear` bars, the
     `[fit]` bracket and vertical `┃` marker show the fit band and its reach; a dashed `┊` on
     forecast rows marks the winner's sampled cost. A v7 capability receipt shows the filter's
@@ -2409,7 +2410,8 @@ and target directory) that correct it (`--status done` if the route actually ran
     means more quota consumed for the same USD 10 of work.
     See [work per subscription window](usage-history.md)
     for gaps, reset marks, uncertainty and a worked example. The log shows
-    `agr usage history` periods newest first. Open `a` to
+    `agr usage history` periods newest first. The credit history bottom bar lists `a agent` and
+    `l limit` in both graph and log views (including compact widths): open `a` to
     choose an agent and `l` to choose a pool and window. Type to narrow either list,
     press `Tab` to move to the choices and use ↑/↓ to move the underline.
     `Enter` applies the selection and `Esc` keeps the current filter. Account-wide plan changes
