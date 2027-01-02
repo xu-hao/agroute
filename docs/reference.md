@@ -754,6 +754,18 @@ The reader hides measurements from the future. With a backwards clock change, if
 row starts before the current time and ends after it, the reader exposes the first
 measurement as the last confirmed time.
 
+`quota_readings` maintains an ordering index on `(first_measured_at, id)` for history
+reads (added automatically when opening an existing version-1 database for writing).
+Transcript backfill compresses consecutive unchanged runs in the same series when no
+intervening reading lies between them, matching reset times within 60 seconds and
+preserving live reconciliation endpoints.
+`agroute.quota_history.compact_quota_history(config)` (and
+`compact_transcript_runs(db)` inside an active writer transaction) safely merges
+existing consecutive unchanged transcript backfill runs without modifying or deleting
+live, retired, or manual rows. Credit history loading (`read_usage_history`) reads
+epoch timestamps directly without ISO-8601 round-tripping and reports progress during
+large loads.
+
 Writes are best effort. A transaction uses a 10 ms SQLite busy timeout and skips an
 unavailable, locked, or damaged database. Damaged rows are ignored when reading
 and appending. Rows are never deleted automatically.

@@ -645,3 +645,56 @@ def test_agy_pool_identity_across_reports(router, capsys, label, bucket, reset):
     else:
         assert events == ([("window absent", label)] if label.endswith("Preview") else [("early reset", bucket)])
         assert periods == [(bucket, 0, "not measured"), (label, 0, "not measured")]
+
+
+def test_read_usage_history_reports_progress_during_large_load(router):
+    from agroute.quota_history import history_writer
+    from agroute.usage_history import read_usage_history
+
+    config = router.config
+    start = datetime(2026, 12, 1, tzinfo=timezone.utc)
+    reset = (start + timedelta(days=7)).timestamp()
+    with history_writer(config) as db:
+        rows = [
+            (
+                "codex", None, "shared", "weekly_7d", "pro", "pro", None, 10080.0,
+                float(i % 100), reset,
+                (start + timedelta(seconds=i * 10)).timestamp(),
+                (start + timedelta(seconds=i * 10)).timestamp(),
+                (start + timedelta(seconds=i * 10)).timestamp(),
+            )
+            for i in range(1200)
+        ]
+        db.executemany(
+            """INSERT INTO quota_readings (
+                agent, login, pool, window, plan_reported, plan_used, window_reported,
+                window_minutes, used_pct, reset_at, first_measured_at, last_measured_at,
+                seen_at, source, present, latest
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'transcript', 1, 0)""",
+            rows,
+        )
+        db.commit()
+
+    calls = []
+    report = read_usage_history(
+        config,
+        agent="codex",
+        now=start + timedelta(days=1),
+        graph=True,
+        progress=lambda done, total: calls.append((done, total)),
+    )
+    assert report["periods"]
+    load_calls = [c for c in calls if c[1] == 1200]
+    assert len(load_calls) >= 2
+    assert load_calls[-1] == (1200, 1200)
+    assert calls[-1] == (len(report["periods"]), len(report["periods"]))
+
+    # Cancellation during load aborts immediately before period processing.
+    seen = []
+    def cancel_on_load(done, total):
+        seen.append((done, total))
+        raise InterruptedError
+
+    with pytest.raises(InterruptedError):
+        read_usage_history(config, agent="codex", now=start + timedelta(days=1), progress=cancel_on_load)
+    assert seen == [calls[0]]

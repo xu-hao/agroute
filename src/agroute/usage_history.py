@@ -3,7 +3,7 @@
 from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import dataclass
-from datetime import timedelta
+from datetime import datetime, timedelta, timezone
 from fractions import Fraction
 import math
 from statistics import median
@@ -12,7 +12,7 @@ from .adapters import get_adapter
 from .config import OTHER_PLAN, reported_plan_slug
 from .price_store import read_effective_snapshot
 from .pricing import GUESS_VERSION, RATE_CATEGORIES, resolve_price
-from .quota_history import RESET_JITTER_TOLERANCE_SECONDS, pool_identity, read_quota_history
+from .quota_history import RESET_JITTER_TOLERANCE_SECONDS, _read_quota_rows, pool_identity
 from .token_ledger import read_token_snapshot
 from .usage import _now_utc
 from .validation import AgRouteError, format_timestamp, parse_timestamp
@@ -42,16 +42,22 @@ def _plan_key(agent, reported, used):
     return (reported.casefold() if slug == OTHER_PLAN else slug, used)
 
 
+def _as_datetime(value):
+    if isinstance(value, (int, float)):
+        return datetime.fromtimestamp(value, timezone.utc)
+    return parse_timestamp(value)
+
+
 def _observations(rows):
     # Backfill can put other readings inside a run compressed by the live writer.
     observations = []
     for row in rows:
         first, last = row["first_measured_at"], row["last_measured_at"]
-        observations.append((parse_timestamp(first), row))
+        observations.append((_as_datetime(first), row))
         if last != first:
             # Compression can extend a counter without restating the plan.
             # Retain any intervening account update at the second endpoint.
-            observations.append((parse_timestamp(last), dict(row, plan_reported=None, plan_used=None)))
+            observations.append((_as_datetime(last), dict(row, plan_reported=None, plan_used=None)))
     return sorted(observations, key=lambda pair: pair[0])
 
 
@@ -79,7 +85,7 @@ def _periods(rows, window, *, graph=False):
         pool = pool_identity(row["agent"], row["pool"])
         key = (*account, pool, row["window"])
         current = active.get(key)
-        reset = parse_timestamp(row["reset_at"]) if row["reset_at"] else None
+        reset = _as_datetime(row["reset_at"]) if row["reset_at"] is not None else None
         pct = row["used_pct"]
         duration = row["window_minutes"]
         changes = []
@@ -390,7 +396,11 @@ def read_usage_history(config, *, agent=None, window=None, now=None, progress=No
     selected = _WINDOWS.get(window, window)
     if selected is not None and selected not in _DURATION:
         raise AgRouteError("history window must be 5h or 7d")
-    periods, events = _periods(read_quota_history(config, agent=agent, now=now), selected, graph=graph)
+    periods, events = _periods(
+        _read_quota_rows(config, agent=agent, now=now, progress=progress),
+        selected,
+        graph=graph,
+    )
     caveats = list(_CAVEATS)
     if progress:
         progress(0, len(periods))
