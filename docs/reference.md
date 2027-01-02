@@ -885,7 +885,14 @@ an exception cancels the read. The result has four lists.
   `baseline_usd` and signed `change_pct` (zero periods and null amounts if
   unavailable). Every period has a `reason` and a `result` of `same`, `lower`,
   `higher`, `other models`, `not enough data` or `not measured`.
-- Each event has `at`, `reason` and an `event` of `plan changed`, `early reset`,
+- Each event has `at`, `reason` and an `event` of `plan changed`, `early reset`
+  (when `reset_at` moves by more than 60 seconds before the prior reset expires
+  once positive usage was recorded—or moves earlier on the first positive
+  reading—or when `used_pct` drops by at least 50 points or from `>= 25%` back
+  to `<= 5%` before `reset_at` without `reset_at` moving; sliding `reset_at`
+  updates while idle at `0%` and later `reset_at` anchors on the first `> 0%`
+  reading emit no event, and smaller drops stay retracted within the same
+  period),
   `duration changed`, `window absent` or `cleared`. An account change appears
   with either window filter.
 - `progress` gives the token sweep fields above plus `agent` and `login` per

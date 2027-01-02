@@ -67,10 +67,20 @@ Plan changes split the account's active periods. A changed
 window length, a reported absence or a clear closes the affected series.
 Only an explicit removal counts as an absence. Partial reports are silent.
 
-Reset times can jitter by up to 60 seconds. A larger move while the old
-window is still open is evidence for an early reset, though a correction
-to the announced time can look identical. A falling counter with the same
-stated reset makes the period unreliable. Without a reset time a drop starts
+Reset times can jitter by up to 60 seconds. A larger move before the previously
+stated reset time expires (`at < old`) is evidence for an early reset once
+positive usage has been recorded in the period, though a correction to the
+announced time can look identical. Before any positive reading is recorded in
+the period, a sliding `reset_at` while usage stays at 0% — or a later
+`reset_at` (`reset > old`) when usage first turns positive — updates the
+period's reset time in place without splitting the period or emitting an early
+reset, whereas an earlier `reset_at` (`reset < old`) paired with positive usage
+still splits as an early reset. When the stated reset stays within the
+60-second tolerance before expiry, a drop of at least 50 percentage points, or
+from at least 25% used back to 5% or less, also counts as an early reset (`E`)
+and starts a new period and baseline epoch; a smaller drop with the same stated
+reset marks the period unreliable (retracted) without splitting it. Without a
+reset time a drop starts
 a new period. The reader also splits at the stated expiry or after one
 window length from the first observation. A missing duration defaults to
 300 minutes or 10,080 minutes according to the slot.
@@ -370,7 +380,7 @@ terminal latency. Reproduce both examples with
    dollar scale. An unpriced reading leaves a gap on that scale.
    Select it to see the percentage. If no visible reading has a dollar
    estimate, the whole plot uses percentages. `R` marks the first reading after an announced reset and
-   `E` a reset time that moved early. A plan change (`P`) or interruption
+   `E` an early reset (either a reset time that moved early after usage began or a counter reset before `reset_at`). A plan change (`P`) or interruption
    (`×`) also breaks the line. Neither a reset nor a gap establishes a
    change in the allowance.
 2. **Work per day** sums priced local responses within observed spans by

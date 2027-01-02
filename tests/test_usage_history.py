@@ -698,3 +698,139 @@ def test_read_usage_history_reports_progress_during_large_load(router):
     with pytest.raises(InterruptedError):
         read_usage_history(config, agent="codex", now=start + timedelta(days=1), progress=cancel_on_load)
     assert seen == [calls[0]]
+
+
+def test_early_reset_without_reset_time_moving_and_retraction_distinction(router, capsys):
+    # Exact Antigravity scenario 1 from #475: 100.0 -> 0.0 -> 6.41 with unchanged reset_at.
+    reset_1 = "2027-01-02T21:51:50Z"
+    for ts, used in [
+        ("2027-01-01T17:17:05Z", 100.0),
+        ("2027-01-01T22:23:39Z", 100.0),
+        ("2027-01-01T22:54:32Z", 0.0),
+        ("2027-01-01T23:47:07Z", 6.41),
+    ]:
+        router.usage_ingest("agy", json.dumps({"quota": {
+            "gemini-weekly": {"remaining_fraction": round((100 - used) / 100, 6), "reset_time": reset_1}
+        }}), now=ts)
+
+    report = history(router, capsys, "--agent", "agy", "--window", "7d", "--now", "2027-01-02T00:00:00Z")
+    assert [(e["event"], e["at"]) for e in report["events"]] == [("early reset", "2027-01-01T22:54:32Z")]
+    assert "reset before the expected reset time" in report["events"][0]["reason"]
+    after, before = report["periods"]
+    assert (before["start"], before["end"], before["used_points"]) == (
+        "2027-01-01T17:17:05Z", "2027-01-01T22:23:39Z", 0
+    )
+    assert (after["start"], after["end"], after["used_points"]) == (
+        "2027-01-01T22:54:32Z", "2027-01-01T23:47:07Z", pytest.approx(6.41)
+    )
+
+    # Exact scenario 2 from #475 (96.6 -> 2.9 used, i.e. 3.4% -> 97.1% left) with priced work across resets
+    # so both epochs participate independently as baselines without merging under unchanged reset_at.
+    for minute, pct in [(0, 46.6), (20, 96.6), (30, 2.9), (50, 52.9)]:
+        router.usage_set("claude", weekly_used_pct=pct, weekly_reset_at=at(10080), now=at(minute))
+    work(10, 250)
+    work(40, 250)
+    list(scan_tokens(router.config))
+    claude_report = history(router, capsys, "--agent", "claude", "--window", "7d")
+    assert [(e["event"], e["at"]) for e in claude_report["events"]] == [("early reset", at(30))]
+    second, first = claude_report["periods"]
+    assert (first["used_points"], first["full_usd"], first["result"]) == (50, 500, "not enough data")
+    assert (second["used_points"], second["full_usd"], second["baseline_usd"], second["result"]) == (
+        50, 500, 500, "same"
+    )
+
+    # Boundary around thresholds (using exact decimal differences via Fraction):
+    # - 25.0% -> 5.0% resets near zero (`>= 25%` to `<= 5%`), so it splits as an early reset.
+    # - 24.9% -> 5.0% and 25.0% -> 5.1% stay below both rules (`drop < 50` and not `>=25% -> <=5%`),
+    #   so they stay in one retracted period.
+    # - 70.1% -> 20.1% drops by exactly `50` decimal points (`70.1 - 20.1 == 49.99999999999999` in IEEE float),
+    #   so exact Fraction comparison splits it as an early reset even when post-reset usage is > 5%.
+    # - 70.0% -> 20.1% drops by `49.9` points, staying in one retracted period.
+    for index, (before_pct, after_pct) in enumerate([
+        (25.0, 5.0),
+        (24.9, 5.0),
+        (25.0, 5.1),
+        (70.1, 20.1),
+        (70.0, 20.1),
+    ]):
+        pool = f"tier-{index}-5h"
+        for offset, pct in [(0, 10.0), (10, before_pct), (20, after_pct)]:
+            router.usage_set("codex", tier=pool, tier_used_pct=pct, tier_reset_at=at(300), now=at(offset))
+    codex_report = history(router, capsys, "--agent", "codex", "--window", "5h")
+    codex_events = {e["pool"]: e["event"] for e in codex_report["events"]}
+    assert codex_events == {"tier-0": "early reset", "tier-3": "early reset"}
+    for pool, count in [("tier-0", 2), ("tier-1", 1), ("tier-2", 1), ("tier-3", 2), ("tier-4", 1)]:
+        assert sum(1 for p in codex_report["periods"] if p["pool"] == pool) == count
+
+    # Genuine minor retraction (e.g. 40% -> 25% where counter does not return near 0%
+    # or drop by at least half the window) stays retracted in one period without an early reset event.
+    for minute, pct in [(600, 10), (620, 40), (630, 25), (650, 50)]:
+        router.usage_set("claude", session_used_pct=pct, session_reset_at=at(900), now=at(minute))
+    work(610, 150)
+    work(640, 125)
+    list(scan_tokens(router.config))
+    retracted = history(router, capsys, "--agent", "claude", "--window", "5h")
+    assert retracted["events"] == []
+    assert len(retracted["periods"]) == 1
+    assert retracted["periods"][0]["used_points"] is None
+    assert "counter fell" in retracted["periods"][0]["reason"].lower()
+
+
+def test_idle_sliding_reset_at_zero_used_emits_no_spurious_early_reset(router, capsys):
+    # 1. Multi-window idle sliding (> 12h of 30m probes on a 5h window at 0% used):
+    # reset_at = now + 5h slides across >2 full window durations with zero spurious early resets.
+    for probe in range(25):  # 0m .. 720m (12 hours)
+        minute = probe * 30
+        router.usage_ingest("agy", json.dumps({"quota": {
+            "gemini-5h": {"remaining_fraction": 1.0, "reset_time": at(minute + 300)}
+        }}), now=at(minute))
+    idle_report = history(router, capsys, "--agent", "agy", "--window", "5h")
+    assert idle_report["events"] == []
+    assert len(idle_report["periods"]) == 1
+    assert (idle_report["periods"][0]["start"], idle_report["periods"][0]["end"],
+            idle_report["periods"][0]["used_points"]) == (at(0), at(720), 0)
+
+    # 2. Idle-to-active transition (0% -> 15% used) when sliding reset_at anchors forward (reset > old):
+    # must NOT emit a spurious early reset and MUST preserve the 0% -> 15% spend delta (15 used_points).
+    router.usage_ingest("agy", json.dumps({"quota": {
+        "gemini-5h": {"remaining_fraction": 0.85, "reset_time": at(740 + 300)}
+    }}), now=at(740))
+    anchored_report = history(router, capsys, "--agent", "agy", "--window", "5h")
+    assert anchored_report["events"] == []
+    assert len(anchored_report["periods"]) == 1
+    assert (anchored_report["periods"][0]["start"], anchored_report["periods"][0]["end"],
+            anchored_report["periods"][0]["reset_at"], anchored_report["periods"][0]["used_points"]) == (
+        at(0), at(740), at(1040), 15
+    )
+
+    # 3. Once real usage (> 0%) was recorded in the period, a shifted reset_at before old reset IS an early reset.
+    router.usage_ingest("agy", json.dumps({"quota": {
+        "gemini-5h": {"remaining_fraction": 1.0, "reset_time": at(755 + 300)}
+    }}), now=at(755))
+    active_report = history(router, capsys, "--agent", "agy", "--window", "5h")
+    assert [(e["event"], e["at"]) for e in active_report["events"]] == [("early reset", at(755))]
+    assert len(active_report["periods"]) == 2
+
+    # 4. Conversely, if reset_at moves EARLIER (`reset < old`) on the first positive reading (`0% -> 20%`),
+    # it still splits and emits an early reset rather than silently absorbing an earlier deadline.
+    router.usage_ingest("agy", json.dumps({"quota": {
+        "3p-5h": {"remaining_fraction": 1.0, "reset_time": at(1200)}
+    }}), now=at(900))
+    router.usage_ingest("agy", json.dumps({"quota": {
+        "3p-5h": {"remaining_fraction": 0.80, "reset_time": at(1100)}
+    }}), now=at(915))
+    earlier_report = history(router, capsys, "--agent", "agy", "--window", "5h")
+    events_3p = [(e["event"], e["at"]) for e in earlier_report["events"] if e["pool"] == "3p"]
+    assert events_3p == [("early reset", at(915))]
+    assert sum(1 for p in earlier_report["periods"] if p["pool"] == "3p") == 2
+
+    # 5. Discarded sliding reset timestamps during idle (even <= 60s apart) do not stay in period["resets"]
+    # or chain separate periods in _representatives().
+    for step, pct, reset_min in [(0, 0, 200), (1, 0, 201), (2, 50, 203)]:
+        router.usage_set("codex", session_used_pct=pct, session_reset_at=at(reset_min), now=at(step))
+    from agroute.quota_history import read_quota_history
+    from agroute.usage_history import _periods
+    codex_periods, _ = _periods(read_quota_history(router.config, agent="codex"), "session_5h")
+    shared_session = [p for p in codex_periods if p["pool"] == "shared"]
+    assert len(shared_session) == 1
+    assert shared_session[0]["resets"] == [datetime.fromisoformat(at(203))]
