@@ -2818,6 +2818,53 @@ async def test_credit_graph_plan_tie(width):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("width", [80, 120])
+async def test_main_footer_shows_agent_filter_and_omits_credit_limit(width):
+    app = build_app(_make_snapshot, refresh_interval=60.0)
+    async with app.run_test(size=(width, 24)) as pilot:
+        await settle(app, pilot)
+        routes_footer = _screen_lines(app)[-1]
+        assert "a agent" in routes_footer
+        assert "l limit" not in routes_footer and "credit pool" not in routes_footer
+        await pilot.press("l")
+        await pilot.pause()
+        assert len(app.screen_stack) == 1
+
+        await pilot.press("u")
+        await settle(app, pilot)
+        quotas_footer = _screen_lines(app)[-1]
+        assert "a agent" in quotas_footer
+        assert "l limit" not in quotas_footer and "credit pool" not in quotas_footer
+        await pilot.press("l")
+        await pilot.pause()
+        assert len(app.screen_stack) == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("width", [120, 80, 48])
+async def test_credit_keys_show_agent_and_limit_across_views_and_widths(width):
+    app = build_app(_make_snapshot, credit_factory=lambda progress: _credit_report(), refresh_interval=60.0)
+    async with app.run_test(size=(width, 24)) as pilot:
+        await settle(app, pilot)
+        await pilot.press("c")
+        await settle(app, pilot)
+
+        graph_keys = _screen_lines(app)[-1]
+        assert "a agent" in graph_keys and "l limit" in graph_keys and "Enter log" in graph_keys
+
+        await pilot.press("enter")
+        await settle(app, pilot)
+        log_keys = _screen_lines(app)[-1]
+        assert "a agent" in log_keys and "l limit" in log_keys and "Enter graph" in log_keys
+
+        if width > 48:
+            await pilot.resize_terminal(48, 24)
+            await settle(app, pilot)
+            compact_log_keys = _screen_lines(app)[-1]
+            assert "a agent" in compact_log_keys and "l limit" in compact_log_keys and "Enter graph" in compact_log_keys
+
+
+@pytest.mark.asyncio
 async def test_credit_graph_dense_keys():
     """Read the composed screen after real key events, including co-located observations."""
     from datetime import timedelta

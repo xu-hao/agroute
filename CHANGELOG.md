@@ -2,6 +2,12 @@
 
 ## Unreleased
 
+- **Show agent and limit filter keys in the TUI bottom bar (#476).** `agr tui` now
+  shows `a agent` and `l limit` in the credit history key bar across both graph and log
+  views (including compact widths), and prioritizes `a agent` alongside concise key
+  labels in the main routes/quotas footer so `a` stays visible at 80–120 columns while
+  keeping `l` scoped to credit history.
+
 ## 0.23.0 — 2027-01-01
 
 - **OpenHands CLI workers (#470).** Opt into DeepSeek on Fireworks with a rolling
