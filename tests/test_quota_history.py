@@ -1725,3 +1725,233 @@ def test_compact_quota_history_merges_legacy_uncompressed_transcript_runs(router
     assert [(p["start"], p["end"], p["used_points"], p["reset_at"]) for p in after["periods"]] == [
         (p["start"], p["end"], p["used_points"], p["reset_at"]) for p in before["periods"]
     ]
+
+
+def test_compact_respects_overlapping_non_backfill_and_account_plan_barriers(router):
+    from datetime import timedelta
+    from agroute.quota_history import (
+        QuotaReading, QuotaReport, backfill_transcript, compact_quota_history, history_writer,
+    )
+    from agroute.token_ledger import _SCHEMA as LEDGER_SCHEMA
+    from agroute.usage_history import read_usage_history
+
+    config = router.config
+    reset = (START + timedelta(days=7)).timestamp()
+    with history_writer(config) as db:
+        for sql in LEDGER_SCHEMA:
+            db.execute(sql)
+        # Overlapping live compressed present=0 row [0, 100] with backfill rows at 50, 80, 120, 150.
+        db.execute(
+            """INSERT INTO quota_readings (
+                agent, login, pool, window, plan_reported, plan_used, window_reported,
+                window_minutes, used_pct, reset_at, first_measured_at, last_measured_at,
+                seen_at, source, present, latest, rejection_active
+            ) VALUES ('codex', NULL, 'shared', ?, 'plus', 'plus-20', NULL, 10080.0, NULL, ?, ?, ?, ?, 'clear', 0, 1, 0)""",
+            (WEEK, reset, (START + timedelta(seconds=0)).timestamp(),
+             (START + timedelta(seconds=100)).timestamp(), (START + timedelta(seconds=100)).timestamp()),
+        )
+        for s in (50, 80, 120, 150):
+            t = (START + timedelta(seconds=s)).timestamp()
+            db.execute(
+                """INSERT INTO quota_readings (
+                    agent, login, pool, window, plan_reported, plan_used, window_reported,
+                    window_minutes, used_pct, reset_at, first_measured_at, last_measured_at,
+                    seen_at, source, present, latest
+                ) VALUES ('codex', NULL, 'shared', ?, 'plus', 'plus-20', NULL, 10080.0, 20.0, ?, ?, ?, ?, 'transcript', 1, 0)""",
+                (WEEK, reset, t, t, t),
+            )
+        # Account-level (pool IS NULL) plan change at t=220 between plus backfill rows at 200, 210 and 230, 240.
+        for s in (200, 210):
+            t = (START + timedelta(seconds=s)).timestamp()
+            db.execute(
+                """INSERT INTO quota_readings (
+                    agent, login, pool, window, plan_reported, plan_used, window_reported,
+                    window_minutes, used_pct, reset_at, first_measured_at, last_measured_at,
+                    seen_at, source, present, latest
+                ) VALUES ('codex', NULL, 'shared', ?, 'plus', 'plus-20', NULL, 10080.0, 20.0, ?, ?, ?, ?, 'transcript', 1, 0)""",
+                (WEEK, reset, t, t, t),
+            )
+        t_plan = (START + timedelta(seconds=220)).timestamp()
+        db.execute(
+            """INSERT INTO quota_readings (
+                agent, login, pool, window, plan_reported, plan_used, window_reported,
+                window_minutes, used_pct, reset_at, first_measured_at, last_measured_at,
+                seen_at, source, present, latest, rejection_active
+            ) VALUES ('codex', NULL, NULL, NULL, 'pro', 'pro-200', NULL, NULL, NULL, NULL, ?, ?, ?, 'clear', NULL, 1, 0)""",
+            (t_plan, t_plan, t_plan),
+        )
+        for s in (230, 240):
+            t = (START + timedelta(seconds=s)).timestamp()
+            db.execute(
+                """INSERT INTO quota_readings (
+                    agent, login, pool, window, plan_reported, plan_used, window_reported,
+                    window_minutes, used_pct, reset_at, first_measured_at, last_measured_at,
+                    seen_at, source, present, latest
+                ) VALUES ('codex', NULL, 'shared', ?, 'plus', 'plus-20', NULL, 10080.0, 20.0, ?, ?, ?, ?, 'transcript', 1, 0)""",
+                (WEEK, reset, t, t, t),
+            )
+        db.commit()
+
+    now = START + timedelta(hours=1)
+    before = read_usage_history(config, agent="codex", now=now, graph=True)
+    stats = compact_quota_history(config)
+    # Runs: [50, 80], [120, 150, 200, 210], [230, 240] — stopped at t=100 and t=220 barriers.
+    assert stats == {"merged": 5, "updated": 3}
+    after = read_usage_history(config, agent="codex", now=now, graph=True)
+
+    assert [(p["start"], p["end"], p["plan_reported"], p["plan_used"]) for p in after["periods"]] == [
+        (p["start"], p["end"], p["plan_reported"], p["plan_used"]) for p in before["periods"]
+    ]
+    assert [(e["at"], e["event"], e["plan_reported"], e["plan_used"]) for e in after["events"]] == [
+        (e["at"], e["event"], e["plan_reported"], e["plan_used"]) for e in before["events"]
+    ]
+
+    # backfill_transcript must also refuse to extend [230, 240] across a new account-level plan change at t=250.
+    with history_writer(config) as db:
+        t_plan2 = (START + timedelta(seconds=250)).timestamp()
+        db.execute(
+            """INSERT INTO quota_readings (
+                agent, login, pool, window, plan_reported, plan_used, window_reported,
+                window_minutes, used_pct, reset_at, first_measured_at, last_measured_at,
+                seen_at, source, present, latest
+            ) VALUES ('codex', NULL, NULL, NULL, 'team', 'team-200', NULL, NULL, NULL, NULL, ?, ?, NULL, 'set', NULL, 0)""",
+            (t_plan2, t_plan2),
+        )
+        measured = START + timedelta(seconds=260)
+        reset_iso = (START + timedelta(days=7)).isoformat().replace("+00:00", "Z")
+        backfill_transcript(
+            db,
+            QuotaReport(
+                agent="codex", login=None, plan_reported="plus", plan_used="plus-20",
+                source="transcript", measured_at=measured,
+                readings=(QuotaReading(
+                    pool="shared", window=WEEK, measured_at=measured, window_minutes=10080.0,
+                    used_pct=20.0, reset_at=reset_iso, present=True, source="transcript",
+                ),),
+            ),
+            now.timestamp(),
+        )
+        db.commit()
+    rows = read_quota_history(config, agent="codex", pool="shared", window=WEEK, now=now)
+    assert (START + timedelta(seconds=260)).isoformat().replace("+00:00", "Z") in [r["first_measured_at"] for r in rows]
+
+
+def test_compact_large_single_run_counts_one_update(router):
+    from datetime import timedelta
+    from agroute.quota_history import compact_quota_history, history_writer
+
+    config = router.config
+    reset = (START + timedelta(days=7)).timestamp()
+    with history_writer(config) as db:
+        db.executemany(
+            """INSERT INTO quota_readings (
+                agent, login, pool, window, plan_reported, plan_used, window_reported,
+                window_minutes, used_pct, reset_at, first_measured_at, last_measured_at,
+                seen_at, source, present, latest
+            ) VALUES ('codex', NULL, 'shared', ?, 'pro', 'pro', NULL, 10080.0, 15.0, ?, ?, ?, ?, 'transcript', 1, 0)""",
+            [(WEEK, reset, (START + timedelta(seconds=i)).timestamp(),
+              (START + timedelta(seconds=i)).timestamp(), (START + timedelta(seconds=i)).timestamp())
+             for i in range(2500)],
+        )
+        db.commit()
+    assert compact_quota_history(config) == {"merged": 2499, "updated": 1}
+    assert compact_quota_history(config) == {"merged": 0, "updated": 0}
+
+
+def test_bare_tier_interior_replay_preserves_original_window_and_end_reconcile(router):
+    from datetime import timedelta
+    from agroute.quota_history import (
+        QuotaReading, QuotaReport, backfill_transcript, history_writer, record_quota_history,
+    )
+    from agroute.token_ledger import _SCHEMA as LEDGER_SCHEMA
+
+    config = router.config
+    now = START + timedelta(hours=1)
+    with history_writer(config) as db:
+        for sql in LEDGER_SCHEMA:
+            db.execute(sql)
+        # Seed compressed bare-tier run [20, 40] under session_5h (used_pct=7.0, reset_at=None).
+        for s in (20, 30, 40):
+            measured = START + timedelta(seconds=s)
+            backfill_transcript(
+                db,
+                QuotaReport(
+                    agent="codex", login=None, plan_reported="pro", plan_used="pro",
+                    source="transcript", measured_at=measured,
+                    readings=(QuotaReading(
+                        pool="extra", window=SESSION, measured_at=measured,
+                        used_pct=7.0, reset_at=None, present=True, source="transcript",
+                    ),),
+                ),
+                now.timestamp(),
+            )
+        db.commit()
+
+    # Live history now exposes only weekly_7d for pool "extra".
+    record_quota_history(
+        config,
+        [QuotaReport(
+            agent="codex", login=None, plan_reported="pro", plan_used="pro",
+            source="probe", measured_at=START + timedelta(seconds=50),
+            readings=(QuotaReading(
+                pool="extra", window=WEEK, measured_at=START + timedelta(seconds=50),
+                used_pct=9.0, reset_at=None, present=True, source="probe",
+            ),),
+        )],
+        START + timedelta(seconds=50),
+    )
+
+    # Replaying interior timestamp t=30 with window=None must match session_5h
+    # and NOT insert a duplicate row into weekly_7d.
+    with history_writer(config) as db:
+        backfill_transcript(
+            db,
+            QuotaReport(
+                agent="codex", login=None, plan_reported="pro", plan_used="pro",
+                source="transcript", measured_at=START + timedelta(seconds=30),
+                readings=(QuotaReading(
+                    pool="extra", window=None, measured_at=START + timedelta(seconds=30),
+                    used_pct=7.0, reset_at=None, present=True, source="transcript",
+                ),),
+            ),
+            now.timestamp(),
+        )
+        # Also exercise out-of-order earlier reading and NULL used_pct/reset_at.
+        backfill_transcript(
+            db,
+            QuotaReport(
+                agent="codex", login=None, plan_reported="pro", plan_used="pro",
+                source="transcript", measured_at=START + timedelta(seconds=10),
+                readings=(QuotaReading(
+                    pool="extra", window=SESSION, measured_at=START + timedelta(seconds=10),
+                    used_pct=None, reset_at=None, present=True, source="transcript",
+                ),),
+            ),
+            now.timestamp(),
+        )
+        db.commit()
+
+    weekly_rows = read_quota_history(config, agent="codex", pool="extra", window=WEEK, now=now)
+    assert [(r["used_pct"], r["first_measured_at"]) for r in weekly_rows] == [
+        (9.0, (START + timedelta(seconds=50)).isoformat().replace("+00:00", "Z"))
+    ]
+
+    # Live transcript reconciliation at end-of-run (t=40) keeps start endpoint (t=20).
+    record_quota_history(
+        config,
+        [QuotaReport(
+            agent="codex", login=None, plan_reported="pro", plan_used="pro",
+            source="transcript", measured_at=START + timedelta(seconds=40),
+            readings=(QuotaReading(
+                pool="extra", window=SESSION, measured_at=START + timedelta(seconds=40),
+                used_pct=7.0, reset_at=None, present=True, source="transcript",
+            ),),
+        )],
+        START + timedelta(seconds=40),
+    )
+    session_rows = read_quota_history(config, agent="codex", pool="extra", window=SESSION, now=now)
+    assert any(r["first_measured_at"] == (START + timedelta(seconds=20)).isoformat().replace("+00:00", "Z")
+               and r["last_measured_at"] == (START + timedelta(seconds=20)).isoformat().replace("+00:00", "Z")
+               and r["used_pct"] == 7.0 for r in session_rows)
+    assert any(r["first_measured_at"] == (START + timedelta(seconds=40)).isoformat().replace("+00:00", "Z")
+               and r["used_pct"] == 7.0 for r in session_rows)
