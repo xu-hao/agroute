@@ -572,8 +572,10 @@ def backfill_transcript(db, report, now):
                     (report.agent, report.login, reading.pool, reading.window, prev["last_measured_at"], at),
                 ).fetchone()
                 and not db.execute(
+                    # Unary `+` steers SQLite to quota_readings_order (first_measured_at)
+                    # instead of scanning every (agent, login) row through quota_backfill.
                     "SELECT 1 FROM quota_readings "
-                    "WHERE agent=? AND login IS ? "
+                    "WHERE +agent=? AND login IS ? "
                     "AND first_measured_at > ? AND first_measured_at <= ? "
                     "AND ((plan_reported IS NOT NULL AND plan_reported IS NOT ?) "
                     "     OR (plan_used IS NOT NULL AND plan_used IS NOT ?)) LIMIT 1",
@@ -625,7 +627,7 @@ def compact_transcript_runs(db):
             f"SELECT {_READING_COLUMNS} FROM quota_readings "
             "WHERE plan_reported IS NOT NULL OR plan_used IS NOT NULL "
             "ORDER BY first_measured_at, id"
-        ).fetchall()
+        )
         for row in plan_rows:
             if not _valid_row(row):
                 continue
