@@ -3266,3 +3266,107 @@ async def test_credit_graph_view_scoped_footer_omits_route_and_quota_filters():
         assert "a agent" in footer and "l limit" in footer and "[/] weeks" in footer
         for omitted in ("p repo", "m model", "s state", "h history", "H role", "P probe", "S states"):
             assert omitted not in footer
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("width", [48, 80, 120])
+async def test_footer_never_clips_mid_label_across_views_and_widths(width):
+    app = build_app(_make_snapshot, credit_factory=lambda progress: _credit_report(), refresh_interval=60.0)
+    async with app.run_test(size=(width, 24)) as pilot:
+        await settle(app, pilot)
+        for view_key in (None, "u", "c", "enter"):
+            if view_key:
+                await pilot.press(view_key)
+                await settle(app, pilot)
+            footer_widget = app.query_one("Footer")
+            rendered_keys = [
+                f"{child.key_display} {child.description}".strip()
+                for child in footer_widget.children
+                if child.display
+            ]
+            footer_text = _screen_lines(app)[-1]
+            for label in rendered_keys:
+                assert label in footer_text, (width, view_key, label, footer_text)
+            assert footer_text.rstrip() == footer_text or len(footer_text.rstrip()) <= width
+            # Verify no trailing partial token such as `[/] week`, `r ref`, or trailing single letter `u`.
+            assert not footer_text.rstrip().endswith(("week", "ref", " u", " c", " r", " q"))
+
+
+def test_overview_fits_raw_capacity_and_all_28_day_labels():
+    from datetime import timedelta
+    from agroute.credit_graph import GraphView, overview_capacity, render
+    from agroute.validation import parse_timestamp
+
+    start = parse_timestamp("2026-01-01T12:00:00Z")
+    pts = [dict(at=start + timedelta(days=d), left=80, boundary=None, index=0, series=0,
+                pool="shared", window="weekly_7d", opening=100) for d in range(28)]
+
+    # 16 days fit raw capacity (17) at 80 cols -> All with no overflow arrows (snaps to 14 only when > 17).
+    assert overview_capacity(80, total_days=16)[0] == 16
+    assert overview_capacity(80, total_days=18)[0] == 14
+    v16 = GraphView(pts[:16], {}, 15, zoom=3)
+    s16 = "\n".join(render(v16, 15, 80, 12))
+    assert "All" in s16 and "◀" not in s16 and "▶" not in s16
+    assert "01-01" in s16 and " 02 " in s16 and " 16" in s16
+
+    # 28-day All rail at 122 cols shows day 01-01 followed cleanly by 02, 03, ..., 28 without skipping day 2.
+    v28 = GraphView(pts, {}, 27, zoom=3)
+    lines28 = render(v28, 27, 122, 12)
+    labels28 = lines28[-1]
+    assert "All" in lines28[-2] and "◀" not in lines28[-2]
+    assert "01-01 02 03 04" in labels28 and "28" in labels28
+
+
+@pytest.mark.asyncio
+async def test_sparse_overview_pan_keeps_cursor_and_48col_early_reset_detail():
+    from datetime import timedelta
+    from agroute.validation import parse_timestamp
+
+    report = _credit_report()
+    row = report["periods"][0]
+    start = parse_timestamp("2026-12-01T12:00:00Z")
+    end = start + timedelta(days=34)
+    # Sparse readings only on day 1 and day 35, with early reset + priced work on day 35.
+    samples = [
+        dict(at=start, left=90, boundary=None, opening=100),
+        dict(at=end - timedelta(hours=4), left=20, boundary=None, opening=100),
+        dict(at=end, left=86, boundary="early reset", start=end - timedelta(hours=3),
+             full=120.0, points=14.0, work=16.8, hours=3.0, burn_change=-12.0, change=14.0),
+    ]
+    daily = {end.date(): 16.8}
+    row.update(samples=samples, start=samples[0]["at"].isoformat(), end=end.isoformat(), daily=daily)
+    report.update(periods=[row], events=[])
+
+    app = build_app(_make_snapshot, credit_factory=lambda progress: report, refresh_interval=3600)
+    async with app.run_test(size=(80, 24)) as pilot:
+        await settle(app, pilot)
+        await pilot.press("c")
+        await settle(app, pilot)
+        rail = next(line for line in _screen_lines(app) if "2w" in line and "╵" in line)
+        assert "◆" in rail and "━" in rail
+
+        # Direct `[` across empty middle weeks jumps to the earlier observation and keeps ◆ and ━ visible.
+        await pilot.press("[")
+        await settle(app, pilot)
+        rail = next(line for line in _screen_lines(app) if "2w" in line and "╵" in line)
+        assert "◆" in rail and "━" in rail and "1/3" in _screen_lines(app)[0]
+
+        # Direct `]` across empty middle weeks jumps back to day 35 and keeps ◆ and ━ visible.
+        await pilot.press("]")
+        await settle(app, pilot)
+        rail = next(line for line in _screen_lines(app) if "2w" in line and "╵" in line)
+        assert "◆" in rail and "━" in rail and "2/3" in _screen_lines(app)[0]
+
+        # Move to the early-reset reading (3/3) and resize to 48 cols:
+        # #detail-pane keeps Time, Event, Quota, Ceil, Rate, Burn, Day visible without clipping.
+        await pilot.press("end")
+        await pilot.resize_terminal(48, 24)
+        await settle(app, pilot)
+        screen = "\n".join(_screen_lines(app))
+        assert "E 12:00" in screen and "┊" in screen
+        detail = str(app.query_one("#route-detail", Static).render())
+        for expected in ("12:00 UTC", "E early reset", "86% left", "$120.00", "14p/$16.80", "Burn", "-12% vs prior", "Day $16.80"):
+            assert expected in detail, (expected, detail)
+        # Ensure all lines inside #detail-pane fit within its height without vertical clipping.
+        pane = app.query_one("#detail-pane")
+        assert pane.max_scroll_y == 0

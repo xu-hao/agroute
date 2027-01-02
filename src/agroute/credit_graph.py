@@ -65,12 +65,14 @@ _BRAILLE_BITS = (
 _BAR_BLOCKS = " ▁▂▃▄▅▆▇█"
 
 
-def overview_capacity(width):
-    """Return (day_capacity, strip_width) adapted to width and snapped down to whole weeks."""
+def overview_capacity(width, total_days=None):
+    """Return (day_capacity, strip_width) adapted to width; snap to whole weeks when overflowing."""
     strip_w = max(1, width - 10) if width >= 11 else max(1, width - 9)
     raw_fit = max(1, strip_w // 4)
-    capacity = (raw_fit // 7) * 7 if raw_fit >= 7 else raw_fit
-    return capacity, strip_w
+    snapped = (raw_fit // 7) * 7 if raw_fit >= 7 else raw_fit
+    if total_days is not None and total_days <= raw_fit:
+        return total_days, strip_w
+    return snapped, strip_w
 
 
 class _Blocks:
@@ -131,7 +133,7 @@ class GraphView:
         self.last_day = self.times[-1].date()
         self.total_days = (self.last_day - self.first_day).days + 1
         self.overview_capacity = 14
-        self._overview_pinned = False
+        self.overview_step = 14
         self.overview_start = self._clamped_overview_start(
             self.times[cursor].date() - timedelta(days=self.overview_capacity - 1),
             self.overview_capacity,
@@ -168,7 +170,6 @@ class GraphView:
         return max(self.first_day, min(max_start, start_day))
 
     def _follow_overview(self, cursor):
-        self._overview_pinned = False
         cap = self.overview_capacity
         if self.total_days <= cap:
             self.overview_start = self.first_day
@@ -180,16 +181,15 @@ class GraphView:
         elif cur_day > ov_end:
             self.overview_start = self._clamped_overview_start(cur_day - timedelta(days=cap - 1), cap)
 
-    def sync_overview(self, cursor, cap):
+    def sync_overview(self, cursor, cap, step=None):
         """Keep the overview capacity synced to terminal width while keeping the cursor visible."""
         self.overview_capacity = cap
+        if step is not None:
+            self.overview_step = step
         if self.total_days <= cap:
             self.overview_start = self.first_day
             return
-        if self._overview_pinned:
-            self.overview_start = self._clamped_overview_start(self.overview_start, cap)
-        else:
-            self._follow_overview(cursor)
+        self._follow_overview(cursor)
 
     @property
     def span(self):
@@ -247,13 +247,13 @@ class GraphView:
     def pan_overview(self, direction, cursor):
         """Page the overview strip earlier (-1) or later (+1) by one snapped overview span."""
         cap = self.overview_capacity
+        step = self.overview_step or cap
         if self.total_days <= cap:
             return cursor
         old_start = self.overview_start
-        new_start = self._clamped_overview_start(old_start + timedelta(days=direction * cap), cap)
+        new_start = self._clamped_overview_start(old_start + timedelta(days=direction * step), cap)
         if new_start == old_start:
             return cursor
-        self.overview_start = new_start
         new_end = new_start + timedelta(days=cap - 1)
         tz = self.times[0].tzinfo
         ov_t0 = datetime.combine(new_start, time.min, tzinfo=tz)
@@ -261,17 +261,24 @@ class GraphView:
         lo = bisect_left(self.times, ov_t0)
         hi = bisect_left(self.times, ov_t1)
         if lo < hi:
-            self._overview_pinned = False
-            target = self.times[cursor] + timedelta(days=direction * cap)
+            self.overview_start = new_start
+            target = self.times[cursor] + timedelta(days=direction * step)
             target = max(ov_t0, min(self.times[hi - 1], target))
             idx = bisect_left(self.times, target, lo, hi)
             if idx == hi or (idx > lo and target - self.times[idx - 1] < self.times[idx] - target):
                 new_cursor = idx - 1
             else:
                 new_cursor = idx
+        elif direction < 0 and lo > 0:
+            new_cursor = lo - 1
+            obs_day = self.times[new_cursor].date()
+            self.overview_start = self._clamped_overview_start(obs_day, cap)
+        elif direction > 0 and hi < len(self.times):
+            new_cursor = hi
+            obs_day = self.times[new_cursor].date()
+            self.overview_start = self._clamped_overview_start(obs_day - timedelta(days=cap - 1), cap)
         else:
-            self._overview_pinned = True
-            new_cursor = lo - 1 if (direction < 0 and lo > 0) else min(hi, len(self.times) - 1)
+            return cursor
         self.center(new_cursor)
         return new_cursor
 
@@ -385,9 +392,19 @@ def describe_detail(point, row, daily, width=None):
         rate_str = f"No measured rate · Day {day_val}"
 
     if width is not None and width < 76:
-        line1 = f"  Time   {at:%m-%d %H:%M:%S} UTC  Event  {event_val}"
-        line2 = f"  Quota  {quota_val}  Ceil  {ceil_val}"
-        line3 = f"  Rate   {rate_str}"
+        line1 = f"Time {at:%m-%d %H:%M} UTC · {event_val}"
+        line2 = f"Quota {quota_val} · Ceil {ceil_val}"
+        if len(line2) > width and full and pct is not None:
+            compact_ceil = _money(full) if not point.get("period") else f"{_money(full)} (per)"
+            line2 = f"Quota {pct:g}% ({_money(full * pct / 100)}) · Ceil {compact_ceil}"
+        if "work" in point:
+            rate_val = 1000 / point["full"]
+            cmp_s = f"{point['burn_change']:+.0f}% vs prior · " if "burn_change" in point else ""
+            hourly = _money(point["work"] / point["hours"]) if point.get("hours") else "—"
+            line3 = f"Rate {point['points']:g}p/{_money(point['work'])} {point['hours']:.1f}h ({hourly}/h)"
+            line4 = f"Burn {rate_val:.2f}p/$10 · {cmp_s}Day {day_val}"
+            return "\n".join((line1, line2, line3, line4))
+        line3 = f"Rate No measured rate · Day {day_val}"
         return "\n".join((line1, line2, line3))
 
     line1 = f"  Time     {f'{at:%Y-%m-%d %H:%M:%S} UTC':<28}  Event    {event_val}"
@@ -534,8 +551,9 @@ def _x_axis(begin, end, n, col_fn, boundaries):
 
 def _render_overview(view, cursor, width, *, show_daily):
     """Render the width-adaptive week-snapped overview scrubber and $/day minimap."""
-    cap, strip_w = overview_capacity(width)
-    view.sync_overview(cursor, cap)
+    snapped, _ = overview_capacity(width)
+    cap, strip_w = overview_capacity(width, view.total_days)
+    view.sync_overview(cursor, cap, step=snapped)
 
     shown_days = min(view.total_days, cap)
     ov_start = view.overview_start
@@ -607,15 +625,14 @@ def _render_overview(view, cursor, width, *, show_daily):
         span_lbl = f"{cap}d"
     lines.append(f"{span_lbl:^7} {left_arrow}{''.join(rail)}{right_arrow}".rstrip())
 
-    # Non-colliding overview day labels.
+    # Non-colliding overview day labels positioned within each day's column slot.
     day_labels = [" "] * strip_w
     prev_end = -1
     for i, (day, (sc, ec)) in enumerate(zip(days, slots)):
         lbl = f"{day:%m-%d}" if i == 0 else f"{day:%d}"
-        pos = sc
-        if pos <= prev_end and pos + 1 + len(lbl) <= ec:
-            pos += 1
-        if pos > prev_end and pos + len(lbl) <= strip_w:
+        pos = sc if i == 0 else max(sc, prev_end + 1)
+        limit = strip_w if i == 0 else ec
+        if pos > prev_end and pos + len(lbl) <= limit:
             day_labels[pos:pos + len(lbl)] = lbl
             prev_end = pos + len(lbl)
     lines.append(f"{'':>9}{''.join(day_labels).rstrip()}")

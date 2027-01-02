@@ -341,15 +341,17 @@ Below the X-axis, a width-adaptive per-day overview rail and `$/day`
 minimap span the full chart width, with peak daily spend (such as
 `$220/d`) and the visible span right-aligned in the left gutter. Every
 day keeps at least four columns for its bar (`▁▂▃▄▅▆▇█`), midnight tick
-(`╵`), and non-colliding day label; capacity snaps down to a multiple of
-seven days (`1w`, `2w`, `3w`, `4w`, …) whenever at least seven days fit,
-falling back to the raw day count (`5d`, `6d`) only on ultra-narrow
-terminals or `All` when total history fits. When history exceeds the
-visible span, `◀` and `▶` edge arrows indicate off-screen days. Moving
-the cursor (`←/→`), panning (`PgUp`/`PgDn`), or jumping (`Home`/`End`)
-past either edge slides the overview automatically, and `[` / `]` page
-the overview strip earlier or later by one week-snapped window while
-moving the active window and cursor into the newly panned span.
+(`╵`), and non-colliding day label; when all history days fit at four or
+more columns per day, the rail shows `All` with no overflow arrows. When
+history exceeds that raw capacity, the overview snaps down to a multiple
+of seven days (`1w`, `2w`, `3w`, `4w`, …) whenever at least seven days
+fit, or falls back to the raw day count (`5d`, `6d`) on ultra-narrow
+terminals, with `◀` and `▶` edge arrows indicating off-screen days.
+Moving the cursor (`←/→`), panning (`PgUp`/`PgDn`), or jumping
+(`Home`/`End`) past either edge slides the overview automatically, and
+`[` / `]` page the overview strip earlier or later by one week-snapped
+window (skipping empty multi-week gaps to the nearest observation so the
+visible overview always retains the active cursor `◆` and window `━`).
 A **projection** assigns a reading to a subpixel column (`2×4` Braille)
 by rounding its fraction of elapsed time times the distance between the
 first and last columns. If all timestamps coincide, one position

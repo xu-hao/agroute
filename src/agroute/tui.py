@@ -1979,6 +1979,41 @@ def build_app(
             *DataTable.BINDINGS[1:],
         ]
 
+    class _FittingFooter(Footer):
+        """Native Footer that hides trailing entries rather than clipping them mid-label."""
+
+        def compose(self) -> ComposeResult:
+            yield from super().compose()
+            self.call_after_refresh(self._fit_keys)
+
+        def on_resize(self, _event: Resize) -> None:
+            self.call_after_refresh(self._fit_keys)
+
+        def _fit_keys(self) -> None:
+            if not self.is_mounted:
+                return
+            avail = self.size.width or (self.app.size.width if self.app else 0)
+            if avail <= 0:
+                return
+            used = 0
+            overflowed = False
+            for child in self.children:
+                if overflowed:
+                    child.display = False
+                    continue
+                child.display = True
+                margin = child.styles.margin
+                pad = child.styles.padding
+                text_w = child.render().cell_len if hasattr(child, "render") else 0
+                w = text_w + pad.left + pad.right + margin.left + margin.right
+                if w <= 0:
+                    continue
+                if used + w > avail and used > 0:
+                    child.display = False
+                    overflowed = True
+                else:
+                    used += w
+
     class CreditGraph(Static, can_focus=True):
         BINDINGS = [
             Binding("enter", "app.toggle_log", "log", key_display="Enter"),
@@ -1986,6 +2021,7 @@ def build_app(
             Binding("l", "app.credit_limit", "limit"),
             Binding("pageup", "app.pan_credit(-1)", "pan", key_display="PgUp/PgDn"),
             Binding("pagedown", "app.pan_credit(1)", "pan", show=False),
+            Binding("question_mark", "app.keys", "keys", key_display="?"),
             Binding("[", "app.pan_overview(-1)", "weeks", key_display="[/]"),
             Binding("]", "app.pan_overview(1)", "weeks", show=False),
             Binding("plus", "app.zoom_credit(-1)", "zoom", key_display="+/-"),
@@ -1994,7 +2030,6 @@ def build_app(
             Binding("right", "app.inspect_credit(1)", "inspect", show=False),
             Binding("home", "app.inspect_credit('home')", "first", show=False),
             Binding("end", "app.inspect_credit(0)", "latest", show=False),
-            Binding("question_mark", "app.keys", "keys", key_display="?"),
             Binding("tab", "app.toggle_view", "switch view", show=False),
         ]
 
@@ -2007,9 +2042,9 @@ def build_app(
             Binding("a", "app.agent", "agent"),
             Binding("l", "app.credit_limit", "limit"),
             Binding("d", "select_cursor", "details"),
+            Binding("question_mark", "app.keys", "keys", key_display="?"),
             Binding("left", "detail(-1)", "scroll", key_display="←/→"),
             Binding("right", "detail(1)", "scroll", show=False),
-            Binding("question_mark", "app.keys", "keys", key_display="?"),
             Binding("tab", "app.toggle_view", "switch view", show=False),
             *DataTable.BINDINGS[1:],
         ]
@@ -2023,7 +2058,7 @@ def build_app(
         #credit-graph { height: 1fr; background: #ffffff; color: #111111; }
         #routes, #quotas, #credits { min-height: 4; height: 1fr; }
         #detail-pane { height: 8; overflow: hidden auto; background: #ffffff; }
-        #detail-pane.graph-detail { height: auto; max-height: 4; overflow: hidden hidden; }
+        #detail-pane.graph-detail { height: auto; max-height: 6; overflow: hidden hidden; }
         #route-detail { height: auto; }
 
         #filter-picker { width: 76%; max-width: 96; height: 70%; max-height: 24;
@@ -2136,7 +2171,7 @@ def build_app(
                     classes="status",
                     id="route-status",
                 )
-            yield Footer()
+            yield _FittingFooter()
 
         def check_action(self, action: str, parameters: tuple[object, ...]) -> bool | None:
             if len(self.screen_stack) > 1:
@@ -2916,6 +2951,8 @@ def build_app(
             footer = self._main_widget("Footer", Footer)
             if footer is not None:
                 footer.compact = self._view == "credits" and self.size.width <= 80
+                if hasattr(footer, "_fit_keys"):
+                    footer.call_after_refresh(footer._fit_keys)
 
         def _draw_graph(self):
             self._graph_pending = False
