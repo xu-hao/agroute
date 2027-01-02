@@ -1490,6 +1490,13 @@ eligible candidate pool and emits an `agroute-execution-plan-v1` object:
     Legacy `--subagent-type` takes precedence as a naming hint. Planning adds an underscore
     and the route's 12 hex digits to distinguish concurrent launches. Codex receives
     neither `agent_type` nor `prompt`.
+    Try the exact native parameters first even when the tool description omits
+    `reasoning_effort`. For example, if the plan requests `high`, send
+    `reasoning_effort = "high"` with `fork_turns = "none"`. A rejected call that started
+    no child permits CLI fallback. If the result is ambiguous, check for the child before
+    retrying. A returned child ID confirms launch. Verify the effective effort against
+    the child's runtime report when available. Otherwise report “requested high, effective
+    effort unknown” and keep the existing worker.
     See {ref}`codex-native-subagents` for linkage after a successful spawn.
 - **Route token on every native invocation.** `invocation.route_token` is the exact line
   `agroute-route: <route_id>`. When the plan has a prompt, the token ends that prompt

@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- The shared skill now directs Codex to try the planned native launch with
+  `reasoning_effort` even when the tool listing omits it, and to verify the launch
+  outcome before using CLI fallback (#482).
+
 - **Compress unchanged transcript readings in quota history (#474).** Transcript
   backfill now run-length compresses consecutive unchanged readings in the same series
   while preserving live reconciliation and 60-second reset jitter tolerance. The

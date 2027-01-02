@@ -98,7 +98,14 @@ while `howhard` owns model/effort selection, execution accounting, and writable 
        `action = "model"` on the existing waiting/stopped worker's original `name` (`ROUTE_ID`,
        without calling `continuation_invocation`'s `action = "add"`, later killing `ROUTE_ID`)
        to switch its model in place while keeping its conversation.
-     - Codex `spawn_agent` takes `message` and `task_name`. Supply the full trimmed brief with
+     - **Codex: try the native call first.** Pass `invocation.parameters` to `spawn_agent`
+       exactly as planned, including `fork_turns = "none"`, `model` and, when supplied,
+       `reasoning_effort`. A tool listing can omit `reasoning_effort`. Even then, send it.
+       Use `fallback.argv` only after a launch error confirms no child started. If the result
+       is unclear, check the child and route before retrying. Compare the child's reported
+       model and effort with the plan when available. If effort is unreported, record it as
+       requested and unverified. Never launch a second worker to verify effort.
+       Supply the full trimmed brief with
        `agr plan --prompt-file FILE` because `fork_turns = "none"` passes no history and
        allows explicit model and effort. If `message` is absent, including on continuations,
        add it with the complete brief and that invocation's token once at the end.
